@@ -26,6 +26,9 @@ _FORMAT_MIME = {
     "jpeg": "image/jpeg",
     "jpg": "image/jpeg",
     "avif": "image/avif",
+    "png": "image/png",
+    "tiff": "image/tiff",
+    "tif": "image/tiff",
 }
 
 
@@ -208,6 +211,41 @@ async def get_media_face_crop(request: Request, face_id: int) -> FileResponse:
     media_type = _FORMAT_MIME.get(crop_path.suffix.lstrip(".").lower(), "image/webp")
     return FileResponse(
         path=crop_path,
+        media_type=media_type,
+        headers={"Cache-Control": PROXY_CACHE_CONTROL},
+    )
+
+
+@router.get("/variant/{variant_id}")
+def get_media_variant(request: Request, variant_id: int) -> FileResponse:
+    """Serve a non-destructive generative/rendered variant strictly from DATA_DIR/variants/."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+
+    with db.read_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT id, rel_path, format
+            FROM asset_variants
+            WHERE id = ? AND status != 'deleted'
+            """,
+            (variant_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Variant {variant_id} not found")
+
+    rel_str = str(row["rel_path"]).lstrip("/")
+    if rel_str.startswith("variants/"):
+        rel_str = rel_str[len("variants/") :]
+
+    variant_path = _resolve_safe_path(config.variants_dir, rel_str)
+    if not variant_path.is_file():
+        raise HTTPException(status_code=404, detail="Variant file not found on disk")
+
+    fmt = str(row["format"] or variant_path.suffix.lstrip(".")).lower()
+    media_type = _FORMAT_MIME.get(fmt, "image/png")
+    return FileResponse(
+        path=variant_path,
         media_type=media_type,
         headers={"Cache-Control": PROXY_CACHE_CONTROL},
     )

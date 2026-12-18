@@ -26,6 +26,7 @@ export interface Library {
   root_path: string;
   is_available?: boolean;
   is_read_only?: boolean;
+  allow_in_place_xmp?: boolean;
   asset_count?: number;
   last_scan_at?: string | null;
   created_at?: string;
@@ -159,6 +160,9 @@ export interface AssetDetail extends AssetSummary {
   pairs: AssetPairInfo[];
   user_caption: string | null;
   faces?: FaceDetectionOut[];
+  active_edit_stack?: EditStackOut | null;
+  variants?: AssetVariantOut[];
+  edit_proposals?: EditProposalOut[];
 }
 
 export interface AssetPatchRequest {
@@ -576,4 +580,220 @@ export interface ClusterNameResponse {
 export interface FaceMutationResponse {
   face: FaceDetectionOut;
   batch_uuid: string;
+}
+
+// ============================================================================
+// Milestone 4: Dual-Track Edits, XMP Interop & Opt-In Cloud Frontier
+// ============================================================================
+
+export interface ParametricRecipe {
+  crop_x: number;
+  crop_y: number;
+  crop_w: number;
+  crop_h: number;
+  straighten_deg: number;
+  rotation_90: 0 | 90 | 180 | 270;
+  flip_h: boolean;
+  flip_v: boolean;
+  exposure_ev: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  whites: number;
+  blacks: number;
+  temperature_k: number | null;
+  temp_shift: number;
+  tint: number;
+  vibrance: number;
+  saturation: number;
+}
+
+export const DEFAULT_PARAMETRIC_RECIPE: ParametricRecipe = {
+  crop_x: 0,
+  crop_y: 0,
+  crop_w: 1,
+  crop_h: 1,
+  straighten_deg: 0,
+  rotation_90: 0,
+  flip_h: false,
+  flip_v: false,
+  exposure_ev: 0,
+  contrast: 0,
+  highlights: 0,
+  shadows: 0,
+  whites: 0,
+  blacks: 0,
+  temperature_k: null,
+  temp_shift: 0,
+  tint: 0,
+  vibrance: 0,
+  saturation: 0,
+};
+
+export interface EditStackOut {
+  id: number;
+  asset_id: number;
+  version: number;
+  recipe: ParametricRecipe;
+  source: string;
+  base_proposal_id?: number | null;
+  note?: string | null;
+  shadow_xmp_rel_path?: string | null;
+  last_exported_xmp_at?: string | null;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface EditProposalOut {
+  id: number;
+  asset_id: number;
+  track: 'parametric' | 'generative_cleanup' | string;
+  source?: string | null;
+  title?: string | null;
+  status: 'proposed' | 'accepted' | 'rejected' | string;
+  model_id?: string | null;
+  rationale?: string | null;
+  recipe?: ParametricRecipe | null;
+  cleanup_instruction?: string | null;
+  target_bbox?: Record<string, number> | number[] | null;
+  created_at: string;
+}
+
+export interface AssetVariantOut {
+  id: number;
+  asset_id: number;
+  variant_type: string;
+  model_id?: string | null;
+  prompt_text?: string | null;
+  proposal_id?: number | null;
+  width?: number | null;
+  height?: number | null;
+  byte_size?: number | null;
+  is_active: boolean;
+  variant_url: string;
+  created_at: string;
+}
+
+export interface AssetEditsResponse {
+  asset_id: number;
+  active_stack: EditStackOut | null;
+  stack_history: EditStackOut[];
+  proposals: EditProposalOut[];
+  variants: AssetVariantOut[];
+  shadow_xmp_exists: boolean;
+}
+
+export type XmpExportMode = 'export_bundle' | 'sidecar_tree' | 'in_place';
+export type XmpNamingStyle = 'standard_stem' | 'darktable_ext';
+
+export interface XmpExportRequest {
+  asset_ids: number[];
+  mode: XmpExportMode;
+  output_dir?: string;
+  naming_style?: XmpNamingStyle;
+  confirm_in_place?: boolean;
+  overwrite_foreign?: boolean;
+}
+
+export interface XmpExportResult {
+  exported_count: number;
+  output_dir: string | null;
+  files: string[];
+  skipped_foreign: string[];
+}
+
+export type CloudOperationType =
+  | 'cloud_burst_score'
+  | 'cloud_edit_propose'
+  | 'cloud_cleanup_nano'
+  | 'cloud_book_curate';
+
+export type CloudOutputResolution = '1K' | '2K' | '4K';
+
+export interface CloudEstimateRequest {
+  operation_type: CloudOperationType;
+  asset_ids: number[];
+  burst_group_id?: number;
+  model_id?: string;
+  proxy_tier?: string;
+  instruction?: string;
+  proposal_id?: number;
+  output_resolution?: CloudOutputResolution;
+}
+
+export interface CloudEstimateResponse {
+  operation_type: CloudOperationType;
+  model_id: string;
+  asset_count: number;
+  asset_ids: number[];
+  proxy_tier: string;
+  max_proxy_long_edge: number;
+  estimated_payload_mb: number;
+  estimated_input_tokens: number;
+  estimated_output_tokens: number;
+  estimated_cost_usd: number;
+  monthly_spent_usd: number;
+  monthly_budget_usd: number;
+  remaining_budget_usd: number;
+  would_exceed_budget: boolean;
+  offline_mode: boolean;
+  api_key_configured: boolean;
+  exif_stripped: boolean;
+  pricing_note: string;
+}
+
+export interface CloudApproveRequest extends CloudEstimateRequest {
+  user_confirmed: true;
+  max_budget_usd?: number;
+  sync_execute?: boolean;
+}
+
+export interface CloudApprovalOut {
+  approval_id: number;
+  job_id: number | null;
+  status: string;
+  expires_at: string;
+  estimated_cost_usd: number;
+  model_id: string;
+  proxy_tier: string;
+  max_proxy_long_edge: number;
+}
+
+export interface CloudLedgerEntryOut {
+  id: number;
+  created_at: string;
+  operation_type: string;
+  model_id: string;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  proxy_width?: number | null;
+  proxy_height?: number | null;
+  estimated_cost_usd: number;
+  status: string;
+  error_message?: string | null;
+}
+
+export interface CloudSpendSummaryResponse {
+  month_utc: string;
+  monthly_spent_usd: number;
+  monthly_budget_usd: number;
+  total_calls: number;
+  blocked_calls: number;
+  entries: CloudLedgerEntryOut[];
+}
+
+export interface CloudModelOption {
+  id: string;
+  display_name: string;
+  supports_vision: boolean;
+  supports_image_gen: boolean;
+}
+
+export interface CloudModelsRefreshResponse {
+  models: CloudModelOption[];
+}
+
+export interface GeminiKeyTestResponse {
+  valid: boolean;
+  message: string;
 }

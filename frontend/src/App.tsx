@@ -15,6 +15,10 @@ import type {
   ThemeResponse,
   TimelineBucket,
 } from './api/types';
+import {
+  type CloudApprovalLaunch,
+  CloudApprovalModal,
+} from './components/CloudApprovalModal';
 import { LeftNavRail } from './components/LeftNavRail';
 import {
   type ActiveHybridSearch,
@@ -118,6 +122,9 @@ function MirrormereShell() {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [facesOverlayOpen, setFacesOverlayOpen] = useState(false);
+  const [editModeOpen, setEditModeOpen] = useState(false);
+  const [compareMode, setCompareMode] = useState<'original' | 'variant' | 'split'>('original');
+  const [cloudApprovalLaunch, setCloudApprovalLaunch] = useState<CloudApprovalLaunch | null>(null);
   const [playToggleSeq, setPlayToggleSeq] = useState(0);
   const [burstStepSignal, setBurstStepSignal] = useState<{ dir: -1 | 1; seq: number } | null>(null);
   const [burstPickSignal, setBurstPickSignal] = useState(0);
@@ -493,7 +500,7 @@ function MirrormereShell() {
     ? 'help'
     : commandSearchOpen
       ? 'search'
-      : settingsOpen
+      : settingsOpen || cloudApprovalLaunch !== null
         ? 'settings'
         : loupeIndex !== null
           ? 'loupe'
@@ -596,6 +603,12 @@ function MirrormereShell() {
     onToggleFaces: () => {
       setFacesOverlayOpen((prev) => !prev);
     },
+    onToggleEdit: () => {
+      setEditModeOpen((prev) => !prev);
+    },
+    onToggleCompare: () => {
+      setCompareMode((prev) => (prev === 'split' ? 'original' : 'split'));
+    },
     onUndo: () => {
       if (activeView === 'people') {
         setPeopleUndoSignal((s) => s + 1);
@@ -616,6 +629,8 @@ function MirrormereShell() {
     onEscape: () => {
       if (helpOpen) {
         setHelpOpen(false);
+      } else if (cloudApprovalLaunch !== null) {
+        setCloudApprovalLaunch(null);
       } else if (commandSearchOpen) {
         setCommandSearchOpen(false);
       } else if (settingsOpen) {
@@ -815,6 +830,14 @@ function MirrormereShell() {
           onFacesChanged={() => {
             void refreshPeopleList();
           }}
+          editModeOpen={editModeOpen}
+          onToggleEditMode={() => setEditModeOpen((prev) => !prev)}
+          compareMode={compareMode}
+          onSetCompareMode={setCompareMode}
+          allowInPlaceXmp={Boolean(
+            libraries.find((l) => l.id === activeLoupeSummary.library_id)?.allow_in_place_xmp,
+          )}
+          onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
           onBurstUpdated={() => {
             if (collapseBursts) {
               void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
@@ -876,6 +899,14 @@ function MirrormereShell() {
       />
 
       <ShortcutOverlay open={helpOpen} onClose={() => setHelpOpen(false)} />
+
+      <CloudApprovalModal
+        launch={cloudApprovalLaunch}
+        onClose={() => setCloudApprovalLaunch(null)}
+        onApproved={() => {
+          void refreshPipeline();
+        }}
+      />
     </div>
   );
 }

@@ -1,10 +1,17 @@
 import type {
   AssetDetail,
+  AssetEditsResponse,
   AssetListResponse,
   AssetPatchRequest,
   AssetQueryParams,
   BootstrapResponse,
   BurstGroupDetail,
+  CloudApprovalOut,
+  CloudApproveRequest,
+  CloudEstimateRequest,
+  CloudEstimateResponse,
+  CloudModelsRefreshResponse,
+  CloudSpendSummaryResponse,
   ClusterNameResponse,
   CollectionCreateRequest,
   CollectionListResponse,
@@ -15,12 +22,16 @@ import type {
   DuplicateListResponse,
   DuplicateResolveAction,
   DuplicateResolveResponse,
+  EditProposalOut,
+  EditStackOut,
   FaceDetectionOut,
   FaceMutationResponse,
+  GeminiKeyTestResponse,
   GeoNamesStatusResponse,
   Library,
   LocalAiProbeResponse,
   OnThisDayResponse,
+  ParametricRecipe,
   PeopleOverviewResponse,
   PersonDetailOut,
   PersonMergeResponse,
@@ -37,6 +48,8 @@ import type {
   TimelineBucketsResponse,
   TripDetectResponse,
   UndoFaceActionResponse,
+  XmpExportRequest,
+  XmpExportResult,
 } from './types';
 
 export const CSRF_HEADER = 'X-Mirrormere-CSRF';
@@ -616,6 +629,103 @@ export const apiClient = {
   async reclusterFaces(): Promise<{ status: 'queued' | 'completed'; job_id?: number }> {
     return request<{ status: 'queued' | 'completed'; job_id?: number }>('/api/people/recluster', {
       method: 'POST',
+    });
+  },
+
+  // --------------------------------------------------------------------------
+  // Milestone 4: Parametric Edits, XMP Export & Opt-In Cloud Frontier
+  // --------------------------------------------------------------------------
+
+  async getAssetEdits(assetId: number): Promise<AssetEditsResponse> {
+    return request<AssetEditsResponse>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/edits`,
+    );
+  },
+
+  async saveAssetEdits(
+    assetId: number,
+    payload: { recipe: ParametricRecipe; note?: string },
+  ): Promise<EditStackOut> {
+    return request<EditStackOut>(`/api/assets/${encodeURIComponent(String(assetId))}/edits`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async revertAssetEdits(
+    assetId: number,
+    version?: number | null,
+  ): Promise<{ active_stack: EditStackOut | null }> {
+    return request<{ active_stack: EditStackOut | null }>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/edits/revert`,
+      {
+        method: 'POST',
+        body: JSON.stringify(version !== undefined ? { version } : {}),
+      },
+    );
+  },
+
+  async acceptEditProposal(
+    proposalId: number,
+  ): Promise<{ proposal: EditProposalOut; active_stack?: EditStackOut | null }> {
+    return request<{ proposal: EditProposalOut; active_stack?: EditStackOut | null }>(
+      `/api/edits/proposals/${encodeURIComponent(String(proposalId))}/accept`,
+      { method: 'POST' },
+    );
+  },
+
+  async rejectEditProposal(proposalId: number): Promise<{ proposal: EditProposalOut }> {
+    return request<{ proposal: EditProposalOut }>(
+      `/api/edits/proposals/${encodeURIComponent(String(proposalId))}/reject`,
+      { method: 'POST' },
+    );
+  },
+
+  async exportXmp(payload: XmpExportRequest): Promise<XmpExportResult> {
+    return request<XmpExportResult>('/api/xmp/export', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async estimateCloud(payload: CloudEstimateRequest): Promise<CloudEstimateResponse> {
+    return request<CloudEstimateResponse>('/api/cloud/estimate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async approveCloud(payload: CloudApproveRequest): Promise<CloudApprovalOut> {
+    return request<CloudApprovalOut>('/api/cloud/approve', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getCloudLedger(limit = 50): Promise<CloudSpendSummaryResponse> {
+    const qs = buildQuery({ limit });
+    return request<CloudSpendSummaryResponse>(`/api/cloud/ledger${qs}`);
+  },
+
+  async refreshCloudModels(): Promise<CloudModelsRefreshResponse> {
+    return request<CloudModelsRefreshResponse>('/api/cloud/models/refresh', {
+      method: 'POST',
+    });
+  },
+
+  async testGeminiApiKey(): Promise<GeminiKeyTestResponse> {
+    return request<GeminiKeyTestResponse>('/api/settings/secrets/gemini-api-key/test', {
+      method: 'POST',
+    });
+  },
+
+  async updateLibrary(
+    id: number,
+    patch: { allow_in_place_xmp?: boolean },
+  ): Promise<Library> {
+    return request<Library>(`/api/libraries/${encodeURIComponent(String(id))}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
     });
   },
 };

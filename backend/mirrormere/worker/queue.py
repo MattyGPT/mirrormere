@@ -15,8 +15,11 @@ import httpx
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
+from mirrormere.db.queries.edits_cloud import CloudGuardrailError
 from mirrormere.db.queries.jobs import claim_job, complete_job, fail_job
+from mirrormere.models import XmpExportRequest
 from mirrormere.worker.handlers.bursts_dedup import recompute_duplicates_and_bursts
+from mirrormere.worker.handlers.cloud_gemini import CloudTransport, execute_cloud_job
 from mirrormere.worker.handlers.embeddings import process_text_embed
 from mirrormere.worker.handlers.faces import FaceEngine, process_face_detect, run_face_clustering
 from mirrormere.worker.handlers.geonames import resolve_asset_location
@@ -28,6 +31,7 @@ from mirrormere.worker.handlers.scanner import (
     reconcile_library,
 )
 from mirrormere.worker.handlers.vlm_local import VlmTransientError, process_vlm_tag
+from mirrormere.worker.handlers.xmp_exporter import export_xmp_assets, write_shadow_xmp
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +58,7 @@ class JobExecutionContext:
     geonames_db_path: Path | None = None
     embedder: Callable[[str], Any] | None = None
     face_engine: FaceEngine | None = None
+    cloud_transport: CloudTransport | None = None
 
 
 def _parse_payload(raw_json: str | None) -> dict[str, Any]:
@@ -208,6 +213,31 @@ def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
         run_face_clustering(ctx.db)
         return
 
+    if job_type == "xmp_export":
+        if payload.get("asset_ids"):
+            req = XmpExportRequest.model_validate(payload)
+            export_xmp_assets(ctx.db, ctx.config, req)
+        elif asset_id is not None:
+            write_shadow_xmp(ctx.db, ctx.config, asset_id)
+        else:
+            raise ValueError("xmp_export job requires asset_id or payload.asset_ids")
+        return
+
+    if job_type in ("cloud_burst_score", "cloud_edit_propose", "cloud_cleanup_nano"):
+        raw_approval = job.get("approval_id")
+        if raw_approval is None and payload.get("approval_id") is not None:
+            raw_approval = payload["approval_id"]
+        execute_cloud_job(
+            ctx.db,
+            ctx.config,
+            job_id=int(job["id"]) if job.get("id") is not None else None,
+            job_type=job_type,
+            approval_id=int(raw_approval) if raw_approval is not None else None,
+            payload=payload,
+            transport=ctx.cloud_transport,
+        )
+        return
+
     raise ValueError(f"Unsupported job_type: {job_type!r}")
 
 
@@ -263,6 +293,27 @@ def process_one_job(
             "error_code": exc.error_code,
             "fail_result": fail_res,
         }
+    except CloudGuardrailError as exc:
+        logger.warning("Cloud guardrail blocked job %d (%s): %s", job_id, exc.code, exc)
+        with ctx.db.write_tx() as wconn:
+            fail_res = fail_job(
+                wconn,
+                job_id=job_id,
+                error_code=exc.code,
+                error_message=str(exc)[:1000],
+                now_ms=now_ms,
+                retry_delay_ms=retry_delay_ms,
+                circuit_threshold=circuit_threshold,
+                circuit_base_backoff_ms=circuit_base_backoff_ms,
+            )
+        return {
+            "job_id": job_id,
+            "lane": lane,
+            "job_type": job["job_type"],
+            "outcome": "failed",
+            "error_code": exc.code,
+            "fail_result": fail_res,
+        }
     except Exception as exc:
         logger.warning("Job %d (%s) failed: %s", job_id, job["job_type"], exc, exc_info=True)
         with ctx.db.write_tx() as wconn:
@@ -311,6 +362,7 @@ def run_worker_once(
     geonames_db_path: Path | None = None,
     embedder: Callable[[str], Any] | None = None,
     face_engine: FaceEngine | None = None,
+    cloud_transport: CloudTransport | None = None,
     retry_delay_ms: int = 5_000,
     circuit_threshold: int = 3,
     circuit_base_backoff_ms: int = 15_000,
@@ -337,6 +389,7 @@ def run_worker_once(
         geonames_db_path=geonames_db_path,
         embedder=embedder,
         face_engine=face_engine,
+        cloud_transport=cloud_transport,
     )
 
     processed = 0

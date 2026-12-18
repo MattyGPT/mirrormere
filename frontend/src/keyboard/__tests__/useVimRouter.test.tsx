@@ -177,6 +177,8 @@ describe('useVimRouter', () => {
       onNavigateView: vi.fn(),
       onToggleCommandSearch: vi.fn(),
       onToggleFaces: vi.fn(),
+      onToggleEdit: vi.fn(),
+      onToggleCompare: vi.fn(),
       onUndo: vi.fn(),
       onBurstPrev: vi.fn(),
       onBurstNext: vi.fn(),
@@ -212,14 +214,18 @@ describe('useVimRouter', () => {
     expect(cbs.onToggleCommandSearch).toHaveBeenCalledTimes(1);
     input.blur();
 
-    // Loupe face toggle (f) and burst navigation & pick winner
+    // Loupe face toggle (f), edit (e), compare (\), and burst navigation & pick winner
     rerender(<RouterHarness mode="loupe" callbacks={cbs} />);
     fireEvent.keyDown(window, { key: 'f' });
+    fireEvent.keyDown(window, { key: 'e' });
+    fireEvent.keyDown(window, { key: '\\' });
     fireEvent.keyDown(window, { key: '[' });
     fireEvent.keyDown(window, { key: ']' });
     fireEvent.keyDown(window, { key: 'b' });
 
     expect(cbs.onToggleFaces).toHaveBeenCalledTimes(1);
+    expect(cbs.onToggleEdit).toHaveBeenCalledTimes(1);
+    expect(cbs.onToggleCompare).toHaveBeenCalledTimes(1);
     expect(cbs.onBurstPrev).toHaveBeenCalledTimes(1);
     expect(cbs.onBurstNext).toHaveBeenCalledTimes(1);
     expect(cbs.onBurstPickWinner).toHaveBeenCalledTimes(1);

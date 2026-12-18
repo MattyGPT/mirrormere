@@ -1,0 +1,1056 @@
+"""Dual-track non-destructive edits, variants, 5-layer cloud approvals & append-only usage ledger."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Literal
+
+from mirrormere.db.queries.jobs import enqueue_job
+from mirrormere.db.queries.settings import get_setting, is_offline_mode
+from mirrormere.models import (
+    AssetEditsResponse,
+    AssetVariantOut,
+    CloudApprovalOut,
+    CloudApproveRequest,
+    CloudEstimateRequest,
+    CloudEstimateResponse,
+    CloudLedgerEntryOut,
+    CloudLedgerStatus,
+    CloudOutputResolution,
+    CloudSpendSummaryResponse,
+    EditProposalOut,
+    EditStackOut,
+    ParametricRecipe,
+)
+from mirrormere.secrets import GEMINI_API_KEY_NAME, get_secret_status
+
+MAX_CLOUD_PROXY_LONG_EDGE = 2560
+APPROVAL_TTL_MINUTES = 30
+
+# Verified Dec 2026 pricing (USD per 1M tokens)
+_TEXT_MODEL_PRICING_PER_M: dict[str, tuple[float, float]] = {
+    "gemini-4-neon": (3.00, 15.00),
+    "gemini-4-carbon": (4.00, 20.00),
+    "gemini-3.8-flash": (0.75, 3.75),
+    "gemini-nano-banana-3": (1.50, 7.50),
+    "gemini-3-pro-image": (2.00, 12.00),
+}
+
+# Verified Dec 2026 per-image generative output pricing (USD)
+_IMAGE_GEN_PRICING_PER_IMAGE: dict[str, dict[CloudOutputResolution, float]] = {
+    "gemini-nano-banana-3": {"1K": 0.0336, "2K": 0.0504, "4K": 0.1130},
+    "gemini-3-pro-image": {"1K": 0.0500, "2K": 0.0800, "4K": 0.1600},
+}
+
+_PROXY_TIER_SPECS: dict[str, tuple[int, float, int]] = {
+    # tier: (max_long_edge_px, avg_payload_mb, avg_input_tokens_per_image)
+    "micro_320": (320, 0.02, 280),
+    "grid_640": (640, 0.05, 560),
+    "vlm_1024": (1024, 0.14, 1120),
+    "loupe_2560": (2560, 0.45, 2240),
+}
+
+
+class CloudGuardrailError(ValueError):
+    """Raised when any of the 5 cloud privacy/budget guardrails refuses an operation."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _utc_now(now_utc: datetime | None = None) -> datetime:
+    return datetime.now(UTC) if now_utc is None else now_utc.astimezone(UTC)
+
+
+def _format_utc(dt: datetime) -> str:
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _row_to_edit_stack(row: sqlite3.Row) -> EditStackOut:
+    recipe = ParametricRecipe.model_validate_json(str(row["recipe_json"]))
+    keys = set(row.keys())
+    return EditStackOut(
+        id=int(row["id"]),
+        asset_id=int(row["asset_id"]),
+        version=int(row["version"]),
+        is_active=bool(row["is_active"]),
+        source=str(row["source"]) if "source" in keys and row["source"] else "user",
+        note=row["note"] if "note" in keys else None,
+        recipe=recipe,
+        base_proposal_id=(
+            int(row["base_proposal_id"]) if row["base_proposal_id"] is not None else None
+        ),
+        shadow_xmp_rel_path=row["shadow_xmp_rel_path"],
+        last_exported_xmp_at=row["last_exported_xmp_at"],
+        created_at=str(row["created_at"]),
+    )
+
+
+def _row_to_proposal(row: sqlite3.Row) -> EditProposalOut:
+    recipe: ParametricRecipe | None = None
+    if row["recipe_json"]:
+        recipe = ParametricRecipe.model_validate_json(str(row["recipe_json"]))
+    keys = set(row.keys())
+    target_bbox: dict[str, Any] | list[float] | None = None
+    raw_bbox = row["target_bbox_json"] if "target_bbox_json" in keys else None
+    if raw_bbox:
+        try:
+            target_bbox = json.loads(str(raw_bbox))
+        except json.JSONDecodeError:
+            target_bbox = None
+
+    cleanup_instruction = row["cleanup_instruction"] if "cleanup_instruction" in keys else None
+    if cleanup_instruction is None and row["generative_plan_json"]:
+        try:
+            gplan = json.loads(str(row["generative_plan_json"]))
+            if isinstance(gplan, dict) and gplan.get("instruction"):
+                cleanup_instruction = str(gplan["instruction"])
+            if target_bbox is None and isinstance(gplan, dict) and gplan.get("target_bbox"):
+                target_bbox = gplan["target_bbox"]
+        except json.JSONDecodeError:
+            pass
+
+    return EditProposalOut(
+        id=int(row["id"]),
+        asset_id=int(row["asset_id"]),
+        track=row["track"],
+        source=row["source"],
+        approval_id=int(row["approval_id"]) if row["approval_id"] is not None else None,
+        title=str(row["title"]),
+        rationale=row["rationale"],
+        status=row["status"],
+        recipe=recipe,
+        cleanup_instruction=cleanup_instruction,
+        target_bbox=target_bbox,
+        created_at=str(row["created_at"]),
+        decided_at=row["decided_at"],
+    )
+
+
+def _row_to_variant(row: sqlite3.Row) -> AssetVariantOut:
+    vid = int(row["id"])
+    keys = set(row.keys())
+    prompt_text = (
+        row["prompt_text"]
+        if "prompt_text" in keys and row["prompt_text"] is not None
+        else row["instruction_prompt"]
+    )
+    is_active = bool(row["is_active"]) if "is_active" in keys else (row["status"] != "deleted")
+    return AssetVariantOut(
+        id=vid,
+        asset_id=int(row["asset_id"]),
+        variant_type=row["variant_type"],
+        proposal_id=int(row["proposal_id"]) if row["proposal_id"] is not None else None,
+        approval_id=int(row["approval_id"]) if row["approval_id"] is not None else None,
+        usage_ledger_id=int(row["usage_ledger_id"]) if row["usage_ledger_id"] is not None else None,
+        model_id=row["model_id"],
+        prompt_text=prompt_text,
+        rel_path=str(row["rel_path"]),
+        variant_url=f"/media/variant/{vid}",
+        format=row["format"],
+        width=int(row["width"]),
+        height=int(row["height"]),
+        byte_size=int(row["byte_size"]),
+        sha256=str(row["sha256"]),
+        status=row["status"],
+        is_active=is_active,
+        created_at=str(row["created_at"]),
+    )
+
+
+# ============================================================================
+# Track 1 Parametric Edit Stacks, Proposals & Track 2 Generative Variants
+# ============================================================================
+
+
+def get_active_edit_stack(conn: sqlite3.Connection, asset_id: int) -> EditStackOut | None:
+    row = conn.execute(
+        """
+        SELECT * FROM asset_edit_stacks
+        WHERE asset_id = ? AND is_active = 1
+        ORDER BY version DESC
+        LIMIT 1
+        """,
+        (asset_id,),
+    ).fetchone()
+    return _row_to_edit_stack(row) if row is not None else None
+
+
+def list_edit_proposals(conn: sqlite3.Connection, asset_id: int) -> list[EditProposalOut]:
+    rows = conn.execute(
+        """
+        SELECT * FROM edit_proposals
+        WHERE asset_id = ?
+        ORDER BY created_at DESC, id DESC
+        """,
+        (asset_id,),
+    ).fetchall()
+    return [_row_to_proposal(r) for r in rows]
+
+
+def list_asset_variants(conn: sqlite3.Connection, asset_id: int) -> list[AssetVariantOut]:
+    rows = conn.execute(
+        """
+        SELECT * FROM asset_variants
+        WHERE asset_id = ? AND status != 'deleted'
+        ORDER BY created_at DESC, id DESC
+        """,
+        (asset_id,),
+    ).fetchall()
+    return [_row_to_variant(r) for r in rows]
+
+
+def get_asset_variant(conn: sqlite3.Connection, variant_id: int) -> AssetVariantOut | None:
+    row = conn.execute("SELECT * FROM asset_variants WHERE id = ?", (variant_id,)).fetchone()
+    return _row_to_variant(row) if row is not None else None
+
+
+def get_asset_edits(
+    conn: sqlite3.Connection,
+    asset_id: int,
+    *,
+    sidecars_dir: Path | None = None,
+) -> AssetEditsResponse:
+    """Return active parametric stack, version history, AI proposals, and generative variants."""
+    stack_rows = conn.execute(
+        """
+        SELECT * FROM asset_edit_stacks
+        WHERE asset_id = ?
+        ORDER BY version DESC
+        """,
+        (asset_id,),
+    ).fetchall()
+    history = [_row_to_edit_stack(r) for r in stack_rows]
+    active_stack = next((s for s in history if s.is_active), None)
+    proposals = list_edit_proposals(conn, asset_id)
+    variants = list_asset_variants(conn, asset_id)
+
+    shadow_exists = False
+    if active_stack is not None and active_stack.shadow_xmp_rel_path:
+        if sidecars_dir is not None:
+            shadow_exists = (sidecars_dir / active_stack.shadow_xmp_rel_path).is_file()
+        else:
+            shadow_exists = True
+
+    return AssetEditsResponse(
+        asset_id=asset_id,
+        active_stack=active_stack,
+        stack_history=history,
+        proposals=proposals,
+        variants=variants,
+        shadow_xmp_exists=shadow_exists,
+    )
+
+
+def save_edit_stack(
+    conn: sqlite3.Connection,
+    asset_id: int,
+    recipe: ParametricRecipe,
+    *,
+    source: str = "user",
+    proposal_id: int | None = None,
+    note: str | None = None,
+    shadow_xmp_rel_path: str | None = None,
+    xmp_content_sha256: str | None = None,
+) -> EditStackOut:
+    """Create a new active versioned parametric edit stack for an asset."""
+    if conn.execute("SELECT 1 FROM assets WHERE id = ?", (asset_id,)).fetchone() is None:
+        raise ValueError(f"Asset {asset_id} not found")
+
+    prev = conn.execute(
+        """
+        SELECT id, version FROM asset_edit_stacks
+        WHERE asset_id = ?
+        ORDER BY version DESC
+        LIMIT 1
+        """,
+        (asset_id,),
+    ).fetchone()
+    next_version = (int(prev["version"]) + 1) if prev is not None else 1
+    parent_id = int(prev["id"]) if prev is not None else None
+
+    conn.execute(
+        "UPDATE asset_edit_stacks SET is_active = 0 WHERE asset_id = ? AND is_active = 1",
+        (asset_id,),
+    )
+    row = conn.execute(
+        """
+        INSERT INTO asset_edit_stacks (
+            asset_id, version, parent_version_id, base_proposal_id,
+            is_active, recipe_schema_version, recipe_json,
+            source, note, shadow_xmp_rel_path, xmp_content_sha256
+        )
+        VALUES (?, ?, ?, ?, 1, 'v1', ?, ?, ?, ?, ?)
+        RETURNING *
+        """,
+        (
+            asset_id,
+            next_version,
+            parent_id,
+            proposal_id,
+            recipe.model_dump_json(),
+            source,
+            note,
+            shadow_xmp_rel_path,
+            xmp_content_sha256,
+        ),
+    ).fetchone()
+
+    conn.execute(
+        """
+        UPDATE assets
+        SET has_parametric_edits = 1,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?
+        """,
+        (asset_id,),
+    )
+    return _row_to_edit_stack(row)
+
+
+def update_edit_stack_shadow_xmp(
+    conn: sqlite3.Connection,
+    stack_id: int,
+    *,
+    shadow_xmp_rel_path: str,
+    xmp_content_sha256: str,
+) -> None:
+    conn.execute(
+        """
+        UPDATE asset_edit_stacks
+        SET shadow_xmp_rel_path = ?,
+            xmp_content_sha256 = ?,
+            last_exported_xmp_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?
+        """,
+        (shadow_xmp_rel_path, xmp_content_sha256, stack_id),
+    )
+
+
+def revert_edit_stack(
+    conn: sqlite3.Connection,
+    asset_id: int,
+    *,
+    version: int | None = None,
+) -> EditStackOut | None:
+    """Revert to a specific stack version or deactivate all stacks to return to original."""
+    if conn.execute("SELECT 1 FROM assets WHERE id = ?", (asset_id,)).fetchone() is None:
+        raise ValueError(f"Asset {asset_id} not found")
+
+    conn.execute(
+        "UPDATE asset_edit_stacks SET is_active = 0 WHERE asset_id = ? AND is_active = 1",
+        (asset_id,),
+    )
+    if version is None:
+        conn.execute(
+            """
+            UPDATE assets
+            SET has_parametric_edits = 0,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+            """,
+            (asset_id,),
+        )
+        return None
+
+    row = conn.execute(
+        """
+        UPDATE asset_edit_stacks
+        SET is_active = 1
+        WHERE asset_id = ? AND version = ?
+        RETURNING *
+        """,
+        (asset_id, int(version)),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"Edit stack version {version} not found for asset {asset_id}")
+
+    conn.execute(
+        """
+        UPDATE assets
+        SET has_parametric_edits = 1,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?
+        """,
+        (asset_id,),
+    )
+    return _row_to_edit_stack(row)
+
+
+def create_edit_proposal(
+    conn: sqlite3.Connection,
+    *,
+    asset_id: int,
+    track: Literal["parametric", "generative_cleanup"],
+    source: Literal["gemini", "user", "preset", "local_auto"],
+    title: str,
+    rationale: str | None = None,
+    approval_id: int | None = None,
+    model_config_id: int | None = None,
+    recipe: ParametricRecipe | None = None,
+    cleanup_instruction: str | None = None,
+    target_bbox: dict[str, Any] | list[float] | None = None,
+    generative_plan: dict[str, Any] | None = None,
+) -> EditProposalOut:
+    """Create a Track 1 parametric or Track 2 generative cleanup edit proposal."""
+    recipe_json = recipe.model_dump_json() if recipe is not None else None
+    bbox_json = json.dumps(target_bbox, separators=(",", ":")) if target_bbox is not None else None
+    plan_payload = generative_plan
+    if plan_payload is None and (cleanup_instruction or target_bbox is not None):
+        plan_payload = {
+            "instruction": cleanup_instruction,
+            "target_bbox": target_bbox,
+        }
+    gplan_json = json.dumps(plan_payload, separators=(",", ":")) if plan_payload is not None else None
+
+    row = conn.execute(
+        """
+        INSERT INTO edit_proposals (
+            asset_id, track, source, model_config_id, approval_id,
+            title, rationale, status, recipe_schema_version,
+            recipe_json, generative_plan_json, target_bbox_json, cleanup_instruction
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'proposed', 'v1', ?, ?, ?, ?)
+        RETURNING *
+        """,
+        (
+            asset_id,
+            track,
+            source,
+            model_config_id,
+            approval_id,
+            title.strip(),
+            rationale,
+            recipe_json,
+            gplan_json,
+            bbox_json,
+            cleanup_instruction,
+        ),
+    ).fetchone()
+    return _row_to_proposal(row)
+
+
+def update_edit_proposal_status(
+    conn: sqlite3.Connection,
+    proposal_id: int,
+    status: Literal["accepted", "rejected"],
+) -> dict[str, Any]:
+    """Accept or reject an edit proposal; accepting a parametric proposal saves an active edit stack."""
+    row = conn.execute(
+        """
+        UPDATE edit_proposals
+        SET status = ?,
+            decided_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?
+        RETURNING *
+        """,
+        (status, proposal_id),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"Edit proposal {proposal_id} not found")
+
+    proposal = _row_to_proposal(row)
+    active_stack: EditStackOut | None = None
+    if status == "accepted" and proposal.track == "parametric" and proposal.recipe is not None:
+        active_stack = save_edit_stack(
+            conn,
+            proposal.asset_id,
+            proposal.recipe,
+            source=proposal.source,
+            proposal_id=proposal.id,
+            note=proposal.title,
+        )
+    return {"proposal": proposal, "active_stack": active_stack}
+
+
+def create_asset_variant(
+    conn: sqlite3.Connection,
+    *,
+    asset_id: int,
+    variant_type: Literal["generative_cleanup", "rendered_export"],
+    rel_path: str,
+    width: int,
+    height: int,
+    byte_size: int,
+    sha256: str,
+    fmt: Literal["png", "webp", "jpeg", "tiff"] = "png",
+    proposal_id: int | None = None,
+    approval_id: int | None = None,
+    usage_ledger_id: int | None = None,
+    model_id: str | None = None,
+    prompt_text: str | None = None,
+    mask_json: str | None = None,
+    status: Literal["proposed", "accepted", "rejected", "deleted"] = "accepted",
+    is_active: bool = True,
+) -> AssetVariantOut:
+    """Register a side-by-side generative variant stored in DATA_DIR/variants/ (never modifies originals)."""
+    row = conn.execute(
+        """
+        INSERT INTO asset_variants (
+            asset_id, variant_type, proposal_id, approval_id, usage_ledger_id,
+            model_id, instruction_prompt, prompt_text, mask_json,
+            rel_path, format, width, height, byte_size, sha256, status, is_active
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        RETURNING *
+        """,
+        (
+            asset_id,
+            variant_type,
+            proposal_id,
+            approval_id,
+            usage_ledger_id,
+            model_id,
+            prompt_text,
+            prompt_text,
+            mask_json,
+            rel_path,
+            fmt,
+            int(width),
+            int(height),
+            int(byte_size),
+            sha256,
+            status,
+            1 if is_active else 0,
+        ),
+    ).fetchone()
+    variant = _row_to_variant(row)
+
+    conn.execute(
+        """
+        UPDATE assets
+        SET has_generative_variants = 1,
+            active_variant_id = CASE WHEN ? = 1 THEN ? ELSE active_variant_id END,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?
+        """,
+        (1 if is_active else 0, variant.id, asset_id),
+    )
+    return variant
+
+
+def set_active_variant(
+    conn: sqlite3.Connection,
+    asset_id: int,
+    variant_id: int | None,
+) -> AssetVariantOut | None:
+    """Set (or clear) the active display variant for an asset."""
+    if conn.execute("SELECT 1 FROM assets WHERE id = ?", (asset_id,)).fetchone() is None:
+        raise ValueError(f"Asset {asset_id} not found")
+
+    if variant_id is None:
+        conn.execute(
+            "UPDATE asset_variants SET is_active = 0 WHERE asset_id = ?",
+            (asset_id,),
+        )
+        conn.execute(
+            """
+            UPDATE assets
+            SET active_variant_id = NULL,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+            """,
+            (asset_id,),
+        )
+        return None
+
+    row = conn.execute(
+        "SELECT * FROM asset_variants WHERE id = ? AND asset_id = ?",
+        (variant_id, asset_id),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"Variant {variant_id} does not belong to asset {asset_id}")
+
+    conn.execute("UPDATE asset_variants SET is_active = 0 WHERE asset_id = ?", (asset_id,))
+    updated = conn.execute(
+        """
+        UPDATE asset_variants
+        SET is_active = 1,
+            status = 'accepted',
+            decided_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?
+        RETURNING *
+        """,
+        (variant_id,),
+    ).fetchone()
+    conn.execute(
+        """
+        UPDATE assets
+        SET active_variant_id = ?,
+            has_generative_variants = 1,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?
+        """,
+        (variant_id, asset_id),
+    )
+    return _row_to_variant(updated)
+
+
+# ============================================================================
+# 5-Layer Cloud Guardrails: Estimator, Immutable Approvals & Append-Only Ledger
+# ============================================================================
+
+
+def _current_month_utc(now_utc: datetime | None = None) -> str:
+    return _utc_now(now_utc).strftime("%Y-%m")
+
+
+def _get_monthly_budget_usd(conn: sqlite3.Connection) -> float:
+    raw = get_setting(conn, "cloud_monthly_budget_usd", "25.0")
+    try:
+        return max(0.0, float(raw)) if raw is not None else 25.0
+    except ValueError:
+        return 25.0
+
+
+def _get_monthly_spent_usd(conn: sqlite3.Connection, month_utc: str) -> float:
+    row = conn.execute(
+        """
+        SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS spent
+        FROM ai_usage_ledger
+        WHERE substr(created_at, 1, 7) = ?
+          AND status = 'succeeded'
+        """,
+        (month_utc,),
+    ).fetchone()
+    return round(float(row["spent"]), 6) if row is not None else 0.0
+
+
+def _resolve_cloud_model_and_tier(
+    conn: sqlite3.Connection,
+    req: CloudEstimateRequest,
+) -> tuple[str, Literal["micro_320", "grid_640", "vlm_1024", "loupe_2560"], CloudOutputResolution]:
+    if req.operation_type == "cloud_cleanup_nano":
+        default_model = (
+            get_setting(conn, "cloud_model_cleanup")
+            or get_setting(conn, "cloud_model_image")
+            or "gemini-nano-banana-3"
+        )
+        model_id = (req.model_id or default_model).strip()
+        resolution: CloudOutputResolution = req.output_resolution or (
+            "2K" if req.proxy_tier == "loupe_2560" else "1K"
+        )
+        if req.proxy_tier is not None:
+            tier = req.proxy_tier
+        else:
+            tier = "loupe_2560" if resolution in ("2K", "4K") else "vlm_1024"
+        return model_id, tier, resolution
+
+    default_model = (
+        get_setting(conn, "cloud_model_default")
+        or get_setting(conn, "cloud_model_reasoning")
+        or "gemini-4-neon"
+    )
+    model_id = (req.model_id or default_model).strip()
+    if req.proxy_tier is not None:
+        tier = req.proxy_tier
+    elif req.operation_type == "cloud_burst_score":
+        tier = "grid_640"
+    elif req.operation_type == "cloud_book_curate":
+        tier = "micro_320"
+    else:
+        tier = "vlm_1024"
+    return model_id, tier, "1K"
+
+
+def estimate_cloud_operation(
+    conn: sqlite3.Connection,
+    req: CloudEstimateRequest,
+    *,
+    data_dir: Path | None = None,
+    use_keyring: bool = True,
+    now_utc: datetime | None = None,
+) -> CloudEstimateResponse:
+    """100% local deterministic pre-flight token, payload, budget, and privacy estimator."""
+    unique_ids = list(dict.fromkeys(int(aid) for aid in req.asset_ids))
+    if not unique_ids:
+        raise ValueError("asset_ids must contain at least one asset ID")
+
+    model_id, tier, resolution = _resolve_cloud_model_and_tier(conn, req)
+    max_edge, mb_per_img, img_tokens_per_img = _PROXY_TIER_SPECS[tier]
+    if max_edge > MAX_CLOUD_PROXY_LONG_EDGE:
+        max_edge = MAX_CLOUD_PROXY_LONG_EDGE
+
+    asset_count = len(unique_ids)
+    instruction_tokens = max(0, len((req.instruction or "").split()) * 2)
+    prompt_overhead = 350 + instruction_tokens
+    est_input_tokens = prompt_overhead + asset_count * img_tokens_per_img
+
+    if req.operation_type == "cloud_cleanup_nano":
+        est_output_tokens = 250
+    elif req.operation_type == "cloud_book_curate":
+        est_output_tokens = 1800
+    elif req.operation_type == "cloud_burst_score":
+        est_output_tokens = 350 + asset_count * 40
+    else:
+        est_output_tokens = 650
+
+    in_rate, out_rate = _TEXT_MODEL_PRICING_PER_M.get(model_id, (3.00, 15.00))
+    text_cost = (est_input_tokens / 1_000_000.0) * in_rate + (
+        est_output_tokens / 1_000_000.0
+    ) * out_rate
+
+    image_cost = 0.0
+    if req.operation_type == "cloud_cleanup_nano":
+        img_table = _IMAGE_GEN_PRICING_PER_IMAGE.get(
+            model_id, _IMAGE_GEN_PRICING_PER_IMAGE["gemini-nano-banana-3"]
+        )
+        image_cost = img_table[resolution] * asset_count
+        pricing_note = (
+            f"{model_id} @ {resolution} (${img_table[resolution]:.4f}/image + "
+            f"${in_rate:.2f}/1M in, ${out_rate:.2f}/1M out)"
+        )
+    else:
+        pricing_note = f"{model_id} (${in_rate:.2f}/1M input, ${out_rate:.2f}/1M output)"
+
+    estimated_cost_usd = round(text_cost + image_cost, 6)
+    estimated_payload_mb = round(asset_count * mb_per_img, 3)
+
+    month = _current_month_utc(now_utc)
+    monthly_spent = _get_monthly_spent_usd(conn, month)
+    monthly_budget = _get_monthly_budget_usd(conn)
+    remaining = round(max(0.0, monthly_budget - monthly_spent), 6)
+    would_exceed = (monthly_spent + estimated_cost_usd) > (monthly_budget + 1e-9)
+
+    offline = is_offline_mode(conn)
+    key_status = get_secret_status(GEMINI_API_KEY_NAME, data_dir=data_dir, use_keyring=use_keyring)
+
+    return CloudEstimateResponse(
+        operation_type=req.operation_type,
+        model_id=model_id,
+        asset_count=asset_count,
+        asset_ids=unique_ids,
+        proxy_tier=tier,
+        max_proxy_long_edge=max_edge,
+        estimated_payload_mb=estimated_payload_mb,
+        estimated_input_tokens=est_input_tokens,
+        estimated_output_tokens=est_output_tokens,
+        estimated_cost_usd=estimated_cost_usd,
+        monthly_spent_usd=monthly_spent,
+        monthly_budget_usd=monthly_budget,
+        remaining_budget_usd=remaining,
+        would_exceed_budget=would_exceed,
+        offline_mode=offline,
+        api_key_configured=key_status.configured,
+        exif_stripped=True,
+        pricing_note=pricing_note,
+    )
+
+
+def create_cloud_approval_and_job(
+    conn: sqlite3.Connection,
+    req: CloudApproveRequest,
+    *,
+    data_dir: Path | None = None,
+    use_keyring: bool = True,
+    now_utc: datetime | None = None,
+) -> CloudApprovalOut:
+    """Enforce all pre-flight cloud guardrails, write immutable ai_approvals, and enqueue cloud_optin job."""
+    if not req.user_confirmed:
+        raise CloudGuardrailError(
+            "CLOUD_NOT_CONFIRMED",
+            "Explicit user confirmation is required before invoking any cloud AI operation.",
+        )
+
+    est = estimate_cloud_operation(
+        conn, req, data_dir=data_dir, use_keyring=use_keyring, now_utc=now_utc
+    )
+
+    if est.offline_mode:
+        raise CloudGuardrailError(
+            "CLOUD_OFFLINE",
+            "Global Offline Mode is enabled; all cloud AI operations are blocked.",
+        )
+    if not est.api_key_configured:
+        raise CloudGuardrailError(
+            "CLOUD_API_KEY_MISSING",
+            "Gemini API key is not configured in Settings -> Cloud AI.",
+        )
+    if est.max_proxy_long_edge > MAX_CLOUD_PROXY_LONG_EDGE:
+        raise CloudGuardrailError(
+            "CLOUD_PROXY_CAP_EXCEEDED",
+            f"Requested proxy edge {est.max_proxy_long_edge}px exceeds hard cap {MAX_CLOUD_PROXY_LONG_EDGE}px.",
+        )
+    if est.would_exceed_budget:
+        raise CloudGuardrailError(
+            "CLOUD_BUDGET_EXCEEDED",
+            f"Estimated cost ${est.estimated_cost_usd:.4f} exceeds remaining monthly budget "
+            f"${est.remaining_budget_usd:.4f} (${est.monthly_spent_usd:.4f} / ${est.monthly_budget_usd:.2f}).",
+        )
+
+    max_budget = (
+        float(req.max_budget_usd)
+        if req.max_budget_usd is not None
+        else max(est.estimated_cost_usd, round(est.estimated_cost_usd * 1.5, 6))
+    )
+    if max_budget < est.estimated_cost_usd:
+        raise CloudGuardrailError(
+            "CLOUD_BUDGET_EXCEEDED",
+            f"Approval max_budget_usd (${max_budget:.4f}) is below estimated cost (${est.estimated_cost_usd:.4f}).",
+        )
+
+    now = _utc_now(now_utc)
+    approved_at = _format_utc(now)
+    expires_at = _format_utc(now + timedelta(minutes=APPROVAL_TTL_MINUTES))
+
+    if req.operation_type == "cloud_burst_score":
+        scope_type = "burst"
+    elif req.operation_type == "cloud_book_curate":
+        scope_type = "book"
+    elif est.asset_count == 1:
+        scope_type = "asset"
+    else:
+        scope_type = "batch"
+
+    approval_row = conn.execute(
+        """
+        INSERT INTO ai_approvals (
+            scope_type, operation_type, provider, model_id,
+            proxy_tier, max_proxy_long_edge, asset_count, asset_ids_json,
+            estimated_input_tokens, estimated_output_tokens,
+            estimated_cost_usd, max_budget_usd,
+            status, approved_at, expires_at
+        )
+        VALUES (?, ?, 'gemini', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?)
+        RETURNING id
+        """,
+        (
+            scope_type,
+            req.operation_type,
+            est.model_id,
+            est.proxy_tier,
+            est.max_proxy_long_edge,
+            est.asset_count,
+            json.dumps(est.asset_ids, separators=(",", ":")),
+            est.estimated_input_tokens,
+            est.estimated_output_tokens,
+            est.estimated_cost_usd,
+            max_budget,
+            approved_at,
+            expires_at,
+        ),
+    ).fetchone()
+    approval_id = int(approval_row["id"])
+
+    payload: dict[str, Any] = {
+        "approval_id": approval_id,
+        "asset_ids": est.asset_ids,
+        "model_id": est.model_id,
+        "proxy_tier": est.proxy_tier,
+        "max_proxy_long_edge": est.max_proxy_long_edge,
+    }
+    if req.burst_group_id is not None:
+        payload["burst_group_id"] = req.burst_group_id
+    if req.instruction:
+        payload["instruction"] = req.instruction
+    if req.proposal_id is not None:
+        payload["proposal_id"] = req.proposal_id
+    if req.output_resolution is not None:
+        payload["output_resolution"] = req.output_resolution
+
+    job_id, _ = enqueue_job(
+        conn,
+        lane="cloud_optin",
+        job_type=req.operation_type,
+        dedupe_key=f"{req.operation_type}:approval_{approval_id}",
+        priority=50,
+        asset_id=est.asset_ids[0] if est.asset_count == 1 else None,
+        approval_id=approval_id,
+        payload=payload,
+        max_attempts=2,
+    )
+
+    return CloudApprovalOut(
+        approval_id=approval_id,
+        job_id=job_id,
+        status="approved",
+        expires_at=expires_at,
+        estimated_cost_usd=est.estimated_cost_usd,
+        model_id=est.model_id,
+        proxy_tier=est.proxy_tier,
+        max_proxy_long_edge=est.max_proxy_long_edge,
+    )
+
+
+def validate_cloud_approval(
+    conn: sqlite3.Connection,
+    approval_id: int | None,
+    asset_ids: list[int],
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[bool, str | None, dict[str, Any] | None]:
+    """Worker-side pre-execution validator checking offline mode, expiry, allowlist, and live budget."""
+    if is_offline_mode(conn):
+        return False, "blocked_offline", None
+
+    if approval_id is None:
+        return False, "blocked_unapproved", None
+
+    row = conn.execute("SELECT * FROM ai_approvals WHERE id = ?", (approval_id,)).fetchone()
+    if row is None:
+        return False, "blocked_unapproved", None
+
+    approval = dict(row)
+    if approval["status"] != "approved":
+        return False, "blocked_unapproved", approval
+
+    now = _utc_now(now_utc)
+    now_iso = _format_utc(now)
+    expires_at = approval.get("expires_at")
+    if expires_at is not None and str(expires_at) <= now_iso:
+        conn.execute("UPDATE ai_approvals SET status = 'expired' WHERE id = ?", (approval_id,))
+        return False, "blocked_unapproved", approval
+
+    if int(approval["max_proxy_long_edge"]) > MAX_CLOUD_PROXY_LONG_EDGE:
+        return False, "blocked_unapproved", approval
+
+    try:
+        approved_ids = {int(x) for x in json.loads(str(approval["asset_ids_json"]))}
+    except (ValueError, json.JSONDecodeError):
+        return False, "blocked_unapproved", approval
+
+    requested_ids = {int(x) for x in asset_ids}
+    if not requested_ids or not requested_ids.issubset(approved_ids):
+        return False, "blocked_unapproved", approval
+
+    month = _current_month_utc(now)
+    monthly_spent = _get_monthly_spent_usd(conn, month)
+    monthly_budget = _get_monthly_budget_usd(conn)
+    est_cost = float(approval["estimated_cost_usd"])
+    if (monthly_spent + est_cost) > (monthly_budget + 1e-9):
+        return False, "blocked_budget", approval
+
+    return True, None, approval
+
+
+def mark_approval_consumed(conn: sqlite3.Connection, approval_id: int) -> None:
+    conn.execute(
+        "UPDATE ai_approvals SET status = 'consumed' WHERE id = ? AND status = 'approved'",
+        (approval_id,),
+    )
+
+
+def record_ai_usage(
+    conn: sqlite3.Connection,
+    *,
+    approval_id: int | None,
+    provider: str,
+    model_id: str,
+    operation_type: str,
+    status: CloudLedgerStatus,
+    estimated_cost_usd: float = 0.0,
+    asset_id: int | None = None,
+    job_id: int | None = None,
+    proxy_width: int | None = None,
+    proxy_height: int | None = None,
+    proxy_bytes: int | None = None,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    image_tokens: int = 0,
+    latency_ms: int | None = None,
+    http_status: int | None = None,
+    error_message: str | None = None,
+) -> int:
+    """Append an immutable entry to ai_usage_ledger (UPDATE/DELETE blocked by DB triggers)."""
+    cur = conn.execute(
+        """
+        INSERT INTO ai_usage_ledger (
+            approval_id, asset_id, job_id, provider, model_id, operation_type,
+            proxy_width, proxy_height, proxy_bytes,
+            input_tokens, output_tokens, image_tokens,
+            estimated_cost_usd, latency_ms, http_status, status, error_message
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        RETURNING id
+        """,
+        (
+            approval_id,
+            asset_id,
+            job_id,
+            provider,
+            model_id,
+            operation_type,
+            proxy_width,
+            proxy_height,
+            proxy_bytes,
+            int(input_tokens),
+            int(output_tokens),
+            int(image_tokens),
+            max(0.0, float(estimated_cost_usd)),
+            latency_ms,
+            http_status,
+            status,
+            error_message,
+        ),
+    )
+    return int(cur.fetchone()["id"])
+
+
+def get_cloud_spend_summary(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 50,
+    month_utc: str | None = None,
+) -> CloudSpendSummaryResponse:
+    """Return current-month cloud spend vs budget and recent append-only ledger rows."""
+    month = month_utc if month_utc else _current_month_utc()
+    monthly_spent = _get_monthly_spent_usd(conn, month)
+    monthly_budget = _get_monthly_budget_usd(conn)
+
+    counts = conn.execute(
+        """
+        SELECT
+            COUNT(*) AS total_calls,
+            COALESCE(SUM(CASE WHEN status IN ('blocked_offline', 'blocked_budget', 'blocked_unapproved') THEN 1 ELSE 0 END), 0) AS blocked_calls
+        FROM ai_usage_ledger
+        WHERE substr(created_at, 1, 7) = ?
+        """,
+        (month,),
+    ).fetchone()
+
+    clamped_limit = max(1, min(int(limit), 500))
+    rows = conn.execute(
+        """
+        SELECT * FROM ai_usage_ledger
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (clamped_limit,),
+    ).fetchall()
+    entries = [
+        CloudLedgerEntryOut(
+            id=int(r["id"]),
+            approval_id=int(r["approval_id"]) if r["approval_id"] is not None else None,
+            asset_id=int(r["asset_id"]) if r["asset_id"] is not None else None,
+            job_id=int(r["job_id"]) if r["job_id"] is not None else None,
+            provider=str(r["provider"]),
+            model_id=str(r["model_id"]),
+            operation_type=str(r["operation_type"]),
+            proxy_width=r["proxy_width"],
+            proxy_height=r["proxy_height"],
+            proxy_bytes=r["proxy_bytes"],
+            input_tokens=int(r["input_tokens"]),
+            output_tokens=int(r["output_tokens"]),
+            image_tokens=int(r["image_tokens"]),
+            estimated_cost_usd=float(r["estimated_cost_usd"]),
+            latency_ms=r["latency_ms"],
+            http_status=r["http_status"],
+            status=r["status"],
+            error_message=r["error_message"],
+            created_at=str(r["created_at"]),
+        )
+        for r in rows
+    ]
+
+    return CloudSpendSummaryResponse(
+        month_utc=month,
+        monthly_spent_usd=monthly_spent,
+        monthly_budget_usd=monthly_budget,
+        total_calls=int(counts["total_calls"]),
+        blocked_calls=int(counts["blocked_calls"]),
+        entries=entries,
+    )

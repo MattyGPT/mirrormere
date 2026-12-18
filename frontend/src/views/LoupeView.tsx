@@ -1,12 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Camera,
   Check,
   ChevronLeft,
   ChevronRight,
+  Cloud,
+  Columns2,
+  Crop,
   Crown,
   EyeOff,
+  FileCode2,
+  FlipHorizontal2,
+  FlipVertical2,
   FolderPlus,
   Info,
   Layers,
@@ -14,24 +20,38 @@ import {
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
+  RotateCw,
+  Save,
   ScanFace,
+  SlidersHorizontal,
   Sparkles,
   Star,
   UserCheck,
+  Wand2,
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
-import type {
-  AssetDetail,
-  AssetFlag,
-  AssetSummary,
-  BurstFrameItem,
-  BurstGroupDetail,
-  CollectionOut,
-  FaceDetectionOut,
-  LocationSource,
-  PersonSummaryOut,
+import {
+  type AssetDetail,
+  type AssetEditsResponse,
+  type AssetFlag,
+  type AssetSummary,
+  type AssetVariantOut,
+  type BurstFrameItem,
+  type BurstGroupDetail,
+  type CollectionOut,
+  DEFAULT_PARAMETRIC_RECIPE,
+  type EditProposalOut,
+  type EditStackOut,
+  type FaceDetectionOut,
+  type LocationSource,
+  type ParametricRecipe,
+  type PersonSummaryOut,
 } from '../api/types';
+import { BeforeAfterSlider } from '../components/BeforeAfterSlider';
+import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
+import { XmpExportModal } from '../components/XmpExportModal';
 
 interface LoupeViewProps {
   summary: AssetSummary;
@@ -62,6 +82,50 @@ interface LoupeViewProps {
   peopleList?: PersonSummaryOut[];
   onViewPerson?: (personId: number) => void;
   onFacesChanged?: () => void;
+  editModeOpen?: boolean;
+  onToggleEditMode?: () => void;
+  compareMode?: 'original' | 'variant' | 'split';
+  onSetCompareMode?: (mode: 'original' | 'variant' | 'split') => void;
+  allowInPlaceXmp?: boolean;
+  onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
+}
+
+const ASPECT_PRESETS: Array<{ label: string; ratio: number | null }> = [
+  { label: 'Free', ratio: null },
+  { label: '3:2', ratio: 3 / 2 },
+  { label: '4:3', ratio: 4 / 3 },
+  { label: '16:9', ratio: 16 / 9 },
+  { label: '1:1', ratio: 1 },
+  { label: '4:5', ratio: 4 / 5 },
+];
+
+function buildParametricPreviewStyle(recipe: ParametricRecipe): React.CSSProperties {
+  const brightness = Math.max(
+    0.2,
+    Math.pow(2, recipe.exposure_ev * 0.45) +
+      recipe.highlights * 0.0015 +
+      recipe.shadows * 0.002 +
+      recipe.whites * 0.0015 +
+      recipe.blacks * 0.0015,
+  );
+  const contrast = Math.max(0.2, 1 + recipe.contrast / 100);
+  const saturate = Math.max(0, 1 + (recipe.saturation + recipe.vibrance * 0.6) / 100);
+  const hueDeg = recipe.tint * 0.25 + recipe.temp_shift * 0.12;
+  const sepia = recipe.temp_shift > 0 ? Math.min(0.35, recipe.temp_shift / 250) : 0;
+
+  const transforms: string[] = [];
+  if (recipe.rotation_90 !== 0 || recipe.straighten_deg !== 0) {
+    transforms.push(`rotate(${recipe.rotation_90 + recipe.straighten_deg}deg)`);
+  }
+  if (recipe.flip_h || recipe.flip_v) {
+    transforms.push(`scale(${recipe.flip_h ? -1 : 1}, ${recipe.flip_v ? -1 : 1})`);
+  }
+
+  return {
+    filter: `brightness(${brightness.toFixed(3)}) contrast(${contrast.toFixed(3)}) saturate(${saturate.toFixed(3)}) sepia(${sepia.toFixed(3)}) hue-rotate(${hueDeg.toFixed(1)}deg)`,
+    transform: transforms.length > 0 ? transforms.join(' ') : undefined,
+    transition: 'filter 80ms linear, transform 120ms ease-out',
+  };
 }
 
 function formatBytes(bytes: number | null): string {
@@ -135,6 +199,12 @@ export function LoupeView({
   peopleList = [],
   onViewPerson,
   onFacesChanged,
+  editModeOpen = false,
+  onToggleEditMode,
+  compareMode: externalCompareMode,
+  onSetCompareMode,
+  allowInPlaceXmp = false,
+  onOpenCloudApproval,
 }: LoupeViewProps) {
   const baseAsset = detail ?? summary;
   const burstGroupId = baseAsset.burst_group_id ?? null;
@@ -144,6 +214,36 @@ export function LoupeView({
   const [pickingWinner, setPickingWinner] = useState(false);
   const [collectionMenuOpen, setCollectionMenuOpen] = useState(false);
   const [collectedNotice, setCollectedNotice] = useState<string | null>(null);
+
+  // Parametric Edit & Variants State
+  const [internalEditOpen, setInternalEditOpen] = useState(false);
+  const showEditPanel = onToggleEditMode ? editModeOpen : internalEditOpen;
+  const handleToggleEdit = () => {
+    if (onToggleEditMode) {
+      onToggleEditMode();
+    } else {
+      setInternalEditOpen((v) => !v);
+    }
+  };
+  const [internalCompareMode, setInternalCompareMode] = useState<'original' | 'variant' | 'split'>('original');
+  const activeCompareMode = externalCompareMode ?? internalCompareMode;
+  const setCompareMode = (next: 'original' | 'variant' | 'split') => {
+    if (onSetCompareMode) {
+      onSetCompareMode(next);
+    } else {
+      setInternalCompareMode(next);
+    }
+  };
+
+  const [editsData, setEditsData] = useState<AssetEditsResponse | null>(null);
+  const [recipeDraft, setRecipeDraft] = useState<ParametricRecipe>(
+    detail?.active_edit_stack?.recipe ?? DEFAULT_PARAMETRIC_RECIPE,
+  );
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editNotice, setEditNotice] = useState<string | null>(null);
+  const [xmpModalOpen, setXmpModalOpen] = useState(false);
+  const [cleanupPrompt, setCleanupPrompt] = useState('');
+  const [selectedVariantId, setSelectedVariantId] = useState<number | null>(null);
 
   // Face Overlay & Popover State
   const [internalFacesOpen, setInternalFacesOpen] = useState(false);
@@ -338,6 +438,144 @@ export function LoupeView({
   const visibleFaces = faces.filter((f) => f.assignment_state !== 'ignored_non_face');
   const activeFace = visibleFaces.find((f) => f.id === activeFaceId) ?? null;
 
+  // Sync edit stack / variants / proposals from AssetDetail or fetch when Edit Panel opens
+  useEffect(() => {
+    setEditNotice(null);
+    setCleanupPrompt('');
+    setEditsData(null);
+    setRecipeDraft(detail?.active_edit_stack?.recipe ?? DEFAULT_PARAMETRIC_RECIPE);
+    const firstVariant = detail?.variants?.[0];
+    setSelectedVariantId(firstVariant ? firstVariant.id : null);
+  }, [summary.id, detail?.active_edit_stack, detail?.variants]);
+
+  useEffect(() => {
+    if (!showEditPanel) return;
+    let cancelled = false;
+    apiClient
+      .getAssetEdits(summary.id)
+      .then((res) => {
+        if (cancelled) return;
+        setEditsData(res);
+        if (res.active_stack?.recipe) {
+          setRecipeDraft({ ...DEFAULT_PARAMETRIC_RECIPE, ...res.active_stack.recipe });
+        }
+        if (res.variants.length > 0 && selectedVariantId === null) {
+          setSelectedVariantId(res.variants[0]!.id);
+        }
+      })
+      .catch(() => {
+        // ignore if edits endpoint unavailable in isolated tests
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showEditPanel, summary.id]);
+
+  const activeStack: EditStackOut | null =
+    editsData?.active_stack ?? detail?.active_edit_stack ?? null;
+  const variants: AssetVariantOut[] = editsData?.variants ?? detail?.variants ?? [];
+  const proposals: EditProposalOut[] = editsData?.proposals ?? detail?.edit_proposals ?? [];
+  const activeVariant: AssetVariantOut | null =
+    variants.find((v) => v.id === selectedVariantId) ?? variants[0] ?? null;
+
+  const previewStyle = useMemo(() => buildParametricPreviewStyle(recipeDraft), [recipeDraft]);
+
+  const handleSaveEdit = async () => {
+    setSavingEdit(true);
+    setEditNotice(null);
+    try {
+      const saved = await apiClient.saveAssetEdits(summary.id, { recipe: recipeDraft });
+      setEditsData((prev) =>
+        prev
+          ? {
+              ...prev,
+              active_stack: saved,
+              stack_history: [saved, ...prev.stack_history.filter((s) => s.id !== saved.id)],
+            }
+          : {
+              asset_id: summary.id,
+              active_stack: saved,
+              stack_history: [saved],
+              proposals,
+              variants,
+              shadow_xmp_exists: true,
+            },
+      );
+      setEditNotice(`Saved edit v${saved.version}`);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleRevertEdit = async () => {
+    setSavingEdit(true);
+    setEditNotice(null);
+    try {
+      const res = await apiClient.revertAssetEdits(summary.id, null);
+      setRecipeDraft(res.active_stack?.recipe ?? DEFAULT_PARAMETRIC_RECIPE);
+      setEditsData((prev) => (prev ? { ...prev, active_stack: res.active_stack } : prev));
+      setEditNotice('Reverted to original');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleProposalAction = async (proposal: EditProposalOut, action: 'accept' | 'reject') => {
+    setSavingEdit(true);
+    try {
+      if (action === 'accept') {
+        const res = await apiClient.acceptEditProposal(proposal.id);
+        if (res.active_stack?.recipe) {
+          setRecipeDraft({ ...DEFAULT_PARAMETRIC_RECIPE, ...res.active_stack.recipe });
+        }
+        setEditsData((prev) =>
+          prev
+            ? {
+                ...prev,
+                active_stack: res.active_stack ?? prev.active_stack,
+                proposals: prev.proposals.map((p) => (p.id === proposal.id ? res.proposal : p)),
+              }
+            : prev,
+        );
+        setEditNotice('Applied proposed edit');
+      } else {
+        const res = await apiClient.rejectEditProposal(proposal.id);
+        setEditsData((prev) =>
+          prev
+            ? {
+                ...prev,
+                proposals: prev.proposals.map((p) => (p.id === proposal.id ? res.proposal : p)),
+              }
+            : prev,
+        );
+      }
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const applyAspectPreset = (ratio: number | null) => {
+    if (ratio === null) {
+      setRecipeDraft((r) => ({ ...r, crop_x: 0, crop_y: 0, crop_w: 1, crop_h: 1 }));
+      return;
+    }
+    const imgRatio = asset.aspect_ratio || (asset.width && asset.height ? asset.width / asset.height : 1.5);
+    let w = 1;
+    let h = 1;
+    if (ratio > imgRatio) {
+      h = Math.min(1, imgRatio / ratio);
+    } else {
+      w = Math.min(1, ratio / imgRatio);
+    }
+    setRecipeDraft((r) => ({
+      ...r,
+      crop_w: Number(w.toFixed(3)),
+      crop_h: Number(h.toFixed(3)),
+      crop_x: Number(((1 - w) / 2).toFixed(3)),
+      crop_y: Number(((1 - h) / 2).toFixed(3)),
+    }));
+  };
+
   // Handle Space shortcut toggle for video or Live Photo companion
   useEffect(() => {
     if (playToggleSeq === lastPlaySeqRef.current) return;
@@ -494,8 +732,61 @@ export function LoupeView({
           )}
         </div>
 
-        {/* Right: Faces Overlay Toggle + Add to Collection + Inspector Toggle */}
+        {/* Right: Variant Compare + Edit + Faces Overlay Toggle + Add to Collection + Inspector Toggle */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {!isVideo && activeVariant && (
+            <div
+              data-testid="variant-mode-switcher"
+              className="flex items-center p-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+            >
+              {(
+                [
+                  { id: 'original', label: 'Original' },
+                  { id: 'variant', label: 'Cleaned v1' },
+                  { id: 'split', label: 'Split (\\)' },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setCompareMode(m.id)}
+                  className={`px-2 py-0.5 text-[11px] rounded transition-colors ${
+                    activeCompareMode === m.id
+                      ? 'bg-[var(--mm-accent)] text-[#11121a] font-medium'
+                      : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                  }`}
+                >
+                  {m.id === 'split' ? (
+                    <span className="inline-flex items-center gap-1">
+                      <Columns2 className="w-3 h-3" />
+                      <span>{m.label}</span>
+                    </span>
+                  ) : (
+                    m.label
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {!isVideo && (
+            <button
+              type="button"
+              onClick={handleToggleEdit}
+              aria-label="Toggle Edit Panel"
+              aria-pressed={showEditPanel}
+              title="Toggle Parametric Edit Panel (e)"
+              className={`flex items-center gap-1 px-2 py-1 text-xs border mm-radius transition-colors ${
+                showEditPanel
+                  ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>Edit</span>
+            </button>
+          )}
+
           {!isVideo && (
             <button
               type="button"
@@ -606,16 +897,45 @@ export function LoupeView({
                   controls
                   className="max-w-full max-h-full object-contain mm-radius shadow-2xl"
                 />
+              ) : imageUrl && activeVariant && activeCompareMode === 'split' ? (
+                <BeforeAfterSlider
+                  originalSrc={imageUrl}
+                  variantSrc={activeVariant.variant_url}
+                  alt={asset.filename}
+                  originalLabel="Original"
+                  variantLabel={activeVariant.model_id ?? 'Cleaned'}
+                  imageStyle={previewStyle}
+                />
               ) : imageUrl ? (
                 <div
                   className="relative inline-flex max-w-full max-h-full items-center justify-center"
                   onClick={() => setActiveFaceId(null)}
                 >
                   <img
-                    src={imageUrl}
+                    src={
+                      activeVariant && activeCompareMode === 'variant'
+                        ? activeVariant.variant_url
+                        : imageUrl
+                    }
                     alt={asset.filename}
+                    style={previewStyle}
                     className="max-w-full max-h-[calc(100vh-110px)] object-contain select-none block"
                   />
+
+                  {/* Visual Crop Frame Indicator when cropped in Edit mode */}
+                  {showEditPanel &&
+                    (recipeDraft.crop_w < 0.999 || recipeDraft.crop_h < 0.999) && (
+                      <div
+                        data-testid="loupe-crop-overlay"
+                        style={{
+                          left: `${recipeDraft.crop_x * 100}%`,
+                          top: `${recipeDraft.crop_y * 100}%`,
+                          width: `${recipeDraft.crop_w * 100}%`,
+                          height: `${recipeDraft.crop_h * 100}%`,
+                        }}
+                        className="absolute border-2 border-[var(--mm-accent)] shadow-[0_0_0_9999px_rgba(0,0,0,0.45)] pointer-events-none"
+                      />
+                    )}
 
                   {/* Face Bounding-Box Overlay (f) */}
                   {showFacesOverlay && visibleFaces.length > 0 && (
@@ -865,22 +1185,351 @@ export function LoupeView({
                 })}
               </div>
 
-              <button
-                type="button"
-                disabled={pickingWinner}
-                onClick={() => void handlePickBurstWinner()}
-                className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[var(--mm-warning)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
-                title="Pick active burst frame as winner (b)"
-              >
-                <Crown className="w-3.5 h-3.5" />
-                <span>{pickingWinner ? 'Picking…' : 'Pick Burst Winner'}</span>
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onOpenCloudApproval && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenCloudApproval({
+                        operationType: 'cloud_burst_score',
+                        assets: activeBurst.frames,
+                        burstGroupId: activeBurst.group.id,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 mm-radius"
+                  >
+                    <Cloud className="w-3.5 h-3.5" />
+                    <span>Score Burst with Gemini</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={pickingWinner}
+                  onClick={() => void handlePickBurstWinner()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[var(--mm-warning)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
+                  title="Pick active burst frame as winner (b)"
+                >
+                  <Crown className="w-3.5 h-3.5" />
+                  <span>{pickingWinner ? 'Picking…' : 'Pick Burst Winner'}</span>
+                </button>
+              </div>
             </div>
           )}
         </div>
 
+        {/* Interactive Right Parametric Edit Panel (e) */}
+        {showEditPanel && !isVideo && (
+          <aside
+            aria-label="Parametric Editor"
+            data-testid="loupe-edit-panel"
+            className="w-80 xl:w-96 shrink-0 border-l border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] overflow-y-auto p-4 space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <SlidersHorizontal className="w-4 h-4 text-[var(--mm-accent)]" />
+                <h2 className="text-sm font-semibold">Parametric Edit</h2>
+                {activeStack && (
+                  <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular rounded border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]">
+                    v{activeStack.version}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setXmpModalOpen(true)}
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius"
+              >
+                <FileCode2 className="w-3 h-3 text-[var(--mm-accent)]" />
+                <span>Export XMP…</span>
+              </button>
+            </div>
+
+            {editNotice && (
+              <div className="px-2.5 py-1.5 text-[11px] border border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)] mm-radius">
+                {editNotice}
+              </div>
+            )}
+
+            {/* Stack Save / Revert Actions */}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={savingEdit}
+                onClick={() => void handleSaveEdit()}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>Save Edit</span>
+              </button>
+              <button
+                type="button"
+                disabled={savingEdit}
+                onClick={() => void handleRevertEdit()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-warning)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Revert</span>
+              </button>
+            </div>
+
+            {/* Crop & Geometry */}
+            <section className="space-y-2.5 pt-3 border-t border-[var(--mm-border)]">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                <Crop className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                <span>Crop &amp; Geometry</span>
+              </div>
+
+              <div className="flex flex-wrap gap-1">
+                {ASPECT_PRESETS.map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => applyAspectPreset(preset.ratio)}
+                    className="px-2 py-0.5 text-[11px] font-mono-tabular border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] rounded"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              <label className="block space-y-1">
+                <div className="flex justify-between text-[11px]">
+                  <span className="text-[var(--mm-fg-muted)]">Straighten</span>
+                  <span className="font-mono-tabular">{recipeDraft.straighten_deg.toFixed(1)}°</span>
+                </div>
+                <input
+                  type="range"
+                  min={-45}
+                  max={45}
+                  step={0.5}
+                  value={recipeDraft.straighten_deg}
+                  onChange={(e) =>
+                    setRecipeDraft((r) => ({ ...r, straighten_deg: Number(e.target.value) }))
+                  }
+                  aria-label="Straighten"
+                  className="w-full accent-[var(--mm-accent)]"
+                />
+              </label>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setRecipeDraft((r) => ({
+                      ...r,
+                      rotation_90: (((r.rotation_90 + 90) % 360) as 0 | 90 | 180 | 270),
+                    }))
+                  }
+                  className="flex-1 inline-flex items-center justify-center gap-1 py-1 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  <span>Rotate 90°</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRecipeDraft((r) => ({ ...r, flip_h: !r.flip_h }))}
+                  className={`px-2.5 py-1 border mm-radius inline-flex items-center gap-1 ${
+                    recipeDraft.flip_h
+                      ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                      : 'border-[var(--mm-border)] bg-[var(--mm-bg)]'
+                  }`}
+                >
+                  <FlipHorizontal2 className="w-3.5 h-3.5" />
+                  <span>H</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRecipeDraft((r) => ({ ...r, flip_v: !r.flip_v }))}
+                  className={`px-2.5 py-1 border mm-radius inline-flex items-center gap-1 ${
+                    recipeDraft.flip_v
+                      ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                      : 'border-[var(--mm-border)] bg-[var(--mm-bg)]'
+                  }`}
+                >
+                  <FlipVertical2 className="w-3.5 h-3.5" />
+                  <span>V</span>
+                </button>
+              </div>
+            </section>
+
+            {/* Light & Color Sliders */}
+            <section className="space-y-2 pt-3 border-t border-[var(--mm-border)]">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                Light &amp; Color
+              </div>
+
+              {(
+                [
+                  { key: 'exposure_ev', label: 'Exposure', min: -4, max: 4, step: 0.1, unit: ' EV' },
+                  { key: 'contrast', label: 'Contrast', min: -100, max: 100, step: 1, unit: '' },
+                  { key: 'highlights', label: 'Highlights', min: -100, max: 100, step: 1, unit: '' },
+                  { key: 'shadows', label: 'Shadows', min: -100, max: 100, step: 1, unit: '' },
+                  { key: 'whites', label: 'Whites', min: -100, max: 100, step: 1, unit: '' },
+                  { key: 'blacks', label: 'Blacks', min: -100, max: 100, step: 1, unit: '' },
+                  { key: 'temp_shift', label: 'Temperature', min: -100, max: 100, step: 1, unit: '' },
+                  { key: 'tint', label: 'Tint', min: -100, max: 100, step: 1, unit: '' },
+                  { key: 'vibrance', label: 'Vibrance', min: -100, max: 100, step: 1, unit: '' },
+                  { key: 'saturation', label: 'Saturation', min: -100, max: 100, step: 1, unit: '' },
+                ] as const
+              ).map((s) => (
+                <label key={s.key} className="block space-y-0.5">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-[var(--mm-fg-muted)]">{s.label}</span>
+                    <span className="font-mono-tabular">
+                      {s.step < 1
+                        ? Number(recipeDraft[s.key]).toFixed(1)
+                        : recipeDraft[s.key]}
+                      {s.unit}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={s.min}
+                    max={s.max}
+                    step={s.step}
+                    value={recipeDraft[s.key]}
+                    onChange={(e) =>
+                      setRecipeDraft((r) => ({ ...r, [s.key]: Number(e.target.value) }))
+                    }
+                    aria-label={s.label}
+                    className="w-full accent-[var(--mm-accent)]"
+                  />
+                </label>
+              ))}
+            </section>
+
+            {/* Opt-In Cloud AI Edit & Nano Banana 3 Cleanup */}
+            {onOpenCloudApproval && (
+              <section className="space-y-3 pt-3 border-t border-[var(--mm-border)]">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                  <Cloud className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                  <span>Opt-In Cloud AI</span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenCloudApproval({
+                      operationType: 'cloud_edit_propose',
+                      assets: [summary],
+                    })
+                  }
+                  className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 font-medium mm-radius"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Propose Tasteful Edit (Gemini)</span>
+                </button>
+
+                {/* Custom Nano Banana 3 Cleanup */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!cleanupPrompt.trim()) return;
+                    onOpenCloudApproval({
+                      operationType: 'cloud_cleanup_nano',
+                      assets: [summary],
+                      instruction: cleanupPrompt.trim(),
+                    });
+                  }}
+                  className="space-y-1.5"
+                >
+                  <label className="text-[11px] text-[var(--mm-fg-muted)] block">
+                    Remove Distraction (Nano Banana 3)
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={cleanupPrompt}
+                      onChange={(e) => setCleanupPrompt(e.target.value)}
+                      placeholder="e.g. remove power lines on top left"
+                      aria-label="Distraction cleanup instruction"
+                      className="flex-1 h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!cleanupPrompt.trim()}
+                      className="inline-flex items-center gap-1 px-2.5 h-7 bg-[var(--mm-accent)] text-[#11121a] font-medium disabled:opacity-40 mm-radius"
+                    >
+                      <Wand2 className="w-3 h-3" />
+                      <span>Clean</span>
+                    </button>
+                  </div>
+                </form>
+
+                {/* Returned Edit Proposals */}
+                {proposals.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-[10px] uppercase text-[var(--mm-fg-muted)]">
+                      Proposals ({proposals.length})
+                    </div>
+                    {proposals.map((prop) => (
+                      <div
+                        key={prop.id}
+                        className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius space-y-2"
+                      >
+                        <div className="flex items-center justify-between text-[10px] font-mono-tabular">
+                          <span className="text-[var(--mm-accent)] uppercase">
+                            {prop.title || prop.track}
+                          </span>
+                          <span className="text-[var(--mm-fg-muted)]">{prop.status}</span>
+                        </div>
+                        {prop.rationale && (
+                          <p className="text-[11px] leading-snug text-[var(--mm-fg)]">
+                            {prop.rationale}
+                          </p>
+                        )}
+                        {prop.cleanup_instruction && (
+                          <p className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Target: {prop.cleanup_instruction}
+                          </p>
+                        )}
+                        {prop.status === 'proposed' && (
+                          <div className="flex items-center gap-1.5">
+                            {prop.track === 'generative_cleanup' ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenCloudApproval({
+                                    operationType: 'cloud_cleanup_nano',
+                                    assets: [summary],
+                                    instruction: prop.cleanup_instruction ?? prop.rationale ?? '',
+                                    proposalId: prop.id,
+                                  })
+                                }
+                                className="flex-1 py-1 bg-[var(--mm-accent)] text-[#11121a] font-medium rounded"
+                              >
+                                Run Nano Banana 3 Cleanup
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void handleProposalAction(prop, 'accept')}
+                                className="flex-1 py-1 bg-[var(--mm-success)] text-[#11121a] font-medium rounded"
+                              >
+                                Accept &amp; Apply
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleProposalAction(prop, 'reject')}
+                              className="px-2 py-1 border border-[var(--mm-border)] text-[var(--mm-fg-muted)] rounded"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+          </aside>
+        )}
+
         {/* Collapsible Right Inspector Sidebar */}
-        {inspectorOpen && (
+        {inspectorOpen && !showEditPanel && (
           <aside
             aria-label="Asset Inspector"
             data-testid="loupe-inspector"
@@ -1161,6 +1810,12 @@ export function LoupeView({
           </aside>
         )}
       </div>
+      <XmpExportModal
+        open={xmpModalOpen}
+        assetIds={[summary.id]}
+        allowInPlaceXmp={allowInPlaceXmp}
+        onClose={() => setXmpModalOpen(false)}
+      />
     </div>
   );
 }

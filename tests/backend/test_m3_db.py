@@ -31,8 +31,8 @@ def _face_vec(weights: dict[int, float]) -> bytes:
 def _make_m3_db(tmp_path: Path) -> Database:
     db = Database(tmp_path / "catalog.db")
     res = db.migrate()
-    assert res.applied_versions == [1, 2, 3]
-    assert res.current_version == 3
+    assert {1, 2, 3}.issubset(set(res.applied_versions))
+    assert res.current_version >= 3
     return db
 
 

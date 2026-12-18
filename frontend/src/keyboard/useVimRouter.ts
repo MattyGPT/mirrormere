@@ -25,6 +25,8 @@ export interface VimRouterCallbacks {
   onToggleInspector?: () => void;
   onTogglePlay?: () => void;
   onToggleFaces?: () => void;
+  onToggleEdit?: () => void;
+  onToggleCompare?: () => void;
   onUndo?: () => void;
   onBurstPrev?: () => void;
   onBurstNext?: () => void;
@@ -293,6 +295,14 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
           case 'f':
             event.preventDefault();
             cb.onToggleFaces?.();
+            return;
+          case 'e':
+            event.preventDefault();
+            cb.onToggleEdit?.();
+            return;
+          case '\\':
+            event.preventDefault();
+            cb.onToggleCompare?.();
             return;
           case ' ':
             event.preventDefault();

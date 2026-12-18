@@ -20,6 +20,7 @@ from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries.jobs import heartbeat_job, reap_stale_leases
 from mirrormere.db.queries.settings import get_settings_version
+from mirrormere.worker.handlers.cloud_gemini import CloudTransport
 from mirrormere.worker.handlers.faces import FaceEngine
 from mirrormere.worker.handlers.metadata import ExifToolPool
 from mirrormere.worker.handlers.scanner import LibraryWatcher
@@ -37,6 +38,7 @@ SUPERVISOR_DEFAULT_LANES: tuple[str, ...] = (
     "thumbs",
     "face_cpu",
     "vlm_local",
+    "cloud_optin",
 )
 
 
@@ -169,6 +171,7 @@ class WorkerSupervisor:
         geonames_db_path: Path | None = None,
         embedder: Callable[[str], Any] | None = None,
         face_engine: FaceEngine | None = None,
+        cloud_transport: CloudTransport | None = None,
     ) -> None:
         self.db = db
         self.config = config
@@ -184,6 +187,7 @@ class WorkerSupervisor:
         self._geonames_db_path = geonames_db_path
         self._embedder = embedder
         self._face_engine = face_engine
+        self._cloud_transport = cloud_transport
 
         self.stop_event = threading.Event()
         self._state_lock = threading.RLock()
@@ -439,6 +443,7 @@ class WorkerSupervisor:
                 geonames_db_path=self._geonames_db_path,
                 embedder=self._embedder,
                 face_engine=self._face_engine,
+                cloud_transport=self._cloud_transport,
             )
 
             self._runtime_config = self._load_runtime_config()

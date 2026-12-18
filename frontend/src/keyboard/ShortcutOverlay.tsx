@@ -23,14 +23,15 @@ const GROUPS: ShortcutGroup[] = [
     ],
   },
   {
-    title: 'Loupe & Burst Review',
+    title: 'Loupe, Edit & Burst Review',
     items: [
       { keys: ['h', 'l'], desc: 'Previous / Next photo (or ← / →)' },
       { keys: ['i'], desc: 'Toggle right EXIF / Geo / VLM Inspector' },
+      { keys: ['e'], desc: 'Toggle Parametric Edit Panel' },
+      { keys: ['\\'], desc: 'Toggle Before / After Variant Split Compare' },
       { keys: ['f'], desc: 'Toggle Face Bounding-Box Overlay' },
       { keys: ['Space'], desc: 'Play / Pause video or Live Photo motion' },
-      { keys: ['[', ']'], desc: 'Step Previous / Next burst frame' },
-      { keys: ['b'], desc: 'Pick current frame as Burst Winner' },
+      { keys: ['[', ']', 'b'], desc: 'Step Burst frames / Pick Burst Winner' },
       { keys: ['Esc'], desc: 'Return to grid' },
     ],
   },

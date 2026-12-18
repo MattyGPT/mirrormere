@@ -13,7 +13,7 @@ from mirrormere.api.events import EventHub
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import jobs as jobs_q
 from mirrormere.db.queries import libraries as libs_q
-from mirrormere.models import LibraryCreate, LibraryOut
+from mirrormere.models import LibraryCreate, LibraryOut, LibraryUpdate
 
 router = APIRouter(prefix="/api/libraries", tags=["libraries"])
 
@@ -91,6 +91,28 @@ def create_library_endpoint(request: Request, payload: LibraryCreate) -> Library
         },
     )
     return created
+
+
+@router.patch("/{library_id}", response_model=LibraryOut)
+def update_library_endpoint(
+    request: Request,
+    library_id: int,
+    payload: LibraryUpdate,
+) -> LibraryOut:
+    """Update per-library opt-in flags (e.g., allow_in_place_xmp)."""
+    db: Database = request.app.state.db
+    with db.write_tx() as conn:
+        if payload.allow_in_place_xmp is not None:
+            updated = libs_q.set_library_allow_in_place_xmp(
+                conn,
+                library_id,
+                payload.allow_in_place_xmp,
+            )
+        else:
+            updated = libs_q.get_library(conn, library_id)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Library {library_id} not found")
+    return updated
 
 
 @router.delete("/{library_id}", status_code=204)

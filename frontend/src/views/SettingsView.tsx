@@ -18,6 +18,8 @@ import {
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type {
+  CloudModelOption,
+  CloudSpendSummaryResponse,
   GeoNamesStatusResponse,
   Library,
   LocalAiProbeResponse,
@@ -85,9 +87,13 @@ export function SettingsView({
   // Tab 2: Local AI URL draft
   const [llamaUrlDraft, setLlamaUrlDraft] = useState('http://127.0.0.1:1234');
 
-  // Tab 3: Write-only Gemini key input (never pre-populated from API!)
+  // Tab 3: Write-only Gemini key input (never pre-populated from API!) + Cloud Ledger + Refreshed Models
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [budgetDraft, setBudgetDraft] = useState('10.0');
+  const [cloudLedger, setCloudLedger] = useState<CloudSpendSummaryResponse | null>(null);
+  const [cloudModels, setCloudModels] = useState<CloudModelOption[]>([]);
+  const [testingKey, setTestingKey] = useState(false);
+  const [refreshingCloudModels, setRefreshingCloudModels] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -104,11 +110,13 @@ export function SettingsView({
     Promise.all([
       apiClient.getSettings(),
       apiClient.getGeoNamesStatus().catch(() => null),
+      apiClient.getCloudLedger(50).catch(() => null),
     ])
-      .then(([settingsRes, geoRes]) => {
+      .then(([settingsRes, geoRes, ledgerRes]) => {
         if (cancelled) return;
         setData(settingsRes);
         setGeoStatus(geoRes);
+        setCloudLedger(ledgerRes);
         setLlamaUrlDraft(
           strSetting(settingsRes.settings, 'llama_base_url', 'http://127.0.0.1:1234'),
         );
@@ -432,8 +440,8 @@ export function SettingsView({
                               key={lib.id}
                               className="flex items-center justify-between gap-2 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius"
                             >
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2">
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex items-center gap-2 flex-wrap">
                                   <span className="font-semibold text-[var(--mm-fg)]">
                                     {lib.name}
                                   </span>
@@ -446,9 +454,37 @@ export function SettingsView({
                                     </span>
                                   )}
                                 </div>
-                                <div className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] truncate mt-0.5">
+                                <div className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] truncate">
                                   {lib.root_path}
                                 </div>
+                                <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--mm-fg-muted)] pt-0.5 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(lib.allow_in_place_xmp)}
+                                    onChange={async (e) => {
+                                      const allow = e.target.checked;
+                                      setSavingKey(`lib-xmp-${lib.id}`);
+                                      try {
+                                        await apiClient.updateLibrary(lib.id, {
+                                          allow_in_place_xmp: allow,
+                                        });
+                                        await onLibrariesChanged();
+                                        showNotice(
+                                          'ok',
+                                          allow
+                                            ? `Opt-in in-place XMP enabled for "${lib.name}" (originals stay read-only)`
+                                            : `Locked in-place XMP off for "${lib.name}"`,
+                                        );
+                                      } catch (err) {
+                                        showNotice('err', `Could not update library: ${String(err)}`);
+                                      } finally {
+                                        setSavingKey(null);
+                                      }
+                                    }}
+                                    className="accent-[var(--mm-warning)]"
+                                  />
+                                  <span>Allow Opt-In In-Place XMP Export (off by default)</span>
+                                </label>
                               </div>
 
                               <div className="flex items-center gap-1.5 shrink-0">
@@ -820,20 +856,66 @@ export function SettingsView({
                           Save
                         </button>
                         {secretState.configured && (
-                          <button
-                            type="button"
-                            disabled={savingKey === 'gemini-key-del'}
-                            onClick={() => void handleClearGeminiKey()}
-                            className="px-3 py-1.5 border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15 mm-radius"
-                          >
-                            Clear
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              disabled={testingKey}
+                              onClick={async () => {
+                                setTestingKey(true);
+                                try {
+                                  const res = await apiClient.testGeminiApiKey();
+                                  showNotice(res.valid ? 'ok' : 'err', res.message);
+                                } catch (err) {
+                                  showNotice('err', `Key test failed: ${String(err)}`);
+                                } finally {
+                                  setTestingKey(false);
+                                }
+                              }}
+                              className="px-2.5 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                            >
+                              {testingKey ? 'Testing…' : 'Test API Key'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingKey === 'gemini-key-del'}
+                              onClick={() => void handleClearGeminiKey()}
+                              className="px-3 py-1.5 border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15 mm-radius"
+                            >
+                              Clear
+                            </button>
+                          </>
                         )}
                       </form>
                     </div>
 
                     {/* Modern Model Presets */}
                     <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
+                      <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--mm-border)]/60">
+                        <span className="font-medium">Cloud Models</span>
+                        <button
+                          type="button"
+                          disabled={refreshingCloudModels}
+                          onClick={async () => {
+                            setRefreshingCloudModels(true);
+                            try {
+                              const res = await apiClient.refreshCloudModels();
+                              setCloudModels(res.models ?? []);
+                              showNotice('ok', `Loaded ${res.models.length} available cloud models`);
+                            } catch (err) {
+                              showNotice('err', `Refresh models failed: ${String(err)}`);
+                            } finally {
+                              setRefreshingCloudModels(false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${refreshingCloudModels ? 'animate-spin' : ''}`}
+                          />
+                          <span>Refresh Available Models</span>
+                        </button>
+                      </div>
+
                       <div className="flex items-center justify-between gap-3">
                         <div>
                           <div className="font-medium">Reasoning / Critique / Burst Model</div>
@@ -844,7 +926,10 @@ export function SettingsView({
                         <select
                           aria-label="Cloud reasoning model"
                           value={
-                            REASONING_MODEL_PRESETS.includes(reasoningModel)
+                            [
+                              ...REASONING_MODEL_PRESETS,
+                              ...cloudModels.filter((m) => m.supports_vision).map((m) => m.id),
+                            ].includes(reasoningModel)
                               ? reasoningModel
                               : 'gemini-4-neon'
                           }
@@ -859,6 +944,16 @@ export function SettingsView({
                           <option value="gemini-4-neon">gemini-4-neon (Default)</option>
                           <option value="gemini-4-carbon">gemini-4-carbon (Flagship)</option>
                           <option value="gemini-3.8-flash">gemini-3.8-flash (Fast/Low-Cost)</option>
+                          {cloudModels
+                            .filter(
+                              (m) =>
+                                m.supports_vision && !REASONING_MODEL_PRESETS.includes(m.id),
+                            )
+                            .map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.id}
+                              </option>
+                            ))}
                         </select>
                       </div>
 
@@ -872,7 +967,10 @@ export function SettingsView({
                         <select
                           aria-label="Cloud image model"
                           value={
-                            IMAGE_MODEL_PRESETS.includes(imageModel)
+                            [
+                              ...IMAGE_MODEL_PRESETS,
+                              ...cloudModels.filter((m) => m.supports_image_gen).map((m) => m.id),
+                            ].includes(imageModel)
                               ? imageModel
                               : 'gemini-nano-banana-3'
                           }
@@ -886,6 +984,16 @@ export function SettingsView({
                         >
                           <option value="gemini-nano-banana-3">gemini-nano-banana-3 (Default)</option>
                           <option value="gemini-3-pro-image">gemini-3-pro-image</option>
+                          {cloudModels
+                            .filter(
+                              (m) =>
+                                m.supports_image_gen && !IMAGE_MODEL_PRESETS.includes(m.id),
+                            )
+                            .map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.id}
+                              </option>
+                            ))}
                         </select>
                       </div>
 
@@ -921,6 +1029,108 @@ export function SettingsView({
                           </button>
                         </div>
                       </div>
+                    </div>
+
+                    {/* Monthly Spend & Usage Ledger */}
+                    <div
+                      data-testid="cloud-spend-ledger"
+                      className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3"
+                    >
+                      <div className="flex items-center justify-between">
+                        <div className="font-medium">
+                          Monthly Spend &amp; Usage Ledger
+                          {cloudLedger?.month_utc ? ` (${cloudLedger.month_utc})` : ''}
+                        </div>
+                        {cloudLedger && (
+                          <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+                            ${cloudLedger.monthly_spent_usd.toFixed(4)} / $
+                            {cloudLedger.monthly_budget_usd.toFixed(2)} · {cloudLedger.total_calls}{' '}
+                            calls ({cloudLedger.blocked_calls} blocked)
+                          </span>
+                        )}
+                      </div>
+
+                      {cloudLedger && (
+                        <>
+                          <div className="h-1.5 w-full rounded-full bg-[var(--mm-bg-elevated)] overflow-hidden">
+                            <div
+                              className="h-full bg-[var(--mm-accent)]"
+                              style={{
+                                width: `${
+                                  cloudLedger.monthly_budget_usd > 0
+                                    ? Math.min(
+                                        100,
+                                        (cloudLedger.monthly_spent_usd /
+                                          cloudLedger.monthly_budget_usd) *
+                                          100,
+                                      )
+                                    : 0
+                                }%`,
+                              }}
+                            />
+                          </div>
+
+                          {cloudLedger.entries.length === 0 ? (
+                            <p className="text-[11px] text-[var(--mm-fg-muted)]">
+                              No cloud API usage recorded this month.
+                            </p>
+                          ) : (
+                            <div className="overflow-x-auto">
+                              <table className="w-full text-left font-mono-tabular text-[11px] border-collapse">
+                                <thead>
+                                  <tr className="border-b border-[var(--mm-border)] text-[10px] text-[var(--mm-fg-muted)]">
+                                    <th className="py-1 pr-2">Time</th>
+                                    <th className="py-1 pr-2">Operation</th>
+                                    <th className="py-1 pr-2">Model</th>
+                                    <th className="py-1 pr-2">Tokens</th>
+                                    <th className="py-1 pr-2">Proxy</th>
+                                    <th className="py-1 pr-2">Cost</th>
+                                    <th className="py-1">Status</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {cloudLedger.entries.map((entry) => (
+                                    <tr
+                                      key={entry.id}
+                                      className="border-b border-[var(--mm-border)]/40 last:border-0"
+                                    >
+                                      <td className="py-1 pr-2 text-[var(--mm-fg-muted)]">
+                                        {entry.created_at.replace('T', ' ').slice(0, 16)}
+                                      </td>
+                                      <td className="py-1 pr-2">{entry.operation_type}</td>
+                                      <td className="py-1 pr-2">{entry.model_id}</td>
+                                      <td className="py-1 pr-2 text-[var(--mm-fg-muted)]">
+                                        {entry.input_tokens ?? 0}/{entry.output_tokens ?? 0}
+                                      </td>
+                                      <td className="py-1 pr-2 text-[var(--mm-fg-muted)]">
+                                        {entry.proxy_width && entry.proxy_height
+                                          ? `${entry.proxy_width}×${entry.proxy_height}`
+                                          : '—'}
+                                      </td>
+                                      <td className="py-1 pr-2">
+                                        ${(entry.estimated_cost_usd ?? 0).toFixed(4)}
+                                      </td>
+                                      <td className="py-1" title={entry.error_message ?? undefined}>
+                                        <span
+                                          className={
+                                            entry.status === 'succeeded'
+                                              ? 'text-[var(--mm-success)]'
+                                              : entry.status.startsWith('blocked')
+                                                ? 'text-[var(--mm-warning)]'
+                                                : 'text-[var(--mm-danger)]'
+                                          }
+                                        >
+                                          {entry.status}
+                                        </span>
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </>
+                      )}
                     </div>
                   </div>
                 )}

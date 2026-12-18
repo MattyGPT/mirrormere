@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 MediaType = Literal["photo", "video", "live_photo_motion", "animated"]
 FlagValue = Literal["none", "pick", "reject"]
@@ -88,6 +88,12 @@ class LibraryCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     root_path: str = Field(min_length=1)
     include_videos: bool = True
+
+
+class LibraryUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    allow_in_place_xmp: bool | None = None
+    include_videos: bool | None = None
 
 
 class BootstrapResponse(BaseModel):
@@ -215,6 +221,119 @@ class FaceDetectionOut(BaseModel):
     is_exemplar: bool = False
 
 
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, float(val)))
+
+
+class ParametricRecipe(BaseModel):
+    """Engine-neutral non-destructive Track 1 parametric edit recipe."""
+
+    crop_x: float = Field(default=0.0, ge=0.0, le=1.0)
+    crop_y: float = Field(default=0.0, ge=0.0, le=1.0)
+    crop_w: float = Field(default=1.0, gt=0.0, le=1.0)
+    crop_h: float = Field(default=1.0, gt=0.0, le=1.0)
+    aspect_ratio: str | None = None
+    straighten_deg: float = Field(default=0.0, ge=-45.0, le=45.0)
+    rotation_90: Literal[0, 90, 180, 270] = 0
+    flip_h: bool = False
+    flip_v: bool = False
+    exposure_ev: float = Field(default=0.0, ge=-4.0, le=4.0)
+    contrast: float = Field(default=0.0, ge=-100.0, le=100.0)
+    highlights: float = Field(default=0.0, ge=-100.0, le=100.0)
+    shadows: float = Field(default=0.0, ge=-100.0, le=100.0)
+    whites: float = Field(default=0.0, ge=-100.0, le=100.0)
+    blacks: float = Field(default=0.0, ge=-100.0, le=100.0)
+    temperature_k: int | None = Field(default=None, ge=2000, le=12000)
+    temp_shift: float = Field(default=0.0, ge=-100.0, le=100.0)
+    tint: float = Field(default=0.0, ge=-100.0, le=100.0)
+    vibrance: float = Field(default=0.0, ge=-100.0, le=100.0)
+    saturation: float = Field(default=0.0, ge=-100.0, le=100.0)
+    clarity: float = Field(default=0.0, ge=-100.0, le=100.0)
+
+    @model_validator(mode="after")
+    def _validate_crop_bounds(self) -> ParametricRecipe:
+        if self.crop_x + self.crop_w > 1.0001:
+            raise ValueError("crop_x + crop_w must be <= 1.0")
+        if self.crop_y + self.crop_h > 1.0001:
+            raise ValueError("crop_y + crop_h must be <= 1.0")
+        if self.crop_x + self.crop_w > 1.0:
+            self.crop_w = max(0.01, round(1.0 - self.crop_x, 6))
+        if self.crop_y + self.crop_h > 1.0:
+            self.crop_h = max(0.01, round(1.0 - self.crop_y, 6))
+        return self
+
+
+def clamp_ai_parametric_recipe(recipe: ParametricRecipe) -> ParametricRecipe:
+    """Clamp AI-proposed parametric edits to restrained, natural-looking photographic bounds."""
+    return recipe.model_copy(
+        update={
+            "straighten_deg": round(_clamp(recipe.straighten_deg, -10.0, 10.0), 2),
+            "exposure_ev": round(_clamp(recipe.exposure_ev, -1.5, 1.5), 2),
+            "contrast": round(_clamp(recipe.contrast, -35.0, 35.0), 1),
+            "highlights": round(_clamp(recipe.highlights, -50.0, 50.0), 1),
+            "shadows": round(_clamp(recipe.shadows, -50.0, 50.0), 1),
+            "whites": round(_clamp(recipe.whites, -35.0, 35.0), 1),
+            "blacks": round(_clamp(recipe.blacks, -35.0, 35.0), 1),
+            "temp_shift": round(_clamp(recipe.temp_shift, -35.0, 35.0), 1),
+            "tint": round(_clamp(recipe.tint, -25.0, 25.0), 1),
+            "vibrance": round(_clamp(recipe.vibrance, -35.0, 35.0), 1),
+            "saturation": round(_clamp(recipe.saturation, -35.0, 35.0), 1),
+            "clarity": round(_clamp(recipe.clarity, -25.0, 25.0), 1),
+        }
+    )
+
+
+class EditStackOut(BaseModel):
+    id: int
+    asset_id: int
+    version: int
+    is_active: bool = True
+    source: str = "user"
+    note: str | None = None
+    recipe: ParametricRecipe
+    base_proposal_id: int | None = None
+    shadow_xmp_rel_path: str | None = None
+    last_exported_xmp_at: str | None = None
+    created_at: str
+
+
+class EditProposalOut(BaseModel):
+    id: int
+    asset_id: int
+    track: Literal["parametric", "generative_cleanup"]
+    source: Literal["gemini", "user", "preset", "local_auto"]
+    approval_id: int | None = None
+    title: str
+    rationale: str | None = None
+    status: Literal["proposed", "accepted", "rejected", "superseded"] = "proposed"
+    recipe: ParametricRecipe | None = None
+    cleanup_instruction: str | None = None
+    target_bbox: dict[str, Any] | list[float] | None = None
+    created_at: str
+    decided_at: str | None = None
+
+
+class AssetVariantOut(BaseModel):
+    id: int
+    asset_id: int
+    variant_type: Literal["generative_cleanup", "rendered_export"]
+    proposal_id: int | None = None
+    approval_id: int | None = None
+    usage_ledger_id: int | None = None
+    model_id: str | None = None
+    prompt_text: str | None = None
+    rel_path: str
+    variant_url: str
+    format: Literal["png", "webp", "jpeg", "tiff"] = "png"
+    width: int
+    height: int
+    byte_size: int
+    sha256: str
+    status: Literal["proposed", "accepted", "rejected", "deleted"] = "proposed"
+    is_active: bool = True
+    created_at: str
+
+
 class AssetDetail(AssetSummary):
     loupe_url: str
     original_url: str
@@ -225,6 +344,9 @@ class AssetDetail(AssetSummary):
     vlm: AssetVlmOut | None = None
     pairs: list[AssetPairOut] = Field(default_factory=list)
     faces: list[FaceDetectionOut] = Field(default_factory=list)
+    active_edit_stack: EditStackOut | None = None
+    variants: list[AssetVariantOut] = Field(default_factory=list)
+    edit_proposals: list[EditProposalOut] = Field(default_factory=list)
     user_caption: str | None = None
     status: str = "active"
 
@@ -588,6 +710,146 @@ class UndoResponse(BaseModel):
     action_type: str
     affected_faces: int
     affected_people: int
+
+
+# ============================================================================
+# Milestone 4 DTOs: Dual-Track Edits, XMP Export & 5-Layer Cloud Guardrails
+# ============================================================================
+
+CloudOperationType = Literal[
+    "cloud_burst_score",
+    "cloud_edit_propose",
+    "cloud_cleanup_nano",
+    "cloud_book_curate",
+]
+CloudOutputResolution = Literal["1K", "2K", "4K"]
+XmpExportMode = Literal["export_bundle", "sidecar_tree", "in_place"]
+XmpNamingStyle = Literal["standard_stem", "darktable_ext"]
+CloudLedgerStatus = Literal[
+    "succeeded",
+    "failed",
+    "blocked_offline",
+    "blocked_budget",
+    "blocked_unapproved",
+]
+
+
+class EditStackSaveRequest(BaseModel):
+    recipe: ParametricRecipe
+    note: str | None = Field(default=None, max_length=500)
+
+
+class EditStackRevertRequest(BaseModel):
+    version: int | None = None
+
+
+class EditProposalActionRequest(BaseModel):
+    action: Literal["accept", "reject"]
+
+
+class AssetEditsResponse(BaseModel):
+    asset_id: int
+    active_stack: EditStackOut | None = None
+    stack_history: list[EditStackOut] = Field(default_factory=list)
+    proposals: list[EditProposalOut] = Field(default_factory=list)
+    variants: list[AssetVariantOut] = Field(default_factory=list)
+    shadow_xmp_exists: bool = False
+
+
+class XmpExportRequest(BaseModel):
+    asset_ids: list[int] = Field(min_length=1)
+    mode: XmpExportMode = "export_bundle"
+    output_dir: str | None = None
+    naming_style: XmpNamingStyle = "standard_stem"
+    confirm_in_place: bool = False
+    overwrite_foreign: bool = False
+
+
+class XmpExportResult(BaseModel):
+    exported_count: int
+    output_dir: str
+    files: list[str] = Field(default_factory=list)
+    skipped_foreign: list[str] = Field(default_factory=list)
+
+
+class CloudEstimateRequest(BaseModel):
+    operation_type: CloudOperationType
+    asset_ids: list[int] = Field(min_length=1)
+    burst_group_id: int | None = None
+    model_id: str | None = None
+    proxy_tier: Literal["micro_320", "grid_640", "vlm_1024", "loupe_2560"] | None = None
+    instruction: str | None = Field(default=None, max_length=1000)
+    proposal_id: int | None = None
+    output_resolution: CloudOutputResolution | None = None
+
+
+class CloudEstimateResponse(BaseModel):
+    operation_type: CloudOperationType
+    model_id: str
+    asset_count: int
+    asset_ids: list[int]
+    proxy_tier: Literal["micro_320", "grid_640", "vlm_1024", "loupe_2560"]
+    max_proxy_long_edge: int = Field(le=2560)
+    estimated_payload_mb: float
+    estimated_input_tokens: int
+    estimated_output_tokens: int
+    estimated_cost_usd: float
+    monthly_spent_usd: float
+    monthly_budget_usd: float
+    remaining_budget_usd: float
+    would_exceed_budget: bool
+    offline_mode: bool
+    api_key_configured: bool
+    exif_stripped: bool = True
+    pricing_note: str
+
+
+class CloudApproveRequest(CloudEstimateRequest):
+    max_budget_usd: float | None = Field(default=None, ge=0.0)
+    user_confirmed: bool = True
+    sync_execute: bool = False
+
+
+class CloudApprovalOut(BaseModel):
+    approval_id: int
+    job_id: int
+    status: str
+    expires_at: str
+    estimated_cost_usd: float
+    model_id: str
+    proxy_tier: Literal["micro_320", "grid_640", "vlm_1024", "loupe_2560"]
+    max_proxy_long_edge: int
+
+
+class CloudLedgerEntryOut(BaseModel):
+    id: int
+    approval_id: int | None = None
+    asset_id: int | None = None
+    job_id: int | None = None
+    provider: str
+    model_id: str
+    operation_type: str
+    proxy_width: int | None = None
+    proxy_height: int | None = None
+    proxy_bytes: int | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    image_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    latency_ms: int | None = None
+    http_status: int | None = None
+    status: CloudLedgerStatus
+    error_message: str | None = None
+    created_at: str
+
+
+class CloudSpendSummaryResponse(BaseModel):
+    month_utc: str
+    monthly_spent_usd: float
+    monthly_budget_usd: float
+    total_calls: int
+    blocked_calls: int
+    entries: list[CloudLedgerEntryOut] = Field(default_factory=list)
 
 
 # ============================================================================

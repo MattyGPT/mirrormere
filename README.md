@@ -80,6 +80,7 @@ flowchart LR
 | **Deterministic People & Faces** | Strictly non-LLM CPU ONNX face detection & 512-d ArcFace embeddings (**0 MiB VRAM**), aging-resilient multi-prototype matching, deterministic Chinese Whispers clustering, permanent *"Not This Person"* negative constraints, Loupe face overlays (`f`), and grouped `Ctrl+Z` undo. |
 | **Offline GeoNames + Landmarks** | Sub-millisecond offline R-tree + `cos(lat)` Haversine reverse geocoding (`Country > Region > City > Neighborhood/Landmark`) with `--enrich-landmarks` enabled by default. Strict provenance: `user_override > exif_gps > vlm_inferred`. |
 | **Bursts, Dedup & Organization** | Automatic continuous-burst stacking with Laplacian sharpness pre-ranking & Loupe filmstrip winner picker, non-destructive exact/near-duplicate review, Manual & AST-validated Smart Collections, offline Trip detection, and *On This Day* memories. |
+| **Dual-Track Edits & XMP Interop** | Non-destructive parametric Loupe editor (`e`) with shadow XMP mirror and Lightroom/Darktable/DxO export (`export_bundle` default, `sidecar_tree`, locked opt-in `in_place`, standard `dc:`/`lr:`/`mwg-rs:`/`crs:` tags), plus on-demand Nano Banana 3 cleanup variants with Before/After split compare (`\`). |
 | **Omarchy Native Feel** | Live `watchdog` theme sync from `~/.local/state/omarchy/current/theme/colors.toml` over SSE (with Tokyo Night dark fallback off-Omarchy), `Super+Space` `.desktop` launcher (`omarchy-launch-webapp`), and 100% keyboard-driven vim modal navigation. |
 | **Zero Manual Config Editing** | 6-tab in-app **Settings Screen** (`,` / `Ctrl+,`) stored atomically in SQLite (`app_settings`) with ~1s `settings_version` hot-reload to the background worker and write-only OS `keyring` secret storage. |
 
@@ -95,7 +96,7 @@ Mirrormere is engineered to coexist cleanly with an 8 GiB VRAM local `llama-serv
 | **Semantic Text Embeddings** | Local CPU ONNX (`BAAI/bge-small-en-v1.5`, 384-d via `fastembed`) | `0 MiB` | **100% Offline** (never evicts `llama-server`) |
 | **Deterministic Face Clustering** | Local CPU ONNX (`InsightFace SCRFD + ArcFace 512-d`, non-LLM) | `0 MiB` | **100% Offline** |
 | **Local Scene / Quality / OCR Tagging** | Local `llama-server` (`prefer_loaded_vision`, `allow_model_swap=false`, strict GBNF JSON schema) | Managed by `llama-server` | **100% Local Loopback** (polite `/slots` yield + circuit breaker, zero retry burn when offline) |
-| **Frontier Critique, Curation & Cleanup** *(M4–M5)* | Opt-in Gemini (`gemini-4-neon`, `gemini-4-carbon`, `gemini-3.8-flash`) & Nano Banana 3 (`gemini-nano-banana-3`) | `0 MiB` | **5-Layer Guardrail:** Global Offline Mode toggle, write-only OS keyring, pre-flight USD/token confirmation modal, immutable DB `ai_approvals` + SQLite `CHECK`, EXIF-stripped proxies only, append-only `ai_usage_ledger` |
+| **Frontier Critique, Cleanup & Curation** | Opt-in Gemini (`gemini-4-neon`, `gemini-4-carbon`, `gemini-3.8-flash`) & Nano Banana 3 (`gemini-nano-banana-3`) | `0 MiB` | **5-Layer Guardrail:** Global Offline Mode toggle, write-only OS keyring, pre-flight USD/token confirmation modal, immutable DB `ai_approvals` + SQLite `CHECK`, EXIF-stripped proxies only, append-only `ai_usage_ledger` |
 
 ---
 
@@ -149,7 +150,7 @@ Bare-key shortcuts are automatically disabled while typing in any input, textare
 | **Grid / Loupe** | `Enter` / `Esc` | Open Loupe / close Loupe or modal |
 | **Curation** | `1`–`5`, `0` | Set star rating / clear rating |
 | **Curation** | `p` / `x` / `u` | Pick / Reject / Unflag |
-| **Loupe** | `i` · `f` · `Space` · `[` / `]` · `b` | Toggle Inspector · Toggle Faces Overlay · Play Video/Live Photo · Step Burst · Pick Winner |
+| **Loupe** | `i` · `f` · `e` · `\` · `Space` · `[` / `]` · `b` | Toggle Inspector · Faces Overlay · Parametric Edit Mode · Before/After Split Compare · Play Video/Live · Step Burst · Pick Winner |
 | **People** | `Ctrl+Z` | Undo last grouped face/merge/split action |
 
 ---
@@ -166,6 +167,8 @@ mirrormere scan /path/to/photos --sync       # Register read-only library and re
 mirrormere status --json                     # Machine-readable catalog & pipeline telemetry
 mirrormere search "golden hour" --json       # Headless hybrid/keyword/people search
 mirrormere people --json                     # Machine-readable named people & unnamed clusters
+mirrormere export-xmp <ids...> [--mode export_bundle|sidecar_tree] [--json]  # Export XMP sidecars non-destructively
+mirrormere spend [--json]                    # Monthly cloud AI spend vs budget & append-only ledger
 mirrormere pause [lane] / resume [lane]      # Pause or resume background lanes
 mirrormere offline on|off                    # Toggle global offline guardrail
 mirrormere build-geonames                    # Build/update offline GeoNames + landmarks DB
@@ -181,7 +184,7 @@ mirrormere install-desktop                   # Install .desktop entry & SVG icon
 | **M1: Local-First MVP** | Immutable ingestion, move/rename detection, `>25%` mass-vanish guard, EXIF + offline GeoNames/landmarks, multi-tier `pyvips`/`ffmpeg` proxies, local `llama-server` VLM + circuit breaker, 60fps 6K virtualized grid, live Omarchy theme, 6-tab Settings Screen | **Complete** |
 | **M2: Hybrid Search & Organization** | CPU ONNX `bge-small-en-v1.5` semantic embeddings, `<25 ms` RRF hybrid search + facet chips, pHash/dHash dedup & burst stacking, Manual & Smart Collections (AST), offline Trip detector, *On This Day* memories | **Complete** |
 | **M3: Deterministic People & Faces** | Lean CPU ONNX InsightFace (`SCRFD` + `ArcFace 512-d`, 0 MiB VRAM), multi-prototype aging-resilient matching, Chinese Whispers clustering, HITL merge/split/reject/undo | **Complete** |
-| **M4: Dual-Track Edits & Cloud Frontier** | Parametric Loupe editor + Lightroom/Darktable/DxO XMP export (`export_bundle` default) + 5-layer opt-in Gemini (`gemini-4-neon`) & Nano Banana 3 (`gemini-nano-banana-3`) split-slider variants | Planned |
+| **M4: Dual-Track Edits & Cloud Frontier** | Parametric Loupe editor + Lightroom/Darktable/DxO XMP export (`export_bundle` default) + 5-layer opt-in Gemini (`gemini-4-neon`) & Nano Banana 3 (`gemini-nano-banana-3`) split-slider variants | **Complete** |
 | **M5: Photo Book Builder & Hardening** | Narrative arc spread composer, `<240 DPI` print checks, PDF/TIFF export, daily `VACUUM INTO` + `zstd` backups, settings JSON export/import, cross-OS release packaging | Planned |
 
 ---

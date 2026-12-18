@@ -566,9 +566,17 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
         if pair_out.pair_type == "raw_jpeg":
             has_raw_pair = True
 
+    from mirrormere.db.queries.edits_cloud import (
+        get_active_edit_stack,
+        list_asset_variants,
+        list_edit_proposals,
+    )
     from mirrormere.db.queries.faces import list_asset_faces
 
     asset_faces = list_asset_faces(conn, asset_id)
+    active_edit_stack = get_active_edit_stack(conn, asset_id)
+    variants = list_asset_variants(conn, asset_id)
+    edit_proposals = list_edit_proposals(conn, asset_id)
 
     return AssetDetail(
         id=asset_id,
@@ -614,6 +622,9 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
         vlm=vlm,
         pairs=pairs,
         faces=asset_faces,
+        active_edit_stack=active_edit_stack,
+        variants=variants,
+        edit_proposals=edit_proposals,
         user_caption=row["user_caption"],
         status=str(row["status"]),
     )

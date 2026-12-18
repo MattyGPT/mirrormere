@@ -119,6 +119,26 @@ def set_library_available(
     return cur.rowcount > 0
 
 
+def set_library_allow_in_place_xmp(
+    conn: sqlite3.Connection,
+    library_id: int,
+    allow_in_place_xmp: bool,
+) -> LibraryOut | None:
+    """Toggle per-library opt-in allow_in_place_xmp policy (disabled by default)."""
+    cur = conn.execute(
+        """
+        UPDATE libraries
+        SET allow_in_place_xmp = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?
+        """,
+        (1 if allow_in_place_xmp else 0, library_id),
+    )
+    if cur.rowcount == 0:
+        return None
+    return get_library(conn, library_id)
+
+
 def touch_library_scan(conn: sqlite3.Connection, library_id: int) -> None:
     """Record current UTC timestamp on libraries.last_scan_at."""
     conn.execute(

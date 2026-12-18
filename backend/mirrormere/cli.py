@@ -24,12 +24,13 @@ from mirrormere.api.security import validate_bind_host
 from mirrormere.config import BootstrapConfig, get_repo_root, load_bootstrap_config
 from mirrormere.db.connection import Database
 from mirrormere.db.geonames import get_geonames_status
+from mirrormere.db.queries import edits_cloud as edits_q
 from mirrormere.db.queries import faces as faces_q
 from mirrormere.db.queries import jobs as jobs_q
 from mirrormere.db.queries import libraries as libs_q
 from mirrormere.db.queries import search as search_q
 from mirrormere.db.queries import settings as settings_q
-from mirrormere.models import LibraryCreate
+from mirrormere.models import LibraryCreate, XmpExportRequest
 
 app = typer.Typer(
     name="mirrormere",
@@ -570,6 +571,115 @@ def people(
                     else ""
                 )
                 typer.echo(f"    - Cluster #{c.id}: {c.face_count} face(s){hint}")
+    finally:
+        db.close()
+
+
+@app.command(name="export-xmp")
+def export_xmp(
+    asset_ids: Annotated[
+        list[int],
+        typer.Argument(help="One or more asset IDs to export XMP sidecars for."),
+    ],
+    mode: Annotated[
+        str,
+        typer.Option("--mode", help="Export mode: export_bundle (default) or sidecar_tree."),
+    ] = "export_bundle",
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", help="Destination directory for exported sidecars/bundles."),
+    ] = None,
+    naming: Annotated[
+        str,
+        typer.Option("--naming", help="Sidecar naming style: standard_stem or darktable_ext."),
+    ] = "standard_stem",
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Export standards-compliant Lightroom/Darktable/DxO XMP sidecars non-destructively."""
+    cleaned_mode = mode.strip().lower()
+    if cleaned_mode not in ("export_bundle", "sidecar_tree"):
+        typer.secho(
+            "CLI export-xmp supports --mode export_bundle or sidecar_tree "
+            "(in_place requires explicit confirmation in the UI).",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    cleaned_naming = naming.strip().lower()
+    if cleaned_naming not in ("standard_stem", "darktable_ext"):
+        typer.secho(
+            "Invalid --naming. Choose standard_stem or darktable_ext.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    try:
+        from mirrormere.worker.handlers.xmp_exporter import export_xmp_assets
+    except ImportError as exc:
+        typer.secho(f"XMP exporter unavailable: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        req = XmpExportRequest(
+            asset_ids=asset_ids,
+            mode=cleaned_mode,  # type: ignore[arg-type]
+            output_dir=str(output.expanduser().resolve()) if output is not None else None,
+            naming_style=cleaned_naming,  # type: ignore[arg-type]
+        )
+        result = export_xmp_assets(db, config, req)
+        if as_json:
+            typer.echo(result.model_dump_json(indent=2))
+            return
+
+        typer.echo(f"Exported {result.exported_count} XMP sidecar(s) to {result.output_dir}")
+        for fpath in result.files:
+            typer.echo(f"  - {fpath}")
+        if result.skipped_foreign:
+            typer.echo(f"Skipped {len(result.skipped_foreign)} foreign XMP file(s).")
+    finally:
+        db.close()
+
+
+@app.command()
+def spend(
+    limit: Annotated[
+        int,
+        typer.Option("--limit", help="Maximum recent ledger entries to display."),
+    ] = 50,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Show current calendar-month opt-in cloud AI spend summary and usage ledger."""
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        with db.read_conn() as conn:
+            summary = edits_q.get_cloud_spend_summary(conn, limit=limit)
+
+        if as_json:
+            typer.echo(summary.model_dump_json(indent=2))
+            return
+
+        typer.echo(
+            f"Cloud AI Spend ({summary.month_utc}): "
+            f"${summary.monthly_spent_usd:.4f} / ${summary.monthly_budget_usd:.2f} "
+            f"(calls={summary.total_calls}, blocked={summary.blocked_calls})"
+        )
+        for entry in summary.entries:
+            typer.echo(
+                f"  - [{entry.created_at[:19]}] {entry.operation_type} ({entry.model_id}) "
+                f"status={entry.status} cost=${entry.estimated_cost_usd:.4f} "
+                f"tokens={entry.input_tokens}/{entry.output_tokens}"
+            )
     finally:
         db.close()
 

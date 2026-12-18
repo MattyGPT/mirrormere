@@ -3,7 +3,9 @@
 from mirrormere.api.routes import (
     assets,
     bursts_duplicates,
+    cloud,
     collections_memories,
+    edits_xmp,
     libraries,
     media,
     people_faces,
@@ -15,7 +17,9 @@ from mirrormere.api.routes import (
 __all__ = [
     "assets",
     "bursts_duplicates",
+    "cloud",
     "collections_memories",
+    "edits_xmp",
     "libraries",
     "media",
     "people_faces",

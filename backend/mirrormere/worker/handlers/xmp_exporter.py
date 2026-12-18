@@ -1,0 +1,447 @@
+"""Standards-compliant Darktable/Lightroom/DxO XMP RDF/XML renderer, shadow sidecars & 3-mode exporter."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import logging
+import os
+import shutil
+import threading
+from datetime import UTC, datetime
+from pathlib import Path
+from xml.sax.saxutils import escape, quoteattr
+
+from mirrormere.config import BootstrapConfig
+from mirrormere.db.connection import Database
+from mirrormere.db.queries.assets import get_asset_detail
+from mirrormere.db.queries.edits_cloud import (
+    get_active_edit_stack,
+    update_edit_stack_shadow_xmp,
+)
+from mirrormere.models import (
+    AssetDetail,
+    ParametricRecipe,
+    XmpExportRequest,
+    XmpExportResult,
+)
+
+logger = logging.getLogger(__name__)
+
+MIRRORMERE_CREATOR_TOOL = "Mirrormere"
+
+
+def _fmt_signed_int(val: float) -> str:
+    iv = int(round(val))
+    return f"+{iv}" if iv > 0 else str(iv)
+
+
+def _fmt_signed_float(val: float, decimals: int = 2) -> str:
+    fv = round(float(val), decimals)
+    if abs(fv) < 10 ** (-decimals):
+        return f"0.{'0' * decimals}"
+    sign = "+" if fv > 0 else ""
+    return f"{sign}{fv:.{decimals}f}"
+
+
+def _build_hierarchical_and_flat_subjects(asset_detail: AssetDetail) -> tuple[list[str], list[str]]:
+    """Build lr:hierarchicalSubject entries and mirror EVERY node into dc:subject."""
+    hier: list[str] = []
+
+    if asset_detail.location is not None:
+        loc_parts = [
+            p.strip()
+            for p in (
+                asset_detail.location.country,
+                asset_detail.location.region,
+                asset_detail.location.city,
+                asset_detail.location.locality,
+            )
+            if p and p.strip()
+        ]
+        if loc_parts:
+            hier.append("Location|" + "|".join(loc_parts))
+
+    seen_people: set[str] = set()
+    for face in asset_detail.faces:
+        if face.assignment_state in ("user_confirmed", "auto_assigned") and face.person_name:
+            name = face.person_name.strip()
+            if name and name.lower() not in seen_people:
+                seen_people.add(name.lower())
+                hier.append(f"People|{name}")
+
+    seen_tags: set[str] = set()
+    if asset_detail.vlm is not None:
+        for tag in asset_detail.vlm.tags:
+            cleaned = tag.strip()
+            if cleaned and cleaned.lower() not in seen_tags:
+                seen_tags.add(cleaned.lower())
+                hier.append(f"Tags|{cleaned}")
+
+    # Mirror every hierarchical node into dc:subject for universal Lightroom/Darktable/DxO interop
+    flat_subjects: list[str] = []
+    seen_flat: set[str] = set()
+    for entry in hier:
+        for node in entry.split("|"):
+            cleaned = node.strip()
+            if cleaned and cleaned.lower() not in seen_flat:
+                seen_flat.add(cleaned.lower())
+                flat_subjects.append(cleaned)
+
+    return hier, flat_subjects
+
+
+def render_xmp_xml(
+    asset_detail: AssetDetail,
+    recipe: ParametricRecipe | None,
+    *,
+    include_crs: bool = True,
+) -> str:
+    """Render standards-compliant Adobe/Darktable/DxO RDF/XML XMP sidecar content.
+
+    Emits standard xmp:, dc:, lr:, photoshop:, mwg-rs:Regions, and crs:* tags.
+    Never emits fragile binary darktable:history blobs.
+    """
+    attrs: list[tuple[str, str]] = [
+        ("rdf:about", ""),
+        ("xmlns:xmp", "http://ns.adobe.com/xap/1.0/"),
+        ("xmlns:dc", "http://purl.org/dc/elements/1.1/"),
+        ("xmlns:lr", "http://ns.adobe.com/lightroom/1.0/"),
+        ("xmlns:photoshop", "http://ns.adobe.com/photoshop/1.0/"),
+        ("xmlns:mwg-rs", "http://www.metadataworkinggroup.com/schemas/regions/"),
+        ("xmlns:stDim", "http://ns.adobe.com/xap/1.0/sType/Dimensions#"),
+        ("xmlns:stArea", "http://ns.adobe.com/xmp/sType/Area#"),
+        ("xmlns:crs", "http://ns.adobe.com/camera-raw-settings/1.0/"),
+        ("xmp:CreatorTool", MIRRORMERE_CREATOR_TOOL),
+        ("xmp:Rating", str(int(asset_detail.rating))),
+    ]
+
+    if asset_detail.flag == "pick":
+        attrs.append(("xmp:Label", "Green"))
+    elif asset_detail.flag == "reject":
+        attrs.append(("xmp:Label", "Red"))
+
+    if asset_detail.location is not None:
+        if asset_detail.location.country:
+            attrs.append(("photoshop:Country", asset_detail.location.country.strip()))
+        if asset_detail.location.region:
+            attrs.append(("photoshop:State", asset_detail.location.region.strip()))
+        if asset_detail.location.city:
+            attrs.append(("photoshop:City", asset_detail.location.city.strip()))
+
+    if include_crs and recipe is not None:
+        has_crop = (
+            recipe.crop_x > 1e-5
+            or recipe.crop_y > 1e-5
+            or recipe.crop_w < (1.0 - 1e-5)
+            or recipe.crop_h < (1.0 - 1e-5)
+            or abs(recipe.straighten_deg) > 1e-4
+        )
+        crop_right = min(1.0, recipe.crop_x + recipe.crop_w)
+        crop_bottom = min(1.0, recipe.crop_y + recipe.crop_h)
+        attrs.extend(
+            [
+                ("crs:Version", "15.0"),
+                ("crs:HasSettings", "True"),
+                ("crs:HasCrop", "True" if has_crop else "False"),
+                ("crs:CropLeft", f"{recipe.crop_x:.6f}"),
+                ("crs:CropTop", f"{recipe.crop_y:.6f}"),
+                ("crs:CropRight", f"{crop_right:.6f}"),
+                ("crs:CropBottom", f"{crop_bottom:.6f}"),
+                ("crs:CropAngle", f"{recipe.straighten_deg:.2f}"),
+                ("crs:Exposure2012", _fmt_signed_float(recipe.exposure_ev, 2)),
+                ("crs:Contrast2012", _fmt_signed_int(recipe.contrast)),
+                ("crs:Highlights2012", _fmt_signed_int(recipe.highlights)),
+                ("crs:Shadows2012", _fmt_signed_int(recipe.shadows)),
+                ("crs:Whites2012", _fmt_signed_int(recipe.whites)),
+                ("crs:Blacks2012", _fmt_signed_int(recipe.blacks)),
+                (
+                    "crs:Temperature",
+                    str(int(recipe.temperature_k))
+                    if recipe.temperature_k is not None
+                    else _fmt_signed_int(recipe.temp_shift),
+                ),
+                ("crs:Tint", _fmt_signed_int(recipe.tint)),
+                ("crs:Vibrance", _fmt_signed_int(recipe.vibrance)),
+                ("crs:Saturation", _fmt_signed_int(recipe.saturation)),
+                ("crs:Clarity2012", _fmt_signed_int(recipe.clarity)),
+            ]
+        )
+
+    children: list[str] = []
+
+    title_text = (asset_detail.user_caption or "").strip()
+    desc_text = title_text or (
+        asset_detail.vlm.scene_summary.strip()
+        if asset_detail.vlm is not None and asset_detail.vlm.scene_summary
+        else ""
+    )
+
+    if title_text:
+        children.append(
+            "      <dc:title>\n"
+            "        <rdf:Alt>\n"
+            f'          <rdf:li xml:lang="x-default">{escape(title_text)}</rdf:li>\n'
+            "        </rdf:Alt>\n"
+            "      </dc:title>"
+        )
+
+    if desc_text:
+        children.append(
+            "      <dc:description>\n"
+            "        <rdf:Alt>\n"
+            f'          <rdf:li xml:lang="x-default">{escape(desc_text)}</rdf:li>\n'
+            "        </rdf:Alt>\n"
+            "      </dc:description>"
+        )
+
+    hier_subjects, flat_subjects = _build_hierarchical_and_flat_subjects(asset_detail)
+
+    if flat_subjects:
+        items = "\n".join(f"          <rdf:li>{escape(s)}</rdf:li>" for s in flat_subjects)
+        children.append(f"      <dc:subject>\n        <rdf:Bag>\n{items}\n        </rdf:Bag>\n      </dc:subject>")
+
+    if hier_subjects:
+        items = "\n".join(f"          <rdf:li>{escape(h)}</rdf:li>" for h in hier_subjects)
+        children.append(
+            f"      <lr:hierarchicalSubject>\n        <rdf:Bag>\n{items}\n        </rdf:Bag>\n      </lr:hierarchicalSubject>"
+        )
+
+    # MWG-RS confirmed/auto-assigned face regions
+    named_faces = [
+        f
+        for f in asset_detail.faces
+        if f.assignment_state in ("user_confirmed", "auto_assigned") and f.person_name
+    ]
+    if named_faces:
+        dim_w = int(asset_detail.width or 1000)
+        dim_h = int(asset_detail.height or 1000)
+        region_items: list[str] = []
+        for face in named_faces:
+            cx = min(1.0, max(0.0, face.bbox_x + face.bbox_w * 0.5))
+            cy = min(1.0, max(0.0, face.bbox_y + face.bbox_h * 0.5))
+            region_items.append(
+                '            <rdf:li rdf:parseType="Resource">\n'
+                f"              <mwg-rs:Name>{escape(face.person_name.strip())}</mwg-rs:Name>\n"
+                "              <mwg-rs:Type>Face</mwg-rs:Type>\n"
+                f'              <mwg-rs:Area stArea:x="{cx:.6f}" stArea:y="{cy:.6f}" '
+                f'stArea:w="{face.bbox_w:.6f}" stArea:h="{face.bbox_h:.6f}" stArea:unit="normalized"/>\n'
+                "            </rdf:li>"
+            )
+        regions_block = "\n".join(region_items)
+        children.append(
+            '      <mwg-rs:Regions rdf:parseType="Resource">\n'
+            f'        <mwg-rs:AppliedToDimensions stDim:w="{dim_w}" stDim:h="{dim_h}" stDim:unit="pixel"/>\n'
+            "        <mwg-rs:RegionList>\n"
+            "          <rdf:Bag>\n"
+            f"{regions_block}\n"
+            "          </rdf:Bag>\n"
+            "        </mwg-rs:RegionList>\n"
+            "      </mwg-rs:Regions>"
+        )
+
+    attr_lines = "\n".join(f"      {k}={quoteattr(v)}" for k, v in attrs)
+    body = ("\n" + "\n".join(children) + "\n    ") if children else ""
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Mirrormere">\n'
+        '  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
+        f"    <rdf:Description\n{attr_lines}>{body}</rdf:Description>\n"
+        "  </rdf:RDF>\n"
+        "</x:xmpmeta>\n"
+    )
+
+
+def _write_text_atomic(target: Path, content: str) -> str:
+    """Atomically write UTF-8 XMP text via hidden temp file + os.replace(); returns SHA-256 hex."""
+    encoded = content.encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".tmp.{target.name}.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(encoded)
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        raise
+    return digest
+
+
+def _xmp_filename(filename: str, stem: str, naming_style: str) -> str:
+    if naming_style == "darktable_ext":
+        return f"{filename}.xmp"
+    return f"{stem}.xmp"
+
+
+def write_shadow_xmp(db: Database, config: BootstrapConfig, asset_id: int) -> Path:
+    """Render and atomically write shadow XMP under DATA_DIR/sidecars/<library_id>/<rel_dir>/<stem>.xmp."""
+    with db.read_conn() as rconn:
+        detail = get_asset_detail(rconn, asset_id)
+        if detail is None:
+            raise ValueError(f"Asset {asset_id} not found")
+        active_stack = get_active_edit_stack(rconn, asset_id)
+        row = rconn.execute(
+            "SELECT dir_path, stem FROM assets WHERE id = ?",
+            (asset_id,),
+        ).fetchone()
+        assert row is not None
+        dir_path = str(row["dir_path"]).strip("/")
+        stem = str(row["stem"])
+
+    xml_str = render_xmp_xml(
+        detail,
+        active_stack.recipe if active_stack is not None else None,
+        include_crs=True,
+    )
+    rel_parts = [str(detail.library_id)]
+    if dir_path:
+        rel_parts.append(dir_path)
+    rel_parts.append(f"{stem}.xmp")
+    rel_posix = "/".join(rel_parts)
+
+    target = config.sidecars_dir / rel_posix
+    digest = _write_text_atomic(target, xml_str)
+
+    if active_stack is not None:
+        with db.write_tx() as wconn:
+            update_edit_stack_shadow_xmp(
+                wconn,
+                active_stack.id,
+                shadow_xmp_rel_path=rel_posix,
+                xmp_content_sha256=digest,
+            )
+
+    return target
+
+
+def _is_mirrormere_xmp(path: Path) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return MIRRORMERE_CREATOR_TOOL in text
+
+
+def export_xmp_assets(
+    db: Database,
+    config: BootstrapConfig,
+    req: XmpExportRequest,
+) -> XmpExportResult:
+    """Export standards-compliant XMP sidecars in Mode A (export_bundle), Mode B (sidecar_tree), or Mode C (in_place)."""
+    unique_ids = list(dict.fromkeys(int(aid) for aid in req.asset_ids))
+    records: list[dict[str, object]] = []
+
+    with db.read_conn() as rconn:
+        for aid in unique_ids:
+            detail = get_asset_detail(rconn, aid)
+            if detail is None:
+                continue
+            active_stack = get_active_edit_stack(rconn, aid)
+            meta_row = rconn.execute(
+                """
+                SELECT a.dir_path, a.stem, a.filename, a.rel_path,
+                       l.root_path, l.allow_in_place_xmp
+                FROM assets a
+                JOIN libraries l ON l.id = a.library_id
+                WHERE a.id = ?
+                """,
+                (aid,),
+            ).fetchone()
+            if meta_row is None:
+                continue
+            records.append(
+                {
+                    "detail": detail,
+                    "active_stack": active_stack,
+                    "dir_path": str(meta_row["dir_path"]).strip("/"),
+                    "stem": str(meta_row["stem"]),
+                    "filename": str(meta_row["filename"]),
+                    "rel_path": str(meta_row["rel_path"]),
+                    "root_path": Path(str(meta_row["root_path"])).expanduser().resolve(),
+                    "allow_in_place_xmp": bool(meta_row["allow_in_place_xmp"]),
+                }
+            )
+
+    if req.mode == "in_place":
+        if not req.confirm_in_place:
+            raise PermissionError(
+                "In-place XMP export requires explicit confirm_in_place=True confirmation."
+            )
+        for rec in records:
+            if not rec["allow_in_place_xmp"]:
+                detail_obj = rec["detail"]
+                assert isinstance(detail_obj, AssetDetail)
+                raise PermissionError(
+                    f"Library {detail_obj.library_id} has allow_in_place_xmp disabled; "
+                    "enable opt-in in-place XMP in Settings -> Libraries first."
+                )
+
+    utc_stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    if req.mode == "in_place":
+        out_dir = (
+            records[0]["root_path"]
+            if records and isinstance(records[0]["root_path"], Path)
+            else config.data_dir
+        )
+    elif req.output_dir:
+        out_dir = Path(req.output_dir).expanduser().resolve()
+    else:
+        prefix = "bundle" if req.mode == "export_bundle" else "sidecars"
+        out_dir = config.data_dir / "exports" / f"{prefix}_{utc_stamp}"
+
+    exported_files: list[str] = []
+    skipped_foreign: list[str] = []
+
+    for rec in records:
+        detail = rec["detail"]
+        active_stack = rec["active_stack"]
+        assert isinstance(detail, AssetDetail)
+        dir_path = str(rec["dir_path"])
+        stem = str(rec["stem"])
+        filename = str(rec["filename"])
+        rel_path = str(rec["rel_path"])
+        root_path = rec["root_path"]
+        assert isinstance(root_path, Path)
+
+        src_media = root_path / rel_path
+        xmp_name = _xmp_filename(filename, stem, req.naming_style)
+        xml_str = render_xmp_xml(
+            detail,
+            active_stack.recipe if active_stack is not None else None,
+            include_crs=True,
+        )
+
+        if req.mode == "in_place":
+            target_xmp = src_media.parent / xmp_name
+            if target_xmp.exists() and not req.overwrite_foreign and not _is_mirrormere_xmp(target_xmp):
+                skipped_foreign.append(str(target_xmp))
+                continue
+            _write_text_atomic(target_xmp, xml_str)
+            exported_files.append(str(target_xmp))
+        else:
+            dest_subdir = (out_dir / dir_path) if dir_path else out_dir
+            dest_subdir.mkdir(parents=True, exist_ok=True)
+            if req.mode == "export_bundle" and src_media.is_file():
+                dst_media = dest_subdir / filename
+                if not dst_media.exists():
+                    try:
+                        os.link(src_media, dst_media)
+                    except OSError:
+                        shutil.copy2(src_media, dst_media)
+            target_xmp = dest_subdir / xmp_name
+            _write_text_atomic(target_xmp, xml_str)
+            exported_files.append(str(target_xmp))
+
+        # Keep shadow XMP synced alongside export
+        with contextlib.suppress(Exception):
+            write_shadow_xmp(db, config, detail.id)
+
+    return XmpExportResult(
+        exported_count=len(exported_files),
+        output_dir=str(out_dir),
+        files=exported_files,
+        skipped_foreign=skipped_foreign,
+    )

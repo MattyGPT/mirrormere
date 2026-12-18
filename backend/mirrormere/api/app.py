@@ -18,7 +18,9 @@ from mirrormere.api.events import router as events_router
 from mirrormere.api.routes import (
     assets,
     bursts_duplicates,
+    cloud,
     collections_memories,
+    edits_xmp,
     libraries,
     media,
     people_faces,
@@ -66,6 +68,7 @@ def create_app(
     probe_llama_in_status: bool = True,
     sse_keepalive_sec: float = 15.0,
     query_embedder: Callable[[str], Any] | None = None,
+    cloud_transport: Any | None = None,
 ) -> FastAPI:
     """Create and configure the Mirrormere FastAPI application."""
     resolved_config = config if config is not None else load_bootstrap_config()
@@ -115,6 +118,7 @@ def create_app(
     app.state.probe_llama_in_status = probe_llama_in_status
     app.state.sse_keepalive_sec = sse_keepalive_sec
     app.state.query_embedder = query_embedder
+    app.state.cloud_transport = cloud_transport
     app.state.llama_status_cache = {}
     app.state.hardware_profile = None
 
@@ -155,6 +159,8 @@ def create_app(
     app.include_router(bursts_duplicates.router)
     app.include_router(collections_memories.router)
     app.include_router(people_faces.router)
+    app.include_router(edits_xmp.router)
+    app.include_router(cloud.router)
     app.include_router(media.router)
     app.include_router(libraries.router)
     app.include_router(pipeline.router)
