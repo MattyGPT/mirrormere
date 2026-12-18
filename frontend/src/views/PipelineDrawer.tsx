@@ -1,16 +1,29 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  BatteryCharging,
+  BatteryWarning,
+  ChevronDown,
+  ChevronRight,
   Cpu,
+  HardDrive,
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   Server,
+  Trash2,
   WifiOff,
   X,
 } from 'lucide-react';
-import type { LaneName, PipelineLaneStatus, PipelineStatusResponse } from '../api/types';
+import { apiClient } from '../api/client';
+import type {
+  DeadLetterJobOut,
+  LaneName,
+  PipelineLaneStatus,
+  PipelineStatusResponse,
+} from '../api/types';
 
 interface PipelineDrawerProps {
   open: boolean;
@@ -73,6 +86,38 @@ export function PipelineDrawer({
   onResumeAll,
 }: PipelineDrawerProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [deadLetterOpen, setDeadLetterOpen] = useState(false);
+  const [deadLetterJobs, setDeadLetterJobs] = useState<DeadLetterJobOut[]>([]);
+  const [loadingDeadLetter, setLoadingDeadLetter] = useState(false);
+
+  const deadLetterCount = status?.counts.dead_letter ?? 0;
+
+  useEffect(() => {
+    if (!open) return;
+    if (deadLetterCount > 0) {
+      setDeadLetterOpen(true);
+    }
+  }, [open, deadLetterCount]);
+
+  useEffect(() => {
+    if (!open || !deadLetterOpen) return;
+    let cancelled = false;
+    setLoadingDeadLetter(true);
+    apiClient
+      .getDeadLetterJobs(50)
+      .then((res) => {
+        if (!cancelled) setDeadLetterJobs(res.items ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setDeadLetterJobs([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDeadLetter(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, deadLetterOpen, deadLetterCount]);
 
   if (!open) return null;
 
@@ -179,6 +224,50 @@ export function PipelineDrawer({
                   </div>
                 </div>
               ))}
+            </div>
+          )}
+
+          {/* System Health Strip */}
+          {status?.system_health && (
+            <div
+              data-testid="pipeline-system-health"
+              className="border border-[var(--mm-border)] bg-[var(--mm-bg)]/80 p-3 mm-radius space-y-2 text-[11px]"
+            >
+              <div className="flex items-center justify-between font-mono-tabular">
+                <span className="inline-flex items-center gap-1">
+                  {status.system_health.on_ac_power ? (
+                    <BatteryCharging className="w-3.5 h-3.5 text-[var(--mm-success)]" />
+                  ) : (
+                    <BatteryWarning className="w-3.5 h-3.5 text-[var(--mm-warning)]" />
+                  )}
+                  <span>
+                    {status.system_health.on_ac_power
+                      ? 'AC Power'
+                      : `Battery${status.system_health.battery_pct !== null ? ` ${status.system_health.battery_pct}%` : ''}`}
+                  </span>
+                </span>
+                <span className="inline-flex items-center gap-1 text-[var(--mm-fg-muted)]">
+                  <HardDrive className="w-3 h-3" />
+                  <span>{status.system_health.disk_free_gib.toFixed(0)} GiB free</span>
+                </span>
+                <span className="text-[var(--mm-fg-muted)]">
+                  RAM {status.system_health.ram_used_pct.toFixed(0)}%
+                </span>
+              </div>
+
+              {status.system_health.warnings.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {status.system_health.warnings.map((w, idx) => (
+                    <span
+                      key={idx}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] rounded border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]"
+                    >
+                      <AlertTriangle className="w-3 h-3 shrink-0" />
+                      <span>{w}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -315,6 +404,104 @@ export function PipelineDrawer({
                 </div>
               );
             })}
+          </div>
+
+          {/* Expandable Dead-Letter Jobs Section */}
+          <div
+            data-testid="pipeline-dead-letter"
+            className="border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius overflow-hidden"
+          >
+            <button
+              type="button"
+              onClick={() => setDeadLetterOpen((o) => !o)}
+              className="w-full px-3 py-2 flex items-center justify-between text-xs font-medium hover:bg-[var(--mm-bg-elevated)]/60"
+            >
+              <span className="flex items-center gap-1.5">
+                {deadLetterOpen ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+                <span>Dead-Letter Jobs</span>
+                <span
+                  className={`font-mono-tabular text-[10px] px-1.5 py-0.5 rounded ${
+                    deadLetterCount > 0
+                      ? 'bg-[var(--mm-danger)]/20 text-[var(--mm-danger)]'
+                      : 'bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)]'
+                  }`}
+                >
+                  {deadLetterCount}
+                </span>
+              </span>
+            </button>
+
+            {deadLetterOpen && (
+              <div className="border-t border-[var(--mm-border)] p-2.5 space-y-2 text-xs">
+                {loadingDeadLetter ? (
+                  <div className="text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] py-2 text-center">
+                    Loading dead-letter jobs…
+                  </div>
+                ) : deadLetterJobs.length === 0 ? (
+                  <div className="text-[11px] text-[var(--mm-fg-muted)] py-2 text-center">
+                    No dead-letter jobs.
+                  </div>
+                ) : (
+                  deadLetterJobs.map((job) => (
+                    <div
+                      key={job.id}
+                      data-testid={`dead-letter-job-${job.id}`}
+                      className="p-2 border border-[var(--mm-border)]/70 bg-[var(--mm-bg-elevated)]/60 mm-radius space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 font-mono-tabular text-[11px]">
+                        <span className="font-semibold text-[var(--mm-fg)]">
+                          {job.job_type} · {job.lane}
+                        </span>
+                        <span className="text-[var(--mm-danger)]">
+                          {job.error_code ?? 'FAILED'} ({job.attempts} tries)
+                        </span>
+                      </div>
+                      {job.last_error && (
+                        <p className="text-[11px] text-[var(--mm-fg-muted)] line-clamp-2">
+                          {job.last_error}
+                        </p>
+                      )}
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busyKey !== null}
+                          onClick={() =>
+                            void runAction(`retry-${job.id}`, async () => {
+                              await apiClient.retryJob(job.id);
+                              setDeadLetterJobs((prev) => prev.filter((j) => j.id !== job.id));
+                              await onRefresh();
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-accent)]/50 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/15 rounded"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Retry</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyKey !== null}
+                          onClick={() =>
+                            void runAction(`cancel-${job.id}`, async () => {
+                              await apiClient.cancelJob(job.id);
+                              setDeadLetterJobs((prev) => prev.filter((j) => j.id !== job.id));
+                              await onRefresh();
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] hover:border-[var(--mm-danger)] rounded"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Dismiss</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>

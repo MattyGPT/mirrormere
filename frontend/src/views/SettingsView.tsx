@@ -3,6 +3,8 @@ import {
   CheckCircle2,
   Cloud,
   Cpu,
+  DatabaseBackup,
+  Download,
   FolderOpen,
   Gauge,
   Globe,
@@ -10,20 +12,25 @@ import {
   Palette,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2,
+  Upload,
   WifiOff,
   X,
   Zap,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type {
+  BackupResultOut,
   CloudModelOption,
   CloudSpendSummaryResponse,
   GeoNamesStatusResponse,
   Library,
   LocalAiProbeResponse,
+  SettingsExportPayload,
   SettingsResponse,
+  VerifyHealthOut,
 } from '../api/types';
 import { type ThemeMode, useTheme } from '../theme/ThemeProvider';
 
@@ -42,7 +49,7 @@ const TABS = [
   { id: 2, label: 'Cloud AI & Guardrails', icon: Cloud },
   { id: 3, label: 'Faces & Location', icon: Globe },
   { id: 4, label: 'Performance', icon: Gauge },
-  { id: 5, label: 'Appearance', icon: Palette },
+  { id: 5, label: 'Appearance & Data', icon: Palette },
 ] as const;
 
 const REASONING_MODEL_PRESETS = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-3.8-flash'];
@@ -94,6 +101,13 @@ export function SettingsView({
   const [cloudModels, setCloudModels] = useState<CloudModelOption[]>([]);
   const [testingKey, setTestingKey] = useState(false);
   const [refreshingCloudModels, setRefreshingCloudModels] = useState(false);
+
+  // Tab 6: Ops Backup, Health & Non-Secret Settings Transfer
+  const [backupResult, setBackupResult] = useState<BackupResultOut | null>(null);
+  const [verifyResult, setVerifyResult] = useState<VerifyHealthOut | null>(null);
+  const [exportedSettings, setExportedSettings] = useState<SettingsExportPayload | null>(null);
+  const [importJsonDraft, setImportJsonDraft] = useState('');
+  const [importPanelOpen, setImportPanelOpen] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -1554,6 +1568,206 @@ export function SettingsView({
                           </div>
                         ))}
                       </div>
+                    </div>
+
+                    {/* Catalog Backup, Integrity & Non-Secret Settings Transfer */}
+                    <div
+                      data-testid="settings-ops-backup-card"
+                      className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3"
+                    >
+                      <div className="flex items-center gap-1.5 font-medium">
+                        <DatabaseBackup className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                        <span>Catalog Backup, Integrity &amp; Settings Transfer</span>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={savingKey !== null}
+                          onClick={async () => {
+                            setSavingKey('ops-backup');
+                            try {
+                              const res = await apiClient.createOnlineBackup();
+                              setBackupResult(res);
+                              showNotice('ok', `Online zstd backup created: ${res.filename}`);
+                            } catch (err) {
+                              showNotice('err', `Backup failed: ${String(err)}`);
+                            } finally {
+                              setSavingKey(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
+                        >
+                          <DatabaseBackup className="w-3.5 h-3.5" />
+                          <span>Create Online Backup (zstd)</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={savingKey !== null}
+                          onClick={async () => {
+                            setSavingKey('ops-verify');
+                            try {
+                              const res = await apiClient.verifyCatalogHealth();
+                              setVerifyResult(res);
+                              showNotice(
+                                res.ok ? 'ok' : 'err',
+                                `Catalog verify: ${res.integrity_status}`,
+                              );
+                            } catch (err) {
+                              showNotice('err', `Verify failed: ${String(err)}`);
+                            } finally {
+                              setSavingKey(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5 text-[var(--mm-success)]" />
+                          <span>Verify Catalog Integrity</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={savingKey !== null}
+                          onClick={async () => {
+                            setSavingKey('settings-export');
+                            try {
+                              const payload = await apiClient.exportSettings();
+                              setExportedSettings(payload);
+                              showNotice(
+                                'ok',
+                                `Exported ${Object.keys(payload.settings).length} non-secret settings`,
+                              );
+                            } catch (err) {
+                              showNotice('err', `Export failed: ${String(err)}`);
+                            } finally {
+                              setSavingKey(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Export Non-Secret Settings JSON</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setImportPanelOpen((o) => !o)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>Import Settings JSON</span>
+                        </button>
+                      </div>
+
+                      {backupResult && (
+                        <div
+                          data-testid="backup-result-card"
+                          className="p-2.5 border border-[var(--mm-success)]/40 bg-[var(--mm-success)]/10 mm-radius font-mono-tabular text-[11px] space-y-0.5"
+                        >
+                          <div className="text-[var(--mm-success)] font-medium">
+                            {backupResult.filename}
+                          </div>
+                          <div className="text-[var(--mm-fg-muted)]">
+                            Compressed: {(backupResult.compressed_bytes / 1024).toFixed(1)} KB (from{' '}
+                            {(backupResult.uncompressed_bytes / 1024).toFixed(1)} KB) · Retained:{' '}
+                            {backupResult.total_backups}
+                          </div>
+                        </div>
+                      )}
+
+                      {verifyResult && (
+                        <div
+                          data-testid="verify-result-card"
+                          className={`p-2.5 border mm-radius font-mono-tabular text-[11px] space-y-1 ${
+                            verifyResult.ok
+                              ? 'border-[var(--mm-success)]/40 bg-[var(--mm-success)]/10'
+                              : 'border-[var(--mm-warning)]/40 bg-[var(--mm-warning)]/10'
+                          }`}
+                        >
+                          <div className="font-medium">
+                            Integrity: {verifyResult.integrity_status} (schema v
+                            {verifyResult.schema_version})
+                          </div>
+                          <div className="text-[var(--mm-fg-muted)]">
+                            Assets: {verifyResult.asset_count} · Orphan proxies:{' '}
+                            {verifyResult.orphan_proxy_count} · Missing variants:{' '}
+                            {verifyResult.missing_variant_count} · Dead-letter:{' '}
+                            {verifyResult.dead_letter_count}
+                          </div>
+                        </div>
+                      )}
+
+                      {exportedSettings && (
+                        <div
+                          data-testid="exported-settings-preview"
+                          className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] mm-radius space-y-1.5"
+                        >
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Secrets excluded: {exportedSettings.excluded_secrets.join(', ') || 'all API keys'}
+                          </div>
+                          <pre className="max-h-32 overflow-auto font-mono-tabular text-[10px] text-[var(--mm-fg)]">
+                            {JSON.stringify(exportedSettings, null, 2)}
+                          </pre>
+                        </div>
+                      )}
+
+                      {importPanelOpen && (
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            setSavingKey('settings-import');
+                            try {
+                              const parsed = JSON.parse(importJsonDraft) as
+                                | { settings?: Record<string, string> }
+                                | Record<string, string>;
+                              const map =
+                                'settings' in parsed &&
+                                parsed.settings &&
+                                typeof parsed.settings === 'object'
+                                  ? parsed.settings
+                                  : (parsed as Record<string, string>);
+                              const res = await apiClient.importSettings(map);
+                              setImportPanelOpen(false);
+                              setImportJsonDraft('');
+                              showNotice(
+                                'ok',
+                                `Imported ${res.imported_count} settings (v${res.settings_version})`,
+                              );
+                            } catch (err) {
+                              showNotice('err', `Import failed: ${String(err)}`);
+                            } finally {
+                              setSavingKey(null);
+                            }
+                          }}
+                          className="space-y-2 p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] mm-radius"
+                        >
+                          <textarea
+                            rows={4}
+                            value={importJsonDraft}
+                            onChange={(e) => setImportJsonDraft(e.target.value)}
+                            placeholder='Paste exported JSON (e.g. {"settings": {"performance_profile": "balanced"}})'
+                            aria-label="Import settings JSON"
+                            className="w-full p-2 font-mono-tabular text-[11px] bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+                          />
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setImportPanelOpen(false)}
+                              className="px-2.5 py-1 text-[11px] text-[var(--mm-fg-muted)]"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="submit"
+                              disabled={!importJsonDraft.trim() || savingKey === 'settings-import'}
+                              className="px-3 py-1 text-[11px] font-medium bg-[var(--mm-accent)] text-[#11121a] mm-radius disabled:opacity-40"
+                            >
+                              Apply Import
+                            </button>
+                          </div>
+                        </form>
+                      )}
                     </div>
                   </div>
                 )}

@@ -218,6 +218,7 @@ export interface PipelineStatusResponse {
   counts: PipelineCounts;
   llama_status: LlamaStatus;
   offline_mode: boolean;
+  system_health?: SystemHealthOut | null;
 }
 
 export interface SecretStatus {
@@ -714,6 +715,8 @@ export interface CloudEstimateRequest {
   operation_type: CloudOperationType;
   asset_ids: number[];
   burst_group_id?: number;
+  book_id?: number;
+  pseudonymize_people?: boolean;
   model_id?: string;
   proxy_tier?: string;
   instruction?: string;
@@ -796,4 +799,186 @@ export interface CloudModelsRefreshResponse {
 export interface GeminiKeyTestResponse {
   valid: boolean;
   message: string;
+}
+
+// ============================================================================
+// Milestone 5: Photo Book Builder, Ops Hardening & Dead-Letter Management
+// ============================================================================
+
+export type SpreadTemplate =
+  | 'cover'
+  | 'title'
+  | 'chapter_opener'
+  | '1up_full_bleed'
+  | '2up_asymmetric'
+  | '4up_grid';
+
+export interface PhotoBookSlotOut {
+  id: number;
+  spread_id: number;
+  slot_index: number;
+  asset_id: number | null;
+  variant_id: number | null;
+  crop_json: Record<string, unknown> | null;
+  caption: string | null;
+  micro_url: string | null;
+  grid_url: string | null;
+  variant_url: string | null;
+  source_width: number | null;
+  source_height: number | null;
+  effective_dpi: number | null;
+  dpi_warning: boolean;
+  filename: string | null;
+}
+
+export interface PhotoBookSpreadOut {
+  id: number;
+  book_id: number;
+  spread_index: number;
+  template: SpreadTemplate;
+  chapter_title: string | null;
+  caption: string | null;
+  dominant_palette: string[];
+  slots: PhotoBookSlotOut[];
+  has_dpi_warning: boolean;
+}
+
+export interface PhotoBookSummaryOut {
+  id: number;
+  title: string;
+  subtitle: string | null;
+  page_width_mm: number;
+  page_height_mm: number;
+  bleed_mm: number;
+  min_print_dpi: number;
+  source_collection_id: number | null;
+  narrative_arc_summary: string | null;
+  spread_count: number;
+  slot_count: number;
+  dpi_warning_count: number;
+  cover_url: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PhotoBookDetailOut extends PhotoBookSummaryOut {
+  spreads: PhotoBookSpreadOut[];
+}
+
+export interface PhotoBookListResponse {
+  items: PhotoBookSummaryOut[];
+}
+
+export interface PhotoBookCreateRequest {
+  title: string;
+  subtitle?: string;
+  page_width_mm?: number;
+  page_height_mm?: number;
+  bleed_mm?: number;
+  min_print_dpi?: number;
+  source_collection_id?: number | null;
+}
+
+export interface PhotoBookUpdateRequest {
+  title?: string;
+  subtitle?: string | null;
+  page_width_mm?: number;
+  page_height_mm?: number;
+  bleed_mm?: number;
+  narrative_arc_summary?: string | null;
+}
+
+export interface SpreadCreateRequest {
+  template: SpreadTemplate;
+  chapter_title?: string;
+  caption?: string;
+  insert_index?: number;
+}
+
+export interface SpreadUpdateRequest {
+  template?: SpreadTemplate;
+  chapter_title?: string | null;
+  caption?: string | null;
+}
+
+export interface SlotAssignRequest {
+  slot_index: number;
+  asset_id: number | null;
+  variant_id?: number | null;
+  crop_json?: Record<string, unknown> | null;
+  caption?: string | null;
+}
+
+export interface BookExportRequest {
+  format: 'pdf' | 'spread_jpegs';
+  output_path?: string | null;
+}
+
+export interface BookExportResult {
+  book_id: number;
+  format: string;
+  output_path: string;
+  download_filename: string;
+  page_count: number;
+  byte_size: number;
+  dpi_warning_count: number;
+}
+
+export interface SystemHealthOut {
+  on_ac_power: boolean;
+  battery_pct: number | null;
+  disk_free_gib: number;
+  ram_used_pct: number;
+  warnings: string[];
+}
+
+export interface DeadLetterJobOut {
+  id: number;
+  lane: string;
+  job_type: string;
+  asset_id: number | null;
+  attempts: number;
+  error_code: string | null;
+  last_error: string | null;
+  updated_at: string;
+}
+
+export interface DeadLetterListResponse {
+  items: DeadLetterJobOut[];
+}
+
+export interface BackupResultOut {
+  backup_path: string;
+  filename: string;
+  compressed_bytes: number;
+  uncompressed_bytes: number;
+  created_at: string;
+  pruned_count: number;
+  total_backups: number;
+}
+
+export interface VerifyHealthOut {
+  ok: boolean;
+  integrity_status: string;
+  schema_version: number;
+  db_bytes: number;
+  wal_bytes: number;
+  asset_count: number;
+  proxy_count: number;
+  orphan_proxy_count: number;
+  missing_variant_count: number;
+  dead_letter_count: number;
+  warnings: string[];
+}
+
+export interface SettingsExportPayload {
+  version: number;
+  exported_at: string;
+  settings: Record<string, string>;
+  excluded_secrets: string[];
+}
+
+export interface SettingsImportResult {
+  imported_count: number;
+  settings_version: number;
 }

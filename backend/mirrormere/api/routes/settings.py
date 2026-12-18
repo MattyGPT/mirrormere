@@ -20,6 +20,9 @@ from mirrormere.models import (
     LlamaModelInfo,
     LlamaProbeResponse,
     SecretStatus,
+    SettingsExportPayload,
+    SettingsImportRequest,
+    SettingsImportResponse,
     SettingsPatch,
     SettingsResponse,
 )
@@ -337,3 +340,45 @@ def geonames_status_endpoint(request: Request) -> GeoNamesStatusResponse:
     """Return offline GeoNames database installation and landmark enrichment status."""
     config: BootstrapConfig = request.app.state.config
     return get_geonames_status(config.geonames_db_path)
+
+
+@router.get("/export", response_model=SettingsExportPayload)
+def export_settings_endpoint(request: Request) -> SettingsExportPayload:
+    """Export non-secret runtime settings as portable JSON (explicitly excludes all secrets/keys)."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        payload = settings_q.export_non_secret_settings(conn)
+    return payload.model_copy(update={"settings": mirror_setting_aliases(payload.settings)})
+
+
+@router.post("/import", response_model=SettingsImportResponse)
+def import_settings_endpoint(
+    request: Request,
+    body: SettingsImportRequest,
+) -> SettingsImportResponse:
+    """Import non-secret runtime settings JSON (filters secret keys, bumps settings_version & SSE)."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+
+    expanded = expand_setting_aliases(body.settings)
+    with db.write_tx() as conn:
+        imported_count, new_version, updated = settings_q.import_non_secret_settings(
+            conn, expanded
+        )
+
+    offline_mode = updated.get("offline_mode", "false").strip().lower() == "true"
+    if "llama_base_url" in expanded or "vlm_base_url" in expanded:
+        request.app.state.llama_status_cache = {}
+
+    hub.publish(
+        "settings_updated",
+        {
+            "settings_version": new_version,
+            "offline_mode": offline_mode,
+            "updated_keys": sorted(expanded.keys()),
+        },
+    )
+    return SettingsImportResponse(
+        imported_count=imported_count,
+        settings_version=new_version,
+    )

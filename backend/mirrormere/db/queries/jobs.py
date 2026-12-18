@@ -8,7 +8,13 @@ import time
 from typing import Any
 
 from mirrormere.db.queries.settings import get_setting, is_offline_mode
-from mirrormere.models import LaneState, LlamaStatusOut, PipelineCounts, PipelineStatus
+from mirrormere.models import (
+    DeadLetterJobOut,
+    LaneState,
+    LlamaStatusOut,
+    PipelineCounts,
+    PipelineStatus,
+)
 
 NO_RETRY_BURN_CODES = frozenset({"LLAMA_OFFLINE", "LLAMA_BUSY", "LLAMA_MODEL_MISMATCH"})
 CIRCUIT_TRIP_CODES = frozenset({"LLAMA_OFFLINE", "LLAMA_MODEL_MISMATCH"})
@@ -618,3 +624,75 @@ def get_pipeline_status(
         llama_status=llama_status,
         offline_mode=is_offline_mode(conn),
     )
+
+
+def list_dead_letter_jobs(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 50,
+) -> list[DeadLetterJobOut]:
+    """List dead-lettered background jobs ordered newest failure first."""
+    clamped = max(1, min(int(limit), 500))
+    rows = conn.execute(
+        """
+        SELECT id, lane, job_type, asset_id, attempts, error_code, last_error, updated_at
+        FROM jobs
+        WHERE status = 'dead_letter'
+        ORDER BY updated_at DESC, id DESC
+        LIMIT ?
+        """,
+        (clamped,),
+    ).fetchall()
+    return [
+        DeadLetterJobOut(
+            id=int(r["id"]),
+            lane=str(r["lane"]),
+            job_type=str(r["job_type"]),
+            asset_id=int(r["asset_id"]) if r["asset_id"] is not None else None,
+            attempts=int(r["attempts"]),
+            error_code=r["error_code"],
+            last_error=r["last_error"],
+            updated_at=str(r["updated_at"]),
+        )
+        for r in rows
+    ]
+
+
+def retry_dead_letter_job(conn: sqlite3.Connection, job_id: int) -> bool:
+    """Re-queue a failed or dead-lettered job with reset attempt counter."""
+    cur = conn.execute(
+        """
+        UPDATE jobs
+        SET status = 'queued',
+            attempts = 0,
+            run_after = 0,
+            worker_id = NULL,
+            leased_at = NULL,
+            lease_expires_at = NULL,
+            error_code = NULL,
+            last_error = NULL,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?
+          AND status IN ('dead_letter', 'failed')
+        """,
+        (job_id,),
+    )
+    return cur.rowcount > 0
+
+
+def cancel_job(conn: sqlite3.Connection, job_id: int) -> bool:
+    """Cancel/dismiss a queued, paused, failed, or dead-lettered job."""
+    cur = conn.execute(
+        """
+        UPDATE jobs
+        SET status = 'cancelled',
+            worker_id = NULL,
+            leased_at = NULL,
+            lease_expires_at = NULL,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?
+          AND status IN ('queued', 'paused', 'failed', 'dead_letter')
+        """,
+        (job_id,),
+    )
+    return cur.rowcount > 0

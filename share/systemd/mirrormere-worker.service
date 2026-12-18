@@ -1,0 +1,20 @@
+[Unit]
+Description=Mirrormere Background Ingestion & Local AI Worker
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mirrormere worker
+Restart=on-failure
+RestartSec=5
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
+Environment=VIPS_DISC_THRESHOLD=100m
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

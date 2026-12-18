@@ -192,6 +192,7 @@ describe('useVimRouter', () => {
       ['f', 'people'],
       ['c', 'collections'],
       ['r', 'trips'],
+      ['b', 'books'],
       ['o', 'on_this_day'],
       ['d', 'duplicates'],
     ] as const) {

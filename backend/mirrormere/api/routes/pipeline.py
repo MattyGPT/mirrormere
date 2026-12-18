@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from mirrormere.api.events import EventHub
 from mirrormere.api.routes.settings import probe_llama_models
+from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import jobs as jobs_q
 from mirrormere.db.queries import settings as settings_q
-from mirrormere.models import LlamaStatusOut, PipelineStatus
+from mirrormere.models import DeadLetterListResponse, LlamaStatusOut, PipelineStatus
+from mirrormere.ops.backup import get_system_health
 
 router = APIRouter(prefix="/api/pipeline", tags=["pipeline"])
 
@@ -54,15 +56,24 @@ async def _get_llama_status(request: Request, base_url: str) -> LlamaStatusOut:
 
 async def _build_pipeline_status(request: Request) -> PipelineStatus:
     db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
     with db.read_conn() as conn:
         base_url = (
             settings_q.get_setting(conn, "llama_base_url")
             or settings_q.get_setting(conn, "vlm_base_url")
             or "http://127.0.0.1:1234"
         )
+        disk_warn_raw = settings_q.get_setting(conn, "disk_warn_free_gib", "20")
+    try:
+        disk_warn_gib = float(disk_warn_raw) if disk_warn_raw is not None else 20.0
+    except ValueError:
+        disk_warn_gib = 20.0
+
     llama_status = await _get_llama_status(request, base_url)
+    system_health = get_system_health(config, disk_warn_free_gib=disk_warn_gib)
     with db.read_conn() as conn:
-        return jobs_q.get_pipeline_status(conn, llama_status=llama_status)
+        status = jobs_q.get_pipeline_status(conn, llama_status=llama_status)
+    return status.model_copy(update={"system_health": system_health})
 
 
 @router.get("/status", response_model=PipelineStatus)
@@ -159,3 +170,43 @@ async def retag_asset_vlm_endpoint(request: Request, asset_id: int) -> dict[str,
         "asset_id": asset_id,
         "created": created,
     }
+
+
+@router.get("/dead-letter", response_model=DeadLetterListResponse)
+def list_dead_letter_endpoint(
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+) -> DeadLetterListResponse:
+    """Return dead-lettered background jobs for operator inspection and retry."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        items = jobs_q.list_dead_letter_jobs(conn, limit=limit)
+    return DeadLetterListResponse(items=items)
+
+
+@router.post("/jobs/{job_id}/retry")
+async def retry_job_endpoint(request: Request, job_id: int) -> dict[str, bool]:
+    """Re-queue a dead-lettered or failed job with reset attempt counter."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+    with db.write_tx() as conn:
+        ok = jobs_q.retry_dead_letter_job(conn, job_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Retryable job {job_id} not found")
+    status = await _build_pipeline_status(request)
+    hub.publish("pipeline_progress", status.model_dump())
+    return {"ok": True}
+
+
+@router.post("/jobs/{job_id}/cancel")
+async def cancel_job_endpoint(request: Request, job_id: int) -> dict[str, bool]:
+    """Dismiss/cancel a queued, failed, or dead-lettered job."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+    with db.write_tx() as conn:
+        ok = jobs_q.cancel_job(conn, job_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Cancellable job {job_id} not found")
+    status = await _build_pipeline_status(request)
+    hub.publish("pipeline_progress", status.model_dump())
+    return {"ok": True}

@@ -23,6 +23,8 @@ export interface CloudApprovalLaunch {
   operationType: CloudOperationType;
   assets: AssetSummary[];
   burstGroupId?: number;
+  bookId?: number;
+  pseudonymizePeople?: boolean;
   instruction?: string;
   proposalId?: number;
 }
@@ -51,10 +53,14 @@ function operationTitle(op: CloudOperationType): string {
 
 export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprovalModalProps) {
   const isImageOp = launch?.operationType === 'cloud_cleanup_nano';
+  const isBookOp = launch?.operationType === 'cloud_book_curate';
   const [modelId, setModelId] = useState<string>(
     isImageOp ? 'gemini-nano-banana-3' : 'gemini-4-neon',
   );
   const [resolution, setResolution] = useState<CloudOutputResolution>('2K');
+  const [pseudonymizePeople, setPseudonymizePeople] = useState<boolean>(
+    launch?.pseudonymizePeople ?? true,
+  );
   const [estimate, setEstimate] = useState<CloudEstimateResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -65,6 +71,7 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
     if (!launch) return;
     setModelId(launch.operationType === 'cloud_cleanup_nano' ? 'gemini-nano-banana-3' : 'gemini-4-neon');
     setResolution('2K');
+    setPseudonymizePeople(launch.pseudonymizePeople ?? true);
     setApproval(null);
     setError(null);
   }, [launch]);
@@ -80,6 +87,8 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
         operation_type: launch.operationType,
         asset_ids: launch.assets.map((a) => a.id),
         burst_group_id: launch.burstGroupId,
+        book_id: launch.bookId,
+        pseudonymize_people: isBookOp ? pseudonymizePeople : undefined,
         model_id: modelId,
         instruction: launch.instruction,
         proposal_id: launch.proposalId,
@@ -101,7 +110,7 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
     return () => {
       cancelled = true;
     };
-  }, [launch, modelId, resolution, isImageOp]);
+  }, [launch, modelId, resolution, isImageOp, isBookOp, pseudonymizePeople]);
 
   if (!launch) return null;
 
@@ -126,6 +135,8 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
         operation_type: launch.operationType,
         asset_ids: launch.assets.map((a) => a.id),
         burst_group_id: launch.burstGroupId,
+        book_id: launch.bookId,
+        pseudonymize_people: isBookOp ? pseudonymizePeople : undefined,
         model_id: modelId,
         proxy_tier: estimate.proxy_tier,
         instruction: launch.instruction,
@@ -233,6 +244,23 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
               </label>
             )}
           </div>
+
+          {isBookOp && (
+            <label className="flex items-center gap-2 p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius cursor-pointer">
+              <input
+                type="checkbox"
+                checked={pseudonymizePeople}
+                disabled={Boolean(approval)}
+                onChange={(e) => setPseudonymizePeople(e.target.checked)}
+                aria-label="Pseudonymize people names"
+                className="accent-[var(--mm-accent)]"
+              />
+              <span>
+                Pseudonymize people names (<code>Person_A</code>, <code>Person_B</code>) before
+                sending metadata
+              </span>
+            </label>
+          )}
 
           {launch.instruction && (
             <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius">

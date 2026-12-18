@@ -4,6 +4,9 @@ import type {
   AssetListResponse,
   AssetPatchRequest,
   AssetQueryParams,
+  BackupResultOut,
+  BookExportRequest,
+  BookExportResult,
   BootstrapResponse,
   BurstGroupDetail,
   CloudApprovalOut,
@@ -18,6 +21,7 @@ import type {
   CollectionOut,
   CollectionUpdateRequest,
   ConfirmAllSuggestionsResponse,
+  DeadLetterListResponse,
   DuplicateFilterType,
   DuplicateListResponse,
   DuplicateResolveAction,
@@ -37,17 +41,27 @@ import type {
   PersonMergeResponse,
   PersonSplitResponse,
   PersonSummaryOut,
+  PhotoBookCreateRequest,
+  PhotoBookDetailOut,
+  PhotoBookListResponse,
+  PhotoBookUpdateRequest,
   PipelineStatusResponse,
   SearchFacetsResponse,
   SearchQueryParams,
   SearchResponse,
   SecretStatus,
+  SettingsExportPayload,
+  SettingsImportResult,
   SettingsPatchResponse,
   SettingsResponse,
+  SlotAssignRequest,
+  SpreadCreateRequest,
+  SpreadUpdateRequest,
   ThemeResponse,
   TimelineBucketsResponse,
   TripDetectResponse,
   UndoFaceActionResponse,
+  VerifyHealthOut,
   XmpExportRequest,
   XmpExportResult,
 } from './types';
@@ -726,6 +740,141 @@ export const apiClient = {
     return request<Library>(`/api/libraries/${encodeURIComponent(String(id))}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
+    });
+  },
+
+  // --------------------------------------------------------------------------
+  // Milestone 5: Photo Books, Dead-Letter, Online Backup & Settings Transfer
+  // --------------------------------------------------------------------------
+
+  async getBooks(): Promise<PhotoBookListResponse> {
+    return request<PhotoBookListResponse>('/api/books');
+  },
+
+  async createBook(payload: PhotoBookCreateRequest): Promise<PhotoBookDetailOut> {
+    return request<PhotoBookDetailOut>('/api/books', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getBook(bookId: number): Promise<PhotoBookDetailOut> {
+    return request<PhotoBookDetailOut>(`/api/books/${encodeURIComponent(String(bookId))}`);
+  },
+
+  async updateBook(bookId: number, payload: PhotoBookUpdateRequest): Promise<PhotoBookDetailOut> {
+    return request<PhotoBookDetailOut>(`/api/books/${encodeURIComponent(String(bookId))}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteBook(bookId: number): Promise<{ deleted: boolean }> {
+    return request<{ deleted: boolean }>(`/api/books/${encodeURIComponent(String(bookId))}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async addBookSpread(bookId: number, payload: SpreadCreateRequest): Promise<PhotoBookDetailOut> {
+    return request<PhotoBookDetailOut>(
+      `/api/books/${encodeURIComponent(String(bookId))}/spreads`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  async updateBookSpread(
+    bookId: number,
+    spreadId: number,
+    payload: SpreadUpdateRequest,
+  ): Promise<PhotoBookDetailOut> {
+    return request<PhotoBookDetailOut>(
+      `/api/books/${encodeURIComponent(String(bookId))}/spreads/${encodeURIComponent(String(spreadId))}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  async deleteBookSpread(bookId: number, spreadId: number): Promise<PhotoBookDetailOut> {
+    return request<PhotoBookDetailOut>(
+      `/api/books/${encodeURIComponent(String(bookId))}/spreads/${encodeURIComponent(String(spreadId))}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  async reorderBookSpreads(bookId: number, spreadIds: number[]): Promise<PhotoBookDetailOut> {
+    return request<PhotoBookDetailOut>(
+      `/api/books/${encodeURIComponent(String(bookId))}/spreads/reorder`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ spread_ids: spreadIds }),
+      },
+    );
+  },
+
+  async assignBookSlot(
+    bookId: number,
+    spreadId: number,
+    payload: SlotAssignRequest,
+  ): Promise<PhotoBookDetailOut> {
+    return request<PhotoBookDetailOut>(
+      `/api/books/${encodeURIComponent(String(bookId))}/spreads/${encodeURIComponent(String(spreadId))}/slots`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  async exportBook(bookId: number, payload: BookExportRequest): Promise<BookExportResult> {
+    return request<BookExportResult>(
+      `/api/books/${encodeURIComponent(String(bookId))}/export`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  async getDeadLetterJobs(limit = 50): Promise<DeadLetterListResponse> {
+    const qs = buildQuery({ limit });
+    return request<DeadLetterListResponse>(`/api/pipeline/dead-letter${qs}`);
+  },
+
+  async retryJob(jobId: number): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(
+      `/api/pipeline/jobs/${encodeURIComponent(String(jobId))}/retry`,
+      { method: 'POST' },
+    );
+  },
+
+  async cancelJob(jobId: number): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(
+      `/api/pipeline/jobs/${encodeURIComponent(String(jobId))}/cancel`,
+      { method: 'POST' },
+    );
+  },
+
+  async createOnlineBackup(): Promise<BackupResultOut> {
+    return request<BackupResultOut>('/api/ops/backup', { method: 'POST' });
+  },
+
+  async verifyCatalogHealth(): Promise<VerifyHealthOut> {
+    return request<VerifyHealthOut>('/api/ops/verify', { method: 'POST' });
+  },
+
+  async exportSettings(): Promise<SettingsExportPayload> {
+    return request<SettingsExportPayload>('/api/settings/export');
+  },
+
+  async importSettings(settings: Record<string, string>): Promise<SettingsImportResult> {
+    return request<SettingsImportResult>('/api/settings/import', {
+      method: 'POST',
+      body: JSON.stringify({ settings }),
     });
   },
 };

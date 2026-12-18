@@ -34,6 +34,7 @@ import { DuplicatesView } from './views/DuplicatesView';
 import { LoupeView } from './views/LoupeView';
 import { OnThisDayView } from './views/OnThisDayView';
 import { PeopleView } from './views/PeopleView';
+import { PhotoBookView } from './views/PhotoBookView';
 import { PipelineDrawer } from './views/PipelineDrawer';
 import { SettingsView } from './views/SettingsView';
 import { type TimelineFilterState, TimelineView } from './views/TimelineView';
@@ -769,6 +770,10 @@ function MirrormereShell() {
 
         {activeView === 'trips' && (
           <TripsView onOpenLoupeWithAssets={handleOpenLoupeWithAssets} />
+        )}
+
+        {activeView === 'books' && (
+          <PhotoBookView onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)} />
         )}
 
         {activeView === 'on_this_day' && (

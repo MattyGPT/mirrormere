@@ -6,7 +6,6 @@ import contextlib
 import logging
 import os
 import signal
-import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -20,6 +19,8 @@ from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries.jobs import heartbeat_job, reap_stale_leases
 from mirrormere.db.queries.settings import get_settings_version
+from mirrormere.models import SystemHealthOut
+from mirrormere.ops.backup import get_system_health, run_idle_maintenance
 from mirrormere.worker.handlers.cloud_gemini import CloudTransport
 from mirrormere.worker.handlers.faces import FaceEngine
 from mirrormere.worker.handlers.metadata import ExifToolPool
@@ -40,6 +41,8 @@ SUPERVISOR_DEFAULT_LANES: tuple[str, ...] = (
     "vlm_local",
     "cloud_optin",
 )
+
+BATTERY_GOVERNED_LANES: tuple[str, ...] = ("face_cpu", "vlm_local")
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,31 +73,6 @@ def _apply_best_effort_nice(increment: int = 10) -> None:
         os.nice(increment)
     except OSError as exc:
         logger.debug("Skipping os.nice(%d): %s", increment, exc)
-
-
-def _is_on_battery_linux() -> bool:
-    """Return True if Linux reports running exclusively on battery (AC offline)."""
-    if not sys.platform.startswith("linux"):
-        return False
-    ps_dir = Path("/sys/class/power_supply")
-    if not ps_dir.is_dir():
-        return False
-    found_ac = False
-    try:
-        for entry in ps_dir.iterdir():
-            type_file = entry / "type"
-            online_file = entry / "online"
-            if (
-                type_file.is_file()
-                and online_file.is_file()
-                and type_file.read_text(encoding="utf-8").strip().lower() == "mains"
-            ):
-                found_ac = True
-                if online_file.read_text(encoding="utf-8").strip() == "1":
-                    return False
-    except OSError:
-        return False
-    return found_ac
 
 
 @dataclass(slots=True)
@@ -164,6 +142,8 @@ class WorkerSupervisor:
         settings_poll_s: float = 1.0,
         reaper_interval_s: float = 30.0,
         heartbeat_interval_s: float = 15.0,
+        health_poll_s: float = 30.0,
+        idle_maintenance_interval_s: float = 3600.0,
         enable_watchers: bool = True,
         apply_nice: bool = True,
         exiftool_pool_size: int = 3,
@@ -172,6 +152,7 @@ class WorkerSupervisor:
         embedder: Callable[[str], Any] | None = None,
         face_engine: FaceEngine | None = None,
         cloud_transport: CloudTransport | None = None,
+        health_provider: Callable[[], SystemHealthOut] | None = None,
     ) -> None:
         self.db = db
         self.config = config
@@ -180,6 +161,8 @@ class WorkerSupervisor:
         self.settings_poll_s = settings_poll_s
         self.reaper_interval_s = reaper_interval_s
         self.heartbeat_interval_s = heartbeat_interval_s
+        self.health_poll_s = health_poll_s
+        self.idle_maintenance_interval_s = idle_maintenance_interval_s
         self.enable_watchers = enable_watchers
         self.apply_nice = apply_nice
         self._exiftool_pool_size = exiftool_pool_size
@@ -188,6 +171,11 @@ class WorkerSupervisor:
         self._embedder = embedder
         self._face_engine = face_engine
         self._cloud_transport = cloud_transport
+        self._health_provider: Callable[[], SystemHealthOut] = (
+            health_provider
+            if health_provider is not None
+            else (lambda: get_system_health(self.config))
+        )
 
         self.stop_event = threading.Event()
         self._state_lock = threading.RLock()
@@ -196,6 +184,8 @@ class WorkerSupervisor:
         self._lane_slots: dict[str, list[_LaneWorkerSlot]] = {lane: [] for lane in self.lanes}
         self._slot_counter = 0
         self._on_battery = False
+        self._battery_paused_lanes: set[str] = set()
+        self.last_system_health: SystemHealthOut | None = None
         self._started = False
 
         self._exiftool_pool: ExifToolPool | None = None
@@ -221,11 +211,83 @@ class WorkerSupervisor:
 
     def is_lane_battery_paused(self, lane: str) -> bool:
         with self._state_lock:
-            return (
-                self._runtime_config.pause_on_battery
-                and self._on_battery
-                and lane in ("face_cpu", "vlm_local")
-            )
+            return lane in self._battery_paused_lanes
+
+    def check_system_health_once(self) -> SystemHealthOut:
+        """Poll AC/battery health, pause heavy lanes on battery, and auto-resume only battery-paused lanes on AC."""
+        self.reload_settings_if_changed()
+        health = self._health_provider()
+        with self._state_lock:
+            self.last_system_health = health
+            pause_on_battery = self._runtime_config.pause_on_battery
+            should_pause = pause_on_battery and (not health.on_ac_power)
+            self._on_battery = not health.on_ac_power
+
+            if should_pause:
+                to_pause: list[str] = []
+                with self.db.write_tx() as wconn:
+                    for lane in BATTERY_GOVERNED_LANES:
+                        if lane in self._battery_paused_lanes:
+                            continue
+                        row = wconn.execute(
+                            "SELECT state FROM pipeline_lanes WHERE lane = ?",
+                            (lane,),
+                        ).fetchone()
+                        if row is not None and str(row["state"]) == "running":
+                            wconn.execute(
+                                """
+                                UPDATE pipeline_lanes
+                                SET state = 'paused_user',
+                                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                                WHERE lane = ? AND state = 'running'
+                                """,
+                                (lane,),
+                            )
+                            to_pause.append(lane)
+                if to_pause:
+                    self._battery_paused_lanes.update(to_pause)
+                    logger.info(
+                        "On battery power (%s%%); auto-paused heavy lanes: %s",
+                        health.battery_pct,
+                        ", ".join(to_pause),
+                    )
+            elif self._battery_paused_lanes:
+                to_resume = sorted(self._battery_paused_lanes)
+                with self.db.write_tx() as wconn:
+                    for lane in to_resume:
+                        wconn.execute(
+                            """
+                            UPDATE pipeline_lanes
+                            SET state = 'running',
+                                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                            WHERE lane = ? AND state = 'paused_user'
+                            """,
+                            (lane,),
+                        )
+                self._battery_paused_lanes.clear()
+                logger.info(
+                    "AC power restored or pause_on_battery disabled; auto-resumed lanes: %s",
+                    ", ".join(to_resume),
+                )
+
+        if health.warnings:
+            logger.debug("System health warnings: %s", "; ".join(health.warnings))
+        return health
+
+    def run_idle_maintenance_if_idle(self) -> dict[str, Any] | None:
+        """Run SQLite PRAGMA optimize + incremental_vacuum when no jobs are actively leased/running."""
+        with self._leases_lock:
+            if self._active_leases:
+                return None
+        with self.db.read_conn() as rconn:
+            row = rconn.execute(
+                "SELECT COUNT(*) AS cnt FROM jobs WHERE status IN ('leased', 'running')"
+            ).fetchone()
+            if row is not None and int(row["cnt"]) > 0:
+                return None
+        result = run_idle_maintenance(self.db)
+        logger.info("Completed idle DB maintenance: %s", result)
+        return result
 
     def _register_lease(self, job_id: int, worker_id: str, lease_ttl_ms: int) -> None:
         with self._leases_lock:
@@ -400,25 +462,37 @@ class WorkerSupervisor:
                 logger.warning("Lease heartbeat tick failed: %s", exc)
 
     def _control_loop(self) -> None:
-        last_reap = time.monotonic()
+        now_init = time.monotonic()
+        last_reap = now_init
+        last_health = 0.0
+        last_maint = now_init
         while not self.stop_event.wait(self.settings_poll_s):
             try:
                 self.reload_settings_if_changed()
             except Exception as exc:
                 logger.warning("Settings hot-reload check failed: %s", exc)
 
-            try:
-                self._on_battery = _is_on_battery_linux()
-            except Exception:
-                self._on_battery = False
-
             now = time.monotonic()
+            if now - last_health >= self.health_poll_s:
+                last_health = now
+                try:
+                    self.check_system_health_once()
+                except Exception as exc:
+                    logger.warning("System health / battery governance check failed: %s", exc)
+
             if now - last_reap >= self.reaper_interval_s:
                 last_reap = now
                 try:
                     self._reap_once()
                 except Exception as exc:
                     logger.warning("Stale lease reaper failed: %s", exc)
+
+            if now - last_maint >= self.idle_maintenance_interval_s:
+                last_maint = now
+                try:
+                    self.run_idle_maintenance_if_idle()
+                except Exception as exc:
+                    logger.warning("Idle maintenance tick failed: %s", exc)
 
     def start(self) -> None:
         """Start worker lanes, heartbeat thread, control/hot-reload thread, and optional watchers."""

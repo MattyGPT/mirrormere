@@ -2,7 +2,14 @@ import { useEffect, useRef } from 'react';
 import type { AssetFlag } from '../api/types';
 
 export type RouterMode = 'grid' | 'loupe' | 'settings' | 'help' | 'search';
-export type NavView = 'timeline' | 'people' | 'collections' | 'trips' | 'on_this_day' | 'duplicates';
+export type NavView =
+  | 'timeline'
+  | 'people'
+  | 'collections'
+  | 'trips'
+  | 'books'
+  | 'on_this_day'
+  | 'duplicates';
 
 export interface VimRouterCallbacks {
   mode: RouterMode;
@@ -178,6 +185,11 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         if (key === 'r') {
           event.preventDefault();
           cb.onNavigateView?.('trips');
+          return;
+        }
+        if (key === 'b') {
+          event.preventDefault();
+          cb.onNavigateView?.('books');
           return;
         }
         if (key === 'o') {

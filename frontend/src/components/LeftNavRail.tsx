@@ -1,5 +1,6 @@
 import {
   Activity,
+  BookOpen,
   CalendarHeart,
   Compass,
   Copy,
@@ -33,6 +34,7 @@ const NAV_ITEMS: Array<{
   { id: 'people', label: 'People', shortcut: 'g f', icon: Users },
   { id: 'collections', label: 'Collections', shortcut: 'g c', icon: FolderKanban },
   { id: 'trips', label: 'Trips', shortcut: 'g r', icon: Compass },
+  { id: 'books', label: 'Books', shortcut: 'g b', icon: BookOpen },
   { id: 'on_this_day', label: 'On This Day', shortcut: 'g o', icon: CalendarHeart },
   { id: 'duplicates', label: 'Duplicates', shortcut: 'g d', icon: Copy },
 ];

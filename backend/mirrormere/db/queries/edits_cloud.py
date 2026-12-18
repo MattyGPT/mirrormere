@@ -657,6 +657,34 @@ def _resolve_cloud_model_and_tier(
     return model_id, tier, "1K"
 
 
+def _resolve_book_asset_ids(conn: sqlite3.Connection, book_id: int) -> list[int]:
+    """Resolve candidate asset IDs for cloud_book_curate from spread slots or source collection."""
+    slot_rows = conn.execute(
+        """
+        SELECT DISTINCT s.asset_id
+        FROM photo_book_slots s
+        JOIN photo_book_spreads sp ON sp.id = s.spread_id
+        WHERE sp.book_id = ? AND s.asset_id IS NOT NULL
+        ORDER BY sp.spread_index ASC, s.slot_index ASC
+        """,
+        (book_id,),
+    ).fetchall()
+    ids = [int(r["asset_id"]) for r in slot_rows]
+    if ids:
+        return ids
+
+    book = conn.execute(
+        "SELECT collection_id FROM photo_books WHERE id = ?", (book_id,)
+    ).fetchone()
+    if book is not None and book["collection_id"] is not None:
+        from mirrormere.db.queries.collections import get_collection_assets
+
+        col_page = get_collection_assets(conn, int(book["collection_id"]), limit=150)
+        if col_page is not None:
+            return [item.id for item in col_page.items]
+    return []
+
+
 def estimate_cloud_operation(
     conn: sqlite3.Connection,
     req: CloudEstimateRequest,
@@ -666,7 +694,10 @@ def estimate_cloud_operation(
     now_utc: datetime | None = None,
 ) -> CloudEstimateResponse:
     """100% local deterministic pre-flight token, payload, budget, and privacy estimator."""
-    unique_ids = list(dict.fromkeys(int(aid) for aid in req.asset_ids))
+    raw_ids = list(req.asset_ids)
+    if not raw_ids and req.operation_type == "cloud_book_curate" and req.book_id is not None:
+        raw_ids = _resolve_book_asset_ids(conn, req.book_id)
+    unique_ids = list(dict.fromkeys(int(aid) for aid in raw_ids))
     if not unique_ids:
         raise ValueError("asset_ids must contain at least one asset ID")
 
@@ -845,6 +876,9 @@ def create_cloud_approval_and_job(
     }
     if req.burst_group_id is not None:
         payload["burst_group_id"] = req.burst_group_id
+    if req.book_id is not None:
+        payload["book_id"] = req.book_id
+        payload["pseudonymize_people"] = bool(req.pseudonymize_people)
     if req.instruction:
         payload["instruction"] = req.instruction
     if req.proposal_id is not None:

@@ -223,7 +223,12 @@ def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
             raise ValueError("xmp_export job requires asset_id or payload.asset_ids")
         return
 
-    if job_type in ("cloud_burst_score", "cloud_edit_propose", "cloud_cleanup_nano"):
+    if job_type in (
+        "cloud_burst_score",
+        "cloud_edit_propose",
+        "cloud_cleanup_nano",
+        "cloud_book_curate",
+    ):
         raw_approval = job.get("approval_id")
         if raw_approval is None and payload.get("approval_id") is not None:
             raw_approval = payload["approval_id"]

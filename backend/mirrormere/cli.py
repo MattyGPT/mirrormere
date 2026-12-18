@@ -30,7 +30,8 @@ from mirrormere.db.queries import jobs as jobs_q
 from mirrormere.db.queries import libraries as libs_q
 from mirrormere.db.queries import search as search_q
 from mirrormere.db.queries import settings as settings_q
-from mirrormere.models import LibraryCreate, XmpExportRequest
+from mirrormere.models import BookExportRequest, LibraryCreate, XmpExportRequest
+from mirrormere.ops.backup import create_online_backup, verify_catalog_health
 
 app = typer.Typer(
     name="mirrormere",
@@ -680,6 +681,144 @@ def spend(
                 f"status={entry.status} cost=${entry.estimated_cost_usd:.4f} "
                 f"tokens={entry.input_tokens}/{entry.output_tokens}"
             )
+    finally:
+        db.close()
+
+
+@app.command()
+def backup(
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", help="Destination backup directory (defaults to DATA_DIR/backups)."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Create an online VACUUM INTO + zstd catalog backup with daily/weekly rotation."""
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        with db.read_conn() as conn:
+            keep_daily_raw = settings_q.get_setting(conn, "backup_keep_daily", "7")
+            keep_weekly_raw = settings_q.get_setting(conn, "backup_keep_weekly", "4")
+        try:
+            keep_daily = max(1, int(keep_daily_raw or 7))
+        except ValueError:
+            keep_daily = 7
+        try:
+            keep_weekly = max(1, int(keep_weekly_raw or 4))
+        except ValueError:
+            keep_weekly = 4
+
+        result = create_online_backup(
+            db,
+            config,
+            output_dir=output.expanduser().resolve() if output is not None else None,
+            keep_daily=keep_daily,
+            keep_weekly=keep_weekly,
+        )
+        if as_json:
+            typer.echo(result.model_dump_json(indent=2))
+            return
+
+        typer.echo(
+            f"Backup created: {result.backup_path} "
+            f"({result.compressed_bytes:,} B compressed from {result.uncompressed_bytes:,} B; "
+            f"pruned={result.pruned_count}, total={result.total_backups})"
+        )
+    finally:
+        db.close()
+
+
+@app.command()
+def verify(
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Verify catalog SQLite integrity, schema version, orphan proxies, and variants."""
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        health = verify_catalog_health(db, config)
+        if as_json:
+            typer.echo(health.model_dump_json(indent=2))
+        else:
+            status_word = "OK" if health.ok else "FAILED"
+            typer.echo(
+                f"Catalog Verification: {status_word} "
+                f"(integrity={health.integrity_status}, schema=v{health.schema_version})"
+            )
+            typer.echo(
+                f"  Assets={health.asset_count}  Proxies={health.proxy_count} "
+                f"(orphans={health.orphan_proxy_count})  MissingVariants={health.missing_variant_count}  "
+                f"DeadLetters={health.dead_letter_count}"
+            )
+            for warn in health.warnings:
+                typer.echo(f"  WARNING: {warn}")
+        if not health.ok:
+            raise typer.Exit(code=1)
+    finally:
+        db.close()
+
+
+@app.command(name="export-book")
+def export_book(
+    book_id: Annotated[int, typer.Argument(help="Photo book ID to render and export.")],
+    fmt: Annotated[
+        str,
+        typer.Option("--format", help="Output format: pdf (default) or spread_jpegs."),
+    ] = "pdf",
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", help="Optional destination path for the rendered book export."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Render a print-ready PDF or 300-DPI spread JPEG package for a photo book."""
+    cleaned_fmt = fmt.strip().lower()
+    if cleaned_fmt not in ("pdf", "spread_jpegs"):
+        typer.secho(
+            "Invalid --format. Choose pdf or spread_jpegs.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    try:
+        from mirrormere.worker.handlers.book_exporter import export_photo_book
+    except ImportError as exc:
+        typer.secho(f"Photo book exporter unavailable: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        req = BookExportRequest(
+            format=cleaned_fmt,  # type: ignore[arg-type]
+            output_path=str(output.expanduser().resolve()) if output is not None else None,
+        )
+        try:
+            result = export_photo_book(db, config, book_id, req)
+        except (KeyError, ValueError) as exc:
+            typer.secho(f"Export failed: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1) from exc
+
+        if as_json:
+            typer.echo(result.model_dump_json(indent=2))
+            return
+
+        typer.echo(
+            f"Exported photo book #{result.book_id} ({result.format}): {result.output_path} "
+            f"(pages={result.page_count}, bytes={result.byte_size:,}, "
+            f"dpi_warnings={result.dpi_warning_count})"
+        )
     finally:
         db.close()
 

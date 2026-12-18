@@ -2,6 +2,7 @@
 
 from mirrormere.db.queries import (
     assets,
+    books,
     collections,
     dedup_bursts,
     edits_cloud,
@@ -14,6 +15,7 @@ from mirrormere.db.queries import (
 
 __all__ = [
     "assets",
+    "books",
     "collections",
     "dedup_bursts",
     "edits_cloud",

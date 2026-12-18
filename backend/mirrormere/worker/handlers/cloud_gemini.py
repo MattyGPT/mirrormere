@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -21,6 +22,7 @@ from PIL import Image
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
+from mirrormere.db.queries.books import replace_book_spreads_from_curation
 from mirrormere.db.queries.edits_cloud import (
     MAX_CLOUD_PROXY_LONG_EDGE,
     CloudGuardrailError,
@@ -412,6 +414,119 @@ _EDIT_PROPOSE_SCHEMA: dict[str, Any] = {
 }
 
 
+_BOOK_CURATE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["narrative_arc_summary", "spreads"],
+    "properties": {
+        "narrative_arc_summary": {"type": "string"},
+        "spreads": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["template", "slots"],
+                "properties": {
+                    "template": {
+                        "type": "string",
+                        "enum": [
+                            "cover",
+                            "title",
+                            "chapter_opener",
+                            "1up_full_bleed",
+                            "2up_asymmetric",
+                            "4up_grid",
+                        ],
+                    },
+                    "chapter_title": {"type": "string"},
+                    "caption": {"type": "string"},
+                    "slots": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["slot_index", "asset_id"],
+                            "properties": {
+                                "slot_index": {"type": "integer"},
+                                "asset_id": {"type": "integer"},
+                                "caption": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    },
+}
+
+
+def _person_label(index: int) -> str:
+    """Deterministic pseudonym label: 0 -> 'Person_A', 25 -> 'Person_Z', 26 -> 'Person_AA'."""
+    chars: list[str] = []
+    n = index
+    while True:
+        n, rem = divmod(n, 26)
+        chars.append(chr(ord("A") + rem))
+        if n == 0:
+            break
+        n -= 1
+    return f"Person_{''.join(reversed(chars))}"
+
+
+def build_pseudonym_maps(
+    primary_names: list[str],
+    extra_names: list[str] | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Build deterministic forward (real -> Person_X) and reverse (Person_X -> real) maps."""
+    primary_unique = sorted(
+        {n.strip() for n in primary_names if isinstance(n, str) and n.strip()},
+        key=lambda s: (s.lower(), s),
+    )
+    seen_lower = {n.lower() for n in primary_unique}
+    extra_unique = sorted(
+        {
+            n.strip()
+            for n in (extra_names or [])
+            if isinstance(n, str) and n.strip() and n.strip().lower() not in seen_lower
+        },
+        key=lambda s: (s.lower(), s),
+    )
+    ordered = primary_unique + extra_unique
+
+    forward: dict[str, str] = {}
+    reverse: dict[str, str] = {}
+    first_token_counts: dict[str, int] = {}
+    for real_name in ordered:
+        parts = real_name.split()
+        if len(parts) > 1 and len(parts[0]) >= 3:
+            key = parts[0].lower()
+            first_token_counts[key] = first_token_counts.get(key, 0) + 1
+
+    for idx, real_name in enumerate(ordered):
+        label = _person_label(idx)
+        forward[real_name] = label
+        reverse[label] = real_name
+        parts = real_name.split()
+        if (
+            len(parts) > 1
+            and len(parts[0]) >= 3
+            and first_token_counts.get(parts[0].lower(), 0) == 1
+            and parts[0] not in forward
+        ):
+            forward[parts[0]] = label
+
+    return forward, reverse
+
+
+def apply_text_replacements(text: str, mapping: dict[str, str]) -> str:
+    """Case-insensitive whole-word/phrase replacement, longest keys first."""
+    if not text or not mapping:
+        return text
+    out = text
+    for src in sorted(mapping.keys(), key=len, reverse=True):
+        dst = mapping[src]
+        pattern = re.compile(rf"(?<!\w){re.escape(src)}(?!\w)", re.IGNORECASE)
+        out = pattern.sub(lambda _m, rep=dst: rep, out)
+    return out
+
+
 def execute_cloud_job(
     db: Database,
     config: BootstrapConfig,
@@ -775,6 +890,255 @@ def execute_cloud_job(
                 "asset_id": target_asset_id,
                 "variant_id": variant.id,
                 "variant_path": str(target_path),
+                "usage_ledger_id": ledger_id,
+            }
+
+        if job_type == "cloud_book_curate":
+            book_id = int(payload["book_id"]) if payload.get("book_id") is not None else None
+            pseudonymize = bool(payload.get("pseudonymize_people", True))
+            user_instruction = str(payload.get("instruction") or "").strip()
+
+            book_title = ""
+            book_subtitle = ""
+            asset_metadata_items: list[dict[str, Any]] = []
+            asset_people_names: list[str] = []
+            all_catalog_people: list[str] = []
+
+            with db.read_conn() as rconn:
+                if book_id is not None:
+                    brow = rconn.execute(
+                        "SELECT title, subtitle FROM photo_books WHERE id = ?",
+                        (book_id,),
+                    ).fetchone()
+                    if brow is not None:
+                        book_title = str(brow["title"] or "")
+                        book_subtitle = str(brow["subtitle"] or "")
+
+                if pseudonymize:
+                    prows = rconn.execute(
+                        """
+                        SELECT display_name FROM people
+                        WHERE display_name IS NOT NULL AND TRIM(display_name) != ''
+                        """
+                    ).fetchall()
+                    all_catalog_people = [str(r["display_name"]).strip() for r in prows]
+
+                for aid in asset_ids:
+                    arow = rconn.execute(
+                        """
+                        SELECT id, captured_at_utc, rating, user_caption, width, height
+                        FROM assets
+                        WHERE id = ?
+                        """,
+                        (aid,),
+                    ).fetchone()
+                    lrow = rconn.execute(
+                        """
+                        SELECT display_path, city_name, country_name
+                        FROM asset_locations
+                        WHERE asset_id = ?
+                        LIMIT 1
+                        """,
+                        (aid,),
+                    ).fetchone()
+                    vrow = rconn.execute(
+                        """
+                        SELECT scene_summary, mood_json, dominant_colors_json, aesthetic_tier
+                        FROM vlm_annotations
+                        WHERE asset_id = ? AND is_active = 1
+                        LIMIT 1
+                        """,
+                        (aid,),
+                    ).fetchone()
+                    frows = rconn.execute(
+                        """
+                        SELECT DISTINCT p.display_name
+                        FROM face_detections f
+                        JOIN people p ON p.id = f.person_id
+                        WHERE f.asset_id = ?
+                          AND f.assignment_state IN ('user_confirmed', 'auto_assigned')
+                          AND p.display_name IS NOT NULL
+                          AND TRIM(p.display_name) != ''
+                          AND p.is_hidden = 0
+                          AND p.merged_into_person_id IS NULL
+                        ORDER BY p.display_name ASC
+                        """,
+                        (aid,),
+                    ).fetchall()
+                    people_for_asset = [str(fr["display_name"]).strip() for fr in frows]
+                    asset_people_names.extend(people_for_asset)
+
+                    meta_item: dict[str, Any] = {"asset_id": aid}
+                    if arow is not None:
+                        if arow["captured_at_utc"]:
+                            meta_item["captured_at_utc"] = str(arow["captured_at_utc"])
+                        if arow["rating"]:
+                            meta_item["rating"] = int(arow["rating"])
+                        if arow["user_caption"]:
+                            meta_item["user_caption"] = str(arow["user_caption"])
+                        if arow["width"] and arow["height"]:
+                            meta_item["orientation"] = (
+                                "landscape" if int(arow["width"]) >= int(arow["height"]) else "portrait"
+                            )
+                    if lrow is not None:
+                        loc = lrow["display_path"] or ", ".join(
+                            p for p in (lrow["city_name"], lrow["country_name"]) if p
+                        )
+                        if loc:
+                            meta_item["location"] = str(loc)
+                    if vrow is not None:
+                        if vrow["scene_summary"]:
+                            meta_item["scene_summary"] = str(vrow["scene_summary"])
+                        if vrow["mood_json"]:
+                            with contextlib.suppress(json.JSONDecodeError):
+                                meta_item["mood"] = json.loads(str(vrow["mood_json"]))
+                        if vrow["dominant_colors_json"]:
+                            with contextlib.suppress(json.JSONDecodeError):
+                                meta_item["dominant_colors"] = json.loads(
+                                    str(vrow["dominant_colors_json"])
+                                )
+                        if vrow["aesthetic_tier"]:
+                            meta_item["aesthetic_tier"] = str(vrow["aesthetic_tier"])
+                    if people_for_asset:
+                        meta_item["people"] = people_for_asset
+                    asset_metadata_items.append(meta_item)
+
+            forward_map: dict[str, str] = {}
+            reverse_map: dict[str, str] = {}
+            if pseudonymize:
+                forward_map, reverse_map = build_pseudonym_maps(
+                    asset_people_names, all_catalog_people
+                )
+
+            prompt_lines = [
+                "You are an editorial photo book designer. Curate these approved photos into a cohesive printed photo book.",
+                "Use ONLY the provided approved asset_ids. Do not invent any asset_id.",
+                "Available templates: cover (1 slot), title (0 slots), chapter_opener (1 slot), "
+                "1up_full_bleed (1 slot), 2up_asymmetric (2 slots), 4up_grid (4 slots).",
+                "Return JSON with narrative_arc_summary and spreads (cover first, then story spreads with chapter_title and concise captions).",
+            ]
+            if book_title:
+                prompt_lines.append(f"Book title: {book_title}")
+            if book_subtitle:
+                prompt_lines.append(f"Book subtitle: {book_subtitle}")
+            if user_instruction:
+                prompt_lines.append(f"Curator note: {user_instruction}")
+            if pseudonymize and forward_map:
+                prompt_lines.append(
+                    "People are anonymized as Person_A, Person_B, etc. Refer to them ONLY using those exact Person_X tokens."
+                )
+            prompt_lines.append(
+                f"Approved candidate photos metadata JSON: {json.dumps(asset_metadata_items, ensure_ascii=False)}"
+            )
+            prompt = "\n".join(prompt_lines)
+            if pseudonymize and forward_map:
+                prompt = apply_text_replacements(prompt, forward_map)
+
+            resp = active_transport.generate_json(
+                model_id,
+                prompt,
+                [(b[1], b[4]) for b in proxy_blobs],
+                _BOOK_CURATE_SCHEMA,
+            )
+            latency_ms = int((time.monotonic() - t0) * 1000)
+
+            raw_arc = str(resp.data.get("narrative_arc_summary") or "").strip()
+            unmapped_arc = (
+                apply_text_replacements(raw_arc, reverse_map) if (pseudonymize and reverse_map) else raw_arc
+            )
+
+            approved_set = set(asset_ids)
+            cleaned_spreads: list[dict[str, Any]] = []
+            raw_spreads = resp.data.get("spreads")
+            if isinstance(raw_spreads, list):
+                for sp in raw_spreads:
+                    if not isinstance(sp, dict):
+                        continue
+                    tpl = str(sp.get("template") or "1up_full_bleed")
+                    raw_ch = str(sp.get("chapter_title") or "").strip()
+                    raw_cap = str(sp.get("caption") or "").strip()
+                    if pseudonymize and reverse_map:
+                        raw_ch = apply_text_replacements(raw_ch, reverse_map)
+                        raw_cap = apply_text_replacements(raw_cap, reverse_map)
+
+                    cleaned_slots: list[dict[str, Any]] = []
+                    used_slot_indices: set[int] = set()
+                    raw_slots = sp.get("slots")
+                    if isinstance(raw_slots, list):
+                        for sl in raw_slots:
+                            if not isinstance(sl, dict):
+                                continue
+                            raw_aid = sl.get("asset_id")
+                            try:
+                                cand_aid = int(raw_aid)  # type: ignore[arg-type]
+                            except (TypeError, ValueError):
+                                continue
+                            if cand_aid not in approved_set:
+                                continue
+                            raw_idx = sl.get("slot_index")
+                            try:
+                                s_idx = int(raw_idx)  # type: ignore[arg-type]
+                            except (TypeError, ValueError):
+                                s_idx = len(cleaned_slots)
+                            if s_idx < 0 or s_idx in used_slot_indices:
+                                s_idx = len(cleaned_slots)
+                            used_slot_indices.add(s_idx)
+
+                            sl_cap = str(sl.get("caption") or "").strip()
+                            if pseudonymize and reverse_map and sl_cap:
+                                sl_cap = apply_text_replacements(sl_cap, reverse_map)
+                            cleaned_slots.append(
+                                {
+                                    "slot_index": s_idx,
+                                    "asset_id": cand_aid,
+                                    "caption": sl_cap or None,
+                                }
+                            )
+
+                    cleaned_spreads.append(
+                        {
+                            "template": tpl,
+                            "chapter_title": raw_ch or None,
+                            "caption": raw_cap or None,
+                            "slots": cleaned_slots,
+                        }
+                    )
+
+            with db.write_tx() as wconn:
+                if book_id is not None:
+                    replace_book_spreads_from_curation(
+                        wconn,
+                        book_id,
+                        narrative_arc_summary=unmapped_arc or None,
+                        spreads_spec=cleaned_spreads,
+                        approval_id=approval_id,
+                    )
+                ledger_id = record_ai_usage(
+                    wconn,
+                    approval_id=approval_id,
+                    asset_id=asset_ids[0] if asset_ids else None,
+                    job_id=job_id,
+                    provider="gemini",
+                    model_id=model_id,
+                    operation_type=job_type,
+                    proxy_width=first_w,
+                    proxy_height=first_h,
+                    proxy_bytes=total_proxy_bytes,
+                    input_tokens=resp.input_tokens,
+                    output_tokens=resp.output_tokens,
+                    estimated_cost_usd=est_cost,
+                    latency_ms=latency_ms,
+                    http_status=resp.http_status,
+                    status="succeeded",
+                )
+                mark_approval_consumed(wconn, approval_id)
+
+            return {
+                "operation_type": job_type,
+                "book_id": book_id,
+                "spread_count": len(cleaned_spreads),
+                "narrative_arc_summary": unmapped_arc or None,
+                "pseudonymized": pseudonymize,
                 "usage_ledger_id": ledger_id,
             }
 

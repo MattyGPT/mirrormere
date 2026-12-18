@@ -197,6 +197,32 @@ class Database:
                 backups_dir=backups_dir,
             )
 
+    def vacuum_into(self, dest_path: Path) -> Path:
+        """Create an atomic online SQLite snapshot via VACUUM INTO under the write lock."""
+        target = Path(dest_path).expanduser().resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            target.unlink()
+        escaped = str(target).replace("'", "''")
+        with self._write_lock:
+            conn = self._get_write_conn()
+            conn.execute(f"VACUUM INTO '{escaped}'")
+        return target
+
+    def run_maintenance_pragmas(self) -> dict[str, int]:
+        """Execute PRAGMA optimize and PRAGMA wal_checkpoint(TRUNCATE) safely under write lock."""
+        with self._write_lock:
+            conn = self._get_write_conn()
+            conn.execute("PRAGMA optimize")
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if row is None:
+                return {"busy": 0, "log": 0, "checkpointed": 0}
+            return {
+                "busy": int(row[0]),
+                "log": int(row[1]),
+                "checkpointed": int(row[2]),
+            }
+
     def close(self) -> None:
         """Close open write and current-thread read connections."""
         with self._write_lock:

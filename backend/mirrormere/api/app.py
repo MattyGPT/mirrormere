@@ -17,12 +17,14 @@ from mirrormere.api.events import EventHub
 from mirrormere.api.events import router as events_router
 from mirrormere.api.routes import (
     assets,
+    books,
     bursts_duplicates,
     cloud,
     collections_memories,
     edits_xmp,
     libraries,
     media,
+    ops,
     people_faces,
     pipeline,
     search,
@@ -161,6 +163,8 @@ def create_app(
     app.include_router(people_faces.router)
     app.include_router(edits_xmp.router)
     app.include_router(cloud.router)
+    app.include_router(books.router)
+    app.include_router(ops.router)
     app.include_router(media.router)
     app.include_router(libraries.router)
     app.include_router(pipeline.router)

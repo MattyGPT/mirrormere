@@ -86,6 +86,10 @@ async def approve_cloud_endpoint(request: Request, body: CloudApproveRequest) ->
                 ).fetchone()
                 if job_row is not None and job_row["payload_json"]:
                     payload_dict = json.loads(str(job_row["payload_json"]))
+                if body.book_id is not None:
+                    payload_dict.setdefault("book_id", body.book_id)
+                if body.operation_type == "cloud_book_curate":
+                    payload_dict.setdefault("pseudonymize_people", body.pseudonymize_people)
     except CloudGuardrailError as exc:
         _raise_for_guardrail(exc)
     except ValueError as exc:
@@ -153,7 +157,8 @@ async def approve_cloud_endpoint(request: Request, body: CloudApproveRequest) ->
                 (approval.job_id,),
             )
 
-        for aid in body.asset_ids:
+        affected_ids = payload_dict.get("asset_ids") or body.asset_ids
+        for aid in affected_ids:
             hub.publish("asset_updated", {"id": aid, "asset_id": aid})
 
         return approval.model_copy(update={"status": "consumed"})

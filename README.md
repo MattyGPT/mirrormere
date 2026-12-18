@@ -81,6 +81,7 @@ flowchart LR
 | **Offline GeoNames + Landmarks** | Sub-millisecond offline R-tree + `cos(lat)` Haversine reverse geocoding (`Country > Region > City > Neighborhood/Landmark`) with `--enrich-landmarks` enabled by default. Strict provenance: `user_override > exif_gps > vlm_inferred`. |
 | **Bursts, Dedup & Organization** | Automatic continuous-burst stacking with Laplacian sharpness pre-ranking & Loupe filmstrip winner picker, non-destructive exact/near-duplicate review, Manual & AST-validated Smart Collections, offline Trip detection, and *On This Day* memories. |
 | **Dual-Track Edits & XMP Interop** | Non-destructive parametric Loupe editor (`e`) with shadow XMP mirror and Lightroom/Darktable/DxO export (`export_bundle` default, `sidecar_tree`, locked opt-in `in_place`, standard `dc:`/`lr:`/`mwg-rs:`/`crs:` tags), plus on-demand Nano Banana 3 cleanup variants with Before/After split compare (`\`). |
+| **Photo Books & Operational Resilience** | Print-ready Photo Book Builder (`g b`) with narrative-arc spread composer, 6 physical mm templates, real-time `<240 DPI` print checks, color-harmony strips, ReportLab PDF & 300-DPI spread JPEG export, pseudonymized opt-in Gemini curation (`Person_A`), online `VACUUM INTO` + `zstd` backups, catalog integrity verification, dead-letter queue retry/cancel, battery auto-pause governance, and non-secret settings JSON export/import. |
 | **Omarchy Native Feel** | Live `watchdog` theme sync from `~/.local/state/omarchy/current/theme/colors.toml` over SSE (with Tokyo Night dark fallback off-Omarchy), `Super+Space` `.desktop` launcher (`omarchy-launch-webapp`), and 100% keyboard-driven vim modal navigation. |
 | **Zero Manual Config Editing** | 6-tab in-app **Settings Screen** (`,` / `Ctrl+,`) stored atomically in SQLite (`app_settings`) with ~1s `settings_version` hot-reload to the background worker and write-only OS `keyring` secret storage. |
 
@@ -142,7 +143,7 @@ Bare-key shortcuts are automatically disabled while typing in any input, textare
 
 | Scope | Key | Action |
 | :--- | :--- | :--- |
-| **Navigation** | `g t` / `g f` / `g c` / `g r` / `g o` / `g d` | Switch to **Timeline** / **People** / **Collections** / **Trips** / **On This Day** / **Duplicates** |
+| **Navigation** | `g t` / `g f` / `g c` / `g r` / `g o` / `g d` / `g b` | Switch to **Timeline** / **People** / **Collections** / **Trips** / **On This Day** / **Duplicates** / **Photo Books** |
 | **Navigation** | `g p` · `,` or `Ctrl+,` · `?` | Toggle **Pipeline Drawer** · Open **Settings** · Toggle **Shortcut Help** |
 | **Search** | `/` or `Ctrl+K` | Open Hybrid Search & Command Bar |
 | **Grid** | `h` / `j` / `k` / `l` (or arrows) | Move tile focus |
@@ -168,6 +169,9 @@ mirrormere status --json                     # Machine-readable catalog & pipeli
 mirrormere search "golden hour" --json       # Headless hybrid/keyword/people search
 mirrormere people --json                     # Machine-readable named people & unnamed clusters
 mirrormere export-xmp <ids...> [--mode export_bundle|sidecar_tree] [--json]  # Export XMP sidecars non-destructively
+mirrormere export-book <book_id> [--format pdf|spread_jpegs] [--output <path>] [--json]  # Export print-ready PDF or 300-DPI spread JPEGs
+mirrormere backup [--output <dir>] [--json]  # Online SQLite VACUUM INTO + zstd catalog backup with daily/weekly retention
+mirrormere verify [--json]                   # Run SQLite integrity_check, WAL/proxy/variant & dead-letter audit
 mirrormere spend [--json]                    # Monthly cloud AI spend vs budget & append-only ledger
 mirrormere pause [lane] / resume [lane]      # Pause or resume background lanes
 mirrormere offline on|off                    # Toggle global offline guardrail
@@ -185,7 +189,14 @@ mirrormere install-desktop                   # Install .desktop entry & SVG icon
 | **M2: Hybrid Search & Organization** | CPU ONNX `bge-small-en-v1.5` semantic embeddings, `<25 ms` RRF hybrid search + facet chips, pHash/dHash dedup & burst stacking, Manual & Smart Collections (AST), offline Trip detector, *On This Day* memories | **Complete** |
 | **M3: Deterministic People & Faces** | Lean CPU ONNX InsightFace (`SCRFD` + `ArcFace 512-d`, 0 MiB VRAM), multi-prototype aging-resilient matching, Chinese Whispers clustering, HITL merge/split/reject/undo | **Complete** |
 | **M4: Dual-Track Edits & Cloud Frontier** | Parametric Loupe editor + Lightroom/Darktable/DxO XMP export (`export_bundle` default) + 5-layer opt-in Gemini (`gemini-4-neon`) & Nano Banana 3 (`gemini-nano-banana-3`) split-slider variants | **Complete** |
-| **M5: Photo Book Builder & Hardening** | Narrative arc spread composer, `<240 DPI` print checks, PDF/TIFF export, daily `VACUUM INTO` + `zstd` backups, settings JSON export/import, cross-OS release packaging | Planned |
+| **M5: Photo Book Builder & Hardening** | Narrative arc spread composer, `<240 DPI` print checks, print-ready PDF & 300-DPI spread JPEG export, pseudonymized Gemini book curation, online `VACUUM INTO` + `zstd` backups, catalog integrity verification, dead-letter queue & battery governance, non-secret settings JSON export/import, CI & systemd/Electron packaging | **Complete** |
+
+---
+
+## Packaging & Deployment
+
+- **Linux (`systemd` user services):** Ready-to-use user unit templates live in [`share/systemd/`](share/systemd/) ([`mirrormere-api.service`](share/systemd/mirrormere-api.service) and [`mirrormere-worker.service`](share/systemd/mirrormere-worker.service)) using portable `%h` and `%t` specifiers.
+- **Cross-Platform Desktop Shell (Linux / macOS / Windows):** See [`docs/cross-platform-electron.md`](docs/cross-platform-electron.md) for the thin Electron wrapper blueprint (`AppImage`, `.dmg`, `.exe`) packaging the identical local FastAPI + Worker engine and React SPA.
 
 ---
 

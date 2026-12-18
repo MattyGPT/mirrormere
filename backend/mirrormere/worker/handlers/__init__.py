@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from mirrormere.worker.handlers.book_exporter import (
+    export_photo_book,
+    extract_spread_palette,
+)
 from mirrormere.worker.handlers.bursts_dedup import (
     hamming_distance_64,
     recompute_duplicates_and_bursts,
@@ -11,6 +15,8 @@ from mirrormere.worker.handlers.cloud_gemini import (
     CloudJsonResponse,
     CloudTransport,
     GoogleGenAITransport,
+    apply_text_replacements,
+    build_pseudonym_maps,
     execute_cloud_job,
     list_gemini_models,
     load_stripped_proxy_bytes,
@@ -78,7 +84,9 @@ __all__ = [
     "PROXY_TIERS",
     "ScanSummary",
     "VlmTransientError",
+    "apply_text_replacements",
     "build_cpu_session_options",
+    "build_pseudonym_maps",
     "compute_quick_hash_64",
     "compute_sha256",
     "compute_sharpness_score_from_bytes",
@@ -89,8 +97,10 @@ __all__ = [
     "evaluate_face_quality",
     "evict_proxy_cache",
     "execute_cloud_job",
+    "export_photo_book",
     "export_xmp_assets",
     "extract_metadata",
+    "extract_spread_palette",
     "generate_proxies_for_asset",
     "hamming_distance_64",
     "ingest_single_path",

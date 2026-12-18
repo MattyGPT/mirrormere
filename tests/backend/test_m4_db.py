@@ -30,8 +30,8 @@ from mirrormere.secrets import GEMINI_API_KEY_NAME, set_secret
 def _make_m4_db(tmp_path: Path) -> Database:
     db = Database(tmp_path / "catalog.db")
     res = db.migrate()
-    assert res.applied_versions == [1, 2, 3, 4]
-    assert res.current_version == 4
+    assert {1, 2, 3, 4}.issubset(set(res.applied_versions))
+    assert res.current_version >= 4
     return db
 
 

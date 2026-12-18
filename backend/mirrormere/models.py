@@ -386,11 +386,20 @@ class LlamaStatusOut(BaseModel):
     active_model: str | None = None
 
 
+class SystemHealthOut(BaseModel):
+    on_ac_power: bool = True
+    battery_pct: int | None = None
+    disk_free_gib: float = 0.0
+    ram_used_pct: float = 0.0
+    warnings: list[str] = Field(default_factory=list)
+
+
 class PipelineStatus(BaseModel):
     lanes: list[LaneState]
     counts: PipelineCounts
     llama_status: LlamaStatusOut
     offline_mode: bool
+    system_health: SystemHealthOut | None = None
 
 
 class SettingsResponse(BaseModel):
@@ -774,8 +783,10 @@ class XmpExportResult(BaseModel):
 
 class CloudEstimateRequest(BaseModel):
     operation_type: CloudOperationType
-    asset_ids: list[int] = Field(min_length=1)
+    asset_ids: list[int] = Field(default_factory=list)
     burst_group_id: int | None = None
+    book_id: int | None = None
+    pseudonymize_people: bool = True
     model_id: str | None = None
     proxy_tier: Literal["micro_320", "grid_640", "vlm_1024", "loupe_2560"] | None = None
     instruction: str | None = Field(default=None, max_length=1000)
@@ -850,6 +861,192 @@ class CloudSpendSummaryResponse(BaseModel):
     total_calls: int
     blocked_calls: int
     entries: list[CloudLedgerEntryOut] = Field(default_factory=list)
+
+
+# ============================================================================
+# Milestone 5 DTOs: Photo Book Builder, Backups, Verification & Settings Portability
+# ============================================================================
+
+SpreadTemplate = Literal[
+    "cover",
+    "title",
+    "chapter_opener",
+    "1up_full_bleed",
+    "2up_asymmetric",
+    "4up_grid",
+]
+
+
+class PhotoBookSlotOut(BaseModel):
+    id: int
+    spread_id: int
+    slot_index: int
+    asset_id: int | None = None
+    variant_id: int | None = None
+    crop_json: dict[str, Any] | None = None
+    caption: str | None = None
+    micro_url: str | None = None
+    grid_url: str | None = None
+    variant_url: str | None = None
+    source_width: int | None = None
+    source_height: int | None = None
+    effective_dpi: float | None = None
+    dpi_warning: bool = False
+    filename: str | None = None
+
+
+class PhotoBookSpreadOut(BaseModel):
+    id: int
+    book_id: int
+    spread_index: int
+    template: SpreadTemplate
+    chapter_title: str | None = None
+    caption: str | None = None
+    dominant_palette: list[str] = Field(default_factory=list)
+    slots: list[PhotoBookSlotOut] = Field(default_factory=list)
+    has_dpi_warning: bool = False
+
+
+class PhotoBookSummaryOut(BaseModel):
+    id: int
+    title: str
+    subtitle: str | None = None
+    page_width_mm: float = 280.0
+    page_height_mm: float = 216.0
+    bleed_mm: float = 3.0
+    min_print_dpi: int = 240
+    source_collection_id: int | None = None
+    narrative_arc_summary: str | None = None
+    spread_count: int = 0
+    slot_count: int = 0
+    dpi_warning_count: int = 0
+    cover_url: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class PhotoBookDetailOut(PhotoBookSummaryOut):
+    spreads: list[PhotoBookSpreadOut] = Field(default_factory=list)
+
+
+class PhotoBookListResponse(BaseModel):
+    items: list[PhotoBookSummaryOut]
+
+
+class PhotoBookCreateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    subtitle: str | None = Field(default=None, max_length=300)
+    page_width_mm: float = Field(default=280.0, gt=50.0, le=1000.0)
+    page_height_mm: float = Field(default=216.0, gt=50.0, le=1000.0)
+    bleed_mm: float = Field(default=3.0, ge=0.0, le=25.0)
+    min_print_dpi: int = Field(default=240, ge=72, le=600)
+    source_collection_id: int | None = None
+    narrative_arc_summary: str | None = None
+
+
+class PhotoBookUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    subtitle: str | None = Field(default=None, max_length=300)
+    page_width_mm: float | None = Field(default=None, gt=50.0, le=1000.0)
+    page_height_mm: float | None = Field(default=None, gt=50.0, le=1000.0)
+    bleed_mm: float | None = Field(default=None, ge=0.0, le=25.0)
+    min_print_dpi: int | None = Field(default=None, ge=72, le=600)
+    narrative_arc_summary: str | None = None
+
+
+class SpreadCreateRequest(BaseModel):
+    template: SpreadTemplate = "1up_full_bleed"
+    chapter_title: str | None = Field(default=None, max_length=200)
+    caption: str | None = Field(default=None, max_length=1000)
+    insert_index: int | None = Field(default=None, ge=0)
+
+
+class SpreadUpdateRequest(BaseModel):
+    template: SpreadTemplate | None = None
+    chapter_title: str | None = Field(default=None, max_length=200)
+    caption: str | None = Field(default=None, max_length=1000)
+
+
+class SpreadReorderRequest(BaseModel):
+    spread_ids: list[int] = Field(min_length=1)
+
+
+class SlotAssignRequest(BaseModel):
+    slot_index: int = Field(ge=0, le=12)
+    asset_id: int | None = None
+    variant_id: int | None = None
+    crop_json: dict[str, Any] | None = None
+    caption: str | None = Field(default=None, max_length=1000)
+
+
+class BookExportRequest(BaseModel):
+    format: Literal["pdf", "spread_jpegs"] = "pdf"
+    output_path: str | None = None
+
+
+class BookExportResult(BaseModel):
+    book_id: int
+    format: Literal["pdf", "spread_jpegs"]
+    output_path: str
+    download_filename: str
+    page_count: int
+    byte_size: int
+    dpi_warning_count: int = 0
+
+
+class BackupResultOut(BaseModel):
+    backup_path: str
+    filename: str
+    compressed_bytes: int
+    uncompressed_bytes: int
+    created_at: str
+    pruned_count: int = 0
+    total_backups: int = 1
+
+
+class VerifyHealthOut(BaseModel):
+    ok: bool
+    integrity_status: str
+    schema_version: int
+    db_bytes: int
+    wal_bytes: int
+    asset_count: int
+    proxy_count: int
+    orphan_proxy_count: int
+    missing_variant_count: int
+    dead_letter_count: int
+    warnings: list[str] = Field(default_factory=list)
+
+
+class DeadLetterJobOut(BaseModel):
+    id: int
+    lane: str
+    job_type: str
+    asset_id: int | None = None
+    attempts: int
+    error_code: str | None = None
+    last_error: str | None = None
+    updated_at: str
+
+
+class DeadLetterListResponse(BaseModel):
+    items: list[DeadLetterJobOut]
+
+
+class SettingsExportPayload(BaseModel):
+    version: int = 1
+    exported_at: str
+    settings: dict[str, str]
+    excluded_secrets: list[str] = Field(default_factory=list)
+
+
+class SettingsImportRequest(BaseModel):
+    settings: dict[str, str] = Field(default_factory=dict)
+
+
+class SettingsImportResponse(BaseModel):
+    imported_count: int
+    settings_version: int
 
 
 # ============================================================================

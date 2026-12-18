@@ -3,8 +3,17 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, datetime
+
+from mirrormere.models import SettingsExportPayload
 
 RESERVED_KEYS = frozenset({"settings_version"})
+_SECRET_SUBSTRINGS = ("secret", "token", "password", "api_key", "apikey", "credential", "private_key")
+
+
+def _is_secret_key(key: str) -> bool:
+    low = key.strip().lower()
+    return any(tok in low for tok in _SECRET_SUBSTRINGS)
 
 
 def get_all_settings(conn: sqlite3.Connection) -> dict[str, str]:
@@ -102,3 +111,44 @@ def patch_settings(
         )
 
     return new_version, get_all_settings(conn)
+
+
+def export_non_secret_settings(conn: sqlite3.Connection) -> SettingsExportPayload:
+    """Export all non-secret app_settings as portable JSON (explicitly excluding API keys/secrets)."""
+    all_settings = get_all_settings(conn)
+    exported: dict[str, str] = {}
+    excluded: list[str] = ["gemini_api_key"]
+    for key, val in all_settings.items():
+        if key in RESERVED_KEYS:
+            continue
+        if _is_secret_key(key):
+            if key not in excluded:
+                excluded.append(key)
+            continue
+        exported[key] = val
+
+    return SettingsExportPayload(
+        version=1,
+        exported_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        settings=exported,
+        excluded_secrets=excluded,
+    )
+
+
+def import_non_secret_settings(
+    conn: sqlite3.Connection,
+    settings_dict: dict[str, str],
+) -> tuple[int, int, dict[str, str]]:
+    """Import non-secret settings safely (stripping any secret-like keys) and bump settings_version.
+
+    Returns (imported_count, new_settings_version, updated_all_settings).
+    """
+    safe_updates = {
+        str(k): str(v)
+        for k, v in settings_dict.items()
+        if str(k).strip() and str(k) not in RESERVED_KEYS and not _is_secret_key(str(k))
+    }
+    if not safe_updates:
+        return 0, get_settings_version(conn), get_all_settings(conn)
+    new_ver, updated = patch_settings(conn, safe_updates)
+    return len(safe_updates), new_ver, updated

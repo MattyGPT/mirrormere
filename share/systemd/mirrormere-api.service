@@ -1,0 +1,16 @@
+[Unit]
+Description=Mirrormere Local Photo Library API Server
+After=network-online.target
+Wants=mirrormere-worker.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mirrormere serve --host 127.0.0.1 --port 8742
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
