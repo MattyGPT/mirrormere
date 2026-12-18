@@ -1,0 +1,113 @@
+"""Asset timeline, detail, bucket, and rating/flag/caption mutation endpoints."""
+
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import APIRouter, HTTPException, Query, Request
+
+from mirrormere.api.events import EventHub
+from mirrormere.db.connection import Database
+from mirrormere.db.queries import assets as assets_q
+from mirrormere.models import (
+    AssetDetail,
+    AssetListResponse,
+    AssetUpdateRequest,
+    FlagValue,
+    MediaType,
+    TimelineBucketsResponse,
+)
+
+router = APIRouter(prefix="/api/assets", tags=["assets"])
+
+
+@router.get("", response_model=AssetListResponse)
+def list_assets_endpoint(
+    request: Request,
+    cursor: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 120,
+    library_id: Annotated[int | None, Query()] = None,
+    media_type: Annotated[MediaType | None, Query()] = None,
+    min_rating: Annotated[int | None, Query(ge=0, le=5)] = None,
+    flag: Annotated[FlagValue | None, Query()] = None,
+    country: Annotated[str | None, Query()] = None,
+    region: Annotated[str | None, Query()] = None,
+    city: Annotated[str | None, Query()] = None,
+    q: Annotated[str | None, Query()] = None,
+    year: Annotated[int | None, Query()] = None,
+    month: Annotated[int | None, Query(ge=1, le=12)] = None,
+    include_hidden: Annotated[bool, Query()] = False,
+) -> AssetListResponse:
+    """Return keyset-paginated timeline assets ordered newest-first."""
+    db: Database = request.app.state.db
+    try:
+        with db.read_conn() as conn:
+            return assets_q.list_assets(
+                conn,
+                cursor=cursor,
+                limit=limit,
+                library_id=library_id,
+                media_type=media_type,
+                min_rating=min_rating,
+                flag=flag,
+                country=country,
+                region=region,
+                city=city,
+                q=q,
+                year=year,
+                month=month,
+                include_hidden=include_hidden,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/timeline-buckets", response_model=TimelineBucketsResponse)
+def timeline_buckets_endpoint(
+    request: Request,
+    library_id: Annotated[int | None, Query()] = None,
+) -> TimelineBucketsResponse:
+    """Return year/month asset counts for the right-edge timeline date scrubber."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        buckets = assets_q.get_timeline_buckets(conn, library_id=library_id)
+    return TimelineBucketsResponse(buckets=buckets)
+
+
+@router.get("/{asset_id}", response_model=AssetDetail)
+def get_asset_endpoint(request: Request, asset_id: int) -> AssetDetail:
+    """Fetch complete asset detail including EXIF metadata, location, active VLM, and pairs."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        detail = assets_q.get_asset_detail(conn, asset_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+    return detail
+
+
+@router.patch("/{asset_id}", response_model=AssetDetail)
+def patch_asset_endpoint(
+    request: Request,
+    asset_id: int,
+    patch: AssetUpdateRequest,
+) -> AssetDetail:
+    """Update rating, flag, visibility, and/or user caption on an asset and broadcast SSE."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+    with db.write_tx() as conn:
+        updated = assets_q.update_asset(conn, asset_id, patch)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+
+    hub.publish(
+        "asset_updated",
+        {
+            "id": updated.id,
+            "asset_id": updated.id,
+            "rating": updated.rating,
+            "flag": updated.flag,
+            "user_caption": updated.user_caption,
+            "status": updated.status,
+        },
+    )
+    return updated

@@ -1,0 +1,746 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import {
+  Activity,
+  Camera,
+  Check,
+  Film,
+  FolderPlus,
+  HelpCircle,
+  Search,
+  Settings,
+  Sparkles,
+  Star,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import type {
+  AssetSummary,
+  Library,
+  PipelineStatusResponse,
+  TimelineBucket,
+} from '../api/types';
+
+export type QuickFilter = 'all' | 'picks' | 'four_plus' | 'videos' | 'unreviewed';
+
+export interface TimelineFilterState {
+  quickFilter: QuickFilter;
+  q: string;
+  libraryId: number | null;
+  year: number | null;
+  month: number | null;
+}
+
+interface TimelineViewProps {
+  assets: AssetSummary[];
+  totalCount: number;
+  loading: boolean;
+  loadingMore: boolean;
+  hasMore: boolean;
+  selectedIndex: number;
+  columns: number;
+  onColumnsChange: (cols: number) => void;
+  onSelectIndex: (index: number) => void;
+  onOpenAsset: (index: number) => void;
+  onLoadMore: () => void;
+  filters: TimelineFilterState;
+  onFiltersChange: (next: TimelineFilterState) => void;
+  buckets: TimelineBucket[];
+  libraries: Library[];
+  offlineMode: boolean;
+  pipelineStatus: PipelineStatusResponse | null;
+  searchInputRef: React.RefObject<HTMLInputElement | null>;
+  onOpenSettings: (tab?: number) => void;
+  onOpenPipeline: () => void;
+  onOpenHelp: () => void;
+  jumpSignal?: { type: 'top' | 'bottom'; seq: number } | null;
+}
+
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function formatDuration(sec?: number | null): string {
+  if (sec === undefined || sec === null || !Number.isFinite(sec)) return 'VIDEO';
+  const total = Math.max(0, Math.round(sec));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function formatShortDate(iso: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+  return `${MONTH_NAMES[d.getUTCMonth()] ?? ''} ${d.getUTCDate()}, ${d.getUTCFullYear()}`;
+}
+
+function placeholderBg(color: string | null): string {
+  if (color && /^#[0-9a-fA-F]{3,8}$/.test(color.trim())) {
+    return color.trim();
+  }
+  return 'var(--mm-bg-elevated)';
+}
+
+export function TimelineView({
+  assets,
+  totalCount,
+  loading,
+  loadingMore,
+  hasMore,
+  selectedIndex,
+  columns,
+  onColumnsChange,
+  onSelectIndex,
+  onOpenAsset,
+  onLoadMore,
+  filters,
+  onFiltersChange,
+  buckets,
+  libraries,
+  offlineMode,
+  pipelineStatus,
+  searchInputRef,
+  onOpenSettings,
+  onOpenPipeline,
+  onOpenHelp,
+  jumpSignal,
+}: TimelineViewProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [containerWidth, setContainerWidth] = useState<number>(1280);
+  const [hoveredYear, setHoveredYear] = useState<number | null>(null);
+
+  // Responsive column sizing for 6K@2x HiDPI down to compact laptops
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    const updateWidth = (width: number) => {
+      if (width <= 0) return;
+      setContainerWidth(width);
+      const targetTilePx = width >= 2200 ? 250 : width >= 1400 ? 220 : 190;
+      const nextCols = Math.max(2, Math.min(12, Math.floor((width - 24) / targetTilePx)));
+      if (nextCols !== columns) {
+        onColumnsChange(nextCols);
+      }
+    };
+
+    updateWidth(el.clientWidth || 1280);
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (entry) {
+          updateWidth(entry.contentRect.width);
+        }
+      });
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    return undefined;
+  }, [columns, onColumnsChange]);
+
+  const rowCount = Math.ceil(assets.length / Math.max(1, columns));
+  const gap = 8;
+  const tileSize = Math.max(
+    140,
+    Math.floor((Math.max(containerWidth, 640) - 24 - gap * (columns - 1)) / Math.max(1, columns)),
+  );
+  const rowHeight = tileSize + gap;
+
+  const virtualizer = useVirtualizer({
+    count: rowCount,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => rowHeight,
+    overscan: 4,
+    initialRect: { width: 1200, height: 800 },
+    observeElementRect: (instance, cb) => {
+      const el = instance.scrollElement;
+      if (!el) return;
+      const emit = () => {
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 || rect.height > 0) {
+          cb({ width: rect.width, height: rect.height });
+        } else {
+          cb({ width: 1200, height: 800 });
+        }
+      };
+      emit();
+      if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(emit);
+        ro.observe(el);
+        return () => ro.disconnect();
+      }
+      return undefined;
+    },
+  });
+
+  // Trigger measurement refresh when tileSize changes
+  useEffect(() => {
+    virtualizer.measure();
+  }, [rowHeight, virtualizer]);
+
+  const virtualRows = virtualizer.getVirtualItems();
+
+  // Keyset infinite loading when nearing bottom
+  useEffect(() => {
+    const lastRow = virtualRows[virtualRows.length - 1];
+    if (!lastRow) return;
+    if (lastRow.index >= rowCount - 3 && hasMore && !loadingMore && !loading) {
+      onLoadMore();
+    }
+  }, [virtualRows, rowCount, hasMore, loadingMore, loading, onLoadMore]);
+
+  // Keep keyboard-selected row scrolled into view
+  useEffect(() => {
+    if (assets.length === 0 || selectedIndex < 0) return;
+    const targetRow = Math.floor(selectedIndex / Math.max(1, columns));
+    if (targetRow >= 0 && targetRow < rowCount) {
+      virtualizer.scrollToIndex(targetRow, { align: 'auto' });
+    }
+  }, [selectedIndex, columns, rowCount, assets.length, virtualizer]);
+
+  // Handle explicit gg / G jump signals
+  useEffect(() => {
+    if (!jumpSignal || rowCount === 0) return;
+    if (jumpSignal.type === 'top') {
+      virtualizer.scrollToIndex(0, { align: 'start' });
+    } else {
+      virtualizer.scrollToIndex(rowCount - 1, { align: 'end' });
+    }
+  }, [jumpSignal, rowCount, virtualizer]);
+
+  // Group timeline buckets by year descending
+  const bucketsByYear = useMemo(() => {
+    const map = new Map<number, { year: number; total: number; months: TimelineBucket[] }>();
+    for (const b of buckets) {
+      let entry = map.get(b.year);
+      if (!entry) {
+        entry = { year: b.year, total: 0, months: [] };
+        map.set(b.year, entry);
+      }
+      entry.total += b.count;
+      entry.months.push(b);
+    }
+    const list = Array.from(map.values()).sort((a, b) => b.year - a.year);
+    for (const item of list) {
+      item.months.sort((a, b) => b.month - a.month);
+    }
+    return list;
+  }, [buckets]);
+
+  // Compute pipeline dot indicator state
+  const pipelineIndicator = useMemo(() => {
+    if (!pipelineStatus) {
+      return { color: 'var(--mm-fg-muted)', label: 'Pipeline idle', pulsing: false };
+    }
+    const hasOpenCircuit = pipelineStatus.lanes.some((l) => l.circuit_state === 'open');
+    const running = pipelineStatus.counts.running;
+    const queued = pipelineStatus.counts.queued;
+    const allPaused =
+      pipelineStatus.lanes.length > 0 && pipelineStatus.lanes.every((l) => l.state !== 'running');
+
+    if (hasOpenCircuit) {
+      return { color: 'var(--mm-danger)', label: 'Pipeline circuit open', pulsing: false };
+    }
+    if (allPaused) {
+      return { color: 'var(--mm-warning)', label: 'Pipeline paused', pulsing: false };
+    }
+    if (running > 0 || queued > 0) {
+      return {
+        color: 'var(--mm-accent)',
+        label: `Pipeline active: ${running} running, ${queued} queued`,
+        pulsing: true,
+      };
+    }
+    return { color: 'var(--mm-success)', label: 'Pipeline idle & healthy', pulsing: false };
+  }, [pipelineStatus]);
+
+  const quickPills: Array<{ id: QuickFilter; label: string }> = [
+    { id: 'all', label: 'All' },
+    { id: 'picks', label: 'Picks' },
+    { id: 'four_plus', label: '4+ Stars' },
+    { id: 'videos', label: 'Videos' },
+    { id: 'unreviewed', label: 'Unreviewed' },
+  ];
+
+  const hasActiveFilters =
+    filters.quickFilter !== 'all' ||
+    filters.q.trim().length > 0 ||
+    filters.libraryId !== null ||
+    filters.year !== null ||
+    filters.month !== null;
+
+  return (
+    <div className="flex flex-col h-full w-full bg-[var(--mm-bg)] text-[var(--mm-fg)]">
+      {/* Compact Top Bar */}
+      <header className="shrink-0 h-11 px-3 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/70 flex items-center justify-between gap-2 select-none">
+        {/* Left: Brand + Quick Filter Pills */}
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-1.5 pr-2 border-r border-[var(--mm-border)] shrink-0">
+            <Sparkles className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+            <span className="text-xs font-semibold tracking-tight">Mirrormere</span>
+            <span
+              className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] ml-1"
+              data-testid="total-asset-count"
+            >
+              {totalCount.toLocaleString()}
+            </span>
+          </div>
+
+          <nav className="flex items-center gap-1 overflow-x-auto" aria-label="Quick filters">
+            {quickPills.map((pill) => {
+              const active = filters.quickFilter === pill.id;
+              return (
+                <button
+                  key={pill.id}
+                  type="button"
+                  onClick={() => onFiltersChange({ ...filters, quickFilter: pill.id })}
+                  className={`px-2 py-1 text-[11px] font-medium mm-radius transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] border border-[var(--mm-accent)]/50'
+                      : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60 border border-transparent'
+                  }`}
+                >
+                  {pill.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          {filters.year !== null && (
+            <button
+              type="button"
+              onClick={() => onFiltersChange({ ...filters, year: null, month: null })}
+              className="flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono-tabular bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] border border-[var(--mm-accent)]/40 mm-radius"
+              title="Clear date filter"
+            >
+              <span>
+                {filters.year}
+                {filters.month ? `-${String(filters.month).padStart(2, '0')}` : ''}
+              </span>
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+
+        {/* Right: Search, Library Selector, Offline Pill, Pipeline Dot, Help, Settings */}
+        <div className="flex items-center gap-2 shrink-0">
+          {/* Quick Text Search (/) */}
+          <div className="relative flex items-center">
+            <Search className="w-3.5 h-3.5 text-[var(--mm-fg-muted)] absolute left-2 pointer-events-none" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={filters.q}
+              onChange={(e) => onFiltersChange({ ...filters, q: e.target.value })}
+              placeholder="Search… (/)"
+              aria-label="Search photos"
+              className="w-40 sm:w-56 h-7 pl-7 pr-6 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] mm-radius"
+            />
+            {filters.q && (
+              <button
+                type="button"
+                onClick={() => onFiltersChange({ ...filters, q: '' })}
+                aria-label="Clear search"
+                className="absolute right-1.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+
+          {/* Library Selector */}
+          {libraries.length > 0 && (
+            <select
+              aria-label="Filter by library"
+              value={filters.libraryId ?? ''}
+              onChange={(e) =>
+                onFiltersChange({
+                  ...filters,
+                  libraryId: e.target.value ? Number(e.target.value) : null,
+                })
+              }
+              className="h-7 px-2 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] mm-radius max-w-[150px]"
+            >
+              <option value="">All Libraries</option>
+              {libraries.map((lib) => (
+                <option key={lib.id} value={lib.id}>
+                  {lib.name}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {/* Offline Mode Pill */}
+          {offlineMode && (
+            <button
+              type="button"
+              onClick={() => onOpenSettings(2)}
+              title="Offline Mode active — cloud AI disabled"
+              className="flex items-center gap-1 px-2 h-7 text-[11px] font-medium border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)] mm-radius"
+            >
+              <WifiOff className="w-3 h-3" />
+              <span>Offline</span>
+            </button>
+          )}
+
+          {/* Pipeline Status Indicator */}
+          <button
+            type="button"
+            onClick={onOpenPipeline}
+            title={`${pipelineIndicator.label} (g p)`}
+            aria-label="Open pipeline status"
+            className="flex items-center gap-1.5 px-2 h-7 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)]/60 bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius transition-colors"
+          >
+            <span className="relative flex h-2 w-2">
+              {pipelineIndicator.pulsing && (
+                <span
+                  className="animate-ping absolute inline-flex h-full w-full rounded-full opacity-75"
+                  style={{ backgroundColor: pipelineIndicator.color }}
+                />
+              )}
+              <span
+                className="relative inline-flex rounded-full h-2 w-2"
+                style={{ backgroundColor: pipelineIndicator.color }}
+              />
+            </span>
+            <Activity className="w-3.5 h-3.5 text-[var(--mm-fg-muted)]" />
+            {pipelineStatus && pipelineStatus.counts.queued + pipelineStatus.counts.running > 0 && (
+              <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+                {pipelineStatus.counts.running + pipelineStatus.counts.queued}
+              </span>
+            )}
+          </button>
+
+          {/* Shortcut Help (?) */}
+          <button
+            type="button"
+            onClick={onOpenHelp}
+            title="Keyboard shortcuts (?)"
+            aria-label="Keyboard shortcuts"
+            className="p-1.5 h-7 w-7 flex items-center justify-center border border-[var(--mm-border)] hover:border-[var(--mm-accent)]/60 bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius transition-colors"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+          </button>
+
+          {/* Settings Gear (,) */}
+          <button
+            type="button"
+            onClick={() => onOpenSettings(0)}
+            title="Settings (, or Ctrl+,)"
+            aria-label="Open Settings"
+            className="p-1.5 h-7 w-7 flex items-center justify-center border border-[var(--mm-border)] hover:border-[var(--mm-accent)]/60 bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius transition-colors"
+          >
+            <Settings className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Content Area: Grid + Right-edge Date Scrubber */}
+      <div className="flex-1 flex min-h-0 relative">
+        {/* Empty State: No Libraries */}
+        {!loading && libraries.length === 0 ? (
+          <div className="flex-1 flex items-center justify-center p-6">
+            <div className="max-w-md w-full border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/70 p-6 mm-radius text-center space-y-4">
+              <div className="w-11 h-11 mx-auto rounded-full bg-[var(--mm-accent)]/15 border border-[var(--mm-accent)]/40 flex items-center justify-center">
+                <Camera className="w-5 h-5 text-[var(--mm-accent)]" />
+              </div>
+              <div className="space-y-1.5">
+                <h1 className="text-base font-semibold text-[var(--mm-fg)]">
+                  Welcome to Mirrormere
+                </h1>
+                <p className="text-xs text-[var(--mm-fg-muted)] leading-relaxed">
+                  Add a photo folder to start indexing locally. Your original files are opened
+                  strictly read-only and never modified.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onOpenSettings(0)}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 transition-opacity mm-radius"
+              >
+                <FolderPlus className="w-4 h-4" />
+                <span>Add Photo Folder</span>
+              </button>
+            </div>
+          </div>
+        ) : !loading && assets.length === 0 ? (
+          /* Empty State: Filtered or empty library */
+          <div className="flex-1 flex items-center justify-center p-6">
+            <div className="text-center space-y-3 max-w-sm">
+              <p className="text-sm font-medium text-[var(--mm-fg)]">
+                {hasActiveFilters ? 'No assets match the current filters' : 'No photos indexed yet'}
+              </p>
+              <p className="text-xs text-[var(--mm-fg-muted)]">
+                {hasActiveFilters
+                  ? 'Try adjusting your quick filter, search query, or date selection.'
+                  : 'Run a scan from Settings → Libraries or check the Pipeline drawer.'}
+              </p>
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onFiltersChange({
+                      quickFilter: 'all',
+                      q: '',
+                      libraryId: null,
+                      year: null,
+                      month: null,
+                    })
+                  }
+                  className="px-3 py-1.5 text-xs border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] hover:border-[var(--mm-accent)] text-[var(--mm-fg)] mm-radius"
+                >
+                  Clear all filters
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          /* Virtualized Photo Grid */
+          <div
+            ref={scrollRef}
+            className="flex-1 overflow-y-auto overflow-x-hidden px-3 py-3 focus:outline-none"
+            data-testid="timeline-grid-scroller"
+          >
+            {loading && assets.length === 0 ? (
+              <div className="grid grid-cols-5 gap-2">
+                {Array.from({ length: 15 }).map((_, i) => (
+                  <div
+                    key={i}
+                    className="aspect-square bg-[var(--mm-bg-elevated)] animate-pulse mm-radius border border-[var(--mm-border)]/40"
+                  />
+                ))}
+              </div>
+            ) : (
+              <div
+                style={{
+                  height: `${virtualizer.getTotalSize()}px`,
+                  width: '100%',
+                  position: 'relative',
+                }}
+              >
+                {virtualRows.map((virtualRow) => {
+                  const startIndex = virtualRow.index * columns;
+                  const rowItems = assets.slice(startIndex, startIndex + columns);
+
+                  return (
+                    <div
+                      key={virtualRow.key}
+                      data-index={virtualRow.index}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${tileSize}px`,
+                        transform: `translateY(${virtualRow.start}px)`,
+                        display: 'grid',
+                        gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
+                        gap: `${gap}px`,
+                      }}
+                    >
+                      {rowItems.map((asset, colOffset) => {
+                        const itemIndex = startIndex + colOffset;
+                        const isSelected = itemIndex === selectedIndex;
+                        const isRejected = asset.flag === 'reject';
+                        const thumbSrc = asset.grid_url || asset.micro_url;
+
+                        return (
+                          <div
+                            key={asset.id}
+                            role="button"
+                            tabIndex={-1}
+                            data-testid={`asset-tile-${asset.id}`}
+                            data-selected={isSelected ? 'true' : 'false'}
+                            onClick={() => onSelectIndex(itemIndex)}
+                            onDoubleClick={() => onOpenAsset(itemIndex)}
+                            style={{ backgroundColor: placeholderBg(asset.blurhash_or_color) }}
+                            className={`group relative overflow-hidden mm-radius cursor-pointer select-none border transition-all ${
+                              isSelected
+                                ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)] z-10'
+                                : 'border-[var(--mm-border)]/60 hover:border-[var(--mm-fg-muted)]/70'
+                            } ${isRejected ? 'opacity-45' : 'opacity-100'}`}
+                          >
+                            {thumbSrc ? (
+                              <img
+                                src={thumbSrc}
+                                alt={asset.filename}
+                                loading="lazy"
+                                decoding="async"
+                                className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-[1.015]"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] px-2 text-center truncate">
+                                {asset.filename}
+                              </div>
+                            )}
+
+                            {/* Top-left Media Badges */}
+                            <div className="absolute top-1.5 left-1.5 flex items-center gap-1 pointer-events-none">
+                              {asset.media_type === 'video' && (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold bg-black/75 text-white rounded">
+                                  <Film className="w-2.5 h-2.5" />
+                                  {formatDuration(asset.duration_sec)}
+                                </span>
+                              )}
+                              {asset.has_live_photo && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold bg-black/75 text-[var(--mm-warning)] rounded">
+                                  LIVE
+                                </span>
+                              )}
+                              {asset.has_raw_pair && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold bg-black/75 text-[var(--mm-accent)] rounded">
+                                  RAW
+                                </span>
+                              )}
+                            </div>
+
+                            {/* Top-right Pick / Reject Badge */}
+                            {asset.flag !== 'none' && (
+                              <div
+                                className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full flex items-center justify-center shadow"
+                                style={{
+                                  backgroundColor:
+                                    asset.flag === 'pick'
+                                      ? 'var(--mm-success)'
+                                      : 'var(--mm-danger)',
+                                  color: '#11121a',
+                                }}
+                                title={asset.flag === 'pick' ? 'Picked' : 'Rejected'}
+                              >
+                                {asset.flag === 'pick' ? (
+                                  <Check className="w-3 h-3 stroke-[3]" />
+                                ) : (
+                                  <X className="w-3 h-3 stroke-[3]" />
+                                )}
+                              </div>
+                            )}
+
+                            {/* Bottom Metadata / Rating Strip */}
+                            <div
+                              className={`absolute inset-x-0 bottom-0 px-2 py-1.5 bg-gradient-to-t from-black/80 via-black/40 to-transparent flex items-end justify-between gap-1 transition-opacity ${
+                                asset.rating > 0 || isSelected
+                                  ? 'opacity-100'
+                                  : 'opacity-0 group-hover:opacity-100'
+                              }`}
+                            >
+                              <div className="min-w-0 truncate text-[10px] text-white/90">
+                                {asset.location_short || formatShortDate(asset.captured_at) || asset.filename}
+                              </div>
+                              {asset.rating > 0 && (
+                                <div
+                                  className="flex items-center gap-0.5 shrink-0"
+                                  aria-label={`Rated ${asset.rating} stars`}
+                                >
+                                  {Array.from({ length: asset.rating }).map((_, s) => (
+                                    <Star
+                                      key={s}
+                                      className="w-2.5 h-2.5 fill-[var(--mm-warning)] text-[var(--mm-warning)]"
+                                    />
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {loadingMore && (
+              <div className="py-4 text-center text-xs text-[var(--mm-fg-muted)] font-mono-tabular">
+                Loading more assets…
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Right-edge Year/Month Date Scrubber */}
+        {bucketsByYear.length > 0 && (
+          <aside
+            aria-label="Date scrubber"
+            className="shrink-0 w-16 border-l border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/40 overflow-y-auto py-2 px-1 flex flex-col items-center gap-1 select-none"
+          >
+            <button
+              type="button"
+              onClick={() => onFiltersChange({ ...filters, year: null, month: null })}
+              className={`w-full py-0.5 text-[10px] font-mono-tabular rounded transition-colors ${
+                filters.year === null
+                  ? 'bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] font-semibold'
+                  : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              All
+            </button>
+
+            {bucketsByYear.map((group) => {
+              const yearActive = filters.year === group.year;
+              const showMonths = yearActive || hoveredYear === group.year;
+
+              return (
+                <div
+                  key={group.year}
+                  className="w-full flex flex-col items-center"
+                  onMouseEnter={() => setHoveredYear(group.year)}
+                  onMouseLeave={() => setHoveredYear((cur) => (cur === group.year ? null : cur))}
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onFiltersChange({
+                        ...filters,
+                        year: group.year,
+                        month: null,
+                      })
+                    }
+                    title={`${group.year}: ${group.total.toLocaleString()} items`}
+                    className={`w-full py-0.5 text-[11px] font-mono-tabular rounded transition-colors ${
+                      yearActive && filters.month === null
+                        ? 'bg-[var(--mm-accent)] text-[#11121a] font-semibold'
+                        : yearActive
+                          ? 'text-[var(--mm-accent)] font-semibold'
+                          : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60'
+                    }`}
+                  >
+                    {group.year}
+                  </button>
+
+                  {showMonths && (
+                    <div className="w-full flex flex-col gap-0.5 my-0.5 pl-1 border-l border-[var(--mm-border)]">
+                      {group.months.map((m) => {
+                        const monthActive = yearActive && filters.month === m.month;
+                        return (
+                          <button
+                            key={`${m.year}-${m.month}`}
+                            type="button"
+                            onClick={() =>
+                              onFiltersChange({
+                                ...filters,
+                                year: m.year,
+                                month: m.month,
+                              })
+                            }
+                            title={`${MONTH_NAMES[m.month - 1] ?? m.month} ${m.year}: ${m.count.toLocaleString()}`}
+                            className={`w-full py-0.5 text-[10px] font-mono-tabular text-center rounded transition-colors ${
+                              monthActive
+                                ? 'bg-[var(--mm-accent)]/25 text-[var(--mm-accent)] font-semibold'
+                                : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                            }`}
+                          >
+                            {MONTH_NAMES[m.month - 1] ?? m.month}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </aside>
+        )}
+      </div>
+    </div>
+  );
+}

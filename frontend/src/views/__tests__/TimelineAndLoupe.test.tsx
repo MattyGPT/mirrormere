@@ -1,0 +1,215 @@
+import { createRef } from 'react';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import type { AssetDetail, AssetSummary } from '../../api/types';
+import { LoupeView } from '../LoupeView';
+import { TimelineView } from '../TimelineView';
+
+const SAMPLE_ASSETS: AssetSummary[] = [
+  {
+    id: 101,
+    library_id: 1,
+    rel_path: '2024/Japan/DSC01024.JPG',
+    filename: 'DSC01024.JPG',
+    media_type: 'photo',
+    width: 6000,
+    height: 4000,
+    aspect_ratio: 1.5,
+    captured_at: '2024-11-12T09:15:00Z',
+    rating: 5,
+    flag: 'pick',
+    has_live_photo: true,
+    has_raw_pair: true,
+    location_short: 'Shibuya, Tokyo',
+    scene_summary: 'Rainy neon crosswalk at dusk',
+    blurhash_or_color: '#1e2433',
+    micro_url: '/media/micro/101.webp',
+    grid_url: '/media/grid/101.webp',
+  },
+  {
+    id: 102,
+    library_id: 1,
+    rel_path: '2024/Japan/CLIP_004.MOV',
+    filename: 'CLIP_004.MOV',
+    media_type: 'video',
+    width: 3840,
+    height: 2160,
+    aspect_ratio: 1.77,
+    captured_at: '2024-11-13T18:40:00Z',
+    rating: 0,
+    flag: 'none',
+    has_live_photo: false,
+    has_raw_pair: false,
+    location_short: 'Kyoto',
+    scene_summary: null,
+    blurhash_or_color: '#202636',
+    micro_url: '/media/micro/102.webp',
+    grid_url: '/media/grid/102.webp',
+    duration_sec: 14,
+  },
+];
+
+const SAMPLE_DETAIL: AssetDetail = {
+  ...SAMPLE_ASSETS[0]!,
+  loupe_url: '/media/loupe/101.webp',
+  original_url: '/media/original/101.jpg',
+  live_video_url: '/media/live/101.mov',
+  byte_size: 4_820_000,
+  metadata: {
+    camera_make: 'Sony',
+    camera_model: 'ILCE-7M4',
+    lens_model: 'FE 35mm F1.4 GM',
+    focal_length_mm: 35,
+    aperture: 1.4,
+    shutter_speed: '1/250',
+    iso: 800,
+    gps_lat: 35.6595,
+    gps_lon: 139.7004,
+  },
+  location: {
+    country: 'Japan',
+    region: 'Tokyo',
+    city: 'Shibuya',
+    locality: 'Shibuya Crossing',
+    source: 'gps',
+  },
+  vlm: {
+    model_id: 'qwen/qwen4-35b-a3b',
+    scene_summary: 'Pedestrians crossing a rain-slicked intersection illuminated by neon signs.',
+    tags: ['street', 'rain', 'neon'],
+    subjects: ['pedestrians'],
+    objects: ['umbrellas'],
+    setting: 'urban street',
+    lighting: 'neon dusk',
+    mood: ['cinematic', 'moody'],
+    quality_sharpness: 'sharp',
+    quality_exposure: 'balanced',
+    quality_framing: 'strong',
+    aesthetic_tier: 5,
+    is_screenshot_or_doc: false,
+    ocr_text: null,
+  },
+  pairs: [],
+  user_caption: 'First night in Tokyo',
+};
+
+describe('TimelineView & LoupeView', () => {
+  it('renders graceful empty state when no libraries are configured', () => {
+    const onOpenSettings = vi.fn();
+
+    render(
+      <TimelineView
+        assets={[]}
+        totalCount={0}
+        loading={false}
+        loadingMore={false}
+        hasMore={false}
+        selectedIndex={0}
+        columns={5}
+        onColumnsChange={vi.fn()}
+        onSelectIndex={vi.fn()}
+        onOpenAsset={vi.fn()}
+        onLoadMore={vi.fn()}
+        filters={{ quickFilter: 'all', q: '', libraryId: null, year: null, month: null }}
+        onFiltersChange={vi.fn()}
+        buckets={[]}
+        libraries={[]}
+        offlineMode={false}
+        pipelineStatus={null}
+        searchInputRef={createRef<HTMLInputElement>()}
+        onOpenSettings={onOpenSettings}
+        onOpenPipeline={vi.fn()}
+        onOpenHelp={vi.fn()}
+      />,
+    );
+
+    const addBtn = screen.getByRole('button', { name: /Add Photo Folder/i });
+    expect(addBtn).toBeInTheDocument();
+    fireEvent.click(addBtn);
+    expect(onOpenSettings).toHaveBeenCalledWith(0);
+  });
+
+  it('renders virtualized grid tiles with badges and right-edge date scrubber', () => {
+    const onFiltersChange = vi.fn();
+
+    render(
+      <TimelineView
+        assets={SAMPLE_ASSETS}
+        totalCount={2}
+        loading={false}
+        loadingMore={false}
+        hasMore={false}
+        selectedIndex={0}
+        columns={5}
+        onColumnsChange={vi.fn()}
+        onSelectIndex={vi.fn()}
+        onOpenAsset={vi.fn()}
+        onLoadMore={vi.fn()}
+        filters={{ quickFilter: 'all', q: '', libraryId: null, year: null, month: null }}
+        onFiltersChange={onFiltersChange}
+        buckets={[{ year: 2024, month: 11, count: 2 }]}
+        libraries={[{ id: 1, name: 'Personal', root_path: '/data/photos' }]}
+        offlineMode
+        pipelineStatus={null}
+        searchInputRef={createRef<HTMLInputElement>()}
+        onOpenSettings={vi.fn()}
+        onOpenPipeline={vi.fn()}
+        onOpenHelp={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('asset-tile-101')).toBeInTheDocument();
+    expect(screen.getByTestId('asset-tile-102')).toBeInTheDocument();
+    expect(screen.getByText('LIVE')).toBeInTheDocument();
+    expect(screen.getByText('RAW')).toBeInTheDocument();
+    expect(screen.getByText('0:14')).toBeInTheDocument();
+    expect(screen.getByText('Offline')).toBeInTheDocument();
+
+    // Click year in Date Scrubber
+    fireEvent.click(screen.getByRole('button', { name: '2024' }));
+    expect(onFiltersChange).toHaveBeenCalledWith(
+      expect.objectContaining({ year: 2024, month: null }),
+    );
+  });
+
+  it('renders LoupeView with loupe_2560 image, EXIF, GeoNames hierarchy, VLM tags, and Re-tag action', async () => {
+    const onRetagVlm = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <LoupeView
+        summary={SAMPLE_ASSETS[0]!}
+        detail={SAMPLE_DETAIL}
+        loadingDetail={false}
+        index={0}
+        totalCount={2}
+        hasPrev={false}
+        hasNext={true}
+        inspectorOpen={true}
+        playToggleSeq={0}
+        onClose={vi.fn()}
+        onPrev={vi.fn()}
+        onNext={vi.fn()}
+        onToggleInspector={vi.fn()}
+        onRate={vi.fn()}
+        onFlag={vi.fn()}
+        onSaveCaption={vi.fn()}
+        onRetagVlm={onRetagVlm}
+      />,
+    );
+
+    const img = screen.getByAltText('DSC01024.JPG') as HTMLImageElement;
+    expect(img.src).toContain('/media/loupe/101.webp');
+
+    expect(screen.getByText('Sony ILCE-7M4')).toBeInTheDocument();
+    expect(screen.getByText('FE 35mm F1.4 GM')).toBeInTheDocument();
+    expect(screen.getByText('Japan › Tokyo › Shibuya › Shibuya Crossing')).toBeInTheDocument();
+    expect(screen.getByText('GPS')).toBeInTheDocument();
+    expect(screen.getByText(/Pedestrians crossing a rain-slicked intersection/i)).toBeInTheDocument();
+    expect(screen.getByText('#neon')).toBeInTheDocument();
+    expect(screen.getByText('Tier 5/5')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Re-tag with Local VLM/i }));
+    expect(onRetagVlm).toHaveBeenCalledWith(101);
+    expect(await screen.findByText('Queued')).toBeInTheDocument();
+  });
+});

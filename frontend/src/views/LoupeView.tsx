@@ -1,0 +1,643 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Camera,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Info,
+  MapPin,
+  Pause,
+  Play,
+  RefreshCw,
+  Sparkles,
+  Star,
+  X,
+} from 'lucide-react';
+import type { AssetDetail, AssetFlag, AssetSummary, LocationSource } from '../api/types';
+
+interface LoupeViewProps {
+  summary: AssetSummary;
+  detail: AssetDetail | null;
+  loadingDetail: boolean;
+  index: number;
+  totalCount: number;
+  hasPrev: boolean;
+  hasNext: boolean;
+  inspectorOpen: boolean;
+  playToggleSeq: number;
+  onClose: () => void;
+  onPrev: () => void;
+  onNext: () => void;
+  onToggleInspector: () => void;
+  onRate: (rating: number) => void;
+  onFlag: (flag: AssetFlag) => void;
+  onSaveCaption: (caption: string) => Promise<void> | void;
+  onRetagVlm: (assetId: number) => Promise<void> | void;
+}
+
+function formatBytes(bytes: number | null): string {
+  if (bytes === null || !Number.isFinite(bytes)) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatLocationBadge(source: LocationSource | null): {
+  label: string;
+  tone: string;
+} {
+  const s = (source ?? '').toLowerCase();
+  if (s === 'manual' || s === 'user_override') {
+    return {
+      label: 'Manual',
+      tone: 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]',
+    };
+  }
+  if (s === 'vlm' || s === 'vlm_inferred') {
+    return {
+      label: 'VLM',
+      tone: 'border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]',
+    };
+  }
+  return {
+    label: 'GPS',
+    tone: 'border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]',
+  };
+}
+
+function qualityTone(val: string | null): string {
+  const v = (val ?? '').toLowerCase();
+  if (v.includes('sharp') || v.includes('good') || v.includes('well') || v.includes('balanced') || v.includes('strong')) {
+    return 'border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)]';
+  }
+  if (v.includes('blur') || v.includes('poor') || v.includes('over') || v.includes('under') || v.includes('bad')) {
+    return 'border-[var(--mm-danger)]/40 bg-[var(--mm-danger)]/12 text-[var(--mm-danger)]';
+  }
+  return 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)]';
+}
+
+export function LoupeView({
+  summary,
+  detail,
+  loadingDetail,
+  index,
+  totalCount,
+  hasPrev,
+  hasNext,
+  inspectorOpen,
+  playToggleSeq,
+  onClose,
+  onPrev,
+  onNext,
+  onToggleInspector,
+  onRate,
+  onFlag,
+  onSaveCaption,
+  onRetagVlm,
+}: LoupeViewProps) {
+  const asset = detail ?? summary;
+  const isVideo = asset.media_type === 'video';
+  const liveVideoUrl = detail?.live_video_url ?? null;
+  const hasLivePlayback = Boolean(asset.has_live_photo && liveVideoUrl);
+
+  const [playingLive, setPlayingLive] = useState(false);
+  const [captionDraft, setCaptionDraft] = useState<string>(detail?.user_caption ?? '');
+  const [savingCaption, setSavingCaption] = useState(false);
+  const [captionSaved, setCaptionSaved] = useState(false);
+  const [retagging, setRetagging] = useState(false);
+  const [retagQueued, setRetagQueued] = useState(false);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const lastPlaySeqRef = useRef<number>(playToggleSeq);
+
+  // Sync draft caption & reset live state on asset change
+  useEffect(() => {
+    setPlayingLive(false);
+    setRetagQueued(false);
+    setCaptionSaved(false);
+    setCaptionDraft(detail?.user_caption ?? '');
+  }, [summary.id, detail?.user_caption]);
+
+  // Handle Space shortcut toggle for video or Live Photo companion
+  useEffect(() => {
+    if (playToggleSeq === lastPlaySeqRef.current) return;
+    lastPlaySeqRef.current = playToggleSeq;
+
+    if (isVideo) {
+      const vid = videoRef.current;
+      if (vid) {
+        if (vid.paused) {
+          void vid.play().catch(() => {});
+        } else {
+          vid.pause();
+        }
+      }
+      return;
+    }
+
+    if (hasLivePlayback) {
+      setPlayingLive((prev) => !prev);
+    }
+  }, [playToggleSeq, isVideo, hasLivePlayback]);
+
+  const handleSaveCaption = async () => {
+    setSavingCaption(true);
+    try {
+      await onSaveCaption(captionDraft);
+      setCaptionSaved(true);
+      setTimeout(() => setCaptionSaved(false), 1800);
+    } finally {
+      setSavingCaption(false);
+    }
+  };
+
+  const handleRetag = async () => {
+    setRetagging(true);
+    try {
+      await onRetagVlm(summary.id);
+      setRetagQueued(true);
+    } finally {
+      setRetagging(false);
+    }
+  };
+
+  const imageUrl =
+    detail?.loupe_url || detail?.original_url || summary.grid_url || summary.micro_url;
+  const videoSrc = detail?.original_url || detail?.loupe_url || '';
+
+  const locationParts = detail?.location
+    ? [
+        detail.location.country,
+        detail.location.region,
+        detail.location.city,
+        detail.location.locality,
+      ].filter((p): p is string => Boolean(p && p.trim()))
+    : [];
+
+  return (
+    <div
+      className="fixed inset-0 z-30 flex flex-col bg-[var(--mm-bg)] text-[var(--mm-fg)]"
+      data-testid="loupe-view"
+    >
+      {/* Top Loupe Toolbar */}
+      <header className="shrink-0 h-11 px-3 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/85 flex items-center justify-between gap-3 select-none">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex items-center gap-1.5 px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius"
+            title="Back to Grid (Esc)"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Grid</span>
+          </button>
+
+          <span className="text-xs font-medium truncate" title={asset.rel_path}>
+            {asset.filename}
+          </span>
+          <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] shrink-0">
+            {index + 1} / {Math.max(totalCount, index + 1).toLocaleString()}
+          </span>
+        </div>
+
+        {/* Center Curation Controls */}
+        <div className="flex items-center gap-2 shrink-0">
+          {/* Star Rating */}
+          <div className="flex items-center gap-0.5 px-2 py-1 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius">
+            {[1, 2, 3, 4, 5].map((star) => (
+              <button
+                key={star}
+                type="button"
+                onClick={() => onRate(asset.rating === star ? 0 : star)}
+                aria-label={`Rate ${star} stars`}
+                className="p-0.5 hover:scale-110 transition-transform"
+              >
+                <Star
+                  className={`w-3.5 h-3.5 ${
+                    star <= asset.rating
+                      ? 'fill-[var(--mm-warning)] text-[var(--mm-warning)]'
+                      : 'text-[var(--mm-fg-muted)]/50'
+                  }`}
+                />
+              </button>
+            ))}
+          </div>
+
+          {/* Pick / Reject / Clear */}
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => onFlag(asset.flag === 'pick' ? 'none' : 'pick')}
+              aria-label="Flag as Pick"
+              title="Pick (p)"
+              className={`px-2 py-1 text-xs border mm-radius flex items-center gap-1 transition-colors ${
+                asset.flag === 'pick'
+                  ? 'border-[var(--mm-success)] bg-[var(--mm-success)]/20 text-[var(--mm-success)]'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>Pick</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onFlag(asset.flag === 'reject' ? 'none' : 'reject')}
+              aria-label="Flag as Reject"
+              title="Reject (x)"
+              className={`px-2 py-1 text-xs border mm-radius flex items-center gap-1 transition-colors ${
+                asset.flag === 'reject'
+                  ? 'border-[var(--mm-danger)] bg-[var(--mm-danger)]/20 text-[var(--mm-danger)]'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Reject</span>
+            </button>
+          </div>
+
+          {/* Live Photo Toggle */}
+          {hasLivePlayback && (
+            <button
+              type="button"
+              onClick={() => setPlayingLive((p) => !p)}
+              title="Play/Pause Live Photo (Space)"
+              className={`px-2 py-1 text-xs font-mono-tabular border mm-radius flex items-center gap-1 ${
+                playingLive
+                  ? 'border-[var(--mm-warning)] bg-[var(--mm-warning)]/20 text-[var(--mm-warning)]'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg)]'
+              }`}
+            >
+              {playingLive ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+              <span>LIVE</span>
+            </button>
+          )}
+        </div>
+
+        {/* Right: Inspector Toggle */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onToggleInspector}
+            aria-label="Toggle Inspector"
+            title="Toggle Inspector (i)"
+            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs border mm-radius transition-colors ${
+              inspectorOpen
+                ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+            }`}
+          >
+            <Info className="w-3.5 h-3.5" />
+            <span>Inspector</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main Loupe Stage + Collapsible Right Inspector */}
+      <div className="flex-1 flex min-h-0">
+        {/* Media Stage */}
+        <div className="flex-1 relative flex items-center justify-center bg-[#0d0e14] overflow-hidden select-none">
+          {/* Prev Button */}
+          <button
+            type="button"
+            onClick={onPrev}
+            disabled={!hasPrev}
+            aria-label="Previous photo"
+            className="absolute left-3 z-10 p-2 rounded-full bg-black/55 hover:bg-black/80 text-white disabled:opacity-20 transition-colors border border-white/10"
+          >
+            <ChevronLeft className="w-5 h-5" />
+          </button>
+
+          {/* Media Renderer */}
+          <div className="w-full h-full flex items-center justify-center p-4">
+            {isVideo ? (
+              <video
+                ref={videoRef}
+                key={videoSrc}
+                src={videoSrc}
+                controls
+                playsInline
+                className="max-w-full max-h-full object-contain mm-radius shadow-2xl"
+              />
+            ) : playingLive && liveVideoUrl ? (
+              <video
+                ref={videoRef}
+                key={liveVideoUrl}
+                src={liveVideoUrl}
+                autoPlay
+                loop
+                playsInline
+                controls
+                className="max-w-full max-h-full object-contain mm-radius shadow-2xl"
+              />
+            ) : imageUrl ? (
+              <img
+                src={imageUrl}
+                alt={asset.filename}
+                className="max-w-full max-h-full object-contain select-none"
+              />
+            ) : (
+              <div className="text-xs text-[var(--mm-fg-muted)] font-mono-tabular">
+                Preview unavailable for {asset.filename}
+              </div>
+            )}
+          </div>
+
+          {/* Next Button */}
+          <button
+            type="button"
+            onClick={onNext}
+            disabled={!hasNext}
+            aria-label="Next photo"
+            className="absolute right-3 z-10 p-2 rounded-full bg-black/55 hover:bg-black/80 text-white disabled:opacity-20 transition-colors border border-white/10"
+          >
+            <ChevronRight className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Collapsible Right Inspector Sidebar */}
+        {inspectorOpen && (
+          <aside
+            aria-label="Asset Inspector"
+            data-testid="loupe-inspector"
+            className="w-80 xl:w-96 shrink-0 border-l border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] overflow-y-auto p-4 space-y-5 text-xs"
+          >
+            {/* File Section */}
+            <section className="space-y-1.5">
+              <div className="flex items-start justify-between gap-2">
+                <h2 className="text-sm font-semibold text-[var(--mm-fg)] break-all leading-snug">
+                  {asset.filename}
+                </h2>
+                <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular uppercase border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] rounded shrink-0">
+                  {asset.media_type}
+                </span>
+              </div>
+              <p className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] break-all">
+                {asset.rel_path}
+              </p>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+                {asset.width && asset.height && (
+                  <span>
+                    {asset.width} × {asset.height}
+                  </span>
+                )}
+                {detail && <span>{formatBytes(detail.byte_size)}</span>}
+                {asset.captured_at && <span>{asset.captured_at.replace('T', ' ').slice(0, 19)}</span>}
+              </div>
+            </section>
+
+            {/* Caption Editor */}
+            <section className="space-y-1.5 pt-3 border-t border-[var(--mm-border)]">
+              <label
+                htmlFor="loupe-caption"
+                className="text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)] block"
+              >
+                Caption
+              </label>
+              <textarea
+                id="loupe-caption"
+                rows={2}
+                value={captionDraft}
+                onChange={(e) => setCaptionDraft(e.target.value)}
+                placeholder="Add a personal note or caption…"
+                className="w-full px-2.5 py-1.5 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] mm-radius resize-none"
+              />
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] text-[var(--mm-success)]">
+                  {captionSaved ? 'Saved' : ''}
+                </span>
+                <button
+                  type="button"
+                  disabled={savingCaption}
+                  onClick={() => void handleSaveCaption()}
+                  className="px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+                >
+                  {savingCaption ? 'Saving…' : 'Save Caption'}
+                </button>
+              </div>
+            </section>
+
+            {loadingDetail && !detail ? (
+              <div className="py-4 text-center text-[var(--mm-fg-muted)] font-mono-tabular">
+                Loading full metadata…
+              </div>
+            ) : (
+              <>
+                {/* EXIF Camera / Lens / Exposure Block */}
+                <section className="space-y-2 pt-3 border-t border-[var(--mm-border)]">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                    <Camera className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                    <span>EXIF & Exposure</span>
+                  </div>
+                  {detail?.metadata ? (
+                    <div className="space-y-2 bg-[var(--mm-bg)]/70 border border-[var(--mm-border)]/70 p-2.5 mm-radius">
+                      <div className="text-xs font-medium text-[var(--mm-fg)]">
+                        {[detail.metadata.camera_make, detail.metadata.camera_model]
+                          .filter(Boolean)
+                          .join(' ') || 'Unknown Camera'}
+                      </div>
+                      {detail.metadata.lens_model && (
+                        <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                          {detail.metadata.lens_model}
+                        </div>
+                      )}
+                      <div className="grid grid-cols-4 gap-1.5 pt-1 font-mono-tabular text-[11px]">
+                        <div className="px-1.5 py-1 bg-[var(--mm-bg-elevated)] rounded text-center">
+                          <div className="text-[9px] text-[var(--mm-fg-muted)]">FOCAL</div>
+                          <div>
+                            {detail.metadata.focal_length_mm
+                              ? `${detail.metadata.focal_length_mm}mm`
+                              : '—'}
+                          </div>
+                        </div>
+                        <div className="px-1.5 py-1 bg-[var(--mm-bg-elevated)] rounded text-center">
+                          <div className="text-[9px] text-[var(--mm-fg-muted)]">APERTURE</div>
+                          <div>
+                            {detail.metadata.aperture ? `f/${detail.metadata.aperture}` : '—'}
+                          </div>
+                        </div>
+                        <div className="px-1.5 py-1 bg-[var(--mm-bg-elevated)] rounded text-center">
+                          <div className="text-[9px] text-[var(--mm-fg-muted)]">SHUTTER</div>
+                          <div>{detail.metadata.shutter_speed ?? '—'}</div>
+                        </div>
+                        <div className="px-1.5 py-1 bg-[var(--mm-bg-elevated)] rounded text-center">
+                          <div className="text-[9px] text-[var(--mm-fg-muted)]">ISO</div>
+                          <div>{detail.metadata.iso ?? '—'}</div>
+                        </div>
+                      </div>
+                      {detail.metadata.gps_lat !== null && detail.metadata.gps_lon !== null && (
+                        <div className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)] pt-0.5">
+                          GPS {detail.metadata.gps_lat.toFixed(5)}, {detail.metadata.gps_lon.toFixed(5)}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-[var(--mm-fg-muted)]">No EXIF data available.</p>
+                  )}
+                </section>
+
+                {/* GeoNames Location Hierarchy */}
+                <section className="space-y-2 pt-3 border-t border-[var(--mm-border)]">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                      <MapPin className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                      <span>Location</span>
+                    </div>
+                    {detail?.location?.source && (
+                      <span
+                        className={`px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold border rounded ${
+                          formatLocationBadge(detail.location.source).tone
+                        }`}
+                      >
+                        {formatLocationBadge(detail.location.source).label}
+                      </span>
+                    )}
+                  </div>
+
+                  {locationParts.length > 0 ? (
+                    <div className="bg-[var(--mm-bg)]/70 border border-[var(--mm-border)]/70 p-2.5 mm-radius text-xs text-[var(--mm-fg)]">
+                      {locationParts.join(' › ')}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-[var(--mm-fg-muted)]">No location resolved.</p>
+                  )}
+                </section>
+
+                {/* Local VLM Structured Annotation */}
+                <section className="space-y-2.5 pt-3 border-t border-[var(--mm-border)]">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                      <Sparkles className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                      <span>Local VLM</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={retagging}
+                      onClick={() => void handleRetag()}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${retagging ? 'animate-spin' : ''}`} />
+                      <span>{retagQueued ? 'Queued' : 'Re-tag with Local VLM'}</span>
+                    </button>
+                  </div>
+
+                  {detail?.vlm ? (
+                    <div className="space-y-3 bg-[var(--mm-bg)]/70 border border-[var(--mm-border)]/70 p-3 mm-radius">
+                      {detail.vlm.model_id && (
+                        <div className="flex items-center justify-between text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                          <span>{detail.vlm.model_id}</span>
+                          {detail.vlm.aesthetic_tier !== null && (
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] font-semibold">
+                              Tier {detail.vlm.aesthetic_tier}/5
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {detail.vlm.scene_summary && (
+                        <p className="text-xs leading-relaxed text-[var(--mm-fg)]">
+                          {detail.vlm.scene_summary}
+                        </p>
+                      )}
+
+                      {/* Quality Badges */}
+                      <div className="flex flex-wrap gap-1.5">
+                        {detail.vlm.quality_sharpness && (
+                          <span
+                            className={`px-1.5 py-0.5 text-[10px] font-mono-tabular border rounded ${qualityTone(
+                              detail.vlm.quality_sharpness,
+                            )}`}
+                          >
+                            sharpness: {detail.vlm.quality_sharpness}
+                          </span>
+                        )}
+                        {detail.vlm.quality_exposure && (
+                          <span
+                            className={`px-1.5 py-0.5 text-[10px] font-mono-tabular border rounded ${qualityTone(
+                              detail.vlm.quality_exposure,
+                            )}`}
+                          >
+                            exposure: {detail.vlm.quality_exposure}
+                          </span>
+                        )}
+                        {detail.vlm.quality_framing && (
+                          <span
+                            className={`px-1.5 py-0.5 text-[10px] font-mono-tabular border rounded ${qualityTone(
+                              detail.vlm.quality_framing,
+                            )}`}
+                          >
+                            framing: {detail.vlm.quality_framing}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Setting / Lighting / Mood */}
+                      {(detail.vlm.setting || detail.vlm.lighting || detail.vlm.mood.length > 0) && (
+                        <div className="space-y-1 text-[11px] text-[var(--mm-fg-muted)]">
+                          {detail.vlm.setting && (
+                            <div>
+                              <span className="text-[var(--mm-fg)]/70">Setting: </span>
+                              {detail.vlm.setting}
+                            </div>
+                          )}
+                          {detail.vlm.lighting && (
+                            <div>
+                              <span className="text-[var(--mm-fg)]/70">Lighting: </span>
+                              {detail.vlm.lighting}
+                            </div>
+                          )}
+                          {detail.vlm.mood.length > 0 && (
+                            <div>
+                              <span className="text-[var(--mm-fg)]/70">Mood: </span>
+                              {detail.vlm.mood.join(', ')}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Tag Chips */}
+                      {detail.vlm.tags.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {detail.vlm.tags.map((tag) => (
+                            <span
+                              key={tag}
+                              className="px-1.5 py-0.5 text-[10px] bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] text-[var(--mm-fg)] rounded"
+                            >
+                              #{tag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {detail.vlm.is_screenshot_or_doc && (
+                        <div className="text-[10px] font-mono-tabular px-1.5 py-0.5 inline-block rounded border border-[var(--mm-warning)]/40 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]">
+                          Screenshot / Document
+                        </div>
+                      )}
+
+                      {detail.vlm.ocr_text && (
+                        <div className="pt-1 border-t border-[var(--mm-border)]/60">
+                          <div className="text-[10px] uppercase text-[var(--mm-fg-muted)] mb-1">
+                            OCR Text
+                          </div>
+                          <p className="font-mono-tabular text-[11px] text-[var(--mm-fg)]/85 whitespace-pre-wrap">
+                            {detail.vlm.ocr_text}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-[var(--mm-fg-muted)]">
+                      Not yet tagged by local VLM.
+                    </p>
+                  )}
+                </section>
+              </>
+            )}
+          </aside>
+        )}
+      </div>
+    </div>
+  );
+}

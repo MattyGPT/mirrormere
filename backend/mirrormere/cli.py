@@ -1,0 +1,620 @@
+"""Typer CLI entrypoint (`mirrormere`) for server, worker, launcher, scanning, and headless control."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+import webbrowser
+from pathlib import Path
+from typing import Annotated, Any
+
+import httpx
+import typer
+import uvicorn
+
+from mirrormere import APP_NAME, __version__
+from mirrormere.api.app import create_app
+from mirrormere.api.security import validate_bind_host
+from mirrormere.config import BootstrapConfig, get_repo_root, load_bootstrap_config
+from mirrormere.db.connection import Database
+from mirrormere.db.geonames import get_geonames_status
+from mirrormere.db.queries import jobs as jobs_q
+from mirrormere.db.queries import libraries as libs_q
+from mirrormere.db.queries import settings as settings_q
+from mirrormere.models import LibraryCreate
+
+app = typer.Typer(
+    name="mirrormere",
+    help="Mirrormere — local-first, AI-assisted photo library manager.",
+    no_args_is_help=True,
+)
+
+
+def _open_migrated_db(config: BootstrapConfig) -> Database:
+    config.ensure_directories()
+    db = Database(config.catalog_db_path)
+    db.migrate(backups_dir=config.backups_dir)
+    return db
+
+
+def _is_api_healthy(url: str, *, timeout: float = 1.0) -> bool:
+    try:
+        resp = httpx.get(f"{url.rstrip('/')}/api/bootstrap", timeout=timeout)
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
+def _find_chromium_binary() -> str | None:
+    """Locate Chromium/Chrome/Edge across Linux, macOS, and Windows for --app= launches."""
+    for name in (
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+        "msedge",
+        "microsoft-edge",
+        "brave-browser",
+    ):
+        found = shutil.which(name)
+        if found:
+            return found
+
+    system = platform.system()
+    if system == "Darwin":
+        for mac_path in (
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ):
+            if Path(mac_path).is_file():
+                return mac_path
+    elif system == "Windows":
+        for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            base = os.environ.get(env_key)
+            if not base:
+                continue
+            for rel in (
+                r"Google\Chrome\Application\chrome.exe",
+                r"Microsoft\Edge\Application\msedge.exe",
+                r"Chromium\Application\chrome.exe",
+            ):
+                candidate = Path(base) / rel
+                if candidate.is_file():
+                    return str(candidate)
+    return None
+
+
+def _launch_app_window(url: str) -> str:
+    """Launch Mirrormere UI using Omarchy webapp launcher, browser --app=, or webbrowser fallback."""
+    omarchy_launcher = shutil.which("omarchy-launch-webapp")
+    if omarchy_launcher:
+        subprocess.Popen(
+            [omarchy_launcher, url],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return "omarchy-launch-webapp"
+
+    chromium = _find_chromium_binary()
+    if chromium:
+        subprocess.Popen(
+            [chromium, f"--app={url}", "--class=Mirrormere"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return chromium
+
+    webbrowser.open(url)
+    return "webbrowser"
+
+
+def _resolve_cli_command() -> list[str]:
+    """Resolve the command prefix to spawn sibling `mirrormere` subprocesses cleanly."""
+    exe = shutil.which("mirrormere")
+    if exe:
+        return [exe]
+    venv_bin = Path(sys.executable).parent / "mirrormere"
+    if venv_bin.is_file() and os.access(venv_bin, os.X_OK):
+        return [str(venv_bin)]
+    return [sys.executable, "-m", "mirrormere.cli"]
+
+
+def _load_build_geonames_module():
+    script_path = get_repo_root() / "scripts" / "build-geonames.py"
+    if not script_path.is_file():
+        raise FileNotFoundError(f"GeoNames builder script not found at {script_path}")
+    spec = importlib.util.spec_from_file_location("mirrormere_build_geonames", script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load GeoNames builder from {script_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@app.command()
+def serve(
+    host: str | None = typer.Option(None, "--host", help="Bind host (defaults to 127.0.0.1)."),
+    port: int | None = typer.Option(None, "--port", help="Bind port (defaults to 8742)."),
+    allow_remote: bool = typer.Option(
+        False,
+        "--allow-remote",
+        help="Explicit opt-in to bind a non-loopback address (requires bearer token).",
+    ),
+    bearer_token: str | None = typer.Option(
+        None,
+        "--bearer-token",
+        envvar="MIRRORMERE_BEARER_TOKEN",
+        help="Bearer token required when --allow-remote is enabled.",
+    ),
+) -> None:
+    """Run the Mirrormere FastAPI server (strictly loopback by default)."""
+    config = load_bootstrap_config()
+    bind_host = host if host is not None else config.bind_host
+    bind_port = port if port is not None else config.port
+
+    try:
+        validate_bind_host(bind_host, allow_remote=allow_remote, bearer_token=bearer_token)
+    except ValueError as exc:
+        typer.secho(f"Security error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+
+    extra_hosts = (bind_host,) if allow_remote else ()
+    fastapi_app = create_app(
+        config=config,
+        allowed_ports=(bind_port, 5173),
+        extra_allowed_hosts=extra_hosts,
+        allow_test_hosts=False,
+        bearer_token=bearer_token if allow_remote else None,
+    )
+    uvicorn.run(fastapi_app, host=bind_host, port=bind_port, log_level="info")
+
+
+@app.command()
+def worker() -> None:
+    """Run the background ingestion, proxy, GeoNames, and local VLM worker supervisor."""
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        from mirrormere.worker.supervisor import WorkerSupervisor
+    except ImportError as exc:
+        db.close()
+        typer.secho(
+            f"Background worker module is not available: {exc}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+
+    supervisor = WorkerSupervisor(db, config)
+    try:
+        if hasattr(supervisor, "run_forever"):
+            supervisor.run_forever()
+        elif hasattr(supervisor, "run"):
+            supervisor.run()
+        else:
+            supervisor.start()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if hasattr(supervisor, "stop"):
+            supervisor.stop()
+        db.close()
+
+
+@app.command(name="open")
+def open_app(
+    port: int | None = typer.Option(None, "--port", help="API port (defaults to 8742)."),
+    host: str = typer.Option("127.0.0.1", "--host", help="Loopback host (default 127.0.0.1)."),
+    no_browser: bool = typer.Option(
+        False,
+        "--no-browser",
+        help="Ensure API and worker are running without launching a window.",
+    ),
+    wait_seconds: float = typer.Option(
+        15.0,
+        "--wait-seconds",
+        help="Maximum seconds to wait for API readiness.",
+    ),
+) -> None:
+    """Ensure API + worker are running locally and open Mirrormere in an app window."""
+    config = load_bootstrap_config()
+    target_port = port if port is not None else config.port
+    url = f"http://{host}:{target_port}"
+
+    try:
+        validate_bind_host(host)
+    except ValueError as exc:
+        typer.secho(f"Security error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+
+    if not _is_api_healthy(url, timeout=1.0):
+        config.ensure_directories()
+        logs_dir = config.data_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        cli_cmd = _resolve_cli_command()
+
+        api_log = (logs_dir / "api.log").open("ab")
+        worker_log = (logs_dir / "worker.log").open("ab")
+        try:
+            subprocess.Popen(
+                [*cli_cmd, "serve", "--host", host, "--port", str(target_port)],
+                stdout=api_log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            subprocess.Popen(
+                [*cli_cmd, "worker"],
+                stdout=worker_log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        finally:
+            api_log.close()
+            worker_log.close()
+
+        deadline = time.monotonic() + wait_seconds
+        ready = False
+        while time.monotonic() < deadline:
+            if _is_api_healthy(url, timeout=0.5):
+                ready = True
+                break
+            time.sleep(0.25)
+
+        if not ready:
+            typer.secho(
+                f"Timed out waiting for Mirrormere API at {url}/api/bootstrap "
+                f"(check {logs_dir / 'api.log'})",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
+    if no_browser:
+        typer.echo(f"Mirrormere is ready at {url}")
+        return
+
+    launcher = _launch_app_window(url)
+    typer.echo(f"Opened {APP_NAME} at {url} via {launcher}")
+
+
+@app.command()
+def scan(
+    path: Annotated[Path, typer.Argument(help="Read-only photo library directory to scan.")],
+    name: Annotated[str | None, typer.Option("--name", help="Display name for the library.")] = None,
+    sync: Annotated[
+        bool,
+        typer.Option("--sync", help="Run reconciliation + fast ingest synchronously in-process."),
+    ] = False,
+) -> None:
+    """Register (if needed) and scan a photo library directory strictly read-only."""
+    expanded = path.expanduser()
+    if not expanded.exists() or not expanded.is_dir():
+        typer.secho(f"Directory does not exist: {path}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2)
+    resolved = expanded.resolve()
+    if not os.access(resolved, os.R_OK | os.X_OK):
+        typer.secho(f"Directory is not readable: {resolved}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2)
+
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        with db.write_tx() as conn:
+            existing_libs = libs_q.list_libraries(conn)
+            lib = next((item for item in existing_libs if item.root_path == str(resolved)), None)
+            if lib is None:
+                lib_name = (name or resolved.name or "Photos").strip()
+                lib = libs_q.create_library(
+                    conn,
+                    LibraryCreate(name=lib_name, root_path=str(resolved)),
+                )
+                typer.echo(f"Registered read-only library #{lib.id}: {lib.name} ({lib.root_path})")
+            else:
+                typer.echo(f"Using existing library #{lib.id}: {lib.name} ({lib.root_path})")
+
+            if not sync:
+                job_id, created = jobs_q.enqueue_job(
+                    conn,
+                    lane="ingest_fast",
+                    job_type="scan_dir",
+                    dedupe_key=f"scan_dir:{lib.id}",
+                    priority=10,
+                    payload={"library_id": lib.id, "trigger_source": "manual"},
+                )
+                typer.echo(
+                    f"Enqueued scan_dir job #{job_id} (created={created}) for library #{lib.id}"
+                )
+                return
+
+        # Synchronous in-process reconcile + fast ingest
+        try:
+            from mirrormere.worker.handlers.scanner import reconcile_library
+        except ImportError as exc:
+            typer.secho(
+                f"Worker scanner module is not available for --sync: {exc}",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=1) from exc
+
+        result = reconcile_library(db, lib.id, trigger_source="manual")
+        typer.echo(f"Reconciled library #{lib.id}: {result}")
+
+        try:
+            from mirrormere.worker import run_worker_once
+
+            processed = 0
+            while True:
+                batch = run_worker_once(db, config, lanes=("ingest_fast",))
+                processed += batch
+                if batch == 0:
+                    break
+            typer.echo(f"Processed {processed} fast-ingest jobs synchronously.")
+        except ImportError:
+            pass
+    finally:
+        db.close()
+
+
+@app.command()
+def status(
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+) -> None:
+    """Display library catalog, pipeline lanes, GeoNames, and offline mode status."""
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        with db.read_conn() as conn:
+            libs = libs_q.list_libraries(conn)
+            pipeline_status = jobs_q.get_pipeline_status(conn)
+            settings_version = settings_q.get_settings_version(conn)
+            offline_mode = settings_q.is_offline_mode(conn)
+            total_assets = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM assets WHERE status = 'active' AND primary_asset_id IS NULL"
+                ).fetchone()[0]
+            )
+        geonames = get_geonames_status(config.geonames_db_path)
+
+        payload: dict[str, Any] = {
+            "app_name": APP_NAME,
+            "version": __version__,
+            "data_dir": str(config.data_dir),
+            "cache_dir": str(config.cache_dir),
+            "settings_version": settings_version,
+            "offline_mode": offline_mode,
+            "total_assets": total_assets,
+            "libraries": [lib.model_dump() for lib in libs],
+            "pipeline": pipeline_status.model_dump(),
+            "geonames": geonames.model_dump(),
+        }
+
+        if as_json:
+            typer.echo(json.dumps(payload, indent=2))
+            return
+
+        typer.echo(f"{APP_NAME} v{__version__}")
+        typer.echo(f"  Data dir:       {config.data_dir}")
+        typer.echo(f"  Offline mode:   {'ON' if offline_mode else 'OFF'} (settings v{settings_version})")
+        typer.echo(f"  Libraries:      {len(libs)} ({total_assets} active assets)")
+        for lib in libs:
+            avail = "available" if lib.is_available else "UNAVAILABLE"
+            typer.echo(f"    - [{lib.id}] {lib.name}: {lib.root_path} ({lib.asset_count} assets, {avail})")
+        typer.echo(
+            f"  Jobs:           queued={pipeline_status.counts.queued} "
+            f"running={pipeline_status.counts.running} "
+            f"succeeded={pipeline_status.counts.succeeded} "
+            f"failed={pipeline_status.counts.failed} "
+            f"dead_letter={pipeline_status.counts.dead_letter}"
+        )
+        typer.echo("  Lanes:")
+        for lane in pipeline_status.lanes:
+            typer.echo(
+                f"    - {lane.lane:<12} state={lane.state:<22} "
+                f"circuit={lane.circuit_state:<9} conc={lane.concurrency_limit} "
+                f"queued={lane.queued} running={lane.running}"
+            )
+        typer.echo(
+            f"  GeoNames:       installed={geonames.installed} "
+            f"places={geonames.place_count} landmarks={geonames.has_landmarks}"
+        )
+    finally:
+        db.close()
+
+
+@app.command()
+def pause(
+    lane: str | None = typer.Argument(None, help="Optional pipeline lane name; omit to pause all."),
+) -> None:
+    """Pause one pipeline lane or all background lanes."""
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        with db.write_tx() as conn:
+            if lane is not None:
+                ok = jobs_q.pause_lane(conn, lane)
+                if not ok:
+                    typer.secho(f"Unknown pipeline lane: {lane}", fg=typer.colors.RED, err=True)
+                    raise typer.Exit(code=1)
+                typer.echo(f"Paused lane: {lane}")
+            else:
+                count = jobs_q.pause_all_lanes(conn)
+                typer.echo(f"Paused {count} background pipeline lanes.")
+    finally:
+        db.close()
+
+
+@app.command()
+def resume(
+    lane: str | None = typer.Argument(None, help="Optional pipeline lane name; omit to resume all."),
+) -> None:
+    """Resume one pipeline lane or all lanes (honoring offline mode for cloud_optin)."""
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        with db.write_tx() as conn:
+            if lane is not None:
+                ok = jobs_q.resume_lane(conn, lane)
+                if not ok:
+                    typer.secho(f"Unknown pipeline lane: {lane}", fg=typer.colors.RED, err=True)
+                    raise typer.Exit(code=1)
+                typer.echo(f"Resumed lane: {lane}")
+            else:
+                count = jobs_q.resume_all_lanes(conn)
+                typer.echo(f"Resumed {count} pipeline lanes.")
+    finally:
+        db.close()
+
+
+@app.command()
+def offline(
+    mode: str = typer.Argument(..., help="'on' to block all cloud AI calls, or 'off' to allow opt-in cloud."),
+) -> None:
+    """Toggle global offline_mode on or off."""
+    normalized = mode.strip().lower()
+    if normalized not in ("on", "off"):
+        typer.secho("Mode must be 'on' or 'off'.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2)
+
+    enabled = normalized == "on"
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        with db.write_tx() as conn:
+            new_version, _ = settings_q.patch_settings(
+                conn,
+                {"offline_mode": "true" if enabled else "false"},
+            )
+        typer.echo(f"Offline mode is now {'ON' if enabled else 'OFF'} (settings v{new_version})")
+    finally:
+        db.close()
+
+
+@app.command(name="build-geonames")
+def build_geonames(
+    from_local_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--from-local-dir",
+            help="Build offline from a local directory containing GeoNames dumps/fixtures.",
+        ),
+    ] = None,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            help="Destination SQLite path (defaults to DATA_DIR/reference/geonames.db).",
+        ),
+    ] = None,
+    no_landmarks: Annotated[
+        bool,
+        typer.Option(
+            "--no-landmarks",
+            help="Disable default --enrich-landmarks pack (parks, monuments, peaks, neighborhoods).",
+        ),
+    ] = False,
+    landmark_countries: Annotated[
+        str | None,
+        typer.Option(
+            "--landmark-countries",
+            help="Comma-separated ISO-2 country codes for landmark enrichment.",
+        ),
+    ] = None,
+) -> None:
+    """Build offline GeoNames R-tree database (with --enrich-landmarks enabled by default)."""
+    config = load_bootstrap_config()
+    config.ensure_directories()
+    target_output = output if output is not None else config.geonames_db_path
+
+    module = _load_build_geonames_module()
+    countries = (
+        tuple(c.strip().upper() for c in landmark_countries.split(",") if c.strip())
+        if landmark_countries
+        else module.DEFAULT_LANDMARK_COUNTRIES
+    )
+    summary = module.build_geonames_db(
+        output_path=target_output,
+        from_local_dir=from_local_dir,
+        enrich_landmarks=not no_landmarks,
+        landmark_countries=countries,
+    )
+    typer.echo(
+        f"Built {summary['output']} "
+        f"(places={summary['place_count']}, countries={summary['countries']}, "
+        f"has_landmarks={summary['has_landmarks']})"
+    )
+
+
+@app.command(name="install-desktop")
+def install_desktop(
+    xdg_data_home: Annotated[
+        Path | None,
+        typer.Option(
+            "--xdg-data-home",
+            help="Override XDG_DATA_HOME (defaults to $XDG_DATA_HOME or ~/.local/share).",
+        ),
+    ] = None,
+) -> None:
+    """Install Mirrormere .desktop launcher and SVG icon into user XDG directories."""
+    repo_root = get_repo_root()
+    desktop_template = repo_root / "share" / "mirrormere.desktop.in"
+    icon_src = repo_root / "share" / "mirrormere.svg"
+
+    if not desktop_template.is_file() or not icon_src.is_file():
+        typer.secho(
+            f"Missing desktop assets in {repo_root / 'share'}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    base_data = (
+        xdg_data_home.expanduser()
+        if xdg_data_home is not None
+        else Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")).expanduser()
+    )
+    apps_dir = base_data / "applications"
+    icons_dir = base_data / "icons" / "hicolor" / "scalable" / "apps"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    icons_dir.mkdir(parents=True, exist_ok=True)
+
+    icon_dest = icons_dir / "mirrormere.svg"
+    shutil.copy2(icon_src, icon_dest)
+    os.chmod(icon_dest, 0o644)
+
+    exec_cmd = " ".join(_resolve_cli_command()) + " open"
+    rendered = (
+        desktop_template.read_text(encoding="utf-8")
+        .replace("@EXEC@", exec_cmd)
+        .replace("@ICON@", str(icon_dest))
+    )
+    desktop_dest = apps_dir / "mirrormere.desktop"
+    desktop_dest.write_text(rendered, encoding="utf-8")
+    os.chmod(desktop_dest, 0o644)
+
+    updater = shutil.which("update-desktop-database")
+    if updater:
+        subprocess.run(
+            [updater, str(apps_dir)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+    typer.echo(f"Installed desktop entry: {desktop_dest}")
+    typer.echo(f"Installed SVG icon:      {icon_dest}")
+    typer.echo(f"Exec command:            {exec_cmd}")
+
+
+if __name__ == "__main__":
+    app()

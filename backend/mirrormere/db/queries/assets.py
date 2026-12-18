@@ -24,24 +24,36 @@ from mirrormere.models import (
 _FTS_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
-def encode_cursor(captured_at_utc: str, asset_id: int) -> str:
-    """Encode a keyset pagination cursor for (captured_at_utc, id)."""
-    payload = json.dumps({"t": captured_at_utc, "id": asset_id}, separators=(",", ":")).encode(
-        "utf-8"
-    )
+def encode_cursor(
+    captured_at_utc: str,
+    asset_id: int,
+    total_count: int | None = None,
+) -> str:
+    """Encode a keyset pagination cursor for (captured_at_utc, id) with optional cached count."""
+    obj: dict[str, Any] = {"t": captured_at_utc, "id": asset_id}
+    if total_count is not None:
+        obj["c"] = int(total_count)
+    payload = json.dumps(obj, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(payload).decode("ascii")
 
 
-def decode_cursor(cursor: str) -> tuple[str, int]:
-    """Decode a keyset pagination cursor back into (captured_at_utc, asset_id)."""
+def _decode_cursor_with_count(cursor: str) -> tuple[str, int, int | None]:
+    """Decode cursor into (captured_at_utc, asset_id, optional_total_count)."""
     try:
         raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
         data = json.loads(raw.decode("utf-8"))
         ts = str(data["t"])
         aid = int(data["id"])
-        return ts, aid
+        cached_count = int(data["c"]) if "c" in data and data["c"] is not None else None
+        return ts, aid, cached_count
     except Exception as exc:
         raise ValueError(f"Invalid pagination cursor: {cursor!r}") from exc
+
+
+def decode_cursor(cursor: str) -> tuple[str, int]:
+    """Decode a keyset pagination cursor back into (captured_at_utc, asset_id)."""
+    ts, aid, _ = _decode_cursor_with_count(cursor)
+    return ts, aid
 
 
 def sanitize_fts_query(raw_query: str) -> str | None:
@@ -191,18 +203,44 @@ def list_assets(
             base_where.append("a.filename LIKE ?")
             base_params.append(f"%{q.strip()}%")
 
-    count_join = "LEFT JOIN asset_locations l ON l.asset_id = a.id" if need_location_join else ""
-    count_sql = f"SELECT COUNT(*) FROM assets a {count_join} WHERE {' AND '.join(base_where)}"
-    total_count = int(conn.execute(count_sql, base_params).fetchone()[0])
+    cursor_ts: str | None = None
+    cursor_id: int | None = None
+    cached_total_count: int | None = None
+    if cursor:
+        cursor_ts, cursor_id, cached_total_count = _decode_cursor_with_count(cursor)
+
+    if cached_total_count is not None:
+        total_count = cached_total_count
+    else:
+        is_unfiltered_active = (
+            not include_hidden
+            and library_id is None
+            and media_type is None
+            and min_rating is None
+            and flag is None
+            and year is None
+            and month is None
+            and not need_location_join
+            and not (q is not None and q.strip())
+        )
+        if is_unfiltered_active:
+            count_sql = (
+                "SELECT COUNT(*) FROM assets a INDEXED BY idx_assets_timeline_active "
+                "WHERE a.status = 'active' AND a.primary_asset_id IS NULL"
+            )
+            total_count = int(conn.execute(count_sql).fetchone()[0])
+        else:
+            count_join = (
+                "LEFT JOIN asset_locations l ON l.asset_id = a.id" if need_location_join else ""
+            )
+            count_sql = f"SELECT COUNT(*) FROM assets a {count_join} WHERE {' AND '.join(base_where)}"
+            total_count = int(conn.execute(count_sql, base_params).fetchone()[0])
 
     page_where = list(base_where)
     page_params = list(base_params)
-    if cursor:
-        cursor_ts, cursor_id = decode_cursor(cursor)
-        page_where.append(
-            "(a.captured_at_utc < ? OR (a.captured_at_utc = ? AND a.id < ?))"
-        )
-        page_params.extend([cursor_ts, cursor_ts, cursor_id])
+    if cursor_ts is not None and cursor_id is not None:
+        page_where.append("(a.captured_at_utc, a.id) < (?, ?)")
+        page_params.extend([cursor_ts, cursor_id])
 
     page_params.append(clamped_limit + 1)
 
@@ -232,11 +270,19 @@ def list_assets(
                   AND ap.pair_type = 'live_photo'
                   AND ap.status = 'active'
             ) AS has_live_photo,
-            EXISTS (
-                SELECT 1 FROM asset_pairs ap
-                WHERE (ap.primary_asset_id = a.id OR ap.secondary_asset_id = a.id)
-                  AND ap.pair_type = 'raw_jpeg'
-                  AND ap.status = 'active'
+            (
+                EXISTS (
+                    SELECT 1 FROM asset_pairs ap
+                    WHERE ap.primary_asset_id = a.id
+                      AND ap.pair_type = 'raw_jpeg'
+                      AND ap.status = 'active'
+                )
+                OR EXISTS (
+                    SELECT 1 FROM asset_pairs ap
+                    WHERE ap.secondary_asset_id = a.id
+                      AND ap.pair_type = 'raw_jpeg'
+                      AND ap.status = 'active'
+                )
             ) AS has_raw_pair
         FROM assets a
         LEFT JOIN asset_locations l ON l.asset_id = a.id
@@ -254,7 +300,11 @@ def list_assets(
     next_cursor: str | None = None
     if has_more and page_rows:
         last = page_rows[-1]
-        next_cursor = encode_cursor(str(last["captured_at_utc"]), int(last["id"]))
+        next_cursor = encode_cursor(
+            str(last["captured_at_utc"]),
+            int(last["id"]),
+            total_count=total_count,
+        )
 
     return AssetListResponse(items=items, next_cursor=next_cursor, total_count=total_count)
 

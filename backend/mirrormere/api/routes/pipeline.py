@@ -1,0 +1,161 @@
+"""Pipeline status, lane pause/resume controls, and manual VLM re-tag triggers."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
+
+from mirrormere.api.events import EventHub
+from mirrormere.api.routes.settings import probe_llama_models
+from mirrormere.db.connection import Database
+from mirrormere.db.queries import jobs as jobs_q
+from mirrormere.db.queries import settings as settings_q
+from mirrormere.models import LlamaStatusOut, PipelineStatus
+
+router = APIRouter(prefix="/api/pipeline", tags=["pipeline"])
+
+_LLAMA_STATUS_CACHE_TTL_SEC = 2.0
+
+
+async def _get_llama_status(request: Request, base_url: str) -> LlamaStatusOut:
+    """Query llama-server /v1/models with a short TTL cache so polling stays snappy."""
+    cache: dict[str, tuple[float, LlamaStatusOut]] = getattr(
+        request.app.state, "llama_status_cache", {}
+    )
+    now = time.monotonic()
+    cached = cache.get(base_url)
+    if cached is not None and (now - cached[0]) < _LLAMA_STATUS_CACHE_TTL_SEC:
+        return cached[1]
+
+    # Allow tests to disable live localhost probes against real host services
+    if not getattr(request.app.state, "probe_llama_in_status", True):
+        status = LlamaStatusOut(
+            reachable=False,
+            base_url=base_url,
+            loaded_models=[],
+            active_model=None,
+        )
+        return status
+
+    probe = await probe_llama_models(base_url, timeout=0.4)
+    loaded = [m.id for m in probe.models if m.loaded]
+    status = LlamaStatusOut(
+        reachable=probe.reachable,
+        base_url=base_url,
+        loaded_models=loaded,
+        active_model=loaded[0] if loaded else None,
+    )
+    cache[base_url] = (now, status)
+    request.app.state.llama_status_cache = cache
+    return status
+
+
+async def _build_pipeline_status(request: Request) -> PipelineStatus:
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        base_url = (
+            settings_q.get_setting(conn, "llama_base_url")
+            or settings_q.get_setting(conn, "vlm_base_url")
+            or "http://127.0.0.1:1234"
+        )
+    llama_status = await _get_llama_status(request, base_url)
+    with db.read_conn() as conn:
+        return jobs_q.get_pipeline_status(conn, llama_status=llama_status)
+
+
+@router.get("/status", response_model=PipelineStatus)
+async def get_pipeline_status_endpoint(request: Request) -> PipelineStatus:
+    """Return current state of all 6 pipeline lanes, job counts, llama-server, and offline mode."""
+    return await _build_pipeline_status(request)
+
+
+@router.post("/lanes/{lane}/pause", response_model=PipelineStatus)
+async def pause_lane_endpoint(request: Request, lane: str) -> PipelineStatus:
+    """Pause a single pipeline lane."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+
+    with db.write_tx() as conn:
+        ok = jobs_q.pause_lane(conn, lane)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Unknown pipeline lane: {lane}")
+
+    status = await _build_pipeline_status(request)
+    hub.publish("pipeline_progress", status.model_dump())
+    return status
+
+
+@router.post("/lanes/{lane}/resume", response_model=PipelineStatus)
+async def resume_lane_endpoint(request: Request, lane: str) -> PipelineStatus:
+    """Resume a single pipeline lane (honoring offline_mode for cloud_optin)."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+
+    with db.write_tx() as conn:
+        ok = jobs_q.resume_lane(conn, lane)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Unknown pipeline lane: {lane}")
+
+    status = await _build_pipeline_status(request)
+    hub.publish("pipeline_progress", status.model_dump())
+    return status
+
+
+@router.post("/pause-all", response_model=PipelineStatus)
+async def pause_all_lanes_endpoint(request: Request) -> PipelineStatus:
+    """Pause all background pipeline lanes."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+
+    with db.write_tx() as conn:
+        jobs_q.pause_all_lanes(conn)
+
+    status = await _build_pipeline_status(request)
+    hub.publish("pipeline_progress", status.model_dump())
+    return status
+
+
+@router.post("/resume-all", response_model=PipelineStatus)
+async def resume_all_lanes_endpoint(request: Request) -> PipelineStatus:
+    """Resume all pipeline lanes (respecting global offline_mode)."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+
+    with db.write_tx() as conn:
+        jobs_q.resume_all_lanes(conn)
+
+    status = await _build_pipeline_status(request)
+    hub.publish("pipeline_progress", status.model_dump())
+    return status
+
+
+@router.post("/vlm/retag/{asset_id}")
+async def retag_asset_vlm_endpoint(request: Request, asset_id: int) -> dict[str, Any]:
+    """Enqueue a high-priority local VLM re-tag job for a single asset."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+
+    with db.write_tx() as conn:
+        asset = conn.execute("SELECT id FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        if asset is None:
+            raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+        job_id, created = jobs_q.enqueue_job(
+            conn,
+            lane="vlm_local",
+            job_type="vlm_tag",
+            dedupe_key=f"vlm_retag:{asset_id}",
+            priority=10,
+            asset_id=asset_id,
+            payload={"asset_id": asset_id, "force_retag": True},
+        )
+
+    status = await _build_pipeline_status(request)
+    hub.publish("pipeline_progress", status.model_dump())
+    return {
+        "status": "queued",
+        "job_id": job_id,
+        "asset_id": asset_id,
+        "created": created,
+    }

@@ -1,0 +1,1041 @@
+"""Persistent exiftool daemon pool, PIL/ffprobe fallback, and EXIF/timestamp extraction."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import queue
+import re
+import selectors
+import shutil
+import subprocess
+import threading
+import time
+from datetime import UTC, datetime, timedelta, timezone
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+from PIL import ExifTags, Image
+
+from mirrormere.config import BootstrapConfig
+from mirrormere.db.connection import Database
+from mirrormere.db.queries.assets import sync_asset_search_doc
+from mirrormere.db.queries.jobs import enqueue_job
+from mirrormere.worker.handlers.scanner import (
+    detect_pairs_for_library,
+    format_utc_iso,
+    mtime_ns_to_utc,
+    newest_first_priority,
+    parse_timestamp_from_filename,
+)
+
+logger = logging.getLogger(__name__)
+
+_EXIF_DT_RE = re.compile(
+    r"^(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$"
+)
+_OFFSET_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
+
+
+def _parse_offset_minutes(offset_str: str | None) -> int | None:
+    if not offset_str:
+        return None
+    s = offset_str.strip()
+    if s.upper() == "Z":
+        return 0
+    m = _OFFSET_RE.match(s)
+    if not m:
+        return None
+    sign = 1 if m.group(1) == "+" else -1
+    hours = int(m.group(2))
+    mins = int(m.group(3))
+    if hours > 14 or mins >= 60:
+        return None
+    return sign * (hours * 60 + mins)
+
+
+def _parse_exif_datetime(
+    raw: Any,
+    *,
+    offset_raw: Any = None,
+    subsec_raw: Any = None,
+) -> tuple[datetime, int | None] | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text.startswith("0000"):
+        return None
+    m = _EXIF_DT_RE.match(text)
+    if not m:
+        return None
+    year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+    frac_str = m.group(7)
+    tz_str = m.group(8)
+    if not frac_str and subsec_raw is not None:
+        digits = "".join(ch for ch in str(subsec_raw) if ch.isdigit())
+        if digits:
+            frac_str = digits
+    microsecond = int((frac_str[:6]).ljust(6, "0")) if frac_str else 0
+
+    tz_offset_min = _parse_offset_minutes(tz_str)
+    if tz_offset_min is None and offset_raw is not None:
+        tz_offset_min = _parse_offset_minutes(str(offset_raw))
+
+    tzinfo = timezone(timedelta(minutes=tz_offset_min)) if tz_offset_min is not None else UTC
+    try:
+        dt = datetime(year, month, day, hour, minute, second, microsecond, tzinfo=tzinfo)
+    except ValueError:
+        return None
+    return dt.astimezone(UTC), tz_offset_min
+
+
+def _format_shutter_display(seconds: float | None) -> str | None:
+    if seconds is None or seconds <= 0:
+        return None
+    if seconds >= 1.0:
+        if abs(seconds - round(seconds)) < 0.05:
+            return f"{int(round(seconds))}s"
+        return f"{seconds:.1f}s"
+    denom = round(1.0 / seconds)
+    if denom >= 2:
+        return f"1/{denom}s"
+    return f"{seconds:.2f}s"
+
+
+def _to_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    text = str(val).strip()
+    if not text:
+        return None
+    if "/" in text:
+        try:
+            return float(Fraction(text))
+        except (ValueError, ZeroDivisionError):
+            return None
+    try:
+        return float(text.split()[0])
+    except ValueError:
+        return None
+
+
+def _to_int(val: Any) -> int | None:
+    f = _to_float(val)
+    if f is None:
+        return None
+    return int(round(f))
+
+
+def _to_str(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, list):
+        items = [str(x).strip() for x in val if x is not None and str(x).strip()]
+        return ", ".join(items) if items else None
+    text = str(val).strip()
+    return text if text else None
+
+
+class _ExifToolDaemon:
+    """Single persistent `exiftool -stay_open True -@ -` subprocess."""
+
+    def __init__(
+        self,
+        exiftool_bin: str,
+        *,
+        max_files_before_recycle: int = 10_000,
+        timeout_s: float = 10.0,
+    ) -> None:
+        self._bin = exiftool_bin
+        self._max_files = max_files_before_recycle
+        self._timeout_s = timeout_s
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._seq = 0
+        self._processed_count = 0
+
+    def _ensure_started(self) -> subprocess.Popen[bytes]:
+        if self._proc is not None and self._proc.poll() is None:
+            if self._processed_count < self._max_files:
+                return self._proc
+            self.close()
+
+        self._processed_count = 0
+        self._proc = subprocess.Popen(
+            [
+                self._bin,
+                "-stay_open",
+                "True",
+                "-@",
+                "-",
+                "-common_args",
+                "-json",
+                "-n",
+                "-G1",
+                "-s",
+                "-fast",
+                "-charset",
+                "filename=utf8",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        return self._proc
+
+    def execute_batch(self, paths: list[Path]) -> list[dict[str, Any]]:
+        if not paths:
+            return []
+        proc = self._ensure_started()
+        assert proc.stdin is not None and proc.stdout is not None
+
+        self._seq += 1
+        marker = f"{{ready{self._seq}}}".encode("ascii")
+        cmd_lines = [str(p) for p in paths]
+        cmd_lines.append(f"-execute{self._seq}")
+        payload = ("\n".join(cmd_lines) + "\n").encode("utf-8")
+
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+        except OSError:
+            self.close()
+            raise
+
+        buf = bytearray()
+        deadline = time.monotonic() + self._timeout_s
+        sel = selectors.DefaultSelector()
+        fd = proc.stdout.fileno()
+        sel.register(fd, selectors.EVENT_READ)
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.close()
+                    raise TimeoutError(f"exiftool batch timed out after {self._timeout_s}s")
+                events = sel.select(timeout=min(0.25, remaining))
+                if not events:
+                    if proc.poll() is not None:
+                        self.close()
+                        raise RuntimeError("exiftool process exited unexpectedly")
+                    continue
+                chunk = os.read(fd, 65_536)
+                if not chunk:
+                    self.close()
+                    raise RuntimeError("exiftool stdout closed unexpectedly")
+                buf.extend(chunk)
+                idx = buf.find(marker)
+                if idx != -1:
+                    raw_out = bytes(buf[:idx]).decode("utf-8", errors="replace").strip()
+                    break
+        finally:
+            sel.close()
+
+        self._processed_count += len(paths)
+        if not raw_out:
+            return [{} for _ in paths]
+
+        # Extract JSON array cleanly
+        start = raw_out.find("[")
+        end = raw_out.rfind("]")
+        if start == -1 or end == -1 or end < start:
+            return [{} for _ in paths]
+        try:
+            parsed = json.loads(raw_out[start : end + 1])
+            if isinstance(parsed, list):
+                return [item if isinstance(item, dict) else {} for item in parsed]
+        except json.JSONDecodeError:
+            logger.warning("Failed to decode exiftool JSON output")
+        return [{} for _ in paths]
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(b"-stay_open\nFalse\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+        finally:
+            if proc.stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+
+
+class ExifToolPool:
+    """Thread-safe pool of persistent exiftool daemons with clean shutdown and PIL/ffprobe fallback."""
+
+    def __init__(
+        self,
+        pool_size: int = 3,
+        *,
+        exiftool_bin: str | None = None,
+        timeout_s: float = 10.0,
+    ) -> None:
+        self.pool_size = max(1, int(pool_size))
+        self._bin = exiftool_bin if exiftool_bin is not None else shutil.which("exiftool")
+        self._timeout_s = timeout_s
+        self._daemons: list[_ExifToolDaemon] = []
+        self._queue: queue.Queue[_ExifToolDaemon] = queue.Queue()
+        self._closed = False
+        self._lock = threading.Lock()
+        self.extractor_version = "fallback-pil-ffprobe"
+
+        if self._bin:
+            for _ in range(self.pool_size):
+                d = _ExifToolDaemon(self._bin, timeout_s=self._timeout_s)
+                self._daemons.append(d)
+                self._queue.put(d)
+            self.extractor_version = f"exiftool-{self._detect_version()}"
+
+    @property
+    def available(self) -> bool:
+        return bool(self._bin) and not self._closed
+
+    def _detect_version(self) -> str:
+        if not self._bin:
+            return "none"
+        try:
+            proc = subprocess.run(
+                [self._bin, "-ver"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return "unknown"
+
+    def read_tags(self, path: Path) -> dict[str, Any]:
+        """Extract raw metadata dict for a single path using the daemon pool or fallback."""
+        results = self.read_batch([path])
+        return results[0] if results else {}
+
+    def read_batch(self, paths: list[Path]) -> list[dict[str, Any]]:
+        if not paths:
+            return []
+        if not self.available:
+            return [_fallback_extract_raw(p) for p in paths]
+
+        daemon = self._queue.get()
+        try:
+            if self._closed:
+                return [_fallback_extract_raw(p) for p in paths]
+            try:
+                return daemon.execute_batch(paths)
+            except Exception as exc:
+                logger.warning("exiftool batch failed (%s); falling back to PIL/ffprobe", exc)
+                daemon.close()
+                return [_fallback_extract_raw(p) for p in paths]
+        finally:
+            if not self._closed:
+                self._queue.put(daemon)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for daemon in self._daemons:
+                daemon.close()
+            self._daemons.clear()
+
+    def __enter__(self) -> ExifToolPool:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def _dms_to_deg(val: Any, ref: str | None) -> float | None:
+    if isinstance(val, (int, float)):
+        deg = float(val)
+    elif isinstance(val, (tuple, list)) and len(val) >= 3:
+        d = _to_float(val[0])
+        m = _to_float(val[1])
+        s = _to_float(val[2])
+        if d is None or m is None or s is None:
+            return None
+        deg = d + m / 60.0 + s / 3600.0
+    else:
+        return None
+    if ref and str(ref).upper() in ("S", "W"):
+        deg = -abs(deg)
+    return deg
+
+
+def _fallback_extract_raw(path: Path) -> dict[str, Any]:
+    """Safe read-only PIL / ffprobe fallback when exiftool is absent."""
+    result: dict[str, Any] = {"SourceFile": str(path)}
+    ext = path.suffix.lstrip(".").lower()
+
+    # Video fallback via ffprobe
+    if ext in {"mov", "mp4", "m4v", "avi", "3gp", "mkv", "webm"}:
+        ffprobe = shutil.which("ffprobe")
+        if ffprobe:
+            try:
+                proc = subprocess.run(
+                    [
+                        ffprobe,
+                        "-v",
+                        "quiet",
+                        "-print_format",
+                        "json",
+                        "-show_format",
+                        "-show_streams",
+                        str(path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    data = json.loads(proc.stdout)
+                    fmt = data.get("format", {})
+                    tags = fmt.get("tags", {}) or {}
+                    if "duration" in fmt:
+                        result["QuickTime:Duration"] = _to_float(fmt["duration"])
+                    if "creation_time" in tags:
+                        result["QuickTime:CreationDate"] = tags["creation_time"]
+                    for k, v in tags.items():
+                        if "content.identifier" in k.lower():
+                            result["QuickTime:ContentIdentifier"] = v
+                    for st in data.get("streams", []):
+                        if st.get("codec_type") == "video":
+                            result["File:ImageWidth"] = st.get("width")
+                            result["File:ImageHeight"] = st.get("height")
+                            result["QuickTime:VideoCodec"] = st.get("codec_name")
+                            fps_raw = st.get("avg_frame_rate") or st.get("r_frame_rate")
+                            fps = _to_float(fps_raw)
+                            if fps and fps > 0:
+                                result["QuickTime:VideoFrameRate"] = fps
+                        elif st.get("codec_type") == "audio":
+                            result["QuickTime:AudioCodec"] = st.get("codec_name")
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+                pass
+        return result
+
+    # Image fallback via Pillow strictly O_RDONLY
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as img:
+                result["File:ImageWidth"] = img.width
+                result["File:ImageHeight"] = img.height
+                exif = img.getexif()
+                if exif:
+                    tag_map = {ExifTags.TAGS.get(k, str(k)): v for k, v in exif.items()}
+                    if "Make" in tag_map:
+                        result["IFD0:Make"] = _to_str(tag_map["Make"])
+                    if "Model" in tag_map:
+                        result["IFD0:Model"] = _to_str(tag_map["Model"])
+                    if "Orientation" in tag_map:
+                        result["IFD0:Orientation"] = _to_int(tag_map["Orientation"])
+                    if "Software" in tag_map:
+                        result["IFD0:Software"] = _to_str(tag_map["Software"])
+                    if "DateTime" in tag_map:
+                        result["IFD0:ModifyDate"] = _to_str(tag_map["DateTime"])
+
+                    # Sub-IFDs (ExifIFD = 0x8769, GPSInfo = 0x8825)
+                    try:
+                        exif_ifd = exif.get_ifd(0x8769)
+                        for k, v in exif_ifd.items():
+                            tname = ExifTags.TAGS.get(k, str(k))
+                            if tname == "DateTimeOriginal":
+                                result["ExifIFD:DateTimeOriginal"] = _to_str(v)
+                            elif tname == "DateTimeDigitized":
+                                result["ExifIFD:CreateDate"] = _to_str(v)
+                            elif tname == "OffsetTimeOriginal":
+                                result["ExifIFD:OffsetTimeOriginal"] = _to_str(v)
+                            elif tname == "SubSecTimeOriginal":
+                                result["ExifIFD:SubSecTimeOriginal"] = _to_str(v)
+                            elif tname == "LensModel":
+                                result["ExifIFD:LensModel"] = _to_str(v)
+                            elif tname == "FocalLength":
+                                result["ExifIFD:FocalLength"] = _to_float(v)
+                            elif tname == "FNumber":
+                                result["ExifIFD:FNumber"] = _to_float(v)
+                            elif tname == "ExposureTime":
+                                result["ExifIFD:ExposureTime"] = _to_float(v)
+                            elif tname == "ISOSpeedRatings":
+                                result["ExifIFD:ISO"] = _to_int(v)
+                    except Exception:
+                        pass
+
+                    try:
+                        gps_ifd = exif.get_ifd(0x8825)
+                        gps_named = {ExifTags.GPSTAGS.get(k, str(k)): v for k, v in gps_ifd.items()}
+                        lat = _dms_to_deg(
+                            gps_named.get("GPSLatitude"),
+                            _to_str(gps_named.get("GPSLatitudeRef")),
+                        )
+                        lon = _dms_to_deg(
+                            gps_named.get("GPSLongitude"),
+                            _to_str(gps_named.get("GPSLongitudeRef")),
+                        )
+                        if lat is not None and lon is not None:
+                            result["Composite:GPSLatitude"] = lat
+                            result["Composite:GPSLongitude"] = lon
+                        alt = _to_float(gps_named.get("GPSAltitude"))
+                        if alt is not None:
+                            if _to_int(gps_named.get("GPSAltitudeRef")) == 1:
+                                alt = -abs(alt)
+                            result["Composite:GPSAltitude"] = alt
+                    except Exception:
+                        pass
+        finally:
+            os.close(fd)
+    except Exception as exc:
+        logger.debug("PIL metadata fallback skipped for %s: %s", path, exc)
+
+    return result
+
+
+def _lookup_tag(raw: dict[str, Any], *keys: str) -> Any:
+    """Look up a tag by exact G1:Name key first, then by bare tag suffix."""
+    for key in keys:
+        if key in raw and raw[key] is not None and raw[key] != "":
+            return raw[key]
+    # Suffix match (e.g., 'DateTimeOriginal' matches 'ExifIFD:DateTimeOriginal')
+    lower_targets = [k.split(":", 1)[-1].lower() for k in keys]
+    for raw_k, val in raw.items():
+        if val is None or val == "":
+            continue
+        bare = raw_k.split(":", 1)[-1].lower()
+        if bare in lower_targets:
+            return val
+    return None
+
+
+def parse_normalized_metadata(
+    raw: dict[str, Any],
+    *,
+    filename: str,
+    mtime_ns: int,
+) -> dict[str, Any]:
+    """Normalize raw exiftool/fallback tags into asset + asset_metadata columns."""
+    # Timestamp precedence:
+    # 1. SubSecDateTimeOriginal / DateTimeOriginal -> exif_original
+    # 2. ExifIFD:CreateDate / CreateDate -> exif_create
+    # 3. XMP:DateCreated / XMP:CreateDate -> xmp
+    # 4. QuickTime:CreationDate / QuickTime:MediaCreateDate / QuickTime:CreateDate -> quicktime
+    # 5. Filename regex YYYYMMDD[-_]HHMMSS -> filename
+    # 6. File mtime_ns -> mtime
+    offset_raw = _lookup_tag(
+        raw,
+        "ExifIFD:OffsetTimeOriginal",
+        "ExifIFD:OffsetTimeDigitized",
+        "ExifIFD:OffsetTime",
+    )
+    subsec_raw = _lookup_tag(
+        raw,
+        "ExifIFD:SubSecTimeOriginal",
+        "ExifIFD:SubSecTimeDigitized",
+        "ExifIFD:SubSecTime",
+    )
+
+    captured_dt: datetime | None = None
+    tz_offset_min: int | None = None
+    date_source = "mtime"
+    date_time_original_raw = _to_str(
+        _lookup_tag(raw, "Composite:SubSecDateTimeOriginal", "ExifIFD:DateTimeOriginal")
+    )
+
+    candidates: list[tuple[str, tuple[str, ...]]] = [
+        ("exif_original", ("Composite:SubSecDateTimeOriginal", "ExifIFD:DateTimeOriginal")),
+        ("exif_create", ("ExifIFD:CreateDate", "IFD0:CreateDate", "Composite:SubSecCreateDate")),
+        ("xmp", ("XMP-photoshop:DateCreated", "XMP-xmp:CreateDate", "XMP:DateCreated", "XMP:CreateDate")),
+        (
+            "quicktime",
+            (
+                "QuickTime:CreationDate",
+                "Keys:CreationDate",
+                "QuickTime:MediaCreateDate",
+                "QuickTime:CreateDate",
+                "Track1:MediaCreateDate",
+            ),
+        ),
+    ]
+
+    for source_name, tag_keys in candidates:
+        for tk in tag_keys:
+            val = raw.get(tk)
+            if val is None:
+                continue
+            parsed = _parse_exif_datetime(val, offset_raw=offset_raw, subsec_raw=subsec_raw)
+            if parsed is not None:
+                captured_dt, tz_offset_min = parsed
+                date_source = source_name
+                break
+        if captured_dt is not None:
+            break
+
+    # Suffix fallback for DateTimeOriginal / CreateDate if group name differed
+    if captured_dt is None:
+        for source_name, bare_key in (
+            ("exif_original", "DateTimeOriginal"),
+            ("exif_create", "CreateDate"),
+            ("quicktime", "MediaCreateDate"),
+        ):
+            val = _lookup_tag(raw, bare_key)
+            parsed = _parse_exif_datetime(val, offset_raw=offset_raw, subsec_raw=subsec_raw)
+            if parsed is not None:
+                captured_dt, tz_offset_min = parsed
+                date_source = source_name
+                break
+
+    if captured_dt is None:
+        fn_dt = parse_timestamp_from_filename(filename)
+        if fn_dt is not None:
+            captured_dt = fn_dt
+            date_source = "filename"
+        else:
+            captured_dt = mtime_ns_to_utc(mtime_ns)
+            date_source = "mtime"
+
+    # Dimensions & Orientation
+    orientation = _to_int(_lookup_tag(raw, "IFD0:Orientation", "Orientation")) or 1
+    if not (1 <= orientation <= 8):
+        orientation = 1
+
+    raw_w = _to_int(
+        _lookup_tag(
+            raw,
+            "File:ImageWidth",
+            "EXIF:ExifImageWidth",
+            "ExifIFD:ExifImageWidth",
+            "QuickTime:ImageWidth",
+            "ImageWidth",
+        )
+    )
+    raw_h = _to_int(
+        _lookup_tag(
+            raw,
+            "File:ImageHeight",
+            "EXIF:ExifImageHeight",
+            "ExifIFD:ExifImageHeight",
+            "QuickTime:ImageHeight",
+            "ImageHeight",
+        )
+    )
+    # Apply EXIF orientation swap for 90°/270° rotated photos
+    if raw_w and raw_h and orientation in (5, 6, 7, 8):
+        width, height = raw_h, raw_w
+    else:
+        width, height = raw_w, raw_h
+    aspect_ratio = round(width / height, 5) if (width and height and height > 0) else None
+
+    # Duration (videos / Live Photo .mov)
+    dur_sec = _to_float(
+        _lookup_tag(
+            raw,
+            "Composite:Duration",
+            "QuickTime:Duration",
+            "QuickTime:MediaDuration",
+            "Track1:MediaDuration",
+            "Duration",
+        )
+    )
+    duration_ms = int(round(dur_sec * 1000)) if (dur_sec is not None and dur_sec > 0) else None
+
+    # GPS
+    gps_lat = _to_float(_lookup_tag(raw, "Composite:GPSLatitude", "GPS:GPSLatitude", "GPSLatitude"))
+    gps_lon = _to_float(_lookup_tag(raw, "Composite:GPSLongitude", "GPS:GPSLongitude", "GPSLongitude"))
+    gps_lat_ref = _to_str(_lookup_tag(raw, "GPS:GPSLatitudeRef", "GPSLatitudeRef"))
+    gps_lon_ref = _to_str(_lookup_tag(raw, "GPS:GPSLongitudeRef", "GPSLongitudeRef"))
+    if gps_lat is not None and gps_lat_ref and gps_lat_ref.upper().startswith("S") and gps_lat > 0:
+        gps_lat = -gps_lat
+    if gps_lon is not None and gps_lon_ref and gps_lon_ref.upper().startswith("W") and gps_lon > 0:
+        gps_lon = -gps_lon
+    if (
+        gps_lat is None
+        or gps_lon is None
+        or not (-90.0 <= gps_lat <= 90.0 and -180.0 <= gps_lon <= 180.0)
+        or (gps_lat == 0.0 and gps_lon == 0.0)
+    ):
+        gps_lat = None
+        gps_lon = None
+
+    gps_alt_m = _to_float(_lookup_tag(raw, "Composite:GPSAltitude", "GPS:GPSAltitude", "GPSAltitude"))
+    gps_img_direction = _to_float(_lookup_tag(raw, "GPS:GPSImgDirection", "GPSImgDirection"))
+    gps_accuracy_m = _to_float(_lookup_tag(raw, "GPS:GPSHPositioningError", "GPSHPositioningError"))
+
+    # Camera & exposure
+    shutter_sec = _to_float(
+        _lookup_tag(raw, "ExifIFD:ExposureTime", "Composite:ShutterSpeed", "ExposureTime")
+    )
+    shutter_display = _format_shutter_display(shutter_sec)
+
+    flash_val = _lookup_tag(raw, "ExifIFD:Flash", "Flash")
+    flash_fired: int | None = None
+    if isinstance(flash_val, (int, float)):
+        flash_fired = 1 if (int(flash_val) & 1) else 0
+    elif isinstance(flash_val, str) and flash_val.strip():
+        flash_fired = 1 if ("fired" in flash_val.lower() and "did not" not in flash_val.lower()) else 0
+
+    # Keywords
+    kw_raw = _lookup_tag(raw, "IPTC:Keywords", "XMP-dc:Subject", "XMP:Subject", "Keywords")
+    keywords_json: str | None = None
+    if isinstance(kw_raw, list):
+        kw_list = [str(k).strip() for k in kw_raw if str(k).strip()]
+        if kw_list:
+            keywords_json = json.dumps(kw_list)
+    elif isinstance(kw_raw, str) and kw_raw.strip():
+        keywords_json = json.dumps([kw_raw.strip()])
+
+    apple_content_id = _to_str(
+        _lookup_tag(
+            raw,
+            "QuickTime:ContentIdentifier",
+            "Keys:ContentIdentifier",
+            "MakerNotes:ContentIdentifier",
+            "Apple:ContentIdentifier",
+            "MakerNotes:AssetIdentifier",
+            "QuickTime:MediaGroupUUID",
+            "ContentIdentifier",
+        )
+    )
+
+    return {
+        "captured_at_utc": format_utc_iso(captured_dt),
+        "captured_tz_offset_min": tz_offset_min,
+        "captured_year": captured_dt.year,
+        "captured_month": captured_dt.month,
+        "captured_day": captured_dt.day,
+        "date_source": date_source,
+        "date_time_original_raw": date_time_original_raw,
+        "offset_time_original": _to_str(offset_raw),
+        "subsec_time": _to_str(subsec_raw),
+        "width": width,
+        "height": height,
+        "orientation": orientation,
+        "aspect_ratio": aspect_ratio,
+        "duration_ms": duration_ms,
+        "camera_make": _to_str(_lookup_tag(raw, "IFD0:Make", "QuickTime:Make", "Make")),
+        "camera_model": _to_str(_lookup_tag(raw, "IFD0:Model", "QuickTime:Model", "Model")),
+        "lens_make": _to_str(_lookup_tag(raw, "ExifIFD:LensMake", "LensMake")),
+        "lens_model": _to_str(
+            _lookup_tag(raw, "ExifIFD:LensModel", "Composite:LensID", "LensModel", "Lens")
+        ),
+        "camera_serial": _to_str(_lookup_tag(raw, "ExifIFD:SerialNumber", "SerialNumber")),
+        "focal_length_mm": _to_float(_lookup_tag(raw, "ExifIFD:FocalLength", "FocalLength")),
+        "focal_length_35mm": _to_float(
+            _lookup_tag(
+                raw,
+                "ExifIFD:FocalLengthIn35mmFormat",
+                "Composite:FocalLength35efl",
+                "FocalLengthIn35mmFormat",
+            )
+        ),
+        "aperture_fnumber": _to_float(
+            _lookup_tag(raw, "ExifIFD:FNumber", "Composite:Aperture", "FNumber")
+        ),
+        "shutter_speed_sec": shutter_sec,
+        "shutter_display": shutter_display,
+        "iso": _to_int(_lookup_tag(raw, "ExifIFD:ISO", "ISO")),
+        "exposure_bias_ev": _to_float(
+            _lookup_tag(raw, "ExifIFD:ExposureCompensation", "ExposureCompensation")
+        ),
+        "metering_mode": _to_str(_lookup_tag(raw, "ExifIFD:MeteringMode", "MeteringMode")),
+        "flash_fired": flash_fired,
+        "white_balance_mode": _to_str(_lookup_tag(raw, "ExifIFD:WhiteBalance", "WhiteBalance")),
+        "gps_lat": gps_lat,
+        "gps_lon": gps_lon,
+        "gps_alt_m": gps_alt_m,
+        "gps_img_direction": gps_img_direction,
+        "gps_accuracy_m": gps_accuracy_m,
+        "title": _to_str(_lookup_tag(raw, "XMP-dc:Title", "IPTC:ObjectName", "Title")),
+        "caption": _to_str(
+            _lookup_tag(
+                raw,
+                "XMP-dc:Description",
+                "IPTC:Caption-Abstract",
+                "IFD0:ImageDescription",
+                "Description",
+            )
+        ),
+        "creator": _to_str(_lookup_tag(raw, "XMP-dc:Creator", "IFD0:Artist", "Artist")),
+        "copyright": _to_str(_lookup_tag(raw, "XMP-dc:Rights", "IFD0:Copyright", "Copyright")),
+        "keywords_json": keywords_json,
+        "icc_profile_name": _to_str(
+            _lookup_tag(raw, "ICC_Profile:ProfileDescription", "ProfileDescription")
+        ),
+        "software": _to_str(_lookup_tag(raw, "IFD0:Software", "QuickTime:Software", "Software")),
+        "video_codec": _to_str(
+            _lookup_tag(raw, "QuickTime:CompressorID", "QuickTime:VideoCodec", "CompressorName")
+        ),
+        "audio_codec": _to_str(
+            _lookup_tag(raw, "QuickTime:AudioFormat", "QuickTime:AudioCodec", "AudioFormat")
+        ),
+        "fps": _to_float(
+            _lookup_tag(raw, "QuickTime:VideoFrameRate", "Track1:VideoFrameRate", "VideoFrameRate")
+        ),
+        "apple_content_id": apple_content_id,
+        "has_gps": 1 if (gps_lat is not None and gps_lon is not None) else 0,
+    }
+
+
+def extract_metadata(
+    db: Database,
+    config: BootstrapConfig,
+    asset_id: int,
+    *,
+    exiftool_pool: ExifToolPool | None = None,
+    enqueue_downstream: bool = True,
+) -> dict[str, Any] | None:
+    """Extract EXIF/video metadata for an asset, update DB + FTS5, and enqueue downstream jobs."""
+    _ = config  # kept for uniform handler signature
+    with db.read_conn() as rconn:
+        row = rconn.execute(
+            """
+            SELECT
+                a.id, a.library_id, a.rel_path, a.filename, a.media_type,
+                a.mtime_ns, a.primary_asset_id, l.root_path
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.id = ?
+            """,
+            (asset_id,),
+        ).fetchone()
+    if row is None:
+        return None
+
+    abs_path = Path(str(row["root_path"])).expanduser().resolve() / str(row["rel_path"])
+    if not abs_path.is_file():
+        logger.warning("Asset %d source file missing on disk: %s", asset_id, abs_path)
+        return None
+
+    own_pool: ExifToolPool | None = None
+    pool = exiftool_pool
+    if pool is None:
+        own_pool = ExifToolPool(pool_size=1)
+        pool = own_pool
+
+    try:
+        raw_tags = pool.read_tags(abs_path)
+        extractor_version = pool.extractor_version
+    finally:
+        if own_pool is not None:
+            own_pool.close()
+
+    norm = parse_normalized_metadata(
+        raw_tags,
+        filename=str(row["filename"]),
+        mtime_ns=int(row["mtime_ns"]),
+    )
+    raw_exif_json = json.dumps(raw_tags, default=str, separators=(",", ":"))
+
+    with db.write_tx() as wconn:
+        wconn.execute(
+            """
+            INSERT INTO asset_metadata (
+                asset_id,
+                camera_make, camera_model, lens_make, lens_model, camera_serial,
+                focal_length_mm, focal_length_35mm, aperture_fnumber,
+                shutter_speed_sec, shutter_display, iso, exposure_bias_ev,
+                metering_mode, flash_fired, white_balance_mode,
+                date_time_original_raw, offset_time_original, subsec_time, date_source,
+                gps_lat, gps_lon, gps_alt_m, gps_img_direction, gps_accuracy_m,
+                title, caption, creator, copyright, keywords_json,
+                icc_profile_name, software,
+                video_codec, audio_codec, fps, apple_content_id,
+                raw_exif_json, extractor_version, extracted_at
+            )
+            VALUES (
+                ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            )
+            ON CONFLICT(asset_id) DO UPDATE SET
+                camera_make            = excluded.camera_make,
+                camera_model           = excluded.camera_model,
+                lens_make              = excluded.lens_make,
+                lens_model             = excluded.lens_model,
+                camera_serial          = excluded.camera_serial,
+                focal_length_mm        = excluded.focal_length_mm,
+                focal_length_35mm      = excluded.focal_length_35mm,
+                aperture_fnumber       = excluded.aperture_fnumber,
+                shutter_speed_sec      = excluded.shutter_speed_sec,
+                shutter_display        = excluded.shutter_display,
+                iso                    = excluded.iso,
+                exposure_bias_ev       = excluded.exposure_bias_ev,
+                metering_mode          = excluded.metering_mode,
+                flash_fired            = excluded.flash_fired,
+                white_balance_mode     = excluded.white_balance_mode,
+                date_time_original_raw = excluded.date_time_original_raw,
+                offset_time_original   = excluded.offset_time_original,
+                subsec_time            = excluded.subsec_time,
+                date_source            = excluded.date_source,
+                gps_lat                = excluded.gps_lat,
+                gps_lon                = excluded.gps_lon,
+                gps_alt_m              = excluded.gps_alt_m,
+                gps_img_direction      = excluded.gps_img_direction,
+                gps_accuracy_m         = excluded.gps_accuracy_m,
+                title                  = excluded.title,
+                caption                = excluded.caption,
+                creator                = excluded.creator,
+                copyright              = excluded.copyright,
+                keywords_json          = excluded.keywords_json,
+                icc_profile_name       = excluded.icc_profile_name,
+                software               = excluded.software,
+                video_codec            = excluded.video_codec,
+                audio_codec            = excluded.audio_codec,
+                fps                    = excluded.fps,
+                apple_content_id       = excluded.apple_content_id,
+                raw_exif_json          = excluded.raw_exif_json,
+                extractor_version      = excluded.extractor_version,
+                extracted_at           = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            """,
+            (
+                asset_id,
+                norm["camera_make"],
+                norm["camera_model"],
+                norm["lens_make"],
+                norm["lens_model"],
+                norm["camera_serial"],
+                norm["focal_length_mm"],
+                norm["focal_length_35mm"],
+                norm["aperture_fnumber"],
+                norm["shutter_speed_sec"],
+                norm["shutter_display"],
+                norm["iso"],
+                norm["exposure_bias_ev"],
+                norm["metering_mode"],
+                norm["flash_fired"],
+                norm["white_balance_mode"],
+                norm["date_time_original_raw"],
+                norm["offset_time_original"],
+                norm["subsec_time"],
+                norm["date_source"],
+                norm["gps_lat"],
+                norm["gps_lon"],
+                norm["gps_alt_m"],
+                norm["gps_img_direction"],
+                norm["gps_accuracy_m"],
+                norm["title"],
+                norm["caption"],
+                norm["creator"],
+                norm["copyright"],
+                norm["keywords_json"],
+                norm["icc_profile_name"],
+                norm["software"],
+                norm["video_codec"],
+                norm["audio_codec"],
+                norm["fps"],
+                norm["apple_content_id"],
+                raw_exif_json,
+                extractor_version,
+            ),
+        )
+
+        wconn.execute(
+            """
+            UPDATE assets
+            SET width                  = COALESCE(?, width),
+                height                 = COALESCE(?, height),
+                orientation            = ?,
+                aspect_ratio           = COALESCE(?, aspect_ratio),
+                duration_ms            = COALESCE(?, duration_ms),
+                captured_at_utc        = ?,
+                captured_tz_offset_min = ?,
+                captured_year          = ?,
+                captured_month         = ?,
+                captured_day           = ?,
+                has_gps                = ?,
+                updated_at             = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+            """,
+            (
+                norm["width"],
+                norm["height"],
+                norm["orientation"],
+                norm["aspect_ratio"],
+                norm["duration_ms"],
+                norm["captured_at_utc"],
+                norm["captured_tz_offset_min"],
+                norm["captured_year"],
+                norm["captured_month"],
+                norm["captured_day"],
+                norm["has_gps"],
+                asset_id,
+            ),
+        )
+
+        if norm["apple_content_id"]:
+            detect_pairs_for_library(wconn, int(row["library_id"]))
+
+        sync_asset_search_doc(wconn, asset_id)
+
+        if enqueue_downstream:
+            prio = newest_first_priority(norm["captured_at_utc"])
+            if norm["has_gps"] == 1:
+                enqueue_job(
+                    wconn,
+                    lane="ingest_fast",
+                    job_type="geonames_resolve",
+                    dedupe_key=f"geonames_resolve:{asset_id}",
+                    priority=max(1, prio - 10),
+                    asset_id=asset_id,
+                )
+
+            enqueue_job(
+                wconn,
+                lane="thumbs",
+                job_type="thumb_gen",
+                dedupe_key=f"thumb_gen:{asset_id}:eager",
+                priority=prio,
+                asset_id=asset_id,
+                payload={"tiers": ["micro_320", "grid_640"]},
+            )
+
+            # Re-read media_type/primary_asset_id in case Live Photo pairing just stacked it
+            latest = wconn.execute(
+                "SELECT media_type, primary_asset_id FROM assets WHERE id = ?",
+                (asset_id,),
+            ).fetchone()
+            if (
+                latest is not None
+                and str(latest["media_type"]) == "photo"
+                and latest["primary_asset_id"] is None
+            ):
+                enqueue_job(
+                    wconn,
+                    lane="vlm_local",
+                    job_type="vlm_tag",
+                    dedupe_key=f"vlm_tag:{asset_id}:v1",
+                    priority=prio,
+                    asset_id=asset_id,
+                    payload={"prompt_version": "v1"},
+                )
+
+    return norm

@@ -1,0 +1,237 @@
+"""Immutable WebP proxy serving and strictly O_RDONLY HTTP Range original media streaming."""
+
+from __future__ import annotations
+
+import asyncio
+import mimetypes
+import os
+import stat
+from collections.abc import Iterator
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import FileResponse, StreamingResponse
+
+from mirrormere.config import BootstrapConfig
+from mirrormere.db.connection import Database
+
+router = APIRouter(prefix="/media", tags=["media"])
+
+VALID_PROXY_TIERS = frozenset({"micro_320", "grid_640", "loupe_2560", "vlm_1024"})
+PROXY_CACHE_CONTROL = "public, max-age=31536000, immutable"
+STREAM_CHUNK_BYTES = 65_536
+
+_FORMAT_MIME = {
+    "webp": "image/webp",
+    "jpeg": "image/jpeg",
+    "jpg": "image/jpeg",
+    "avif": "image/avif",
+}
+
+
+def _resolve_safe_path(root_dir: Path, rel_path: str) -> Path:
+    """Resolve rel_path strictly inside root_dir; raise 403 on traversal or escaping symlink."""
+    if not rel_path or "\x00" in rel_path:
+        raise HTTPException(status_code=403, detail="Invalid media path")
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise HTTPException(status_code=403, detail="Path traversal denied")
+    resolved_root = root_dir.expanduser().resolve()
+    candidate = (resolved_root / rel).resolve()
+    if not candidate.is_relative_to(resolved_root):
+        raise HTTPException(status_code=403, detail="Path traversal denied")
+    return candidate
+
+
+def _parse_single_range(range_header: str, file_size: int) -> tuple[int, int] | None:
+    """Parse an HTTP Range header ('bytes=start-end', 'bytes=start-', 'bytes=-suffix')."""
+    value = range_header.strip()
+    if not value.lower().startswith("bytes="):
+        return None
+    spec = value[6:].strip()
+    if not spec or "," in spec or "-" not in spec:
+        return None
+    if file_size <= 0:
+        return None
+
+    start_str, end_str = spec.split("-", 1)
+    start_str = start_str.strip()
+    end_str = end_str.strip()
+
+    try:
+        if start_str == "":
+            # Suffix range: bytes=-N
+            suffix = int(end_str)
+            if suffix <= 0:
+                return None
+            start = max(0, file_size - suffix)
+            end = file_size - 1
+        else:
+            start = int(start_str)
+            end = file_size - 1 if end_str == "" else int(end_str)
+    except ValueError:
+        return None
+
+    if start < 0 or start >= file_size or end < start:
+        return None
+
+    return start, min(end, file_size - 1)
+
+
+def _iter_fd_range(fd: int, start: int, length: int) -> Iterator[bytes]:
+    """Stream `length` bytes from an O_RDONLY file descriptor starting at `start`, closing cleanly."""
+    offset = start
+    remaining = length
+    try:
+        while remaining > 0:
+            to_read = min(STREAM_CHUNK_BYTES, remaining)
+            chunk = os.pread(fd, to_read, offset)
+            if not chunk:
+                break
+            offset += len(chunk)
+            remaining -= len(chunk)
+            yield chunk
+    finally:
+        os.close(fd)
+
+
+@router.get("/proxy/{asset_id}/{tier}")
+async def get_media_proxy(request: Request, asset_id: int, tier: str) -> FileResponse:
+    """Serve cached WebP proxy with immutable Cache-Control, building on-demand if absent."""
+    if tier not in VALID_PROXY_TIERS:
+        raise HTTPException(status_code=400, detail=f"Invalid proxy tier: {tier!r}")
+
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+
+    with db.read_conn() as conn:
+        asset_row = conn.execute("SELECT id FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        if asset_row is None:
+            raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+        proxy_row = conn.execute(
+            "SELECT rel_path, format FROM asset_proxies WHERE asset_id = ? AND tier = ?",
+            (asset_id, tier),
+        ).fetchone()
+
+    proxy_path: Path | None = None
+    media_type = "image/webp"
+
+    if proxy_row is not None:
+        candidate = _resolve_safe_path(config.proxies_dir, str(proxy_row["rel_path"]))
+        if candidate.is_file():
+            proxy_path = candidate
+            fmt = str(proxy_row["format"]).lower()
+            media_type = _FORMAT_MIME.get(fmt, "image/webp")
+
+    if proxy_path is None:
+        try:
+            from mirrormere.worker.handlers.proxies import ensure_proxy
+        except ImportError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Proxy generator is not available yet",
+            ) from exc
+
+        try:
+            generated = await asyncio.to_thread(ensure_proxy, db, config, asset_id, tier)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        resolved_proxies = config.proxies_dir.expanduser().resolve()
+        candidate = Path(generated).expanduser().resolve()
+        if not candidate.is_relative_to(resolved_proxies) or not candidate.is_file():
+            raise HTTPException(status_code=404, detail="Generated proxy could not be located")
+        proxy_path = candidate
+        media_type = _FORMAT_MIME.get(proxy_path.suffix.lstrip(".").lower(), "image/webp")
+
+    return FileResponse(
+        path=proxy_path,
+        media_type=media_type,
+        headers={"Cache-Control": PROXY_CACHE_CONTROL},
+    )
+
+
+@router.get("/original/{asset_id}")
+def get_media_original(request: Request, asset_id: int) -> Response:
+    """Stream an original asset file strictly O_RDONLY with anti-traversal guard and HTTP Range."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT a.rel_path, a.mime_type, a.filename, l.root_path
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.id = ?
+            """,
+            (asset_id,),
+        ).fetchone()
+
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+
+    target_path = _resolve_safe_path(Path(str(row["root_path"])), str(row["rel_path"]))
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(target_path, open_flags)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Original file not found on disk") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Original file is not readable") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to open original: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise HTTPException(status_code=404, detail="Original path is not a regular file")
+        file_size = int(st.st_size)
+    except HTTPException:
+        raise
+    except OSError as exc:
+        os.close(fd)
+        raise HTTPException(status_code=500, detail=f"Failed to stat original: {exc}") from exc
+
+    mime_type = str(row["mime_type"] or "").strip()
+    if not mime_type:
+        guessed, _ = mimetypes.guess_type(str(row["filename"]))
+        mime_type = guessed or "application/octet-stream"
+
+    range_header = request.headers.get("range")
+    if range_header:
+        parsed_range = _parse_single_range(range_header, file_size)
+        if parsed_range is None:
+            os.close(fd)
+            return Response(
+                status_code=416,
+                headers={
+                    "Content-Range": f"bytes */{file_size}",
+                    "Accept-Ranges": "bytes",
+                },
+            )
+        start, end = parsed_range
+        content_length = end - start + 1
+        return StreamingResponse(
+            _iter_fd_range(fd, start, content_length),
+            status_code=206,
+            media_type=mime_type,
+            headers={
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(content_length),
+                "Cache-Control": "private, max-age=3600",
+            },
+        )
+
+    return StreamingResponse(
+        _iter_fd_range(fd, 0, file_size),
+        status_code=200,
+        media_type=mime_type,
+        headers={
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(file_size),
+            "Cache-Control": "private, max-age=3600",
+        },
+    )

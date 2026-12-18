@@ -823,6 +823,7 @@ CREATE INDEX idx_assets_quickhash_move ON assets(library_id, file_size, quick_ha
 CREATE INDEX idx_assets_sha256         ON assets(sha256) WHERE sha256 IS NOT NULL;
 CREATE INDEX idx_assets_stem_dir       ON assets(library_id, dir_path, stem);
 CREATE INDEX idx_assets_missing        ON assets(library_id, missing_since) WHERE status = 'missing';
+CREATE INDEX idx_asset_pairs_secondary ON asset_pairs(secondary_asset_id, pair_type) WHERE status = 'active';
 
 CREATE INDEX idx_assets_phash_band0    ON assets(phash_band0) WHERE phash_64 IS NOT NULL;
 CREATE INDEX idx_assets_phash_band1    ON assets(phash_band1) WHERE phash_64 IS NOT NULL;

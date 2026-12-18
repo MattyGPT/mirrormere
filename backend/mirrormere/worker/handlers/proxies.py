@@ -1,0 +1,497 @@
+"""Multi-tier WebP proxy generator (pyvips SIMD + RAW preview fast-path + ffmpeg), perceptual hashes, and LRU eviction."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import logging
+import os
+import shutil
+import subprocess
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import imagehash
+import pyvips
+from PIL import Image
+
+from mirrormere.config import BootstrapConfig
+from mirrormere.db.connection import Database
+from mirrormere.db.queries.settings import get_setting
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class ProxyTierSpec:
+    name: str
+    max_edge: int
+    quality: int
+
+
+PROXY_TIERS: dict[str, ProxyTierSpec] = {
+    "micro_320": ProxyTierSpec("micro_320", 320, 75),
+    "grid_640": ProxyTierSpec("grid_640", 640, 80),
+    "loupe_2560": ProxyTierSpec("loupe_2560", 2560, 88),
+    "vlm_1024": ProxyTierSpec("vlm_1024", 1024, 85),
+}
+
+_EVICTION_TIER_PRIORITY: dict[str, int] = {
+    "loupe_2560": 0,
+    "vlm_1024": 1,
+    "grid_640": 2,
+    "micro_320": 3,
+}
+
+# Bound concurrent full RAW demosaics to cap peak worker RAM
+_RAW_SEMAPHORE = threading.Semaphore(2)
+_GENERATION_LOCKS_GUARD = threading.Lock()
+_GENERATION_LOCKS: dict[tuple[int, str], threading.Lock] = {}
+
+
+def _get_generation_lock(asset_id: int, tier: str) -> threading.Lock:
+    key = (asset_id, tier)
+    with _GENERATION_LOCKS_GUARD:
+        lock = _GENERATION_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _GENERATION_LOCKS[key] = lock
+        return lock
+
+
+def proxy_rel_path(asset_id: int, tier: str) -> str:
+    """Return canonical relative path under CACHE_DIR/proxies/."""
+    shard = f"{asset_id % 256:02x}"
+    return f"{tier}/{shard}/{asset_id}.webp"
+
+
+def _hex_to_signed_i64(hex_str: str) -> int:
+    val = int(hex_str, 16) & ((1 << 64) - 1)
+    return val - (1 << 64) if val >= (1 << 63) else val
+
+
+def compute_perceptual_hashes_from_bytes(image_bytes: bytes) -> tuple[int, int]:
+    """Compute signed 64-bit (dhash_64, phash_64) in memory from encoded proxy bytes."""
+    with Image.open(io.BytesIO(image_bytes)) as pil_img:
+        rgb = pil_img.convert("RGB")
+        dhash_val = _hex_to_signed_i64(str(imagehash.dhash(rgb)))
+        phash_val = _hex_to_signed_i64(str(imagehash.phash(rgb)))
+    return dhash_val, phash_val
+
+
+def compute_perceptual_hashes_from_vips(image: pyvips.Image) -> tuple[int, int]:
+    """Compute signed 64-bit (dhash_64, phash_64) in memory from a pyvips image."""
+    thumb = image
+    if max(image.width, image.height) > 64:
+        scale = 64.0 / float(max(image.width, image.height))
+        thumb = image.resize(scale)
+    png_bytes = thumb.write_to_buffer(".png")
+    return compute_perceptual_hashes_from_bytes(png_bytes)
+
+
+def _normalize_srgb(image: pyvips.Image) -> pyvips.Image:
+    """Convert embedded ICC profiles to sRGB via lcms2 and ensure 8-bit sRGB bands."""
+    img = image
+    try:
+        if img.get_typeof("icc-profile-data") != 0:
+            img = img.icc_transform("srgb", embedded=True)
+        elif img.interpretation not in ("srgb", "b-w"):
+            img = img.colourspace("srgb")
+    except Exception as exc:
+        logger.debug("ICC/colourspace conversion skipped, falling back to srgb: %s", exc)
+        try:
+            if img.interpretation != "srgb":
+                img = img.colourspace("srgb")
+        except Exception:
+            pass
+
+    if img.format != "uchar":
+        with contextlib.suppress(Exception):
+            img = img.cast("uchar")
+    return img
+
+
+def _extract_embedded_raw_preview(src_path: Path) -> bytes | None:
+    """Fast-path: extract embedded JPEG preview from RAW via exiftool -b (read-only)."""
+    exiftool = shutil.which("exiftool")
+    if not exiftool:
+        return None
+    for tag in ("-PreviewImage", "-JpgFromRaw", "-OtherImage"):
+        try:
+            proc = subprocess.run(
+                [exiftool, "-b", tag, str(src_path)],
+                capture_output=True,
+                timeout=10.0,
+                check=False,
+            )
+            if proc.returncode == 0 and len(proc.stdout) >= 2048 and proc.stdout[:2] == b"\xff\xd8":
+                return proc.stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+def _extract_video_poster_bytes(src_path: Path, duration_ms: int | None) -> bytes:
+    """Extract a single JPEG poster frame from a video using ffmpeg (strictly read-only)."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found in PATH; cannot generate video poster proxy")
+
+    seek_sec = 0.0
+    if duration_ms is not None and duration_ms > 500:
+        seek_sec = min(1.0, (duration_ms / 1000.0) * 0.1)
+
+    attempts = [seek_sec, 0.0] if seek_sec > 0.0 else [0.0]
+    last_err = ""
+    for ts in attempts:
+        cmd = [
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{ts:.3f}",
+            "-i",
+            str(src_path),
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, timeout=30.0, check=False)
+        if proc.returncode == 0 and len(proc.stdout) > 64:
+            return proc.stdout
+        last_err = proc.stderr.decode("utf-8", errors="replace").strip()
+
+    raise RuntimeError(f"ffmpeg failed to extract poster frame from {src_path}: {last_err}")
+
+
+def _decode_to_vips_thumbnail(
+    src_path: Path,
+    *,
+    max_edge: int,
+    media_type: str,
+    is_raw: bool,
+    tier: str,
+    duration_ms: int | None,
+) -> pyvips.Image:
+    """Decode an image, RAW, or video into a properly oriented sRGB pyvips thumbnail."""
+    if media_type in ("video", "live_photo_motion"):
+        poster_bytes = _extract_video_poster_bytes(src_path, duration_ms)
+        img = pyvips.Image.thumbnail_buffer(
+            poster_bytes,
+            max_edge,
+            size=pyvips.enums.Size.DOWN,
+            linear=False,
+        )
+        return _normalize_srgb(img)
+
+    if is_raw:
+        # Use embedded camera JPEG preview fast-path for non-loupe tiers
+        if tier != "loupe_2560":
+            preview_bytes = _extract_embedded_raw_preview(src_path)
+            if preview_bytes:
+                try:
+                    img = pyvips.Image.thumbnail_buffer(
+                        preview_bytes,
+                        max_edge,
+                        size=pyvips.enums.Size.DOWN,
+                        linear=False,
+                    )
+                    if max(img.width, img.height) >= min(max_edge, 256):
+                        return _normalize_srgb(img)
+                except Exception as exc:
+                    logger.debug("Embedded RAW preview decode failed for %s: %s", src_path, exc)
+
+        # Full libraw_r demosaic fallback via pyvips under RAM-bounded semaphore
+        with _RAW_SEMAPHORE:
+            img = pyvips.Image.thumbnail(
+                str(src_path),
+                max_edge,
+                size=pyvips.enums.Size.DOWN,
+                linear=False,
+            )
+            return _normalize_srgb(img)
+
+    # Standard photo / animated GIF (first frame): pyvips.Image.thumbnail auto-rotates & shrink-on-loads
+    try:
+        img = pyvips.Image.thumbnail(
+            str(src_path),
+            max_edge,
+            size=pyvips.enums.Size.DOWN,
+            linear=False,
+        )
+        return _normalize_srgb(img)
+    except pyvips.Error:
+        # Fallback via Pillow strictly O_RDONLY for exotic/corrupt headers
+        fd = os.open(src_path, os.O_RDONLY)
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as pil_img:
+                pil_rgb = pil_img.convert("RGB")
+                buf = io.BytesIO()
+                pil_rgb.save(buf, format="PNG")
+                img = pyvips.Image.thumbnail_buffer(
+                    buf.getvalue(),
+                    max_edge,
+                    size=pyvips.enums.Size.DOWN,
+                    linear=False,
+                )
+                return _normalize_srgb(img)
+        finally:
+            os.close(fd)
+
+
+def _write_webp_atomic(
+    image: pyvips.Image, target_path: Path, quality: int
+) -> tuple[int, int, int, bytes]:
+    """Encode stripped WebP in a single sequential libvips pass and atomically os.replace()."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    webp_bytes: bytes = image.write_to_buffer(".webp", Q=quality, strip=True)
+    tmp_name = f".tmp.{target_path.stem}.{os.getpid()}.{threading.get_ident()}.webp"
+    tmp_path = target_path.parent / tmp_name
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(webp_bytes)
+        os.replace(tmp_path, target_path)
+        return int(image.width), int(image.height), len(webp_bytes), webp_bytes
+    except Exception:
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        raise
+
+
+def _load_asset_info(db: Database, asset_id: int) -> dict[str, Any]:
+    with db.read_conn() as rconn:
+        row = rconn.execute(
+            """
+            SELECT
+                a.id, a.rel_path, a.media_type, a.is_raw, a.mtime_ns,
+                a.duration_ms, a.dhash_64, a.phash_64, a.width, a.height,
+                l.root_path
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.id = ?
+            """,
+            (asset_id,),
+        ).fetchone()
+    if row is None:
+        raise ValueError(f"Asset {asset_id} not found")
+    return dict(row)
+
+
+def ensure_proxy(
+    db: Database,
+    config: BootstrapConfig,
+    asset_id: int,
+    tier: str,
+) -> Path:
+    """Return an existing valid proxy Path immediately, or generate it synchronously on demand.
+
+    Exported for both API `ui_urgent` requests (`GET /media/proxy/{asset_id}/{tier}`)
+    and worker handlers (`vlm_local`, `thumb_gen`).
+    """
+    spec = PROXY_TIERS.get(tier)
+    if spec is None:
+        raise ValueError(f"Unsupported proxy tier: {tier!r}. Expected one of {sorted(PROXY_TIERS)}")
+
+    asset = _load_asset_info(db, asset_id)
+    source_mtime_ns = int(asset["mtime_ns"])
+
+    # Fast-path check for existing valid cached proxy
+    with db.read_conn() as rconn:
+        existing = rconn.execute(
+            """
+            SELECT rel_path, source_mtime_ns
+            FROM asset_proxies
+            WHERE asset_id = ? AND tier = ?
+            """,
+            (asset_id, tier),
+        ).fetchone()
+
+    if existing is not None and int(existing["source_mtime_ns"]) == source_mtime_ns:
+        cached_path = config.proxies_dir / str(existing["rel_path"])
+        if cached_path.is_file() and cached_path.stat().st_size > 0:
+            with db.write_tx() as wconn:
+                wconn.execute(
+                    """
+                    UPDATE asset_proxies
+                    SET last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE asset_id = ? AND tier = ?
+                    """,
+                    (asset_id, tier),
+                )
+            return cached_path
+
+    # Serialize concurrent on-demand requests for the exact same (asset_id, tier)
+    lock = _get_generation_lock(asset_id, tier)
+    with lock:
+        # Re-check after acquiring lock
+        with db.read_conn() as rconn:
+            existing = rconn.execute(
+                """
+                SELECT rel_path, source_mtime_ns
+                FROM asset_proxies
+                WHERE asset_id = ? AND tier = ?
+                """,
+                (asset_id, tier),
+            ).fetchone()
+        if existing is not None and int(existing["source_mtime_ns"]) == source_mtime_ns:
+            cached_path = config.proxies_dir / str(existing["rel_path"])
+            if cached_path.is_file() and cached_path.stat().st_size > 0:
+                return cached_path
+
+        src_path = Path(str(asset["root_path"])).expanduser().resolve() / str(asset["rel_path"])
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Source file for asset {asset_id} not found: {src_path}")
+
+        vips_img = _decode_to_vips_thumbnail(
+            src_path,
+            max_edge=spec.max_edge,
+            media_type=str(asset["media_type"]),
+            is_raw=bool(asset["is_raw"]),
+            tier=tier,
+            duration_ms=asset["duration_ms"],
+        )
+
+        rel = proxy_rel_path(asset_id, tier)
+        target_path = config.proxies_dir / rel
+        width, height, byte_size, webp_bytes = _write_webp_atomic(
+            vips_img, target_path, spec.quality
+        )
+
+        # Compute perceptual hashes in-memory from encoded WebP bytes (single libvips pass)
+        dhash_64: int | None = asset["dhash_64"]
+        phash_64: int | None = asset["phash_64"]
+        computed_hashes = False
+        if dhash_64 is None or phash_64 is None:
+            try:
+                dhash_64, phash_64 = compute_perceptual_hashes_from_bytes(webp_bytes)
+                computed_hashes = True
+            except Exception as exc:
+                logger.warning("Failed to compute perceptual hashes for asset %d: %s", asset_id, exc)
+
+        with db.write_tx() as wconn:
+            wconn.execute(
+                """
+                INSERT INTO asset_proxies (
+                    asset_id, tier, rel_path, format, width, height,
+                    byte_size, color_space, source_mtime_ns, created_at, last_accessed_at
+                )
+                VALUES (
+                    ?, ?, ?, 'webp', ?, ?,
+                    ?, 'sRGB', ?,
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                )
+                ON CONFLICT(asset_id, tier) DO UPDATE SET
+                    rel_path         = excluded.rel_path,
+                    format           = excluded.format,
+                    width            = excluded.width,
+                    height           = excluded.height,
+                    byte_size        = excluded.byte_size,
+                    color_space      = excluded.color_space,
+                    source_mtime_ns  = excluded.source_mtime_ns,
+                    last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                """,
+                (asset_id, tier, rel, width, height, byte_size, source_mtime_ns),
+            )
+            if computed_hashes and dhash_64 is not None and phash_64 is not None:
+                wconn.execute(
+                    """
+                    UPDATE assets
+                    SET dhash_64 = COALESCE(dhash_64, ?),
+                        phash_64 = COALESCE(phash_64, ?),
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE id = ?
+                    """,
+                    (dhash_64, phash_64, asset_id),
+                )
+
+        return target_path
+
+
+def generate_proxies_for_asset(
+    db: Database,
+    config: BootstrapConfig,
+    asset_id: int,
+    *,
+    tiers: tuple[str, ...] = ("micro_320", "grid_640"),
+) -> dict[str, Path]:
+    """Generate one or more proxy tiers for an asset (thumb_gen handler)."""
+    results: dict[str, Path] = {}
+    for tier in tiers:
+        if tier in PROXY_TIERS:
+            results[tier] = ensure_proxy(db, config, asset_id, tier)
+    return results
+
+
+def evict_proxy_cache(
+    db: Database,
+    config: BootstrapConfig,
+    *,
+    max_bytes: int | None = None,
+) -> int:
+    """Enforce proxy_cache_max_gib LRU cap, evicting loupe/vlm caches before grid/micro tiers."""
+    if max_bytes is None:
+        with db.read_conn() as rconn:
+            cap_str = get_setting(rconn, "proxy_cache_max_gib", "30") or "30"
+        try:
+            cap_gib = max(0.01, float(cap_str))
+        except ValueError:
+            cap_gib = 30.0
+        max_bytes = int(cap_gib * (1024**3))
+
+    with db.read_conn() as rconn:
+        total_bytes = int(
+            rconn.execute("SELECT COALESCE(SUM(byte_size), 0) FROM asset_proxies").fetchone()[0]
+        )
+        if total_bytes <= max_bytes:
+            return 0
+
+        rows = rconn.execute(
+            """
+            SELECT asset_id, tier, rel_path, byte_size, last_accessed_at
+            FROM asset_proxies
+            ORDER BY last_accessed_at ASC
+            """
+        ).fetchall()
+
+    # Sort primarily by tier eviction priority (loupe_2560/vlm_1024 first), then oldest access
+    ordered = sorted(
+        rows,
+        key=lambda r: (_EVICTION_TIER_PRIORITY.get(str(r["tier"]), 99), str(r["last_accessed_at"])),
+    )
+
+    to_delete: list[tuple[int, str, str]] = []
+    remaining = total_bytes
+    for r in ordered:
+        if remaining <= max_bytes:
+            break
+        to_delete.append((int(r["asset_id"]), str(r["tier"]), str(r["rel_path"])))
+        remaining -= int(r["byte_size"])
+
+    if not to_delete:
+        return 0
+
+    for _aid, _tier, rel in to_delete:
+        fp = config.proxies_dir / rel
+        if fp.exists():
+            try:
+                fp.unlink()
+            except OSError as exc:
+                logger.warning("Failed to unlink evicted proxy %s: %s", fp, exc)
+
+    with db.write_tx() as wconn:
+        wconn.executemany(
+            "DELETE FROM asset_proxies WHERE asset_id = ? AND tier = ?",
+            [(aid, tier) for aid, tier, _ in to_delete],
+        )
+
+    return len(to_delete)

@@ -1,0 +1,184 @@
+"""FastAPI application factory for Mirrormere M1."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from mirrormere import APP_NAME, __version__
+from mirrormere.api.events import EventHub
+from mirrormere.api.events import router as events_router
+from mirrormere.api.routes import assets, libraries, media, pipeline, settings
+from mirrormere.api.security import LocalhostSecurityMiddleware, generate_csrf_token
+from mirrormere.api.theme import OmarchyThemeWatcher, load_theme
+from mirrormere.config import BootstrapConfig, get_repo_root, load_bootstrap_config
+from mirrormere.db.connection import Database
+from mirrormere.db.queries import libraries as libs_q
+from mirrormere.db.queries import settings as settings_q
+from mirrormere.models import BootstrapResponse, ThemeResponse
+
+
+def resolve_static_dir(explicit: Path | None = None) -> Path | None:
+    """Locate the built frontend SPA directory (packaged static/ or frontend/dist/)."""
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(Path(explicit).expanduser().resolve())
+    candidates.append(Path(__file__).resolve().parents[1] / "static")
+    candidates.append(get_repo_root() / "frontend" / "dist")
+
+    for candidate in candidates:
+        if candidate.is_dir() and (candidate / "index.html").is_file():
+            return candidate
+    return None
+
+
+def create_app(
+    *,
+    config: BootstrapConfig | None = None,
+    db: Database | None = None,
+    csrf_token: str | None = None,
+    allowed_ports: Iterable[int] | None = None,
+    extra_allowed_hosts: Iterable[str] = (),
+    allow_test_hosts: bool = True,
+    bearer_token: str | None = None,
+    theme_dir: Path | None = None,
+    enable_theme_watcher: bool = True,
+    allow_hyprctl: bool = True,
+    static_dir: Path | None = None,
+    use_keyring: bool = True,
+    probe_llama_in_status: bool = True,
+    sse_keepalive_sec: float = 15.0,
+) -> FastAPI:
+    """Create and configure the Mirrormere FastAPI application."""
+    resolved_config = config if config is not None else load_bootstrap_config()
+    owns_db = db is None
+    database = db if db is not None else Database(resolved_config.catalog_db_path)
+    session_csrf = csrf_token if csrf_token is not None else generate_csrf_token()
+    event_hub = EventHub()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        resolved_config.ensure_directories()
+        database.migrate(backups_dir=resolved_config.backups_dir)
+        event_hub.bind_loop(asyncio.get_running_loop())
+
+        watcher: OmarchyThemeWatcher | None = None
+        if enable_theme_watcher:
+            watcher = OmarchyThemeWatcher(
+                on_change=lambda theme: event_hub.publish("theme_updated", theme.model_dump()),
+                theme_dir=theme_dir,
+                allow_hyprctl=allow_hyprctl,
+            )
+            watcher.start()
+        app.state.theme_watcher = watcher
+
+        try:
+            yield
+        finally:
+            if watcher is not None:
+                watcher.stop()
+            event_hub.close()
+            if owns_db:
+                database.close()
+
+    app = FastAPI(
+        title=APP_NAME,
+        version=__version__,
+        lifespan=lifespan,
+    )
+
+    app.state.config = resolved_config
+    app.state.db = database
+    app.state.csrf_token = session_csrf
+    app.state.event_hub = event_hub
+    app.state.theme_dir = theme_dir
+    app.state.allow_hyprctl = allow_hyprctl
+    app.state.use_keyring = use_keyring
+    app.state.probe_llama_in_status = probe_llama_in_status
+    app.state.sse_keepalive_sec = sse_keepalive_sec
+    app.state.llama_status_cache = {}
+    app.state.hardware_profile = None
+
+    @app.get("/api/bootstrap", response_model=BootstrapResponse, tags=["bootstrap"])
+    def bootstrap_endpoint(request: Request) -> BootstrapResponse:
+        """Return initial UI bootstrap state including CSRF token, theme, libraries, and offline flag."""
+        db_inst: Database = request.app.state.db
+        with db_inst.read_conn() as conn:
+            settings_version = settings_q.get_settings_version(conn)
+            offline_mode = settings_q.is_offline_mode(conn)
+            libs = libs_q.list_libraries(conn)
+
+        theme = load_theme(
+            request.app.state.theme_dir,
+            allow_hyprctl=request.app.state.allow_hyprctl,
+        )
+        return BootstrapResponse(
+            app_name=APP_NAME,
+            version=__version__,
+            csrf_token=request.app.state.csrf_token,
+            theme=theme,
+            settings_version=settings_version,
+            libraries=libs,
+            offline_mode=offline_mode,
+        )
+
+    @app.get("/api/theme", response_model=ThemeResponse, tags=["theme"])
+    def theme_endpoint(request: Request) -> ThemeResponse:
+        """Return current Omarchy theme tokens (with Tokyo Night dark fallback)."""
+        return load_theme(
+            request.app.state.theme_dir,
+            allow_hyprctl=request.app.state.allow_hyprctl,
+        )
+
+    app.include_router(events_router)
+    app.include_router(assets.router)
+    app.include_router(media.router)
+    app.include_router(libraries.router)
+    app.include_router(pipeline.router)
+    app.include_router(settings.router)
+
+    # Mount static SPA bundle with index.html fallback (never shadowing /api/* or /media/*)
+    resolved_static = resolve_static_dir(static_dir)
+    if resolved_static is not None:
+        assets_dir = resolved_static / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="spa-assets")
+
+        index_html = resolved_static / "index.html"
+        static_root_resolved = resolved_static.resolve()
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str) -> FileResponse:
+            normalized = full_path.lstrip("/")
+            if (
+                normalized == "api"
+                or normalized.startswith("api/")
+                or normalized == "media"
+                or normalized.startswith("media/")
+            ):
+                raise HTTPException(status_code=404, detail="Not found")
+
+            if normalized:
+                candidate = (static_root_resolved / normalized).resolve()
+                if candidate.is_relative_to(static_root_resolved) and candidate.is_file():
+                    return FileResponse(candidate)
+
+            return FileResponse(index_html)
+
+    # Wrap with strict localhost security middleware (Host allowlist, Origin/Sec-Fetch-Site, CSRF)
+    app.add_middleware(
+        LocalhostSecurityMiddleware,
+        csrf_token=session_csrf,
+        allowed_ports=allowed_ports,
+        extra_allowed_hosts=extra_allowed_hosts,
+        allow_test_hosts=allow_test_hosts,
+        bearer_token=bearer_token,
+    )
+
+    return app

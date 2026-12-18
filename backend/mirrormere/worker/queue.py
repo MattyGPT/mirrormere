@@ -1,0 +1,324 @@
+"""Multi-lane job dispatcher, lease execution wrapper, and deterministic run_worker_once helper."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from mirrormere.config import BootstrapConfig
+from mirrormere.db.connection import Database
+from mirrormere.db.queries.jobs import claim_job, complete_job, fail_job
+from mirrormere.worker.handlers.geonames import resolve_asset_location
+from mirrormere.worker.handlers.metadata import ExifToolPool, extract_metadata
+from mirrormere.worker.handlers.proxies import generate_proxies_for_asset
+from mirrormere.worker.handlers.scanner import (
+    compute_sha256,
+    ingest_single_path,
+    reconcile_library,
+)
+from mirrormere.worker.handlers.vlm_local import VlmTransientError, process_vlm_tag
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_WORKER_LANES: tuple[str, ...] = ("ui_urgent", "ingest_fast", "thumbs", "vlm_local")
+
+LEASE_TTL_MS_BY_LANE: dict[str, int] = {
+    "ui_urgent": 60_000,
+    "ingest_fast": 60_000,
+    "thumbs": 60_000,
+    "face_cpu": 60_000,
+    "vlm_local": 150_000,
+    "cloud_optin": 150_000,
+}
+
+
+@dataclass(slots=True)
+class JobExecutionContext:
+    """Shared dependencies passed into worker job handlers."""
+
+    db: Database
+    config: BootstrapConfig
+    exiftool_pool: ExifToolPool | None = None
+    http_client: httpx.Client | None = None
+    geonames_db_path: Path | None = None
+
+
+def _parse_payload(raw_json: str | None) -> dict[str, Any]:
+    if not raw_json:
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    return {}
+
+
+def _handle_hash_compute(ctx: JobExecutionContext, asset_id: int) -> None:
+    with ctx.db.read_conn() as rconn:
+        row = rconn.execute(
+            """
+            SELECT a.rel_path, l.root_path
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.id = ?
+            """,
+            (asset_id,),
+        ).fetchone()
+    if row is None:
+        return
+    abs_path = Path(str(row["root_path"])).expanduser().resolve() / str(row["rel_path"])
+    if not abs_path.is_file():
+        return
+    digest = compute_sha256(abs_path)
+    with ctx.db.write_tx() as wconn:
+        wconn.execute(
+            """
+            UPDATE assets
+            SET sha256 = ?,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+            """,
+            (digest, asset_id),
+        )
+
+
+def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
+    """Execute a single claimed job row using the appropriate handler."""
+    job_type = str(job["job_type"])
+    payload = _parse_payload(job.get("payload_json"))
+    asset_id = int(job["asset_id"]) if job.get("asset_id") is not None else None
+
+    if job_type == "scan_dir":
+        library_id = int(payload["library_id"])
+        trigger_source = str(payload.get("trigger_source", "manual"))
+        reconcile_library(ctx.db, library_id, trigger_source=trigger_source)
+        return
+
+    if job_type == "ingest_asset":
+        library_id = int(payload["library_id"])
+        file_path = str(payload["path"])
+        ingest_single_path(ctx.db, library_id, file_path)
+        return
+
+    if job_type == "exif_extract":
+        if asset_id is None:
+            raise ValueError("exif_extract job missing asset_id")
+        extract_metadata(
+            ctx.db,
+            ctx.config,
+            asset_id,
+            exiftool_pool=ctx.exiftool_pool,
+            enqueue_downstream=bool(payload.get("enqueue_downstream", True)),
+        )
+        return
+
+    if job_type == "hash_compute":
+        if asset_id is None:
+            raise ValueError("hash_compute job missing asset_id")
+        _handle_hash_compute(ctx, asset_id)
+        return
+
+    if job_type == "geonames_resolve":
+        if asset_id is None:
+            raise ValueError("geonames_resolve job missing asset_id")
+        resolve_asset_location(
+            ctx.db,
+            ctx.config,
+            asset_id,
+            geonames_db_path=ctx.geonames_db_path,
+        )
+        return
+
+    if job_type == "thumb_gen":
+        if asset_id is None:
+            raise ValueError("thumb_gen job missing asset_id")
+        raw_tiers = payload.get("tiers")
+        if isinstance(raw_tiers, list) and raw_tiers:
+            tiers = tuple(str(t) for t in raw_tiers)
+        elif payload.get("tier"):
+            tiers = (str(payload["tier"]),)
+        else:
+            tiers = ("micro_320", "grid_640")
+        generate_proxies_for_asset(ctx.db, ctx.config, asset_id, tiers=tiers)
+        return
+
+    if job_type == "vlm_tag":
+        if asset_id is None:
+            raise ValueError("vlm_tag job missing asset_id")
+        model_override = payload.get("model_override") or payload.get("model_id")
+        prompt_version = str(payload.get("prompt_version", "v1"))
+        process_vlm_tag(
+            ctx.db,
+            ctx.config,
+            asset_id,
+            model_override=str(model_override) if model_override else None,
+            prompt_version=prompt_version,
+            http_client=ctx.http_client,
+        )
+        return
+
+    raise ValueError(f"Unsupported M1 job_type: {job_type!r}")
+
+
+def process_one_job(
+    ctx: JobExecutionContext,
+    *,
+    lane: str,
+    worker_id: str,
+    now_ms: int | None = None,
+    retry_delay_ms: int = 5_000,
+    circuit_threshold: int = 3,
+    circuit_base_backoff_ms: int = 15_000,
+    on_lease_start: Callable[[int, str, int], None] | None = None,
+    on_lease_end: Callable[[int], None] | None = None,
+) -> dict[str, Any] | None:
+    """Atomically claim, execute, and complete/fail a single job in `lane`."""
+    lease_ttl_ms = LEASE_TTL_MS_BY_LANE.get(lane, 60_000)
+    with ctx.db.write_tx() as wconn:
+        job = claim_job(
+            wconn,
+            lane=lane,
+            worker_id=worker_id,
+            lease_ttl_ms=lease_ttl_ms,
+            now_ms=now_ms,
+        )
+    if job is None:
+        return None
+
+    job_id = int(job["id"])
+    if on_lease_start is not None:
+        on_lease_start(job_id, worker_id, lease_ttl_ms)
+
+    try:
+        dispatch_job(ctx, job)
+    except VlmTransientError as exc:
+        logger.info("Transient VLM error on job %d (%s): %s", job_id, exc.error_code, exc)
+        with ctx.db.write_tx() as wconn:
+            fail_res = fail_job(
+                wconn,
+                job_id=job_id,
+                error_code=exc.error_code,
+                error_message=str(exc),
+                now_ms=now_ms,
+                retry_delay_ms=retry_delay_ms,
+                circuit_threshold=circuit_threshold,
+                circuit_base_backoff_ms=circuit_base_backoff_ms,
+            )
+        return {
+            "job_id": job_id,
+            "lane": lane,
+            "job_type": job["job_type"],
+            "outcome": "failed",
+            "error_code": exc.error_code,
+            "fail_result": fail_res,
+        }
+    except Exception as exc:
+        logger.warning("Job %d (%s) failed: %s", job_id, job["job_type"], exc, exc_info=True)
+        with ctx.db.write_tx() as wconn:
+            fail_res = fail_job(
+                wconn,
+                job_id=job_id,
+                error_code="HANDLER_ERROR",
+                error_message=str(exc)[:1000],
+                now_ms=now_ms,
+                retry_delay_ms=retry_delay_ms,
+                circuit_threshold=circuit_threshold,
+                circuit_base_backoff_ms=circuit_base_backoff_ms,
+            )
+        return {
+            "job_id": job_id,
+            "lane": lane,
+            "job_type": job["job_type"],
+            "outcome": "failed",
+            "error_code": "HANDLER_ERROR",
+            "fail_result": fail_res,
+        }
+    else:
+        with ctx.db.write_tx() as wconn:
+            complete_job(wconn, job_id=job_id, worker_id=worker_id)
+        return {
+            "job_id": job_id,
+            "lane": lane,
+            "job_type": job["job_type"],
+            "outcome": "succeeded",
+            "is_canary": bool(job.get("is_canary", False)),
+        }
+    finally:
+        if on_lease_end is not None:
+            on_lease_end(job_id)
+
+
+def run_worker_once(
+    db: Database,
+    config: BootstrapConfig,
+    *,
+    lanes: Sequence[str] | None = None,
+    max_jobs: int = 200,
+    now_ms: int | None = None,
+    http_client: httpx.Client | None = None,
+    exiftool_pool: ExifToolPool | None = None,
+    geonames_db_path: Path | None = None,
+    retry_delay_ms: int = 5_000,
+    circuit_threshold: int = 3,
+    circuit_base_backoff_ms: int = 15_000,
+) -> int:
+    """Deterministically drain currently eligible jobs across `lanes` synchronously.
+
+    Returns the number of jobs attempted (succeeded or failed). Ideal for tests
+    and `mirrormere scan --sync`.
+    """
+    active_lanes = tuple(lanes) if lanes is not None else DEFAULT_WORKER_LANES
+    worker_id = f"sync-worker-{os.getpid()}-{threading.get_ident()}"
+
+    own_pool: ExifToolPool | None = None
+    pool = exiftool_pool
+    if pool is None and "ingest_fast" in active_lanes:
+        own_pool = ExifToolPool(pool_size=1)
+        pool = own_pool
+
+    ctx = JobExecutionContext(
+        db=db,
+        config=config,
+        exiftool_pool=pool,
+        http_client=http_client,
+        geonames_db_path=geonames_db_path,
+    )
+
+    processed = 0
+    try:
+        while processed < max_jobs:
+            did_work = False
+            for lane in active_lanes:
+                if processed >= max_jobs:
+                    break
+                res = process_one_job(
+                    ctx,
+                    lane=lane,
+                    worker_id=worker_id,
+                    now_ms=now_ms,
+                    retry_delay_ms=retry_delay_ms,
+                    circuit_threshold=circuit_threshold,
+                    circuit_base_backoff_ms=circuit_base_backoff_ms,
+                )
+                if res is not None:
+                    processed += 1
+                    did_work = True
+                    # Re-check higher-priority lanes first on next iteration
+                    break
+            if not did_work:
+                break
+    finally:
+        if own_pool is not None:
+            own_pool.close()
+
+    return processed

@@ -1,0 +1,1238 @@
+import { useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  Cloud,
+  Cpu,
+  FolderOpen,
+  Gauge,
+  Globe,
+  KeyRound,
+  Palette,
+  RefreshCw,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+  WifiOff,
+  X,
+  Zap,
+} from 'lucide-react';
+import { apiClient } from '../api/client';
+import type {
+  GeoNamesStatusResponse,
+  Library,
+  LocalAiProbeResponse,
+  SettingsResponse,
+} from '../api/types';
+import { type ThemeMode, useTheme } from '../theme/ThemeProvider';
+
+interface SettingsViewProps {
+  open: boolean;
+  initialTab?: number;
+  libraries: Library[];
+  onClose: () => void;
+  onLibrariesChanged: () => Promise<void> | void;
+  onSettingsChanged: (settings: Record<string, string>, version: number) => void;
+}
+
+const TABS = [
+  { id: 0, label: 'Libraries & Storage', icon: FolderOpen },
+  { id: 1, label: 'Local AI', icon: Cpu },
+  { id: 2, label: 'Cloud AI & Guardrails', icon: Cloud },
+  { id: 3, label: 'Faces & Location', icon: Globe },
+  { id: 4, label: 'Performance', icon: Gauge },
+  { id: 5, label: 'Appearance', icon: Palette },
+] as const;
+
+const REASONING_MODEL_PRESETS = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-3.8-flash'];
+const IMAGE_MODEL_PRESETS = ['gemini-nano-banana-3', 'gemini-3-pro-image'];
+
+function boolSetting(settings: Record<string, string>, key: string, fallback: boolean): boolean {
+  const raw = settings[key];
+  if (raw === undefined) return fallback;
+  return raw === 'true' || raw === '1';
+}
+
+function strSetting(settings: Record<string, string>, key: string, fallback: string): string {
+  const raw = settings[key];
+  if (raw === undefined || raw === '') return fallback;
+  return raw;
+}
+
+export function SettingsView({
+  open,
+  initialTab = 0,
+  libraries,
+  onClose,
+  onLibrariesChanged,
+  onSettingsChanged,
+}: SettingsViewProps) {
+  const { theme, mode, activeTokens, setThemeMode } = useTheme();
+  const [activeTab, setActiveTab] = useState<number>(initialTab);
+  const [data, setData] = useState<SettingsResponse | null>(null);
+  const [geoStatus, setGeoStatus] = useState<GeoNamesStatusResponse | null>(null);
+  const [probeResult, setProbeResult] = useState<LocalAiProbeResponse | null>(null);
+
+  const [loading, setLoading] = useState(false);
+  const [probing, setProbing] = useState(false);
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+
+  // Tab 1: Add library form + in-place XMP gate
+  const [newLibName, setNewLibName] = useState('');
+  const [newLibPath, setNewLibPath] = useState('');
+  const [confirmInPlaceXmp, setConfirmInPlaceXmp] = useState(false);
+
+  // Tab 2: Local AI URL draft
+  const [llamaUrlDraft, setLlamaUrlDraft] = useState('http://127.0.0.1:1234');
+
+  // Tab 3: Write-only Gemini key input (never pre-populated from API!)
+  const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [budgetDraft, setBudgetDraft] = useState('10.0');
+
+  useEffect(() => {
+    if (open) {
+      setActiveTab(initialTab);
+    }
+  }, [open, initialTab]);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setLoading(true);
+    setNotice(null);
+
+    Promise.all([
+      apiClient.getSettings(),
+      apiClient.getGeoNamesStatus().catch(() => null),
+    ])
+      .then(([settingsRes, geoRes]) => {
+        if (cancelled) return;
+        setData(settingsRes);
+        setGeoStatus(geoRes);
+        setLlamaUrlDraft(
+          strSetting(settingsRes.settings, 'llama_base_url', 'http://127.0.0.1:1234'),
+        );
+        setBudgetDraft(
+          strSetting(settingsRes.settings, 'cloud_monthly_budget_usd', '10.0'),
+        );
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setNotice({ tone: 'err', text: `Failed to load settings: ${String(err)}` });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  if (!open) return null;
+
+  const settings = data?.settings ?? {};
+
+  const showNotice = (tone: 'ok' | 'err', text: string) => {
+    setNotice({ tone, text });
+  };
+
+  const patchSettings = async (updates: Record<string, string>, successMessage?: string) => {
+    setSavingKey(Object.keys(updates).join(','));
+    try {
+      const res = await apiClient.patchSettings(updates);
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              settings_version: res.settings_version,
+              settings: { ...prev.settings, ...res.settings },
+            }
+          : prev,
+      );
+      onSettingsChanged(res.settings, res.settings_version);
+      if (successMessage) showNotice('ok', successMessage);
+    } catch (err) {
+      showNotice('err', `Update failed: ${String(err)}`);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleAddLibrary = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const root_path = newLibPath.trim();
+    if (!root_path) return;
+    const name = newLibName.trim() || root_path.split('/').filter(Boolean).pop() || 'Photos';
+    setSavingKey('add-lib');
+    try {
+      await apiClient.createLibrary({ name, root_path });
+      setNewLibName('');
+      setNewLibPath('');
+      await onLibrariesChanged();
+      showNotice('ok', `Added library "${name}" (read-only)`);
+    } catch (err) {
+      showNotice('err', `Could not add library: ${String(err)}`);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleDeleteLibrary = async (id: number, name: string) => {
+    setSavingKey(`del-${id}`);
+    try {
+      await apiClient.deleteLibrary(id);
+      await onLibrariesChanged();
+      showNotice('ok', `Removed library "${name}" from catalog (source files untouched)`);
+    } catch (err) {
+      showNotice('err', `Could not remove library: ${String(err)}`);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleScanLibrary = async (id: number, name: string) => {
+    setSavingKey(`scan-${id}`);
+    try {
+      await apiClient.scanLibrary(id);
+      showNotice('ok', `Queued non-destructive scan for "${name}"`);
+    } catch (err) {
+      showNotice('err', `Scan failed: ${String(err)}`);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleProbeLlama = async () => {
+    setProbing(true);
+    try {
+      const res = await apiClient.probeLocalAi(llamaUrlDraft.trim() || undefined);
+      setProbeResult(res);
+      if (res.reachable) {
+        showNotice('ok', `Connected to llama-server (${res.models.length} models detected)`);
+      } else {
+        showNotice('err', res.error || 'llama-server is unreachable');
+      }
+    } catch (err) {
+      showNotice('err', `Probe error: ${String(err)}`);
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const handleOvernightPreset = async () => {
+    await patchSettings(
+      {
+        vlm_backfill_policy: 'fast_overnight',
+        vlm_backfill_model: 'qwen/qwen3.5-4b',
+        vlm_allow_model_swap: 'true',
+      },
+      'Applied fast overnight backfill preset (qwen/qwen3.5-4b)',
+    );
+  };
+
+  const handleSaveGeminiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const key = apiKeyDraft.trim();
+    if (!key) return;
+    setSavingKey('gemini-key');
+    try {
+      const status = await apiClient.setGeminiApiKey(key);
+      // Immediately clear plaintext draft from component state
+      setApiKeyDraft('');
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              secrets: { ...prev.secrets, gemini_api_key: status },
+            }
+          : prev,
+      );
+      showNotice('ok', 'Gemini API key saved securely to OS keyring (write-only)');
+    } catch (err) {
+      showNotice('err', `Failed to save API key: ${String(err)}`);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleClearGeminiKey = async () => {
+    setSavingKey('gemini-key-del');
+    try {
+      const status = await apiClient.deleteGeminiApiKey();
+      setApiKeyDraft('');
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              secrets: { ...prev.secrets, gemini_api_key: status },
+            }
+          : prev,
+      );
+      showNotice('ok', 'Gemini API key cleared');
+    } catch (err) {
+      showNotice('err', `Failed to clear API key: ${String(err)}`);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const offlineMode = boolSetting(settings, 'offline_mode', false);
+  const proxyCapGib = Number(strSetting(settings, 'proxy_cache_max_gib', '30')) || 30;
+  const xmpPolicy = strSetting(settings, 'xmp_export_default_mode', 'export_bundle');
+  const vlmPolicy = strSetting(settings, 'vlm_backfill_policy', 'prefer_loaded_vision');
+  const allowModelSwap = boolSetting(settings, 'vlm_allow_model_swap', false);
+  const reasoningModel = strSetting(settings, 'cloud_model_reasoning', 'gemini-4-neon');
+  const imageModel = strSetting(settings, 'cloud_model_image', 'gemini-nano-banana-3');
+  const faceThreads = Number(strSetting(settings, 'face_cpu_threads', '8')) || 8;
+  const vlmMissingGps = boolSetting(settings, 'vlm_infer_missing_gps', true);
+  const perfProfile = strSetting(settings, 'performance_profile', 'auto');
+  const pauseOnBattery = boolSetting(settings, 'pause_on_battery', true);
+  const omarchySync = boolSetting(settings, 'omarchy_theme_sync', true);
+  const secretState = data?.secrets.gemini_api_key ?? { configured: false, hint: null };
+  const hw = data?.hardware_profile;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Settings"
+      data-testid="settings-view"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-4xl h-[min(740px,90vh)] border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Top Header */}
+        <div className="shrink-0 px-4 py-3 border-b border-[var(--mm-border)] flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-[var(--mm-fg)]">Settings</h2>
+            {data && (
+              <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+                v{data.settings_version}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close Settings"
+            className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Notice Banner */}
+        {notice && (
+          <div
+            className={`shrink-0 px-4 py-2 text-xs border-b flex items-center justify-between ${
+              notice.tone === 'ok'
+                ? 'border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)]'
+                : 'border-[var(--mm-danger)]/40 bg-[var(--mm-danger)]/12 text-[var(--mm-danger)]'
+            }`}
+          >
+            <span>{notice.text}</span>
+            <button type="button" onClick={() => setNotice(null)} className="opacity-70 hover:opacity-100">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Body: Left Tab Rail + Right Panel */}
+        <div className="flex-1 flex min-h-0">
+          {/* Sidebar Tabs */}
+          <nav
+            aria-label="Settings sections"
+            className="w-52 shrink-0 border-r border-[var(--mm-border)] bg-[var(--mm-bg)]/55 p-2 space-y-1 overflow-y-auto"
+          >
+            {TABS.map((tab) => {
+              const Icon = tab.icon;
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`w-full flex items-center gap-2 px-2.5 py-2 text-xs font-medium mm-radius text-left transition-colors ${
+                    active
+                      ? 'bg-[var(--mm-accent)]/18 text-[var(--mm-accent)] border border-[var(--mm-accent)]/40'
+                      : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg-elevated)]/60 border border-transparent'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{tab.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Tab Panel Content */}
+          <div className="flex-1 overflow-y-auto p-5 text-xs space-y-5">
+            {loading && !data ? (
+              <div className="py-10 text-center text-[var(--mm-fg-muted)] font-mono-tabular">
+                Loading settings…
+              </div>
+            ) : (
+              <>
+                {/* TAB 1: Libraries & Storage */}
+                {activeTab === 0 && (
+                  <div className="space-y-5" data-testid="settings-tab-libraries">
+                    <section className="space-y-3">
+                      <div>
+                        <h3 className="text-sm font-semibold">Photo Libraries (Read-Only)</h3>
+                        <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
+                          Mirrormere opens source folders strictly read-only. Proxies, catalog DB,
+                          and shadow XMPs live in app directories.
+                        </p>
+                      </div>
+
+                      <form onSubmit={(e) => void handleAddLibrary(e)} className="flex flex-wrap gap-2">
+                        <input
+                          type="text"
+                          value={newLibName}
+                          onChange={(e) => setNewLibName(e.target.value)}
+                          placeholder="Name (e.g. Personal)"
+                          className="w-36 px-2.5 py-1.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                        />
+                        <input
+                          type="text"
+                          value={newLibPath}
+                          onChange={(e) => setNewLibPath(e.target.value)}
+                          placeholder="~/photos"
+                          aria-label="Library folder path"
+                          className="flex-1 min-w-[200px] px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                        />
+                        <button
+                          type="submit"
+                          disabled={savingKey === 'add-lib' || !newLibPath.trim()}
+                          className="px-3 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-40 mm-radius"
+                        >
+                          Add Folder
+                        </button>
+                      </form>
+
+                      <div className="space-y-2">
+                        {libraries.length === 0 ? (
+                          <div className="p-3 border border-dashed border-[var(--mm-border)] text-[var(--mm-fg-muted)] mm-radius">
+                            No folders added yet. Add a folder path above to begin indexing.
+                          </div>
+                        ) : (
+                          libraries.map((lib) => (
+                            <div
+                              key={lib.id}
+                              className="flex items-center justify-between gap-2 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-semibold text-[var(--mm-fg)]">
+                                    {lib.name}
+                                  </span>
+                                  <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular rounded border border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)]">
+                                    READ-ONLY
+                                  </span>
+                                  {lib.asset_count !== undefined && (
+                                    <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+                                      {lib.asset_count.toLocaleString()} assets
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] truncate mt-0.5">
+                                  {lib.root_path}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={savingKey !== null}
+                                  onClick={() => void handleScanLibrary(lib.id, lib.name)}
+                                  className="px-2.5 py-1 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                                >
+                                  Scan Now
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={savingKey !== null}
+                                  onClick={() => void handleDeleteLibrary(lib.id, lib.name)}
+                                  aria-label={`Remove ${lib.name}`}
+                                  className="p-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-danger)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] mm-radius"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </section>
+
+                    <section className="space-y-3 pt-4 border-t border-[var(--mm-border)]">
+                      <h3 className="text-sm font-semibold">Proxy Cache & XMP Export</h3>
+
+                      <div className="flex items-center justify-between gap-4 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius">
+                        <div>
+                          <div className="font-medium">Proxy Cache LRU Cap</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            WebP grid/loupe proxies cached in XDG cache directory.
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <input
+                            type="range"
+                            min={5}
+                            max={120}
+                            step={5}
+                            value={proxyCapGib}
+                            onChange={(e) =>
+                              void patchSettings(
+                                { proxy_cache_max_gib: e.target.value },
+                                `Proxy cache cap set to ${e.target.value} GiB`,
+                              )
+                            }
+                            aria-label="Proxy cache cap GiB"
+                            className="w-28 accent-[var(--mm-accent)]"
+                          />
+                          <span className="font-mono-tabular w-14 text-right">
+                            {proxyCapGib} GiB
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2">
+                        <div className="flex items-center justify-between gap-3">
+                          <div>
+                            <div className="font-medium">XMP Export Policy</div>
+                            <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                              Default <code className="font-mono-tabular">export_bundle</code> never
+                              writes inside your photo library.
+                            </div>
+                          </div>
+                          <select
+                            aria-label="XMP export policy"
+                            value={xmpPolicy}
+                            onChange={(e) => {
+                              const next = e.target.value;
+                              if (next === 'in_place') {
+                                setConfirmInPlaceXmp(true);
+                              } else {
+                                setConfirmInPlaceXmp(false);
+                                void patchSettings(
+                                  { xmp_export_default_mode: next },
+                                  `XMP export policy set to ${next}`,
+                                );
+                              }
+                            }}
+                            className="px-2.5 py-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                          >
+                            <option value="export_bundle">export_bundle (Default, Immutable)</option>
+                            <option value="sidecar_tree">sidecar_tree (Separate Folder)</option>
+                            <option value="in_place">in_place (Opt-In Only)</option>
+                          </select>
+                        </div>
+
+                        {confirmInPlaceXmp && (
+                          <div className="p-2.5 border border-[var(--mm-warning)]/60 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)] mm-radius flex items-center justify-between gap-2">
+                            <span className="text-[11px]">
+                              Confirm enabling in-place XMP sidecars? Originals remain untouched,
+                              but .xmp files will be written alongside them on export.
+                            </span>
+                            <div className="flex gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setConfirmInPlaceXmp(false)}
+                                className="px-2 py-1 border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg)] rounded"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmInPlaceXmp(false);
+                                  void patchSettings(
+                                    { xmp_export_default_mode: 'in_place' },
+                                    'Enabled opt-in in_place XMP export mode',
+                                  );
+                                }}
+                                className="px-2 py-1 bg-[var(--mm-warning)] text-[#11121a] font-medium rounded"
+                              >
+                                Confirm
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </section>
+                  </div>
+                )}
+
+                {/* TAB 2: Local AI (llama-server) */}
+                {activeTab === 1 && (
+                  <div className="space-y-4" data-testid="settings-tab-local-ai">
+                    <div>
+                      <h3 className="text-sm font-semibold">Local AI (llama-server)</h3>
+                      <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
+                        Connects to your local llama-server router with polite 1-slot concurrency.
+                      </p>
+                    </div>
+
+                    <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-[var(--mm-fg-muted)]">
+                          llama-server Base URL
+                        </span>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={llamaUrlDraft}
+                            onChange={(e) => setLlamaUrlDraft(e.target.value)}
+                            aria-label="llama-server URL"
+                            className="flex-1 px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void patchSettings(
+                                { llama_base_url: llamaUrlDraft.trim() },
+                                'Updated llama-server URL',
+                              )
+                            }
+                            className="px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                          >
+                            Save URL
+                          </button>
+                          <button
+                            type="button"
+                            disabled={probing}
+                            onClick={() => void handleProbeLlama()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${probing ? 'animate-spin' : ''}`} />
+                            <span>Test & Refresh Models</span>
+                          </button>
+                        </div>
+                      </label>
+
+                      {probeResult && (
+                        <div className="space-y-2 pt-2 border-t border-[var(--mm-border)]/70">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span
+                              className={
+                                probeResult.reachable
+                                  ? 'text-[var(--mm-success)] font-medium'
+                                  : 'text-[var(--mm-danger)] font-medium'
+                              }
+                            >
+                              {probeResult.reachable
+                                ? `Reachable — ${probeResult.models.length} models`
+                                : `Unreachable: ${probeResult.error ?? 'Connection refused'}`}
+                            </span>
+                          </div>
+                          {probeResult.models.length > 0 && (
+                            <div className="space-y-1">
+                              {probeResult.models.map((m) => (
+                                <div
+                                  key={m.id}
+                                  className="flex items-center justify-between px-2.5 py-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)]/60 mm-radius font-mono-tabular text-[11px]"
+                                >
+                                  <span className="truncate">{m.id}</span>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    {m.is_vision && (
+                                      <span className="px-1.5 py-0.5 text-[10px] rounded border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]">
+                                        Vision
+                                      </span>
+                                    )}
+                                    {m.loaded && (
+                                      <span className="px-1.5 py-0.5 text-[10px] rounded border border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]">
+                                        Loaded
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <div className="font-medium">Backfill Policy</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Default <code className="font-mono-tabular">prefer_loaded_vision</code>{' '}
+                            avoids evicting your active interactive model.
+                          </div>
+                        </div>
+                        <select
+                          aria-label="Backfill policy"
+                          value={vlmPolicy}
+                          onChange={(e) =>
+                            void patchSettings(
+                              { vlm_backfill_policy: e.target.value },
+                              `Backfill policy set to ${e.target.value}`,
+                            )
+                          }
+                          className="px-2.5 py-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                        >
+                          <option value="prefer_loaded_vision">prefer_loaded_vision (Default)</option>
+                          <option value="fast_overnight">fast_overnight (qwen/qwen3.5-4b)</option>
+                          <option value="pinned_model">pinned_model</option>
+                        </select>
+                      </div>
+
+                      <label className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--mm-border)]/60 cursor-pointer">
+                        <div>
+                          <div className="font-medium">Allow Automatic Model Swap</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Off by default so Mirrormere never evicts your loaded model under
+                            --models-max 1.
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={allowModelSwap}
+                          onChange={(e) =>
+                            void patchSettings(
+                              { vlm_allow_model_swap: String(e.target.checked) },
+                              `allow_model_swap set to ${e.target.checked}`,
+                            )
+                          }
+                          className="w-4 h-4 accent-[var(--mm-accent)]"
+                        />
+                      </label>
+
+                      <div className="pt-2 border-t border-[var(--mm-border)]/60 flex items-center justify-between gap-3">
+                        <div>
+                          <div className="font-medium">Fast Overnight Backfill Preset</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            1-click switch to <code className="font-mono-tabular">qwen/qwen3.5-4b</code>{' '}
+                            (fits wholly in 8 GiB VRAM for high-speed overnight tagging).
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleOvernightPreset()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/25 font-medium mm-radius shrink-0"
+                        >
+                          <Zap className="w-3.5 h-3.5" />
+                          <span>Apply Overnight Preset</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* TAB 3: Cloud AI & Guardrails */}
+                {activeTab === 2 && (
+                  <div className="space-y-4" data-testid="settings-tab-cloud">
+                    <div>
+                      <h3 className="text-sm font-semibold">Cloud AI & Guardrails</h3>
+                      <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
+                        Cloud calls are strictly opt-in, EXIF-stripped, and guarded by Offline Mode
+                        and monthly spend limits.
+                      </p>
+                    </div>
+
+                    {/* Global Offline Mode */}
+                    <label className="flex items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius cursor-pointer">
+                      <div className="flex items-center gap-2.5">
+                        <WifiOff className="w-4 h-4 text-[var(--mm-warning)] shrink-0" />
+                        <div>
+                          <div className="font-medium">Global Offline Mode</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Immediately halts the cloud_optin lane and blocks all outbound cloud API
+                            requests.
+                          </div>
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        aria-label="Global Offline Mode"
+                        checked={offlineMode}
+                        onChange={(e) =>
+                          void patchSettings(
+                            { offline_mode: String(e.target.checked) },
+                            e.target.checked
+                              ? 'Offline Mode enabled — cloud AI halted'
+                              : 'Offline Mode disabled',
+                          )
+                        }
+                        className="w-4 h-4 accent-[var(--mm-warning)]"
+                      />
+                    </label>
+
+                    {/* Write-Only Gemini API Key */}
+                    <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-1.5 font-medium">
+                          <KeyRound className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                          <span>Gemini API Key (Write-Only)</span>
+                        </div>
+                        <span
+                          data-testid="gemini-key-status"
+                          className={`px-2 py-0.5 text-[10px] font-mono-tabular rounded border ${
+                            secretState.configured
+                              ? 'border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]'
+                              : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)]'
+                          }`}
+                        >
+                          {secretState.configured
+                            ? `Configured (${secretState.hint ?? '••••'})`
+                            : 'Not configured'}
+                        </span>
+                      </div>
+
+                      <p className="text-[11px] text-[var(--mm-fg-muted)]">
+                        Stored in your OS keyring. The backend never returns the plaintext key to
+                        the UI.
+                      </p>
+
+                      <form onSubmit={(e) => void handleSaveGeminiKey(e)} className="flex gap-2">
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          value={apiKeyDraft}
+                          onChange={(e) => setApiKeyDraft(e.target.value)}
+                          placeholder={
+                            secretState.configured
+                              ? 'Enter new key to replace…'
+                              : 'Paste Gemini API key…'
+                          }
+                          aria-label="Gemini API Key"
+                          className="flex-1 px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!apiKeyDraft.trim() || savingKey === 'gemini-key'}
+                          className="px-3 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-40 mm-radius"
+                        >
+                          Save
+                        </button>
+                        {secretState.configured && (
+                          <button
+                            type="button"
+                            disabled={savingKey === 'gemini-key-del'}
+                            onClick={() => void handleClearGeminiKey()}
+                            className="px-3 py-1.5 border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15 mm-radius"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </form>
+                    </div>
+
+                    {/* Modern Model Presets */}
+                    <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <div className="font-medium">Reasoning / Critique / Burst Model</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Modern Gemini 4 & 3.8 Flash presets.
+                          </div>
+                        </div>
+                        <select
+                          aria-label="Cloud reasoning model"
+                          value={
+                            REASONING_MODEL_PRESETS.includes(reasoningModel)
+                              ? reasoningModel
+                              : 'gemini-4-neon'
+                          }
+                          onChange={(e) =>
+                            void patchSettings(
+                              { cloud_model_reasoning: e.target.value },
+                              `Cloud reasoning model set to ${e.target.value}`,
+                            )
+                          }
+                          className="px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                        >
+                          <option value="gemini-4-neon">gemini-4-neon (Default)</option>
+                          <option value="gemini-4-carbon">gemini-4-carbon (Flagship)</option>
+                          <option value="gemini-3.8-flash">gemini-3.8-flash (Fast/Low-Cost)</option>
+                        </select>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--mm-border)]/60">
+                        <div>
+                          <div className="font-medium">Generative Cleanup Model</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            On-demand non-destructive variants saved outside photo folders.
+                          </div>
+                        </div>
+                        <select
+                          aria-label="Cloud image model"
+                          value={
+                            IMAGE_MODEL_PRESETS.includes(imageModel)
+                              ? imageModel
+                              : 'gemini-nano-banana-3'
+                          }
+                          onChange={(e) =>
+                            void patchSettings(
+                              { cloud_model_image: e.target.value },
+                              `Generative model set to ${e.target.value}`,
+                            )
+                          }
+                          className="px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                        >
+                          <option value="gemini-nano-banana-3">gemini-nano-banana-3 (Default)</option>
+                          <option value="gemini-3-pro-image">gemini-3-pro-image</option>
+                        </select>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--mm-border)]/60">
+                        <div>
+                          <div className="font-medium">Monthly USD Budget Cap</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Hard cap enforced before dispatching any cloud job.
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono-tabular text-[var(--mm-fg-muted)]">$</span>
+                          <input
+                            type="number"
+                            min={0}
+                            step={1}
+                            value={budgetDraft}
+                            onChange={(e) => setBudgetDraft(e.target.value)}
+                            aria-label="Monthly USD budget cap"
+                            className="w-20 px-2 py-1 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void patchSettings(
+                                { cloud_monthly_budget_usd: budgetDraft },
+                                `Monthly budget cap set to $${budgetDraft}`,
+                              )
+                            }
+                            className="px-2.5 py-1 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                          >
+                            Save
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* TAB 4: Faces & Location */}
+                {activeTab === 3 && (
+                  <div className="space-y-4" data-testid="settings-tab-faces-location">
+                    <div>
+                      <h3 className="text-sm font-semibold">Faces & Offline Location</h3>
+                      <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
+                        InsightFace runs strictly on CPU ONNX (0 MiB VRAM) and GeoNames resolves
+                        GPS coordinates offline in &lt;1ms.
+                      </p>
+                    </div>
+
+                    <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2">
+                      <div className="flex items-center justify-between gap-4">
+                        <div>
+                          <div className="font-medium">InsightFace CPU Thread Budget</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Bounded CPU threads for SCRFD + ArcFace (never touches GPU VRAM).
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <input
+                            type="range"
+                            min={1}
+                            max={Math.max(4, hw?.cpu_cores ?? 16)}
+                            value={faceThreads}
+                            onChange={(e) =>
+                              void patchSettings(
+                                { face_cpu_threads: e.target.value },
+                                `InsightFace CPU thread budget set to ${e.target.value}`,
+                              )
+                            }
+                            aria-label="InsightFace CPU thread budget"
+                            className="w-28 accent-[var(--mm-accent)]"
+                          />
+                          <span className="font-mono-tabular w-16 text-right">
+                            {faceThreads} threads
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* GeoNames Status Card */}
+                    <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-1.5 font-medium">
+                          <Globe className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                          <span>Offline GeoNames Database</span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono-tabular rounded border ${
+                              geoStatus?.installed
+                                ? 'border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]'
+                                : 'border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]'
+                            }`}
+                          >
+                            {geoStatus?.installed ? (
+                              <CheckCircle2 className="w-3 h-3" />
+                            ) : (
+                              <ShieldAlert className="w-3 h-3" />
+                            )}
+                            {geoStatus?.installed ? 'INSTALLED' : 'NOT INSTALLED'}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 text-[10px] font-mono-tabular rounded border ${
+                              geoStatus?.has_landmarks
+                                ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                                : 'border-[var(--mm-border)] text-[var(--mm-fg-muted)]'
+                            }`}
+                          >
+                            --enrich-landmarks: {geoStatus?.has_landmarks ? 'ENABLED' : 'OFF'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] space-y-0.5">
+                        <div>
+                          Places indexed:{' '}
+                          <span className="text-[var(--mm-fg)]">
+                            {(geoStatus?.place_count ?? 0).toLocaleString()}
+                          </span>
+                        </div>
+                        {geoStatus?.path && <div className="truncate">Path: {geoStatus.path}</div>}
+                      </div>
+                    </div>
+
+                    <label className="flex items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius cursor-pointer">
+                      <div>
+                        <div className="font-medium">VLM Visual Location Fallback (Missing GPS Only)</div>
+                        <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                          Only infers location when EXIF GPS is absent; never overwrites GPS or
+                          manual overrides.
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={vlmMissingGps}
+                        onChange={(e) =>
+                          void patchSettings(
+                            { vlm_infer_missing_gps: String(e.target.checked) },
+                            `VLM missing-GPS fallback set to ${e.target.checked}`,
+                          )
+                        }
+                        className="w-4 h-4 accent-[var(--mm-accent)]"
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {/* TAB 5: Performance & Hardware */}
+                {activeTab === 4 && (
+                  <div className="space-y-4" data-testid="settings-tab-performance">
+                    <div>
+                      <h3 className="text-sm font-semibold">Performance & Hardware</h3>
+                      <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
+                        Detected host hardware profile and live worker resource controls.
+                      </p>
+                    </div>
+
+                    {hw && (
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 font-mono-tabular">
+                        <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius">
+                          <div className="text-[10px] text-[var(--mm-fg-muted)]">CPU CORES</div>
+                          <div className="text-sm font-semibold mt-0.5">{hw.cpu_cores}</div>
+                        </div>
+                        <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius">
+                          <div className="text-[10px] text-[var(--mm-fg-muted)]">RAM</div>
+                          <div className="text-sm font-semibold mt-0.5">
+                            {hw.ram_gib.toFixed(1)} GiB
+                          </div>
+                        </div>
+                        <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius col-span-2 sm:col-span-1">
+                          <div className="text-[10px] text-[var(--mm-fg-muted)]">GPU</div>
+                          <div className="text-xs font-semibold mt-1 truncate" title={hw.gpu_name ?? 'None'}>
+                            {hw.gpu_name ?? 'CPU Only'}
+                          </div>
+                        </div>
+                        <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius">
+                          <div className="text-[10px] text-[var(--mm-fg-muted)]">VRAM</div>
+                          <div className="text-sm font-semibold mt-0.5">
+                            {hw.vram_mib ? `${hw.vram_mib} MiB` : '—'}
+                          </div>
+                        </div>
+                        <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius">
+                          <div className="text-[10px] text-[var(--mm-fg-muted)]">DISK FREE</div>
+                          <div className="text-sm font-semibold mt-0.5">
+                            {hw.disk_free_gib.toFixed(0)} GiB
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <div className="font-medium">Concurrency Profile</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Auto-scales lane concurrency to your CPU/RAM/VRAM budget.
+                          </div>
+                        </div>
+                        <select
+                          aria-label="Concurrency profile"
+                          value={perfProfile}
+                          onChange={(e) =>
+                            void patchSettings(
+                              { performance_profile: e.target.value },
+                              `Performance profile set to ${e.target.value}`,
+                            )
+                          }
+                          className="px-2.5 py-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                        >
+                          <option value="auto">Auto-Detected</option>
+                          <option value="balanced">Balanced</option>
+                          <option value="quiet">Quiet / Low-Heat</option>
+                          <option value="overnight">Overnight Max</option>
+                          <option value="custom">Custom</option>
+                        </select>
+                      </div>
+
+                      <label className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--mm-border)]/60 cursor-pointer">
+                        <div>
+                          <div className="font-medium">Auto-Pause Heavy Lanes on Battery</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Automatically pauses bulk VLM and face indexing when AC power is
+                            disconnected.
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={pauseOnBattery}
+                          onChange={(e) =>
+                            void patchSettings(
+                              { pause_on_battery: String(e.target.checked) },
+                              `Battery auto-pause set to ${e.target.checked}`,
+                            )
+                          }
+                          className="w-4 h-4 accent-[var(--mm-accent)]"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                )}
+
+                {/* TAB 6: Appearance */}
+                {activeTab === 5 && (
+                  <div className="space-y-4" data-testid="settings-tab-appearance">
+                    <div>
+                      <h3 className="text-sm font-semibold">Appearance & Omarchy Theme Sync</h3>
+                      <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
+                        Live-follows <code className="font-mono-tabular">colors.toml</code> over SSE
+                        with Tokyo Night dark fallback.
+                      </p>
+                    </div>
+
+                    <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
+                      <label className="flex items-center justify-between gap-3 cursor-pointer">
+                        <div>
+                          <div className="font-medium">Live Omarchy colors.toml Theme Sync</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Active source: <code className="font-mono-tabular">{theme.source}</code>
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={omarchySync}
+                          onChange={(e) => {
+                            const nextSync = e.target.checked;
+                            setThemeMode(nextSync ? 'omarchy' : 'dark');
+                            void patchSettings(
+                              { omarchy_theme_sync: String(nextSync) },
+                              nextSync
+                                ? 'Live Omarchy theme sync enabled'
+                                : 'Switched to static dark theme',
+                            );
+                          }}
+                          className="w-4 h-4 accent-[var(--mm-accent)]"
+                        />
+                      </label>
+
+                      <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--mm-border)]/60">
+                        <div className="font-medium">Theme Mode</div>
+                        <div className="flex items-center gap-1">
+                          {(['omarchy', 'dark', 'light', 'system'] as ThemeMode[]).map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => {
+                                setThemeMode(m);
+                                void patchSettings({ theme_mode: m });
+                              }}
+                              className={`px-2.5 py-1 text-[11px] capitalize border mm-radius ${
+                                mode === m
+                                  ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
+                                  : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)]'
+                              }`}
+                            >
+                              {m}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Theme Token Swatch Preview */}
+                    <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-1.5 font-medium">
+                          <Sparkles className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                          <span>Active CSS Tokens</span>
+                        </div>
+                        <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+                          radius: {activeTokens.radius_px}px
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+                        {(
+                          [
+                            ['bg', activeTokens.bg],
+                            ['bg_elevated', activeTokens.bg_elevated],
+                            ['fg', activeTokens.fg],
+                            ['fg_muted', activeTokens.fg_muted],
+                            ['accent', activeTokens.accent],
+                            ['border', activeTokens.border],
+                            ['success', activeTokens.success],
+                            ['warning', activeTokens.warning],
+                            ['danger', activeTokens.danger],
+                          ] as Array<[string, string]>
+                        ).map(([name, hex]) => (
+                          <div
+                            key={name}
+                            className="p-2 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] mm-radius space-y-1.5"
+                          >
+                            <div
+                              className="h-5 w-full rounded border border-white/10"
+                              style={{ backgroundColor: hex }}
+                            />
+                            <div className="font-mono-tabular text-[10px] truncate">{name}</div>
+                            <div className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
+                              {hex}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

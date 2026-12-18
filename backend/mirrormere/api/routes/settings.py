@@ -1,0 +1,339 @@
+"""Settings CRUD with alias normalization, write-only secrets, llama-server probe, and GeoNames status."""
+
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from mirrormere.api.events import EventHub
+from mirrormere.config import BootstrapConfig, detect_hardware_profile
+from mirrormere.db.connection import Database
+from mirrormere.db.geonames import get_geonames_status
+from mirrormere.db.queries import settings as settings_q
+from mirrormere.models import (
+    GeoNamesStatusResponse,
+    HardwareProfileOut,
+    LlamaModelInfo,
+    LlamaProbeResponse,
+    SecretStatus,
+    SettingsPatch,
+    SettingsResponse,
+)
+from mirrormere.secrets import (
+    GEMINI_API_KEY_NAME,
+    delete_secret,
+    get_secret_status,
+    set_secret,
+)
+
+router = APIRouter(prefix="/api/settings", tags=["settings"])
+
+# Bidirectional key aliases keeping frontend SettingsView and DB seed keys 100% consistent
+SETTING_KEY_ALIASES: tuple[tuple[str, str], ...] = (
+    ("llama_base_url", "vlm_base_url"),
+    ("xmp_export_default_mode", "xmp_export_mode"),
+    ("cloud_model_reasoning", "cloud_model_default"),
+    ("cloud_model_image", "cloud_model_cleanup"),
+    ("vlm_backfill_model", "vlm_pinned_model"),
+    ("vlm_infer_missing_gps", "vlm_missing_gps_fallback"),
+)
+
+_ALIAS_MAP: dict[str, str] = {}
+for _fe_key, _db_key in SETTING_KEY_ALIASES:
+    _ALIAS_MAP[_fe_key] = _db_key
+    _ALIAS_MAP[_db_key] = _fe_key
+
+_VISION_NAME_HINTS = (
+    "vl",
+    "vision",
+    "qwen4",
+    "qwen3.5",
+    "qwen3.8",
+    "gemma-4",
+    "gemma4",
+    "inkling",
+    "llava",
+    "pixtral",
+    "internvl",
+    "minicpm-v",
+    "moondream",
+)
+
+
+class SettingsPatchResponse(BaseModel):
+    settings_version: int
+    settings: dict[str, str]
+
+
+class GeminiApiKeyUpdate(BaseModel):
+    api_key: str = Field(min_length=1, max_length=4096)
+
+
+class LocalAiProbeRequest(BaseModel):
+    base_url: str | None = None
+
+
+def expand_setting_aliases(updates: dict[str, str]) -> dict[str, str]:
+    """Expand any frontend/backend aliased keys so both canonical names stay synchronized in SQLite."""
+    expanded: dict[str, str] = {}
+    for raw_key, raw_val in updates.items():
+        key = str(raw_key).strip()
+        if not key:
+            continue
+        # Never allow secrets to be stored in plain app_settings
+        if "api_key" in key.lower() or "secret" in key.lower():
+            continue
+        val = str(raw_val)
+        expanded[key] = val
+        peer = _ALIAS_MAP.get(key)
+        if peer and peer not in updates:
+            expanded[peer] = val
+
+    # Keep omarchy_theme_sync and theme_mode aligned when only one is toggled
+    if "omarchy_theme_sync" in expanded and "theme_mode" not in expanded:
+        sync_on = expanded["omarchy_theme_sync"].strip().lower() in ("true", "1")
+        expanded["theme_mode"] = "omarchy" if sync_on else "dark"
+    elif "theme_mode" in expanded and "omarchy_theme_sync" not in expanded:
+        expanded["omarchy_theme_sync"] = (
+            "true" if expanded["theme_mode"].strip().lower() == "omarchy" else "false"
+        )
+
+    return expanded
+
+
+def mirror_setting_aliases(raw_settings: dict[str, str]) -> dict[str, str]:
+    """Ensure both frontend and backend setting alias names appear consistently in API responses."""
+    mirrored = {
+        k: v
+        for k, v in raw_settings.items()
+        if "api_key" not in k.lower() and "secret" not in k.lower()
+    }
+    for fe_key, db_key in SETTING_KEY_ALIASES:
+        if fe_key not in mirrored and db_key in mirrored:
+            mirrored[fe_key] = mirrored[db_key]
+        elif db_key not in mirrored and fe_key in mirrored:
+            mirrored[db_key] = mirrored[fe_key]
+
+    if "omarchy_theme_sync" not in mirrored:
+        theme_mode = mirrored.get("theme_mode", "omarchy").strip().lower()
+        mirrored["omarchy_theme_sync"] = "true" if theme_mode == "omarchy" else "false"
+
+    return mirrored
+
+
+def _model_is_vision(entry: dict[str, Any]) -> bool:
+    """Detect whether a /v1/models entry supports image/vision input."""
+    arch = entry.get("architecture")
+    if isinstance(arch, dict):
+        modalities = arch.get("input_modalities") or arch.get("modalities")
+        if isinstance(modalities, list) and any(
+            str(m).lower() in ("image", "vision", "multimodal") for m in modalities
+        ):
+            return True
+
+    caps = entry.get("capabilities")
+    if isinstance(caps, dict):
+        if caps.get("vision") is True or caps.get("multimodal") is True:
+            return True
+    elif isinstance(caps, list) and any(
+        str(c).lower() in ("vision", "image", "multimodal") for c in caps
+    ):
+        return True
+
+    meta = entry.get("meta")
+    if isinstance(meta, dict) and (meta.get("multimodal") is True or "mmproj" in meta):
+        return True
+
+    if entry.get("is_vision") is True or entry.get("mmproj"):
+        return True
+
+    model_id = str(entry.get("id", "")).lower()
+    return any(hint in model_id for hint in _VISION_NAME_HINTS)
+
+
+def _model_is_loaded(entry: dict[str, Any], *, total_models: int) -> bool:
+    """Detect whether a /v1/models entry is currently loaded in llama-server."""
+    status = entry.get("status")
+    if isinstance(status, dict):
+        return str(status.get("value", "")).lower() == "loaded"
+    if isinstance(status, str):
+        return status.lower() == "loaded"
+    if "loaded" in entry:
+        return bool(entry["loaded"])
+    # Non-router single-model servers omit status entirely for the active loaded model
+    return total_models == 1
+
+
+def _validate_probe_url(base_url: str) -> str:
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid llama-server base URL: {base_url!r}")
+    return cleaned
+
+
+async def probe_llama_models(base_url: str, *, timeout: float = 5.0) -> LlamaProbeResponse:
+    """Query GET <base_url>/v1/models and parse loaded + vision model capabilities."""
+    try:
+        cleaned = _validate_probe_url(base_url)
+    except ValueError as exc:
+        return LlamaProbeResponse(reachable=False, models=[], error=str(exc))
+
+    url = f"{cleaned}/v1/models"
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.get(url, headers={"Accept": "application/json"})
+            resp.raise_for_status()
+            payload = resp.json()
+    except Exception as exc:
+        return LlamaProbeResponse(reachable=False, models=[], error=str(exc))
+
+    raw_models: list[Any] = []
+    if isinstance(payload, dict):
+        if isinstance(payload.get("data"), list):
+            raw_models = payload["data"]
+        elif isinstance(payload.get("models"), list):
+            raw_models = payload["models"]
+    elif isinstance(payload, list):
+        raw_models = payload
+
+    dict_entries = [m for m in raw_models if isinstance(m, dict) and m.get("id")]
+    total = len(dict_entries)
+    models = [
+        LlamaModelInfo(
+            id=str(m["id"]),
+            loaded=_model_is_loaded(m, total_models=total),
+            is_vision=_model_is_vision(m),
+        )
+        for m in dict_entries
+    ]
+    return LlamaProbeResponse(reachable=True, models=models, error=None)
+
+
+def _get_hardware_profile_out(request: Request) -> HardwareProfileOut:
+    cached: HardwareProfileOut | None = getattr(request.app.state, "hardware_profile", None)
+    if cached is not None:
+        return cached
+    config: BootstrapConfig = request.app.state.config
+    hw = detect_hardware_profile(config.cache_dir)
+    out = HardwareProfileOut(
+        cpu_cores=hw.cpu_cores,
+        ram_gib=hw.ram_gib,
+        gpu_name=hw.gpu_name,
+        vram_mib=hw.vram_mib,
+        disk_free_gib=hw.disk_free_gib,
+        recommended_lanes=dict(hw.recommended_lanes),
+        recommended_proxy_cache_gib=hw.recommended_proxy_cache_gib,
+    )
+    request.app.state.hardware_profile = out
+    return out
+
+
+@router.get("", response_model=SettingsResponse)
+def get_settings_endpoint(request: Request) -> SettingsResponse:
+    """Return runtime SQLite settings (with mirrored aliases), write-only secret hints, and hardware profile."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
+
+    with db.read_conn() as conn:
+        version = settings_q.get_settings_version(conn)
+        raw = settings_q.get_all_settings(conn)
+
+    gemini_status = get_secret_status(
+        GEMINI_API_KEY_NAME,
+        data_dir=config.data_dir,
+        use_keyring=use_keyring,
+    )
+
+    return SettingsResponse(
+        settings_version=version,
+        settings=mirror_setting_aliases(raw),
+        secrets={"gemini_api_key": gemini_status},
+        hardware_profile=_get_hardware_profile_out(request),
+    )
+
+
+@router.patch("", response_model=SettingsPatchResponse)
+def patch_settings_endpoint(request: Request, body: SettingsPatch) -> SettingsPatchResponse:
+    """Atomically patch app_settings, bump settings_version, and broadcast settings_updated SSE."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+
+    expanded = expand_setting_aliases(body.updates)
+    with db.write_tx() as conn:
+        new_version, raw = settings_q.patch_settings(conn, expanded)
+
+    mirrored = mirror_setting_aliases(raw)
+    offline_mode = mirrored.get("offline_mode", "false").strip().lower() == "true"
+
+    # Invalidate cached llama status if base URL changed
+    if "llama_base_url" in expanded or "vlm_base_url" in expanded:
+        request.app.state.llama_status_cache = {}
+
+    hub.publish(
+        "settings_updated",
+        {
+            "settings_version": new_version,
+            "offline_mode": offline_mode,
+            "updated_keys": sorted(expanded.keys()),
+        },
+    )
+    return SettingsPatchResponse(settings_version=new_version, settings=mirrored)
+
+
+@router.put("/secrets/gemini-api-key", response_model=SecretStatus)
+def set_gemini_api_key_endpoint(request: Request, body: GeminiApiKeyUpdate) -> SecretStatus:
+    """Store Gemini API key write-only via keyring/0600 fallback; returns masked hint only."""
+    config: BootstrapConfig = request.app.state.config
+    use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
+    try:
+        return set_secret(
+            GEMINI_API_KEY_NAME,
+            body.api_key,
+            data_dir=config.data_dir,
+            use_keyring=use_keyring,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/secrets/gemini-api-key", response_model=SecretStatus)
+def delete_gemini_api_key_endpoint(request: Request) -> SecretStatus:
+    """Remove stored Gemini API key from keyring and fallback store."""
+    config: BootstrapConfig = request.app.state.config
+    use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
+    return delete_secret(
+        GEMINI_API_KEY_NAME,
+        data_dir=config.data_dir,
+        use_keyring=use_keyring,
+    )
+
+
+@router.post("/local-ai/probe", response_model=LlamaProbeResponse)
+async def probe_local_ai_endpoint(
+    request: Request,
+    body: LocalAiProbeRequest | None = None,
+) -> LlamaProbeResponse:
+    """Probe a local llama-server router's /v1/models endpoint."""
+    base_url = body.base_url.strip() if body and body.base_url else None
+    if not base_url:
+        db: Database = request.app.state.db
+        with db.read_conn() as conn:
+            base_url = (
+                settings_q.get_setting(conn, "llama_base_url")
+                or settings_q.get_setting(conn, "vlm_base_url")
+                or "http://127.0.0.1:1234"
+            )
+    return await probe_llama_models(base_url, timeout=5.0)
+
+
+@router.get("/geonames/status", response_model=GeoNamesStatusResponse)
+def geonames_status_endpoint(request: Request) -> GeoNamesStatusResponse:
+    """Return offline GeoNames database installation and landmark enrichment status."""
+    config: BootstrapConfig = request.app.state.config
+    return get_geonames_status(config.geonames_db_path)
