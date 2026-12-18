@@ -113,6 +113,10 @@ class AssetSummary(BaseModel):
     grid_url: str
     duration_ms: int | None = None
     duration_sec: float | None = None
+    burst_group_id: int | None = None
+    burst_count: int = 1
+    sharpness_score: float | None = None
+    byte_size: int | None = None
 
 
 class AssetListResponse(BaseModel):
@@ -265,6 +269,183 @@ class GeoNamesStatusResponse(BaseModel):
     path: str
     place_count: int = 0
     has_landmarks: bool = False
+
+
+# ============================================================================
+# Milestone 2 DTOs: Hybrid Search, Bursts, Duplicates, Collections, Trips & Memories
+# ============================================================================
+
+SearchMode = Literal["hybrid", "keyword", "semantic", "filter"]
+DuplicatePairType = Literal["exact_duplicate", "near_duplicate"]
+DuplicateResolveAction = Literal["hide_secondary", "ignore_pair", "keep_both"]
+CollectionKind = Literal["manual", "smart", "trip", "ai_curated"]
+
+SmartRuleField = Literal[
+    "rating",
+    "flag",
+    "media_type",
+    "country",
+    "region",
+    "city",
+    "camera_model",
+    "lens_model",
+    "year",
+    "tag",
+    "quality_sharpness",
+    "quality_exposure",
+    "quality_framing",
+    "has_vlm",
+    "text",
+]
+SmartRuleOp = Literal["eq", "neq", "gt", "gte", "lt", "lte", "contains", "in"]
+
+
+class SearchResultItem(AssetSummary):
+    score: float = 0.0
+    keyword_rank: int | None = None
+    semantic_rank: int | None = None
+    snippet: str | None = None
+
+
+class SearchResponse(BaseModel):
+    items: list[SearchResultItem]
+    total_count: int
+    mode: SearchMode
+    query_ms: float
+    next_cursor: str | None = None
+
+
+class SearchFacetsResponse(BaseModel):
+    cameras: list[str] = Field(default_factory=list)
+    lenses: list[str] = Field(default_factory=list)
+    countries: list[str] = Field(default_factory=list)
+    regions: list[str] = Field(default_factory=list)
+    cities: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    years: list[int] = Field(default_factory=list)
+    media_types: list[str] = Field(default_factory=list)
+
+
+class BurstFrameOut(AssetSummary):
+    is_best: bool = False
+
+
+class BurstGroupOut(BaseModel):
+    id: int
+    best_asset_id: int | None = None
+    frame_count: int
+    captured_start_utc: str
+    captured_end_utc: str
+    cover_micro_url: str | None = None
+
+
+class BurstGroupDetail(BaseModel):
+    group: BurstGroupOut
+    frames: list[BurstFrameOut]
+
+
+class BurstPickRequest(BaseModel):
+    asset_id: int
+    mark_pick: bool = False
+
+
+class DuplicatePairOut(BaseModel):
+    pair_id: int
+    pair_type: DuplicatePairType
+    distance: float | None = None
+    primary_asset: AssetSummary
+    secondary_asset: AssetSummary
+    status: str = "unresolved"
+
+
+class DuplicateListResponse(BaseModel):
+    items: list[DuplicatePairOut]
+    total_count: int
+
+
+class DuplicateResolveRequest(BaseModel):
+    action: DuplicateResolveAction
+
+
+class DuplicateResolveResponse(BaseModel):
+    pair_id: int
+    status: str
+
+
+class SmartRule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field: SmartRuleField
+    op: SmartRuleOp = "eq"
+    value: Any
+
+
+class SmartQueryAst(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    match: Literal["all", "any"] = "all"
+    rules: list[SmartRule] = Field(default_factory=list)
+
+
+class CollectionOut(BaseModel):
+    id: int
+    name: str
+    description: str | None = None
+    kind: CollectionKind
+    smart_query_json: str | None = None
+    asset_count: int = 0
+    cover_urls: list[str] = Field(default_factory=list)
+    trip_start_utc: str | None = None
+    trip_end_utc: str | None = None
+    trip_location_label: str | None = None
+    updated_at: str
+
+
+class CollectionListResponse(BaseModel):
+    items: list[CollectionOut]
+
+
+class CollectionCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    description: str | None = None
+    kind: Literal["manual", "smart", "trip"] = "manual"
+    smart_query_json: str | dict[str, Any] | SmartQueryAst | None = None
+
+
+class CollectionUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    description: str | None = None
+    smart_query_json: str | dict[str, Any] | SmartQueryAst | None = None
+
+
+class CollectionItemAddRequest(BaseModel):
+    asset_ids: list[int] = Field(min_length=1)
+
+
+class CollectionReorderRequest(BaseModel):
+    asset_id: int
+    before_asset_id: int | None = None
+    after_asset_id: int | None = None
+
+
+class TripSummaryOut(CollectionOut):
+    start_utc: str | None = None
+    end_utc: str | None = None
+    location_label: str | None = None
+
+
+class OnThisDayYearGroup(BaseModel):
+    year: int
+    years_ago: int
+    memory_key: str
+    assets: list[AssetSummary]
+    total_count: int
+
+
+class OnThisDayResponse(BaseModel):
+    month: int
+    day: int
+    groups: list[OnThisDayYearGroup]
 
 
 # ============================================================================

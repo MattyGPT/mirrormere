@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from mirrormere.api.events import EventHub
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import assets as assets_q
+from mirrormere.db.queries import jobs as jobs_q
 from mirrormere.models import (
     AssetDetail,
     AssetListResponse,
@@ -37,6 +38,7 @@ def list_assets_endpoint(
     year: Annotated[int | None, Query()] = None,
     month: Annotated[int | None, Query(ge=1, le=12)] = None,
     include_hidden: Annotated[bool, Query()] = False,
+    collapse_bursts: Annotated[bool, Query()] = False,
 ) -> AssetListResponse:
     """Return keyset-paginated timeline assets ordered newest-first."""
     db: Database = request.app.state.db
@@ -57,6 +59,7 @@ def list_assets_endpoint(
                 year=year,
                 month=month,
                 include_hidden=include_hidden,
+                collapse_bursts=collapse_bursts,
             )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -95,7 +98,29 @@ def patch_asset_endpoint(
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
     with db.write_tx() as conn:
+        prev_row = conn.execute(
+            "SELECT doc_sha256 FROM asset_search_docs WHERE asset_id = ?",
+            (asset_id,),
+        ).fetchone()
+        prev_sha = str(prev_row["doc_sha256"]) if prev_row is not None else None
+
         updated = assets_q.update_asset(conn, asset_id, patch)
+        if updated is not None and "user_caption" in patch.model_fields_set:
+            new_row = conn.execute(
+                "SELECT doc_sha256 FROM asset_search_docs WHERE asset_id = ?",
+                (asset_id,),
+            ).fetchone()
+            new_sha = str(new_row["doc_sha256"]) if new_row is not None else None
+            if new_sha is not None and new_sha != prev_sha:
+                jobs_q.enqueue_job(
+                    conn,
+                    lane="ingest_fast",
+                    job_type="text_embed",
+                    dedupe_key=f"text_embed:{asset_id}",
+                    priority=80,
+                    asset_id=asset_id,
+                    payload={"asset_id": asset_id},
+                )
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
 

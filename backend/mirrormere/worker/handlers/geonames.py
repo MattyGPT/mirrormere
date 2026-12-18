@@ -9,6 +9,7 @@ from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database, open_read_connection
 from mirrormere.db.geonames import reverse_geocode
 from mirrormere.db.queries.assets import sync_asset_search_doc
+from mirrormere.db.queries.jobs import enqueue_job
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +119,14 @@ def resolve_asset_location(
                 match.distance_km,
             ),
         )
-        sync_asset_search_doc(wconn, asset_id)
+        if sync_asset_search_doc(wconn, asset_id):
+            enqueue_job(
+                wconn,
+                lane="ingest_fast",
+                job_type="text_embed",
+                dedupe_key=f"text_embed:{asset_id}",
+                priority=80,
+                asset_id=asset_id,
+            )
 
     return True

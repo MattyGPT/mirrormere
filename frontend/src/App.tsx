@@ -6,20 +6,38 @@ import type {
   AssetFlag,
   AssetQueryParams,
   AssetSummary,
+  CollectionOut,
   Library,
   PipelineStatusResponse,
+  SearchMode,
+  SearchResponse,
   ThemeResponse,
   TimelineBucket,
 } from './api/types';
+import { LeftNavRail } from './components/LeftNavRail';
+import {
+  type ActiveHybridSearch,
+  EMPTY_HYBRID_SEARCH,
+  hasActiveHybridCriteria,
+  SearchCommandBar,
+} from './components/SearchCommandBar';
 import { ShortcutOverlay } from './keyboard/ShortcutOverlay';
-import { type RouterMode, useVimRouter } from './keyboard/useVimRouter';
+import { type NavView, type RouterMode, useVimRouter } from './keyboard/useVimRouter';
 import { ThemeProvider, useTheme } from './theme/ThemeProvider';
+import { CollectionsView } from './views/CollectionsView';
+import { DuplicatesView } from './views/DuplicatesView';
 import { LoupeView } from './views/LoupeView';
+import { OnThisDayView } from './views/OnThisDayView';
 import { PipelineDrawer } from './views/PipelineDrawer';
 import { SettingsView } from './views/SettingsView';
 import { type TimelineFilterState, TimelineView } from './views/TimelineView';
+import { TripsView } from './views/TripsView';
 
-function buildAssetQuery(filters: TimelineFilterState, cursor?: string | null): AssetQueryParams {
+function buildAssetQuery(
+  filters: TimelineFilterState,
+  collapseBursts: boolean,
+  cursor?: string | null,
+): AssetQueryParams {
   const params: AssetQueryParams = {
     limit: 120,
     cursor: cursor ?? undefined,
@@ -27,6 +45,7 @@ function buildAssetQuery(filters: TimelineFilterState, cursor?: string | null): 
     q: filters.q.trim() || undefined,
     year: filters.year,
     month: filters.month,
+    collapse_bursts: collapseBursts,
   };
 
   switch (filters.quickFilter) {
@@ -52,8 +71,13 @@ function buildAssetQuery(filters: TimelineFilterState, cursor?: string | null): 
 function MirrormereShell() {
   const { setServerTheme } = useTheme();
 
+  // Active primary view
+  const [activeView, setActiveView] = useState<NavView>('timeline');
+
   // Core catalog state
   const [libraries, setLibraries] = useState<Library[]>([]);
+  const [manualCollections, setManualCollections] = useState<CollectionOut[]>([]);
+  const [collectionsRefreshSeq, setCollectionsRefreshSeq] = useState(0);
   const [offlineMode, setOfflineMode] = useState(false);
   const [assets, setAssets] = useState<AssetSummary[]>([]);
   const [totalCount, setTotalCount] = useState(0);
@@ -67,7 +91,7 @@ function MirrormereShell() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
 
-  // Filters (with debounced q)
+  // Timeline Filters & M2 Hybrid Search + Burst Stack state
   const [filters, setFilters] = useState<TimelineFilterState>({
     quickFilter: 'all',
     q: '',
@@ -76,18 +100,25 @@ function MirrormereShell() {
     month: null,
   });
   const [debouncedQ, setDebouncedQ] = useState('');
+  const [collapseBursts, setCollapseBursts] = useState(false);
+  const [hybridSearch, setHybridSearch] = useState<ActiveHybridSearch>(EMPTY_HYBRID_SEARCH);
+  const [searchMeta, setSearchMeta] = useState<{ mode: SearchMode; queryMs: number } | null>(null);
 
   // Grid & Loupe selection state
   const [columns, setColumns] = useState(5);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [loupeSourceAssets, setLoupeSourceAssets] = useState<AssetSummary[] | null>(null);
   const [loupeIndex, setLoupeIndex] = useState<number | null>(null);
   const [loupeDetail, setLoupeDetail] = useState<AssetDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [playToggleSeq, setPlayToggleSeq] = useState(0);
+  const [burstStepSignal, setBurstStepSignal] = useState<{ dir: -1 | 1; seq: number } | null>(null);
+  const [burstPickSignal, setBurstPickSignal] = useState(0);
   const [jumpSignal, setJumpSignal] = useState<{ type: 'top' | 'bottom'; seq: number } | null>(null);
 
   // Modals / Overlays
+  const [commandSearchOpen, setCommandSearchOpen] = useState(false);
   const [pipelineOpen, setPipelineOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState(0);
@@ -96,7 +127,7 @@ function MirrormereShell() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const assetReqIdRef = useRef(0);
 
-  // Debounce search text
+  // Debounce inline search text
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedQ(filters.q), 180);
     return () => clearTimeout(timer);
@@ -106,6 +137,8 @@ function MirrormereShell() {
     () => ({ ...filters, q: debouncedQ }),
     [filters, debouncedQ],
   );
+
+  const hybridActive = hasActiveHybridCriteria(hybridSearch);
 
   // Refresh helpers
   const refreshPipeline = useCallback(async () => {
@@ -136,35 +169,103 @@ function MirrormereShell() {
     }
   }, []);
 
-  const fetchFirstPage = useCallback(async (activeFilters: TimelineFilterState) => {
-    const reqId = ++assetReqIdRef.current;
-    setLoadingAssets(true);
+  const refreshManualCollections = useCallback(async () => {
     try {
-      const res = await apiClient.getAssets(buildAssetQuery(activeFilters, null));
-      if (reqId !== assetReqIdRef.current) return;
-      setAssets(res.items);
-      setNextCursor(res.next_cursor);
-      setTotalCount(res.total_count);
-      setSelectedIndex((prev) => (res.items.length === 0 ? 0 : Math.min(prev, res.items.length - 1)));
+      const res = await apiClient.getCollections('manual');
+      setManualCollections(res.items ?? []);
     } catch {
-      if (reqId === assetReqIdRef.current) {
-        setAssets([]);
-        setNextCursor(null);
-        setTotalCount(0);
-      }
-    } finally {
-      if (reqId === assetReqIdRef.current) {
-        setLoadingAssets(false);
-      }
+      // ignore
     }
   }, []);
+
+  const fetchFirstPage = useCallback(
+    async (
+      activeFilters: TimelineFilterState,
+      activeHybrid: ActiveHybridSearch,
+      shouldCollapseBursts: boolean,
+    ) => {
+      const reqId = ++assetReqIdRef.current;
+      setLoadingAssets(true);
+      try {
+        if (hasActiveHybridCriteria(activeHybrid)) {
+          const res = await apiClient.search({
+            q: activeHybrid.q.trim() || undefined,
+            mode: activeHybrid.mode,
+            year_min: activeHybrid.year_min,
+            year_max: activeHybrid.year_max,
+            camera: activeHybrid.camera,
+            lens: activeHybrid.lens,
+            country: activeHybrid.country,
+            city: activeHybrid.city,
+            min_rating: activeHybrid.min_rating,
+            media_type: activeHybrid.media_type,
+            quality_sharpness: activeHybrid.quality_sharpness,
+            quality_exposure: activeHybrid.quality_exposure,
+            tag: activeHybrid.tag,
+            library_id: activeFilters.libraryId,
+            limit: 120,
+          });
+          if (reqId !== assetReqIdRef.current) return;
+          setAssets(res.items);
+          setNextCursor(res.next_cursor);
+          setTotalCount(res.total_count);
+          setSearchMeta({ mode: res.mode, queryMs: res.query_ms });
+          setSelectedIndex((prev) =>
+            res.items.length === 0 ? 0 : Math.min(prev, res.items.length - 1),
+          );
+        } else {
+          const res = await apiClient.getAssets(
+            buildAssetQuery(activeFilters, shouldCollapseBursts, null),
+          );
+          if (reqId !== assetReqIdRef.current) return;
+          setAssets(res.items);
+          setNextCursor(res.next_cursor);
+          setTotalCount(res.total_count);
+          setSearchMeta(null);
+          setSelectedIndex((prev) =>
+            res.items.length === 0 ? 0 : Math.min(prev, res.items.length - 1),
+          );
+        }
+      } catch {
+        if (reqId === assetReqIdRef.current) {
+          setAssets([]);
+          setNextCursor(null);
+          setTotalCount(0);
+        }
+      } finally {
+        if (reqId === assetReqIdRef.current) {
+          setLoadingAssets(false);
+        }
+      }
+    },
+    [],
+  );
 
   const handleLoadMore = useCallback(async () => {
     if (!nextCursor || loadingMore || loadingAssets) return;
     const reqId = assetReqIdRef.current;
     setLoadingMore(true);
     try {
-      const res = await apiClient.getAssets(buildAssetQuery(effectiveFilters, nextCursor));
+      const res = hybridActive
+        ? await apiClient.search({
+            q: hybridSearch.q.trim() || undefined,
+            mode: hybridSearch.mode,
+            year_min: hybridSearch.year_min,
+            year_max: hybridSearch.year_max,
+            camera: hybridSearch.camera,
+            lens: hybridSearch.lens,
+            country: hybridSearch.country,
+            city: hybridSearch.city,
+            min_rating: hybridSearch.min_rating,
+            media_type: hybridSearch.media_type,
+            quality_sharpness: hybridSearch.quality_sharpness,
+            quality_exposure: hybridSearch.quality_exposure,
+            tag: hybridSearch.tag,
+            library_id: effectiveFilters.libraryId,
+            limit: 120,
+            cursor: nextCursor,
+          })
+        : await apiClient.getAssets(buildAssetQuery(effectiveFilters, collapseBursts, nextCursor));
       if (reqId !== assetReqIdRef.current) return;
       setAssets((prev) => {
         const seen = new Set(prev.map((a) => a.id));
@@ -181,7 +282,15 @@ function MirrormereShell() {
         setLoadingMore(false);
       }
     }
-  }, [nextCursor, loadingMore, loadingAssets, effectiveFilters]);
+  }, [
+    nextCursor,
+    loadingMore,
+    loadingAssets,
+    hybridActive,
+    hybridSearch,
+    effectiveFilters,
+    collapseBursts,
+  ]);
 
   // Initial Bootstrap
   useEffect(() => {
@@ -205,27 +314,29 @@ function MirrormereShell() {
         if (!cancelled) {
           setBootstrapping(false);
           void refreshPipeline();
+          void refreshManualCollections();
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [setServerTheme, refreshPipeline]);
+  }, [setServerTheme, refreshPipeline, refreshManualCollections]);
 
-  // Fetch assets & buckets when filters change (after bootstrap)
+  // Fetch assets & buckets when filters, hybridSearch, or collapseBursts change
   useEffect(() => {
     if (bootstrapping) return;
-    void fetchFirstPage(effectiveFilters);
-  }, [bootstrapping, effectiveFilters, fetchFirstPage]);
+    void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
+  }, [bootstrapping, effectiveFilters, hybridSearch, collapseBursts, fetchFirstPage]);
 
   useEffect(() => {
     if (bootstrapping) return;
     void refreshBuckets(effectiveFilters.libraryId);
   }, [bootstrapping, effectiveFilters.libraryId, refreshBuckets]);
 
-  // Fetch Loupe full detail when loupeIndex changes
-  const activeLoupeSummary = loupeIndex !== null ? (assets[loupeIndex] ?? null) : null;
+  // Loupe active list (either timeline assets or a view-specific list from Collections/Trips/Memories)
+  const activeLoupeList = loupeSourceAssets ?? assets;
+  const activeLoupeSummary = loupeIndex !== null ? (activeLoupeList[loupeIndex] ?? null) : null;
 
   useEffect(() => {
     if (!activeLoupeSummary) {
@@ -315,8 +426,8 @@ function MirrormereShell() {
   }, [setServerTheme, refreshPipeline, refreshBuckets, refreshLibraries, effectiveFilters.libraryId]);
 
   // Optimistic Rating / Flag Mutation
-  const activeIndex = loupeIndex !== null ? loupeIndex : selectedIndex;
-  const activeAsset = assets[activeIndex] ?? null;
+  const activeAsset =
+    loupeIndex !== null ? (activeLoupeList[loupeIndex] ?? null) : (assets[selectedIndex] ?? null);
 
   const mutateActiveAsset = useCallback(
     async (patch: { rating?: number; flag?: AssetFlag; user_caption?: string }) => {
@@ -324,9 +435,8 @@ function MirrormereShell() {
       const targetId = activeAsset.id;
       const prevSummary = activeAsset;
 
-      // Optimistic update
-      setAssets((prev) =>
-        prev.map((item) =>
+      const applyPatch = (list: AssetSummary[]) =>
+        list.map((item) =>
           item.id === targetId
             ? {
                 ...item,
@@ -334,8 +444,10 @@ function MirrormereShell() {
                 flag: patch.flag !== undefined ? patch.flag : item.flag,
               }
             : item,
-        ),
-      );
+        );
+
+      setAssets(applyPatch);
+      setLoupeSourceAssets((prev) => (prev ? applyPatch(prev) : prev));
       setLoupeDetail((prev) =>
         prev && prev.id === targetId
           ? {
@@ -352,7 +464,6 @@ function MirrormereShell() {
         const updated = await apiClient.patchAsset(targetId, patch);
         setLoupeDetail((prev) => (prev && prev.id === targetId ? updated : prev));
       } catch {
-        // Rollback on failure
         setAssets((prev) => prev.map((item) => (item.id === targetId ? prevSummary : item)));
       }
     },
@@ -362,11 +473,13 @@ function MirrormereShell() {
   // Router Mode Resolution
   const routerMode: RouterMode = helpOpen
     ? 'help'
-    : settingsOpen
-      ? 'settings'
-      : loupeIndex !== null
-        ? 'loupe'
-        : 'grid';
+    : commandSearchOpen
+      ? 'search'
+      : settingsOpen
+        ? 'settings'
+        : loupeIndex !== null
+          ? 'loupe'
+          : 'grid';
 
   useVimRouter({
     mode: routerMode,
@@ -374,38 +487,53 @@ function MirrormereShell() {
     onMoveLeft: () => {
       if (loupeIndex !== null) {
         setLoupeIndex((idx) => (idx !== null && idx > 0 ? idx - 1 : idx));
-        setSelectedIndex((idx) => Math.max(0, idx - 1));
-      } else {
+        if (!loupeSourceAssets) setSelectedIndex((idx) => Math.max(0, idx - 1));
+      } else if (activeView === 'timeline') {
         setSelectedIndex((idx) => Math.max(0, idx - 1));
       }
     },
     onMoveRight: () => {
-      if (assets.length === 0) return;
       if (loupeIndex !== null) {
-        setLoupeIndex((idx) => (idx !== null && idx < assets.length - 1 ? idx + 1 : idx));
-        setSelectedIndex((idx) => Math.min(assets.length - 1, idx + 1));
-      } else {
+        setLoupeIndex((idx) =>
+          idx !== null && idx < activeLoupeList.length - 1 ? idx + 1 : idx,
+        );
+        if (!loupeSourceAssets && assets.length > 0) {
+          setSelectedIndex((idx) => Math.min(assets.length - 1, idx + 1));
+        }
+      } else if (activeView === 'timeline' && assets.length > 0) {
         setSelectedIndex((idx) => Math.min(assets.length - 1, idx + 1));
       }
     },
     onMoveUp: () => {
-      setSelectedIndex((idx) => Math.max(0, idx - columns));
+      if (activeView === 'timeline') {
+        setSelectedIndex((idx) => Math.max(0, idx - columns));
+      }
     },
     onMoveDown: () => {
-      if (assets.length === 0) return;
-      setSelectedIndex((idx) => Math.min(assets.length - 1, idx + columns));
+      if (activeView === 'timeline' && assets.length > 0) {
+        setSelectedIndex((idx) => Math.min(assets.length - 1, idx + columns));
+      }
     },
     onJumpTop: () => {
-      setSelectedIndex(0);
-      setJumpSignal((prev) => ({ type: 'top', seq: (prev?.seq ?? 0) + 1 }));
+      if (activeView === 'timeline') {
+        setSelectedIndex(0);
+        setJumpSignal((prev) => ({ type: 'top', seq: (prev?.seq ?? 0) + 1 }));
+      }
     },
     onJumpBottom: () => {
-      if (assets.length === 0) return;
-      setSelectedIndex(assets.length - 1);
-      setJumpSignal((prev) => ({ type: 'bottom', seq: (prev?.seq ?? 0) + 1 }));
+      if (activeView === 'timeline' && assets.length > 0) {
+        setSelectedIndex(assets.length - 1);
+        setJumpSignal((prev) => ({ type: 'bottom', seq: (prev?.seq ?? 0) + 1 }));
+      }
     },
     onOpenLoupe: () => {
-      if (assets.length > 0 && selectedIndex >= 0 && selectedIndex < assets.length) {
+      if (
+        activeView === 'timeline' &&
+        assets.length > 0 &&
+        selectedIndex >= 0 &&
+        selectedIndex < assets.length
+      ) {
+        setLoupeSourceAssets(null);
         setLoupeIndex(selectedIndex);
       }
     },
@@ -416,8 +544,20 @@ function MirrormereShell() {
       void mutateActiveAsset({ flag });
     },
     onFocusSearch: () => {
-      searchInputRef.current?.focus();
-      searchInputRef.current?.select();
+      if (activeView === 'timeline' && searchInputRef.current) {
+        searchInputRef.current.focus();
+        searchInputRef.current.select();
+      } else {
+        setCommandSearchOpen(true);
+      }
+    },
+    onToggleCommandSearch: () => {
+      setCommandSearchOpen((prev) => !prev);
+    },
+    onNavigateView: (view) => {
+      setLoupeIndex(null);
+      setLoupeSourceAssets(null);
+      setActiveView(view);
     },
     onTogglePipeline: () => {
       setPipelineOpen((prev) => {
@@ -438,15 +578,27 @@ function MirrormereShell() {
     onTogglePlay: () => {
       setPlayToggleSeq((s) => s + 1);
     },
+    onBurstPrev: () => {
+      setBurstStepSignal((prev) => ({ dir: -1, seq: (prev?.seq ?? 0) + 1 }));
+    },
+    onBurstNext: () => {
+      setBurstStepSignal((prev) => ({ dir: 1, seq: (prev?.seq ?? 0) + 1 }));
+    },
+    onBurstPickWinner: () => {
+      setBurstPickSignal((s) => s + 1);
+    },
     onEscape: () => {
       if (helpOpen) {
         setHelpOpen(false);
+      } else if (commandSearchOpen) {
+        setCommandSearchOpen(false);
       } else if (settingsOpen) {
         setSettingsOpen(false);
       } else if (pipelineOpen) {
         setPipelineOpen(false);
       } else if (loupeIndex !== null) {
         setLoupeIndex(null);
+        setLoupeSourceAssets(null);
       }
     },
   });
@@ -456,67 +608,151 @@ function MirrormereShell() {
     setSettingsOpen(true);
   };
 
+  const handleApplyHybridSearch = (
+    next: ActiveHybridSearch,
+    preview?: SearchResponse | null,
+  ) => {
+    setActiveView('timeline');
+    setHybridSearch(next);
+    if (preview && hasActiveHybridCriteria(next)) {
+      setAssets(preview.items);
+      setNextCursor(preview.next_cursor);
+      setTotalCount(preview.total_count);
+      setSearchMeta({ mode: preview.mode, queryMs: preview.query_ms });
+    }
+  };
+
+  const handleOpenLoupeWithAssets = (list: AssetSummary[], index: number) => {
+    setLoupeSourceAssets(list);
+    setLoupeIndex(index);
+  };
+
+  const handleAddToCollection = async (collectionId: number, assetId: number) => {
+    await apiClient.addCollectionItems(collectionId, [assetId]);
+    await refreshManualCollections();
+    setCollectionsRefreshSeq((s) => s + 1);
+  };
+
+  const pipelineActiveCount =
+    (pipelineStatus?.counts.running ?? 0) + (pipelineStatus?.counts.queued ?? 0);
+
   return (
-    <div className="h-full w-full relative overflow-hidden">
+    <div className="h-full w-full flex relative overflow-hidden">
       {bootstrapError && (
-        <div className="fixed bottom-3 left-3 z-50 px-3 py-2 text-xs border border-[var(--mm-danger)]/50 bg-[var(--mm-bg-elevated)] text-[var(--mm-danger)] mm-radius shadow-lg">
+        <div className="fixed bottom-3 left-16 z-50 px-3 py-2 text-xs border border-[var(--mm-danger)]/50 bg-[var(--mm-bg-elevated)] text-[var(--mm-danger)] mm-radius shadow-lg">
           Backend unavailable ({bootstrapError})
         </div>
       )}
 
-      <TimelineView
-        assets={assets}
-        totalCount={totalCount}
-        loading={bootstrapping || loadingAssets}
-        loadingMore={loadingMore}
-        hasMore={Boolean(nextCursor)}
-        selectedIndex={selectedIndex}
-        columns={columns}
-        onColumnsChange={setColumns}
-        onSelectIndex={setSelectedIndex}
-        onOpenAsset={(idx) => {
-          setSelectedIndex(idx);
-          setLoupeIndex(idx);
+      {/* Compact Left Navigation Rail */}
+      <LeftNavRail
+        activeView={activeView}
+        onSelectView={(v) => {
+          setLoupeIndex(null);
+          setLoupeSourceAssets(null);
+          setActiveView(v);
         }}
-        onLoadMore={() => void handleLoadMore()}
-        filters={filters}
-        onFiltersChange={setFilters}
-        buckets={buckets}
-        libraries={libraries}
-        offlineMode={offlineMode}
-        pipelineStatus={pipelineStatus}
-        searchInputRef={searchInputRef}
-        onOpenSettings={handleOpenSettings}
+        onOpenCommandSearch={() => setCommandSearchOpen(true)}
         onOpenPipeline={() => {
           setPipelineOpen(true);
           void refreshPipeline();
         }}
         onOpenHelp={() => setHelpOpen(true)}
-        jumpSignal={jumpSignal}
+        onOpenSettings={() => handleOpenSettings(0)}
+        pipelineActiveCount={pipelineActiveCount}
       />
 
+      {/* Primary Content Area */}
+      <main className="flex-1 min-w-0 h-full overflow-hidden">
+        {activeView === 'timeline' && (
+          <TimelineView
+            assets={assets}
+            totalCount={totalCount}
+            loading={bootstrapping || loadingAssets}
+            loadingMore={loadingMore}
+            hasMore={Boolean(nextCursor)}
+            selectedIndex={selectedIndex}
+            columns={columns}
+            onColumnsChange={setColumns}
+            onSelectIndex={setSelectedIndex}
+            onOpenAsset={(idx) => {
+              setSelectedIndex(idx);
+              setLoupeSourceAssets(null);
+              setLoupeIndex(idx);
+            }}
+            onLoadMore={() => void handleLoadMore()}
+            filters={filters}
+            onFiltersChange={setFilters}
+            buckets={buckets}
+            libraries={libraries}
+            offlineMode={offlineMode}
+            pipelineStatus={pipelineStatus}
+            searchInputRef={searchInputRef}
+            onOpenSettings={handleOpenSettings}
+            onOpenPipeline={() => {
+              setPipelineOpen(true);
+              void refreshPipeline();
+            }}
+            onOpenHelp={() => setHelpOpen(true)}
+            jumpSignal={jumpSignal}
+            collapseBursts={collapseBursts}
+            onToggleCollapseBursts={() => setCollapseBursts((prev) => !prev)}
+            activeSearch={hybridSearch}
+            searchMeta={searchMeta}
+            onOpenCommandSearch={() => setCommandSearchOpen(true)}
+            onClearHybridSearch={() => {
+              setHybridSearch(EMPTY_HYBRID_SEARCH);
+              setSearchMeta(null);
+            }}
+            manualCollections={manualCollections}
+            onAddSelectedToCollection={handleAddToCollection}
+          />
+        )}
+
+        {activeView === 'collections' && (
+          <CollectionsView
+            onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+            refreshSignal={collectionsRefreshSeq}
+          />
+        )}
+
+        {activeView === 'trips' && (
+          <TripsView onOpenLoupeWithAssets={handleOpenLoupeWithAssets} />
+        )}
+
+        {activeView === 'on_this_day' && (
+          <OnThisDayView onOpenLoupeWithAssets={handleOpenLoupeWithAssets} />
+        )}
+
+        {activeView === 'duplicates' && <DuplicatesView />}
+      </main>
+
+      {/* Fullscreen Loupe Overlay */}
       {activeLoupeSummary && loupeIndex !== null && (
         <LoupeView
           summary={activeLoupeSummary}
           detail={loupeDetail}
           loadingDetail={loadingDetail}
           index={loupeIndex}
-          totalCount={totalCount}
+          totalCount={loupeSourceAssets ? activeLoupeList.length : totalCount}
           hasPrev={loupeIndex > 0}
-          hasNext={loupeIndex < assets.length - 1}
+          hasNext={loupeIndex < activeLoupeList.length - 1}
           inspectorOpen={inspectorOpen}
           playToggleSeq={playToggleSeq}
-          onClose={() => setLoupeIndex(null)}
+          onClose={() => {
+            setLoupeIndex(null);
+            setLoupeSourceAssets(null);
+          }}
           onPrev={() => {
             if (loupeIndex > 0) {
               setLoupeIndex(loupeIndex - 1);
-              setSelectedIndex(loupeIndex - 1);
+              if (!loupeSourceAssets) setSelectedIndex(loupeIndex - 1);
             }
           }}
           onNext={() => {
-            if (loupeIndex < assets.length - 1) {
+            if (loupeIndex < activeLoupeList.length - 1) {
               setLoupeIndex(loupeIndex + 1);
-              setSelectedIndex(loupeIndex + 1);
+              if (!loupeSourceAssets) setSelectedIndex(loupeIndex + 1);
             }
           }}
           onToggleInspector={() => setInspectorOpen((prev) => !prev)}
@@ -527,8 +763,29 @@ function MirrormereShell() {
             await apiClient.retagAssetVlm(assetId);
             void refreshPipeline();
           }}
+          burstStepSignal={burstStepSignal}
+          burstPickSignal={burstPickSignal}
+          manualCollections={manualCollections}
+          onAddToCollection={handleAddToCollection}
+          onBurstUpdated={() => {
+            if (collapseBursts) {
+              void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
+            }
+          }}
         />
       )}
+
+      {/* Hybrid Search Command Bar (Ctrl+K) */}
+      <SearchCommandBar
+        open={commandSearchOpen}
+        initialSearch={hybridSearch}
+        libraryId={filters.libraryId}
+        onClose={() => setCommandSearchOpen(false)}
+        onApplySearch={handleApplyHybridSearch}
+        onSavedSmartCollection={() => {
+          setCollectionsRefreshSeq((s) => s + 1);
+        }}
+      />
 
       <PipelineDrawer
         open={pipelineOpen}
@@ -560,7 +817,7 @@ function MirrormereShell() {
         onClose={() => setSettingsOpen(false)}
         onLibrariesChanged={async () => {
           await refreshLibraries();
-          await fetchFirstPage(effectiveFilters);
+          await fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
           await refreshBuckets(effectiveFilters.libraryId);
         }}
         onSettingsChanged={(updated) => {

@@ -17,6 +17,7 @@ from PIL import Image
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries.assets import sync_asset_search_doc
+from mirrormere.db.queries.jobs import enqueue_job
 from mirrormere.models import LlamaModelInfo, LlamaProbeResponse, VlmPhotoAnalysis
 from mirrormere.worker.handlers.proxies import ensure_proxy
 
@@ -358,6 +359,29 @@ def process_vlm_tag(
         if asset is None:
             raise ValueError(f"Asset {asset_id} not found")
 
+        # Skip redundant VLM inference on secondary exact duplicates when primary already has VLM
+        if model_override is None:
+            dup_primary = rconn.execute(
+                """
+                SELECT ap.primary_asset_id
+                FROM asset_pairs ap
+                JOIN vlm_annotations v
+                  ON v.asset_id = ap.primary_asset_id AND v.is_active = 1
+                WHERE ap.secondary_asset_id = ?
+                  AND ap.pair_type = 'exact_duplicate'
+                  AND ap.status = 'active'
+                LIMIT 1
+                """,
+                (asset_id,),
+            ).fetchone()
+            if dup_primary is not None:
+                logger.info(
+                    "Skipping redundant VLM inference for exact duplicate asset %d (primary %d already tagged)",
+                    asset_id,
+                    int(dup_primary["primary_asset_id"]),
+                )
+                return 0
+
         loc_row = rconn.execute(
             "SELECT source, is_user_locked FROM asset_locations WHERE asset_id = ?",
             (asset_id,),
@@ -672,6 +696,14 @@ def process_vlm_tag(
                         ),
                     )
 
-        sync_asset_search_doc(wconn, asset_id)
+        if sync_asset_search_doc(wconn, asset_id):
+            enqueue_job(
+                wconn,
+                lane="ingest_fast",
+                job_type="text_embed",
+                dedupe_key=f"text_embed:{asset_id}",
+                priority=80,
+                asset_id=asset_id,
+            )
 
     return annotation_id

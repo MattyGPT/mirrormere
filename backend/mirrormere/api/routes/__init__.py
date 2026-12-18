@@ -1,5 +1,23 @@
 """REST route modules for Mirrormere API."""
 
-from mirrormere.api.routes import assets, libraries, media, pipeline, settings
+from mirrormere.api.routes import (
+    assets,
+    bursts_duplicates,
+    collections_memories,
+    libraries,
+    media,
+    pipeline,
+    search,
+    settings,
+)
 
-__all__ = ["assets", "libraries", "media", "pipeline", "settings"]
+__all__ = [
+    "assets",
+    "bursts_duplicates",
+    "collections_memories",
+    "libraries",
+    "media",
+    "pipeline",
+    "search",
+    "settings",
+]

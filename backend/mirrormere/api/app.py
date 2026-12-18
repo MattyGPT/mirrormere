@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
@@ -14,7 +15,16 @@ from fastapi.staticfiles import StaticFiles
 from mirrormere import APP_NAME, __version__
 from mirrormere.api.events import EventHub
 from mirrormere.api.events import router as events_router
-from mirrormere.api.routes import assets, libraries, media, pipeline, settings
+from mirrormere.api.routes import (
+    assets,
+    bursts_duplicates,
+    collections_memories,
+    libraries,
+    media,
+    pipeline,
+    search,
+    settings,
+)
 from mirrormere.api.security import LocalhostSecurityMiddleware, generate_csrf_token
 from mirrormere.api.theme import OmarchyThemeWatcher, load_theme
 from mirrormere.config import BootstrapConfig, get_repo_root, load_bootstrap_config
@@ -54,6 +64,7 @@ def create_app(
     use_keyring: bool = True,
     probe_llama_in_status: bool = True,
     sse_keepalive_sec: float = 15.0,
+    query_embedder: Callable[[str], Any] | None = None,
 ) -> FastAPI:
     """Create and configure the Mirrormere FastAPI application."""
     resolved_config = config if config is not None else load_bootstrap_config()
@@ -102,6 +113,7 @@ def create_app(
     app.state.use_keyring = use_keyring
     app.state.probe_llama_in_status = probe_llama_in_status
     app.state.sse_keepalive_sec = sse_keepalive_sec
+    app.state.query_embedder = query_embedder
     app.state.llama_status_cache = {}
     app.state.hardware_profile = None
 
@@ -138,6 +150,9 @@ def create_app(
 
     app.include_router(events_router)
     app.include_router(assets.router)
+    app.include_router(search.router)
+    app.include_router(bursts_duplicates.router)
+    app.include_router(collections_memories.router)
     app.include_router(media.router)
     app.include_router(libraries.router)
     app.include_router(pipeline.router)

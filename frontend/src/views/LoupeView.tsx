@@ -5,7 +5,10 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Crown,
+  FolderPlus,
   Info,
+  Layers,
   MapPin,
   Pause,
   Play,
@@ -14,7 +17,16 @@ import {
   Star,
   X,
 } from 'lucide-react';
-import type { AssetDetail, AssetFlag, AssetSummary, LocationSource } from '../api/types';
+import { apiClient } from '../api/client';
+import type {
+  AssetDetail,
+  AssetFlag,
+  AssetSummary,
+  BurstFrameItem,
+  BurstGroupDetail,
+  CollectionOut,
+  LocationSource,
+} from '../api/types';
 
 interface LoupeViewProps {
   summary: AssetSummary;
@@ -34,6 +46,12 @@ interface LoupeViewProps {
   onFlag: (flag: AssetFlag) => void;
   onSaveCaption: (caption: string) => Promise<void> | void;
   onRetagVlm: (assetId: number) => Promise<void> | void;
+  burstDetail?: BurstGroupDetail | null;
+  onBurstUpdated?: (updated: BurstGroupDetail) => void;
+  burstStepSignal?: { dir: -1 | 1; seq: number } | null;
+  burstPickSignal?: number;
+  manualCollections?: CollectionOut[];
+  onAddToCollection?: (collectionId: number, assetId: number) => Promise<void> | void;
 }
 
 function formatBytes(bytes: number | null): string {
@@ -96,8 +114,29 @@ export function LoupeView({
   onFlag,
   onSaveCaption,
   onRetagVlm,
+  burstDetail: externalBurstDetail = null,
+  onBurstUpdated,
+  burstStepSignal = null,
+  burstPickSignal = 0,
+  manualCollections = [],
+  onAddToCollection,
 }: LoupeViewProps) {
-  const asset = detail ?? summary;
+  const baseAsset = detail ?? summary;
+  const burstGroupId = baseAsset.burst_group_id ?? null;
+
+  const [fetchedBurst, setFetchedBurst] = useState<BurstGroupDetail | null>(null);
+  const [activeBurstFrameId, setActiveBurstFrameId] = useState<number | null>(null);
+  const [pickingWinner, setPickingWinner] = useState(false);
+  const [collectionMenuOpen, setCollectionMenuOpen] = useState(false);
+  const [collectedNotice, setCollectedNotice] = useState<string | null>(null);
+
+  const activeBurst = externalBurstDetail ?? fetchedBurst;
+  const activeBurstFrame: BurstFrameItem | null =
+    activeBurst && activeBurstFrameId !== null
+      ? (activeBurst.frames.find((f) => f.id === activeBurstFrameId) ?? null)
+      : null;
+
+  const asset = activeBurstFrame ?? baseAsset;
   const isVideo = asset.media_type === 'video';
   const liveVideoUrl = detail?.live_video_url ?? null;
   const hasLivePlayback = Boolean(asset.has_live_photo && liveVideoUrl);
@@ -111,6 +150,67 @@ export function LoupeView({
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const lastPlaySeqRef = useRef<number>(playToggleSeq);
+  const lastBurstStepSeqRef = useRef<number>(burstStepSignal?.seq ?? 0);
+  const lastBurstPickSeqRef = useRef<number>(burstPickSignal);
+
+  // Load burst filmstrip when asset belongs to a burst group
+  useEffect(() => {
+    setActiveBurstFrameId(summary.id);
+    if (!burstGroupId || externalBurstDetail) {
+      setFetchedBurst(null);
+      return;
+    }
+    let cancelled = false;
+    apiClient
+      .getBurstGroup(burstGroupId)
+      .then((res) => {
+        if (!cancelled) setFetchedBurst(res);
+      })
+      .catch(() => {
+        if (!cancelled) setFetchedBurst(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [burstGroupId, summary.id, externalBurstDetail]);
+
+  const handlePickBurstWinner = async (frameId?: number) => {
+    if (!activeBurst) return;
+    const targetAssetId = frameId ?? activeBurstFrameId ?? asset.id;
+    setPickingWinner(true);
+    try {
+      const updated = await apiClient.pickBurstWinner(activeBurst.group.id, targetAssetId);
+      setFetchedBurst(updated);
+      onBurstUpdated?.(updated);
+    } finally {
+      setPickingWinner(false);
+    }
+  };
+
+  // Handle [ and ] keyboard stepping across burst frames
+  useEffect(() => {
+    if (!burstStepSignal || burstStepSignal.seq === lastBurstStepSeqRef.current) return;
+    lastBurstStepSeqRef.current = burstStepSignal.seq;
+    if (!activeBurst || activeBurst.frames.length === 0) return;
+    const curIdx = activeBurst.frames.findIndex(
+      (f) => f.id === (activeBurstFrameId ?? summary.id),
+    );
+    const start = curIdx >= 0 ? curIdx : 0;
+    const nextIdx = Math.max(0, Math.min(activeBurst.frames.length - 1, start + burstStepSignal.dir));
+    const nextFrame = activeBurst.frames[nextIdx];
+    if (nextFrame) {
+      setActiveBurstFrameId(nextFrame.id);
+    }
+  }, [burstStepSignal, activeBurst, activeBurstFrameId, summary.id]);
+
+  // Handle 'b' keyboard Pick Burst Winner
+  useEffect(() => {
+    if (burstPickSignal === lastBurstPickSeqRef.current) return;
+    lastBurstPickSeqRef.current = burstPickSignal;
+    if (activeBurst) {
+      void handlePickBurstWinner();
+    }
+  }, [burstPickSignal]);
 
   // Sync draft caption & reset live state on asset change
   useEffect(() => {
@@ -163,8 +263,9 @@ export function LoupeView({
     }
   };
 
-  const imageUrl =
-    detail?.loupe_url || detail?.original_url || summary.grid_url || summary.micro_url;
+  const imageUrl = activeBurstFrame
+    ? activeBurstFrame.grid_url || activeBurstFrame.micro_url
+    : detail?.loupe_url || detail?.original_url || summary.grid_url || summary.micro_url;
   const videoSrc = detail?.original_url || detail?.loupe_url || '';
 
   const locationParts = detail?.location
@@ -275,8 +376,40 @@ export function LoupeView({
           )}
         </div>
 
-        {/* Right: Inspector Toggle */}
+        {/* Right: Add to Collection + Inspector Toggle */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {onAddToCollection && manualCollections.length > 0 && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setCollectionMenuOpen((o) => !o)}
+                className="flex items-center gap-1 px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                <span>{collectedNotice ?? 'Add to Collection'}</span>
+              </button>
+              {collectionMenuOpen && (
+                <div className="absolute right-0 mt-1 w-48 z-30 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-xl mm-radius py-1">
+                  {manualCollections.map((col) => (
+                    <button
+                      key={col.id}
+                      type="button"
+                      onClick={async () => {
+                        setCollectionMenuOpen(false);
+                        await onAddToCollection(col.id, asset.id);
+                        setCollectedNotice(`Added to ${col.name}`);
+                        setTimeout(() => setCollectedNotice(null), 1800);
+                      }}
+                      className="w-full px-3 py-1.5 text-left text-xs hover:bg-[var(--mm-bg)] truncate"
+                    >
+                      {col.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <button
             type="button"
             onClick={onToggleInspector}
@@ -296,64 +429,138 @@ export function LoupeView({
 
       {/* Main Loupe Stage + Collapsible Right Inspector */}
       <div className="flex-1 flex min-h-0">
-        {/* Media Stage */}
-        <div className="flex-1 relative flex items-center justify-center bg-[#0d0e14] overflow-hidden select-none">
-          {/* Prev Button */}
-          <button
-            type="button"
-            onClick={onPrev}
-            disabled={!hasPrev}
-            aria-label="Previous photo"
-            className="absolute left-3 z-10 p-2 rounded-full bg-black/55 hover:bg-black/80 text-white disabled:opacity-20 transition-colors border border-white/10"
-          >
-            <ChevronLeft className="w-5 h-5" />
-          </button>
+        {/* Media Stage + Optional Burst Filmstrip */}
+        <div className="flex-1 flex flex-col min-w-0 bg-[#0d0e14]">
+          <div className="flex-1 relative flex items-center justify-center overflow-hidden select-none">
+            {/* Prev Button */}
+            <button
+              type="button"
+              onClick={onPrev}
+              disabled={!hasPrev}
+              aria-label="Previous photo"
+              className="absolute left-3 z-10 p-2 rounded-full bg-black/55 hover:bg-black/80 text-white disabled:opacity-20 transition-colors border border-white/10"
+            >
+              <ChevronLeft className="w-5 h-5" />
+            </button>
 
-          {/* Media Renderer */}
-          <div className="w-full h-full flex items-center justify-center p-4">
-            {isVideo ? (
-              <video
-                ref={videoRef}
-                key={videoSrc}
-                src={videoSrc}
-                controls
-                playsInline
-                className="max-w-full max-h-full object-contain mm-radius shadow-2xl"
-              />
-            ) : playingLive && liveVideoUrl ? (
-              <video
-                ref={videoRef}
-                key={liveVideoUrl}
-                src={liveVideoUrl}
-                autoPlay
-                loop
-                playsInline
-                controls
-                className="max-w-full max-h-full object-contain mm-radius shadow-2xl"
-              />
-            ) : imageUrl ? (
-              <img
-                src={imageUrl}
-                alt={asset.filename}
-                className="max-w-full max-h-full object-contain select-none"
-              />
-            ) : (
-              <div className="text-xs text-[var(--mm-fg-muted)] font-mono-tabular">
-                Preview unavailable for {asset.filename}
-              </div>
-            )}
+            {/* Media Renderer */}
+            <div className="w-full h-full flex items-center justify-center p-4">
+              {isVideo ? (
+                <video
+                  ref={videoRef}
+                  key={videoSrc}
+                  src={videoSrc}
+                  controls
+                  playsInline
+                  className="max-w-full max-h-full object-contain mm-radius shadow-2xl"
+                />
+              ) : playingLive && liveVideoUrl ? (
+                <video
+                  ref={videoRef}
+                  key={liveVideoUrl}
+                  src={liveVideoUrl}
+                  autoPlay
+                  loop
+                  playsInline
+                  controls
+                  className="max-w-full max-h-full object-contain mm-radius shadow-2xl"
+                />
+              ) : imageUrl ? (
+                <img
+                  src={imageUrl}
+                  alt={asset.filename}
+                  className="max-w-full max-h-full object-contain select-none"
+                />
+              ) : (
+                <div className="text-xs text-[var(--mm-fg-muted)] font-mono-tabular">
+                  Preview unavailable for {asset.filename}
+                </div>
+              )}
+            </div>
+
+            {/* Next Button */}
+            <button
+              type="button"
+              onClick={onNext}
+              disabled={!hasNext}
+              aria-label="Next photo"
+              className="absolute right-3 z-10 p-2 rounded-full bg-black/55 hover:bg-black/80 text-white disabled:opacity-20 transition-colors border border-white/10"
+            >
+              <ChevronRight className="w-5 h-5" />
+            </button>
           </div>
 
-          {/* Next Button */}
-          <button
-            type="button"
-            onClick={onNext}
-            disabled={!hasNext}
-            aria-label="Next photo"
-            className="absolute right-3 z-10 p-2 rounded-full bg-black/55 hover:bg-black/80 text-white disabled:opacity-20 transition-colors border border-white/10"
-          >
-            <ChevronRight className="w-5 h-5" />
-          </button>
+          {/* Bottom Burst Filmstrip */}
+          {activeBurst && activeBurst.frames.length > 0 && (
+            <div
+              data-testid="burst-filmstrip"
+              className="shrink-0 border-t border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/95 px-3 py-2 flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2 overflow-x-auto py-0.5">
+                <div className="flex items-center gap-1 pr-2 border-r border-[var(--mm-border)] text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] shrink-0">
+                  <Layers className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                  <span>Burst ({activeBurst.frames.length})</span>
+                </div>
+
+                {activeBurst.frames.map((frame) => {
+                  const isCurrent = frame.id === (activeBurstFrameId ?? asset.id);
+                  const isBest = frame.is_best || frame.id === activeBurst.group.best_asset_id;
+                  return (
+                    <button
+                      key={frame.id}
+                      type="button"
+                      data-testid={`burst-frame-${frame.id}`}
+                      onClick={() => setActiveBurstFrameId(frame.id)}
+                      className={`relative w-16 h-12 shrink-0 overflow-hidden mm-radius border transition-all ${
+                        isCurrent
+                          ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)]'
+                          : 'border-[var(--mm-border)] opacity-75 hover:opacity-100'
+                      }`}
+                    >
+                      {frame.micro_url || frame.grid_url ? (
+                        <img
+                          src={frame.micro_url || frame.grid_url || ''}
+                          alt={frame.filename}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <span className="text-[9px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                          #{frame.id}
+                        </span>
+                      )}
+
+                      {isBest && (
+                        <span
+                          title="Current Burst Winner"
+                          data-testid={`burst-best-crown-${frame.id}`}
+                          className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-[var(--mm-warning)] text-[#11121a] flex items-center justify-center shadow"
+                        >
+                          <Crown className="w-2.5 h-2.5" />
+                        </span>
+                      )}
+
+                      {frame.sharpness_score !== undefined && frame.sharpness_score !== null && (
+                        <span className="absolute bottom-0 inset-x-0 bg-black/75 text-[9px] font-mono-tabular text-white text-center leading-tight py-0.5">
+                          {frame.sharpness_score.toFixed(2)}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                disabled={pickingWinner}
+                onClick={() => void handlePickBurstWinner()}
+                className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[var(--mm-warning)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
+                title="Pick active burst frame as winner (b)"
+              >
+                <Crown className="w-3.5 h-3.5" />
+                <span>{pickingWinner ? 'Picking…' : 'Pick Burst Winner'}</span>
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Collapsible Right Inspector Sidebar */}

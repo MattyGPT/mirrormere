@@ -25,8 +25,8 @@ def _make_db(tmp_path: Path) -> Database:
     db_path = tmp_path / "catalog.db"
     db = Database(db_path)
     res = db.migrate()
-    assert res.applied_versions == [1]
-    assert res.current_version == 1
+    assert 1 in res.applied_versions
+    assert res.current_version >= 1
     return db
 
 

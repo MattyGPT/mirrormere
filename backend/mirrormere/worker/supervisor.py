@@ -9,7 +9,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -157,6 +157,7 @@ class WorkerSupervisor:
         exiftool_pool_size: int = 3,
         http_client: httpx.Client | None = None,
         geonames_db_path: Path | None = None,
+        embedder: Callable[[str], Any] | None = None,
     ) -> None:
         self.db = db
         self.config = config
@@ -170,6 +171,7 @@ class WorkerSupervisor:
         self._exiftool_pool_size = exiftool_pool_size
         self._http_client = http_client
         self._geonames_db_path = geonames_db_path
+        self._embedder = embedder
 
         self.stop_event = threading.Event()
         self._state_lock = threading.RLock()
@@ -416,6 +418,7 @@ class WorkerSupervisor:
                 exiftool_pool=self._exiftool_pool,
                 http_client=self._http_client,
                 geonames_db_path=self._geonames_db_path,
+                embedder=self._embedder,
             )
 
             self._runtime_config = self._load_runtime_config()

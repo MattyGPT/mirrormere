@@ -26,6 +26,7 @@ from mirrormere.db.connection import Database
 from mirrormere.db.geonames import get_geonames_status
 from mirrormere.db.queries import jobs as jobs_q
 from mirrormere.db.queries import libraries as libs_q
+from mirrormere.db.queries import search as search_q
 from mirrormere.db.queries import settings as settings_q
 from mirrormere.models import LibraryCreate
 
@@ -428,6 +429,95 @@ def status(
             f"  GeoNames:       installed={geonames.installed} "
             f"places={geonames.place_count} landmarks={geonames.has_landmarks}"
         )
+    finally:
+        db.close()
+
+
+@app.command()
+def search(
+    query: Annotated[
+        str,
+        typer.Argument(help="Search query text (natural language or keywords)."),
+    ] = "",
+    mode: Annotated[
+        str,
+        typer.Option("--mode", help="Search mode: hybrid, keyword, or semantic."),
+    ] = "hybrid",
+    year_min: Annotated[
+        int | None,
+        typer.Option("--year-min", help="Minimum capture year."),
+    ] = None,
+    year_max: Annotated[
+        int | None,
+        typer.Option("--year-max", help="Maximum capture year."),
+    ] = None,
+    country: Annotated[
+        str | None,
+        typer.Option("--country", help="Filter by country name or ISO code."),
+    ] = None,
+    min_rating: Annotated[
+        int | None,
+        typer.Option("--min-rating", help="Minimum star rating (0-5)."),
+    ] = None,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", help="Maximum number of results to return."),
+    ] = 20,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Run hybrid semantic + keyword + structured facet search against the local catalog."""
+    cleaned_mode = mode.strip().lower()
+    if cleaned_mode not in ("hybrid", "keyword", "semantic"):
+        typer.secho(
+            "Invalid --mode. Choose one of: hybrid, keyword, semantic.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    query_vector: bytes | None = None
+    cleaned_q = query.strip()
+    if cleaned_q and cleaned_mode in ("hybrid", "semantic"):
+        try:
+            from mirrormere.worker.handlers.embeddings import embed_query_text
+
+            query_vector = embed_query_text(cleaned_q)
+        except Exception:
+            query_vector = None
+
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        with db.read_conn() as conn:
+            result = search_q.hybrid_search(
+                conn,
+                q=cleaned_q or None,
+                mode=cleaned_mode,
+                query_vector=query_vector,
+                year_min=year_min,
+                year_max=year_max,
+                country=country,
+                min_rating=min_rating,
+                limit=limit,
+            )
+
+        if as_json:
+            typer.echo(result.model_dump_json(indent=2))
+            return
+
+        typer.echo(
+            f"Search ({result.mode}): {result.total_count} match(es) in {result.query_ms:.2f}ms"
+        )
+        for item in result.items:
+            loc = f" [{item.location_short}]" if item.location_short else ""
+            stars = f" {'★' * item.rating}" if item.rating else ""
+            typer.echo(
+                f"  #{item.id:<6} {item.captured_at[:10]}  {item.filename}{loc}{stars}  "
+                f"(score={item.score:.4f})"
+            )
     finally:
         db.close()
 

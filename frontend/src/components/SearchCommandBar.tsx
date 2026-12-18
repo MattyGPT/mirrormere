@@ -1,0 +1,597 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  BookmarkPlus,
+  Clock,
+  Filter,
+  Search,
+  Sparkles,
+  Star,
+  X,
+} from 'lucide-react';
+import { apiClient } from '../api/client';
+import type {
+  MediaType,
+  SearchFacetsResponse,
+  SearchMode,
+  SearchQueryParams,
+  SearchResponse,
+  SmartQueryAst,
+  SmartRule,
+} from '../api/types';
+
+export interface ActiveHybridSearch {
+  q: string;
+  mode: SearchMode;
+  year_min: number | null;
+  year_max: number | null;
+  camera: string | null;
+  lens: string | null;
+  country: string | null;
+  city: string | null;
+  min_rating: number | null;
+  media_type: MediaType | null;
+  quality_sharpness: string | null;
+  quality_exposure: string | null;
+  tag: string | null;
+}
+
+export const EMPTY_HYBRID_SEARCH: ActiveHybridSearch = {
+  q: '',
+  mode: 'hybrid',
+  year_min: null,
+  year_max: null,
+  camera: null,
+  lens: null,
+  country: null,
+  city: null,
+  min_rating: null,
+  media_type: null,
+  quality_sharpness: null,
+  quality_exposure: null,
+  tag: null,
+};
+
+export function hasActiveHybridCriteria(s: ActiveHybridSearch): boolean {
+  return Boolean(
+    s.q.trim() ||
+      s.year_min !== null ||
+      s.year_max !== null ||
+      s.camera ||
+      s.lens ||
+      s.country ||
+      s.city ||
+      s.min_rating !== null ||
+      s.media_type ||
+      s.quality_sharpness ||
+      s.quality_exposure ||
+      s.tag,
+  );
+}
+
+export function buildSmartAstFromSearch(s: ActiveHybridSearch): SmartQueryAst {
+  const rules: SmartRule[] = [];
+  if (s.q.trim()) rules.push({ field: 'text', op: 'contains', value: s.q.trim() });
+  if (s.country) rules.push({ field: 'country', op: 'eq', value: s.country });
+  if (s.city) rules.push({ field: 'city', op: 'eq', value: s.city });
+  if (s.camera) rules.push({ field: 'camera_model', op: 'eq', value: s.camera });
+  if (s.lens) rules.push({ field: 'lens_model', op: 'eq', value: s.lens });
+  if (s.year_min !== null) rules.push({ field: 'year', op: 'gte', value: s.year_min });
+  if (s.year_max !== null) rules.push({ field: 'year', op: 'lte', value: s.year_max });
+  if (s.min_rating !== null) rules.push({ field: 'rating', op: 'gte', value: s.min_rating });
+  if (s.media_type) rules.push({ field: 'media_type', op: 'eq', value: s.media_type });
+  if (s.quality_sharpness) {
+    rules.push({ field: 'quality_sharpness', op: 'eq', value: s.quality_sharpness });
+  }
+  if (s.quality_exposure) {
+    rules.push({ field: 'quality_exposure', op: 'eq', value: s.quality_exposure });
+  }
+  if (s.tag) rules.push({ field: 'tag', op: 'eq', value: s.tag });
+  return { match: 'all', rules };
+}
+
+interface SearchCommandBarProps {
+  open: boolean;
+  initialSearch: ActiveHybridSearch;
+  libraryId: number | null;
+  onClose: () => void;
+  onApplySearch: (next: ActiveHybridSearch, preview?: SearchResponse | null) => void;
+  onSavedSmartCollection?: () => void;
+}
+
+const MODES: Array<{ id: SearchMode; label: string }> = [
+  { id: 'hybrid', label: 'Hybrid' },
+  { id: 'keyword', label: 'Keyword' },
+  { id: 'semantic', label: 'Semantic' },
+];
+
+export function SearchCommandBar({
+  open,
+  initialSearch,
+  libraryId,
+  onClose,
+  onApplySearch,
+  onSavedSmartCollection,
+}: SearchCommandBarProps) {
+  const [draft, setDraft] = useState<ActiveHybridSearch>(initialSearch);
+  const [facets, setFacets] = useState<SearchFacetsResponse | null>(null);
+  const [preview, setPreview] = useState<SearchResponse | null>(null);
+  const [searching, setSearching] = useState(false);
+
+  // Save as Smart Collection inline drawer
+  const [savingSmart, setSavingSmart] = useState(false);
+  const [smartName, setSmartName] = useState('');
+  const [smartNotice, setSmartNotice] = useState<string | null>(null);
+
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setDraft(initialSearch);
+    setSavingSmart(false);
+    setSmartNotice(null);
+    setTimeout(() => inputRef.current?.focus(), 0);
+
+    let cancelled = false;
+    apiClient
+      .getSearchFacets(libraryId)
+      .then((res) => {
+        if (!cancelled) setFacets(res);
+      })
+      .catch(() => {
+        if (!cancelled) setFacets(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, initialSearch, libraryId]);
+
+  // Live debounced search preview inside command bar
+  useEffect(() => {
+    if (!open) return;
+    if (!hasActiveHybridCriteria(draft)) {
+      setPreview(null);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      setSearching(true);
+      const params: SearchQueryParams = {
+        q: draft.q.trim() || undefined,
+        mode: draft.mode,
+        year_min: draft.year_min,
+        year_max: draft.year_max,
+        camera: draft.camera,
+        lens: draft.lens,
+        country: draft.country,
+        city: draft.city,
+        min_rating: draft.min_rating,
+        media_type: draft.media_type,
+        quality_sharpness: draft.quality_sharpness,
+        quality_exposure: draft.quality_exposure,
+        tag: draft.tag,
+        library_id: libraryId,
+        limit: 120,
+      };
+      apiClient
+        .search(params)
+        .then((res) => {
+          if (!cancelled) setPreview(res);
+        })
+        .catch(() => {
+          if (!cancelled) setPreview(null);
+        })
+        .finally(() => {
+          if (!cancelled) setSearching(false);
+        });
+    }, 150);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [open, draft, libraryId]);
+
+  if (!open) return null;
+
+  const handleApply = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    onApplySearch(draft, preview);
+    onClose();
+  };
+
+  const handleSaveSmartCollection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = smartName.trim();
+    if (!name) return;
+    const ast = buildSmartAstFromSearch(draft);
+    await apiClient.createCollection({
+      name,
+      kind: 'smart',
+      smart_query_json: ast,
+    });
+    setSmartName('');
+    setSavingSmart(false);
+    setSmartNotice(`Saved smart collection "${name}"`);
+    onSavedSmartCollection?.();
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center pt-[8vh] bg-black/70 backdrop-blur-xs p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Hybrid Search Command Bar"
+      data-testid="search-command-bar"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-3xl border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Top Query Bar */}
+        <form
+          onSubmit={handleApply}
+          className="flex items-center gap-2 px-3.5 py-2.5 border-b border-[var(--mm-border)]"
+        >
+          <Search className="w-4 h-4 text-[var(--mm-accent)] shrink-0" />
+          <input
+            ref={inputRef}
+            type="text"
+            value={draft.q}
+            onChange={(e) => setDraft({ ...draft, q: e.target.value })}
+            placeholder='Search naturally… e.g. "moody rainy neon street in Tokyo 2024"'
+            aria-label="Hybrid search query"
+            className="flex-1 bg-transparent text-sm text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] focus:outline-none"
+          />
+
+          {/* Mode Toggle */}
+          <div
+            className="flex items-center p-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius shrink-0"
+            role="group"
+            aria-label="Search mode"
+          >
+            {MODES.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setDraft({ ...draft, mode: m.id })}
+                aria-pressed={draft.mode === m.id}
+                className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                  draft.mode === m.id
+                    ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                    : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close search bar"
+            className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </form>
+
+        {/* Facets Grid */}
+        <div className="p-4 space-y-3.5 text-xs">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+              <Filter className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+              <span>Structured Facets</span>
+            </div>
+            {hasActiveHybridCriteria(draft) && (
+              <button
+                type="button"
+                onClick={() => setDraft(EMPTY_HYBRID_SEARCH)}
+                className="text-[11px] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+              >
+                Reset all
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+            {/* Country */}
+            <label className="space-y-1">
+              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">Country</span>
+              <select
+                aria-label="Facet Country"
+                value={draft.country ?? ''}
+                onChange={(e) => setDraft({ ...draft, country: e.target.value || null })}
+                className="w-full h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+              >
+                <option value="">Any Country</option>
+                {(facets?.countries ?? []).map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {/* City */}
+            <label className="space-y-1">
+              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">City</span>
+              <select
+                aria-label="Facet City"
+                value={draft.city ?? ''}
+                onChange={(e) => setDraft({ ...draft, city: e.target.value || null })}
+                className="w-full h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+              >
+                <option value="">Any City</option>
+                {(facets?.cities ?? []).map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {/* Camera */}
+            <label className="space-y-1">
+              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">Camera</span>
+              <select
+                aria-label="Facet Camera"
+                value={draft.camera ?? ''}
+                onChange={(e) => setDraft({ ...draft, camera: e.target.value || null })}
+                className="w-full h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+              >
+                <option value="">Any Camera</option>
+                {(facets?.cameras ?? []).map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {/* Lens */}
+            <label className="space-y-1">
+              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">Lens</span>
+              <select
+                aria-label="Facet Lens"
+                value={draft.lens ?? ''}
+                onChange={(e) => setDraft({ ...draft, lens: e.target.value || null })}
+                className="w-full h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+              >
+                <option value="">Any Lens</option>
+                {(facets?.lenses ?? []).map((l) => (
+                  <option key={l} value={l}>
+                    {l}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {/* Year Range */}
+            <div className="space-y-1">
+              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">Year Range</span>
+              <div className="flex items-center gap-1">
+                <input
+                  type="number"
+                  aria-label="Year Min"
+                  placeholder="From"
+                  value={draft.year_min ?? ''}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      year_min: e.target.value ? Number(e.target.value) : null,
+                    })
+                  }
+                  className="w-1/2 h-7 px-2 font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+                />
+                <input
+                  type="number"
+                  aria-label="Year Max"
+                  placeholder="To"
+                  value={draft.year_max ?? ''}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      year_max: e.target.value ? Number(e.target.value) : null,
+                    })
+                  }
+                  className="w-1/2 h-7 px-2 font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+                />
+              </div>
+            </div>
+
+            {/* Media Type */}
+            <label className="space-y-1">
+              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">Media Type</span>
+              <select
+                aria-label="Facet Media Type"
+                value={draft.media_type ?? ''}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    media_type: (e.target.value || null) as MediaType | null,
+                  })
+                }
+                className="w-full h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+              >
+                <option value="">All Media</option>
+                <option value="photo">Photos</option>
+                <option value="video">Videos</option>
+                <option value="animated">Animated</option>
+              </select>
+            </label>
+          </div>
+
+          {/* Quick Rating + Quality Chips */}
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <div className="flex items-center gap-1">
+              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] mr-1">Rating:</span>
+              {[1, 2, 3, 4, 5].map((r) => {
+                const active = draft.min_rating === r;
+                return (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setDraft({ ...draft, min_rating: active ? null : r })}
+                    className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 font-mono-tabular text-[11px] border mm-radius ${
+                      active
+                        ? 'border-[var(--mm-warning)] bg-[var(--mm-warning)]/20 text-[var(--mm-warning)]'
+                        : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                    }`}
+                  >
+                    <span>{r}+</span>
+                    <Star className="w-2.5 h-2.5 fill-current" />
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-1">
+              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] mr-1">Quality:</span>
+              <button
+                type="button"
+                onClick={() =>
+                  setDraft({
+                    ...draft,
+                    quality_sharpness: draft.quality_sharpness === 'sharp' ? null : 'sharp',
+                  })
+                }
+                className={`px-2 py-0.5 text-[11px] border mm-radius ${
+                  draft.quality_sharpness === 'sharp'
+                    ? 'border-[var(--mm-success)] bg-[var(--mm-success)]/15 text-[var(--mm-success)]'
+                    : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)]'
+                }`}
+              >
+                sharp
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setDraft({
+                    ...draft,
+                    quality_exposure:
+                      draft.quality_exposure === 'balanced' ? null : 'balanced',
+                  })
+                }
+                className={`px-2 py-0.5 text-[11px] border mm-radius ${
+                  draft.quality_exposure === 'balanced'
+                    ? 'border-[var(--mm-success)] bg-[var(--mm-success)]/15 text-[var(--mm-success)]'
+                    : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)]'
+                }`}
+              >
+                balanced
+              </button>
+            </div>
+          </div>
+
+          {/* Tag Chips */}
+          {facets && facets.tags.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1 pt-1">
+              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] mr-1">Tags:</span>
+              {facets.tags.slice(0, 14).map((t) => {
+                const active = draft.tag === t;
+                return (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setDraft({ ...draft, tag: active ? null : t })}
+                    className={`px-1.5 py-0.5 text-[10px] border rounded transition-colors ${
+                      active
+                        ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
+                        : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                    }`}
+                  >
+                    #{t}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Save as Smart Collection Inline Form */}
+          {savingSmart && (
+            <form
+              onSubmit={(e) => void handleSaveSmartCollection(e)}
+              className="flex items-center gap-2 p-2.5 border border-[var(--mm-accent)]/40 bg-[var(--mm-bg)] mm-radius"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[var(--mm-accent)] shrink-0" />
+              <input
+                type="text"
+                value={smartName}
+                onChange={(e) => setSmartName(e.target.value)}
+                placeholder="Smart collection name…"
+                aria-label="Smart collection name"
+                className="flex-1 bg-transparent text-xs focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!smartName.trim()}
+                className="px-2.5 py-1 text-[11px] font-medium bg-[var(--mm-accent)] text-[#11121a] mm-radius disabled:opacity-40"
+              >
+                Save Smart Collection
+              </button>
+              <button
+                type="button"
+                onClick={() => setSavingSmart(false)}
+                className="px-2 py-1 text-[11px] text-[var(--mm-fg-muted)]"
+              >
+                Cancel
+              </button>
+            </form>
+          )}
+
+          {smartNotice && (
+            <div className="text-[11px] text-[var(--mm-success)]">{smartNotice}</div>
+          )}
+        </div>
+
+        {/* Footer: Live Result Count + Latency Pill + Actions */}
+        <div className="px-4 py-2.5 border-t border-[var(--mm-border)] bg-[var(--mm-bg)]/60 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+            {searching ? (
+              <span>Searching…</span>
+            ) : preview ? (
+              <>
+                <span data-testid="search-result-count" className="text-[var(--mm-fg)] font-semibold">
+                  {preview.total_count.toLocaleString()} results
+                </span>
+                <span
+                  data-testid="search-latency-pill"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[10px]"
+                >
+                  <Clock className="w-2.5 h-2.5 text-[var(--mm-accent)]" />
+                  {preview.query_ms.toFixed(1)} ms · {preview.mode}
+                </span>
+              </>
+            ) : (
+              <span>Type a query or pick facets to run hybrid search</span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {hasActiveHybridCriteria(draft) && (
+              <button
+                type="button"
+                onClick={() => setSavingSmart((s) => !s)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                <span>Save as Smart Collection</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => handleApply()}
+              className="px-3.5 py-1.5 text-xs font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 mm-radius"
+            >
+              Show Results
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -61,6 +61,12 @@ export interface AssetSummary {
   micro_url: string | null;
   grid_url: string | null;
   duration_sec?: number | null;
+  duration_ms?: number | null;
+  file_size?: number | null;
+  byte_size?: number | null;
+  burst_group_id?: number | null;
+  burst_count?: number;
+  sharpness_score?: number | null;
 }
 
 export interface AssetListResponse {
@@ -82,6 +88,7 @@ export interface AssetQueryParams {
   q?: string | null;
   year?: number | null;
   month?: number | null;
+  collapse_bursts?: boolean;
 }
 
 export interface TimelineBucket {
@@ -259,3 +266,181 @@ export type SseEventName =
   | 'asset_updated'
   | 'scan_progress'
   | 'settings_updated';
+
+// ============================================================================
+// Milestone 2: Hybrid Search, Bursts, Duplicates, Collections, Trips, Memories
+// ============================================================================
+
+export type SearchMode = 'hybrid' | 'keyword' | 'semantic';
+
+export interface SearchQueryParams {
+  q?: string;
+  mode?: SearchMode;
+  year_min?: number | null;
+  year_max?: number | null;
+  camera?: string | null;
+  lens?: string | null;
+  country?: string | null;
+  region?: string | null;
+  city?: string | null;
+  min_rating?: number | null;
+  flag?: AssetFlag | null;
+  media_type?: MediaType | null;
+  quality_sharpness?: string | null;
+  quality_exposure?: string | null;
+  quality_framing?: string | null;
+  tag?: string | null;
+  library_id?: number | null;
+  limit?: number;
+  cursor?: string | null;
+}
+
+export interface SearchResultItem extends AssetSummary {
+  score?: number;
+  keyword_rank?: number | null;
+  semantic_rank?: number | null;
+  snippet?: string | null;
+}
+
+export interface SearchResponse {
+  items: SearchResultItem[];
+  total_count: number;
+  mode: SearchMode;
+  query_ms: number;
+  next_cursor: string | null;
+}
+
+export interface SearchFacetsResponse {
+  cameras: string[];
+  lenses: string[];
+  countries: string[];
+  regions: string[];
+  cities: string[];
+  tags: string[];
+  years: number[];
+  media_types: string[];
+}
+
+export interface BurstGroupOut {
+  id: number;
+  best_asset_id: number | null;
+  frame_count: number;
+  captured_start_utc: string | null;
+  captured_end_utc: string | null;
+  cover_micro_url?: string | null;
+}
+
+export interface BurstFrameItem extends AssetSummary {
+  sharpness_score?: number | null;
+  is_best: boolean;
+}
+
+export interface BurstGroupDetail {
+  group: BurstGroupOut;
+  frames: BurstFrameItem[];
+}
+
+export type DuplicatePairType = 'exact_duplicate' | 'near_duplicate';
+export type DuplicateFilterType = 'all' | 'exact' | 'near';
+export type DuplicateResolveAction = 'hide_secondary' | 'ignore_pair' | 'keep_both';
+
+export interface DuplicatePairOut {
+  pair_id: number;
+  pair_type: DuplicatePairType;
+  distance?: number | null;
+  primary_asset: AssetSummary;
+  secondary_asset: AssetSummary;
+  status: string;
+}
+
+export interface DuplicateListResponse {
+  items: DuplicatePairOut[];
+  total_count: number;
+}
+
+export interface DuplicateResolveResponse {
+  pair_id: number;
+  status: string;
+}
+
+export type SmartRuleField =
+  | 'rating'
+  | 'flag'
+  | 'media_type'
+  | 'country'
+  | 'region'
+  | 'city'
+  | 'camera_model'
+  | 'lens_model'
+  | 'year'
+  | 'tag'
+  | 'quality_sharpness'
+  | 'quality_exposure'
+  | 'quality_framing'
+  | 'has_vlm'
+  | 'text';
+
+export type SmartRuleOp = 'eq' | 'neq' | 'gte' | 'lte' | 'contains' | 'in';
+
+export interface SmartRule {
+  field: SmartRuleField;
+  op: SmartRuleOp;
+  value: string | number | boolean | string[];
+}
+
+export interface SmartQueryAst {
+  match: 'all' | 'any';
+  rules: SmartRule[];
+}
+
+export type CollectionKind = 'manual' | 'smart' | 'trip' | 'ai_curated';
+
+export interface CollectionOut {
+  id: number;
+  name: string;
+  description: string | null;
+  kind: CollectionKind;
+  smart_query_json?: SmartQueryAst | string | null;
+  asset_count: number;
+  cover_urls: string[];
+  trip_start_utc?: string | null;
+  trip_end_utc?: string | null;
+  trip_location_label?: string | null;
+  updated_at: string;
+}
+
+export interface CollectionListResponse {
+  items: CollectionOut[];
+}
+
+export interface CollectionCreateRequest {
+  name: string;
+  description?: string;
+  kind: 'manual' | 'smart';
+  smart_query_json?: SmartQueryAst;
+}
+
+export interface CollectionUpdateRequest {
+  name?: string;
+  description?: string;
+  smart_query_json?: SmartQueryAst;
+}
+
+export interface TripDetectResponse {
+  detected_count: number;
+  trips: CollectionOut[];
+}
+
+export interface OnThisDayYearGroup {
+  year: number;
+  years_ago: number;
+  memory_key: string;
+  assets: AssetSummary[];
+  total_count: number;
+}
+
+export interface OnThisDayResponse {
+  month: number;
+  day: number;
+  groups: OnThisDayYearGroup[];
+}

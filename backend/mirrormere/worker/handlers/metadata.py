@@ -994,10 +994,20 @@ def extract_metadata(
         if norm["apple_content_id"]:
             detect_pairs_for_library(wconn, int(row["library_id"]))
 
-        sync_asset_search_doc(wconn, asset_id)
+        doc_changed = sync_asset_search_doc(wconn, asset_id)
 
         if enqueue_downstream:
             prio = newest_first_priority(norm["captured_at_utc"])
+            if doc_changed:
+                enqueue_job(
+                    wconn,
+                    lane="ingest_fast",
+                    job_type="text_embed",
+                    dedupe_key=f"text_embed:{asset_id}",
+                    priority=80,
+                    asset_id=asset_id,
+                )
+
             if norm["has_gps"] == 1:
                 enqueue_job(
                     wconn,
@@ -1023,10 +1033,27 @@ def extract_metadata(
                 "SELECT media_type, primary_asset_id FROM assets WHERE id = ?",
                 (asset_id,),
             ).fetchone()
+            skip_dup_vlm = (
+                wconn.execute(
+                    """
+                    SELECT 1
+                    FROM asset_pairs ap
+                    JOIN vlm_annotations v
+                      ON v.asset_id = ap.primary_asset_id AND v.is_active = 1
+                    WHERE ap.secondary_asset_id = ?
+                      AND ap.pair_type = 'exact_duplicate'
+                      AND ap.status = 'active'
+                    LIMIT 1
+                    """,
+                    (asset_id,),
+                ).fetchone()
+                is not None
+            )
             if (
                 latest is not None
                 and str(latest["media_type"]) == "photo"
                 and latest["primary_asset_id"] is None
+                and not skip_dup_vlm
             ):
                 enqueue_job(
                     wconn,

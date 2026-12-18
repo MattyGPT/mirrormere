@@ -1,7 +1,8 @@
 import { useEffect, useRef } from 'react';
 import type { AssetFlag } from '../api/types';
 
-export type RouterMode = 'grid' | 'loupe' | 'settings' | 'help';
+export type RouterMode = 'grid' | 'loupe' | 'settings' | 'help' | 'search';
+export type NavView = 'timeline' | 'collections' | 'trips' | 'on_this_day' | 'duplicates';
 
 export interface VimRouterCallbacks {
   mode: RouterMode;
@@ -16,11 +17,16 @@ export interface VimRouterCallbacks {
   onRate?: (rating: number) => void;
   onFlag?: (flag: AssetFlag) => void;
   onFocusSearch?: () => void;
+  onToggleCommandSearch?: () => void;
+  onNavigateView?: (view: NavView) => void;
   onTogglePipeline?: () => void;
   onToggleSettings?: () => void;
   onToggleHelp?: () => void;
   onToggleInspector?: () => void;
   onTogglePlay?: () => void;
+  onBurstPrev?: () => void;
+  onBurstNext?: () => void;
+  onBurstPickWinner?: () => void;
   onEscape?: () => void;
 }
 
@@ -65,10 +71,23 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         return;
       }
 
-      // Escape inside editable blurs the input cleanly without triggering other bindings
+      // Ctrl+K / Cmd+K works globally to toggle Hybrid Search Command Bar
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        clearPrefix();
+        cb.onToggleCommandSearch?.();
+        return;
+      }
+
+      // Escape inside search modal closes it cleanly even when input is focused
       if (inEditable) {
         if (event.key === 'Escape') {
           clearPrefix();
+          if (cb.mode === 'search') {
+            event.preventDefault();
+            cb.onEscape?.();
+            return;
+          }
           if (document.activeElement instanceof HTMLElement) {
             document.activeElement.blur();
           }
@@ -102,12 +121,12 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         return;
       }
 
-      // Settings modal active: disable bare keys so modal interactions remain clean
-      if (cb.mode === 'settings') {
+      // Settings or Search modal active: disable bare keys so modal interactions remain clean
+      if (cb.mode === 'settings' || cb.mode === 'search') {
         return;
       }
 
-      // Two-key chords starting with 'g' (`gg`, `g p`)
+      // Two-key chords starting with 'g' (`gg`, `g p`, `g t`, `g c`, `g r`, `g o`, `g d`)
       const now = Date.now();
       const pending = pendingPrefixRef.current;
       if (pending && now <= pending.expiresAt && pending.key === 'g') {
@@ -120,6 +139,31 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         if (key === 'p') {
           event.preventDefault();
           cb.onTogglePipeline?.();
+          return;
+        }
+        if (key === 't') {
+          event.preventDefault();
+          cb.onNavigateView?.('timeline');
+          return;
+        }
+        if (key === 'c') {
+          event.preventDefault();
+          cb.onNavigateView?.('collections');
+          return;
+        }
+        if (key === 'r') {
+          event.preventDefault();
+          cb.onNavigateView?.('trips');
+          return;
+        }
+        if (key === 'o') {
+          event.preventDefault();
+          cb.onNavigateView?.('on_this_day');
+          return;
+        }
+        if (key === 'd') {
+          event.preventDefault();
+          cb.onNavigateView?.('duplicates');
           return;
         }
       } else {
@@ -227,6 +271,18 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
           case ' ':
             event.preventDefault();
             cb.onTogglePlay?.();
+            return;
+          case '[':
+            event.preventDefault();
+            cb.onBurstPrev?.();
+            return;
+          case ']':
+            event.preventDefault();
+            cb.onBurstNext?.();
+            return;
+          case 'b':
+            event.preventDefault();
+            cb.onBurstPickWinner?.();
             return;
           default:
             return;

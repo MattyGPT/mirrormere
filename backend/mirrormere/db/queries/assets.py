@@ -96,8 +96,19 @@ def _first_color(dominant_colors_json: str | None) -> str | None:
     return colors[0] if colors else None
 
 
-def _row_to_summary(row: sqlite3.Row) -> AssetSummary:
+def row_to_summary(row: sqlite3.Row) -> AssetSummary:
+    """Hydrate an AssetSummary DTO from a standard joined asset row."""
     asset_id = int(row["id"])
+    keys = set(row.keys())
+    burst_group_id = row["burst_group_id"] if "burst_group_id" in keys else None
+    raw_burst_count = row["burst_count"] if "burst_count" in keys else None
+    burst_count = int(raw_burst_count) if raw_burst_count is not None else 1
+    sharpness_score = row["sharpness_score"] if "sharpness_score" in keys else None
+    raw_size = (
+        row["file_size"]
+        if "file_size" in keys
+        else (row["byte_size"] if "byte_size" in keys else None)
+    )
     return AssetSummary(
         id=asset_id,
         library_id=int(row["library_id"]),
@@ -123,8 +134,17 @@ def _row_to_summary(row: sqlite3.Row) -> AssetSummary:
         micro_url=f"/media/proxy/{asset_id}/micro_320",
         grid_url=f"/media/proxy/{asset_id}/grid_640",
         duration_ms=row["duration_ms"],
-        duration_sec=(round(row["duration_ms"] / 1000.0, 2) if row["duration_ms"] is not None else None),
+        duration_sec=(
+            round(row["duration_ms"] / 1000.0, 2) if row["duration_ms"] is not None else None
+        ),
+        burst_group_id=int(burst_group_id) if burst_group_id is not None else None,
+        burst_count=burst_count,
+        sharpness_score=float(sharpness_score) if sharpness_score is not None else None,
+        byte_size=int(raw_size) if raw_size is not None else None,
     )
+
+
+_row_to_summary = row_to_summary
 
 
 def list_assets(
@@ -143,6 +163,7 @@ def list_assets(
     year: int | None = None,
     month: int | None = None,
     include_hidden: bool = False,
+    collapse_bursts: bool = False,
 ) -> AssetListResponse:
     """Return keyset-paginated timeline assets ordered by (captured_at_utc DESC, id DESC)."""
     clamped_limit = max(1, min(int(limit), 500))
@@ -192,6 +213,11 @@ def list_assets(
         base_where.append("LOWER(l.city_name) = LOWER(?)")
         base_params.append(city)
 
+    if collapse_bursts:
+        base_where.append(
+            "(a.burst_group_id IS NULL OR a.id = COALESCE(bg.best_asset_id, bg.representative_asset_id, a.id))"
+        )
+
     if q is not None and q.strip():
         fts_expr = sanitize_fts_query(q)
         if fts_expr:
@@ -214,6 +240,7 @@ def list_assets(
     else:
         is_unfiltered_active = (
             not include_hidden
+            and not collapse_bursts
             and library_id is None
             and media_type is None
             and min_rating is None
@@ -230,10 +257,12 @@ def list_assets(
             )
             total_count = int(conn.execute(count_sql).fetchone()[0])
         else:
-            count_join = (
-                "LEFT JOIN asset_locations l ON l.asset_id = a.id" if need_location_join else ""
-            )
-            count_sql = f"SELECT COUNT(*) FROM assets a {count_join} WHERE {' AND '.join(base_where)}"
+            joins: list[str] = []
+            if need_location_join:
+                joins.append("LEFT JOIN asset_locations l ON l.asset_id = a.id")
+            if collapse_bursts:
+                joins.append("LEFT JOIN burst_groups bg ON bg.id = a.burst_group_id")
+            count_sql = f"SELECT COUNT(*) FROM assets a {' '.join(joins)} WHERE {' AND '.join(base_where)}"
             total_count = int(conn.execute(count_sql, base_params).fetchone()[0])
 
     page_where = list(base_where)
@@ -258,6 +287,10 @@ def list_assets(
             a.rating,
             a.flag,
             a.duration_ms,
+            a.burst_group_id,
+            COALESCE(bg.frame_count, 1) AS burst_count,
+            a.sharpness_score,
+            a.file_size,
             l.city_name,
             l.admin1_name,
             l.country_name,
@@ -285,6 +318,7 @@ def list_assets(
                 )
             ) AS has_raw_pair
         FROM assets a
+        LEFT JOIN burst_groups bg ON bg.id = a.burst_group_id
         LEFT JOIN asset_locations l ON l.asset_id = a.id
         LEFT JOIN vlm_annotations v ON v.asset_id = a.id AND v.is_active = 1
         WHERE {' AND '.join(page_where)}
@@ -358,6 +392,9 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
             a.rating,
             a.flag,
             a.duration_ms,
+            a.burst_group_id,
+            COALESCE(bg.frame_count, 1) AS burst_count,
+            a.sharpness_score,
             a.file_size,
             a.user_caption,
             a.status,
@@ -368,6 +405,7 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
             v.scene_summary,
             v.dominant_colors_json
         FROM assets a
+        LEFT JOIN burst_groups bg ON bg.id = a.burst_group_id
         LEFT JOIN asset_locations l ON l.asset_id = a.id
         LEFT JOIN vlm_annotations v ON v.asset_id = a.id AND v.is_active = 1
         WHERE a.id = ?
@@ -539,7 +577,16 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
         micro_url=f"/media/proxy/{asset_id}/micro_320",
         grid_url=f"/media/proxy/{asset_id}/grid_640",
         duration_ms=row["duration_ms"],
-        duration_sec=(round(row["duration_ms"] / 1000.0, 2) if row["duration_ms"] is not None else None),
+        duration_sec=(
+            round(row["duration_ms"] / 1000.0, 2) if row["duration_ms"] is not None else None
+        ),
+        burst_group_id=(
+            int(row["burst_group_id"]) if row["burst_group_id"] is not None else None
+        ),
+        burst_count=int(row["burst_count"]),
+        sharpness_score=(
+            float(row["sharpness_score"]) if row["sharpness_score"] is not None else None
+        ),
         loupe_url=f"/media/proxy/{asset_id}/loupe_2560",
         original_url=f"/media/original/{asset_id}",
         live_video_url=live_video_url,
@@ -553,14 +600,18 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
     )
 
 
-def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> str | None:
-    """Rebuild asset_search_docs for an asset so FTS5 stays transactionally consistent."""
+def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> bool:
+    """Rebuild asset_search_docs for an asset so FTS5 stays transactionally consistent.
+
+    Returns True iff the composed doc_sha256 changed (or the row was newly inserted),
+    allowing callers to enqueue incremental `text_embed` jobs only when text changes.
+    """
     asset = conn.execute(
         "SELECT id, rel_path, filename, user_caption FROM assets WHERE id = ?",
         (asset_id,),
     ).fetchone()
     if asset is None:
-        return None
+        return False
 
     meta = conn.execute(
         """
@@ -672,6 +723,13 @@ def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> str | None
     )
     doc_sha256 = hashlib.sha256(composed.encode("utf-8")).hexdigest()
 
+    existing_doc = conn.execute(
+        "SELECT doc_sha256 FROM asset_search_docs WHERE asset_id = ?",
+        (asset_id,),
+    ).fetchone()
+    if existing_doc is not None and str(existing_doc["doc_sha256"]) == doc_sha256:
+        return False
+
     conn.execute(
         """
         INSERT INTO asset_search_docs (
@@ -705,7 +763,7 @@ def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> str | None
             doc_sha256,
         ),
     )
-    return doc_sha256
+    return True
 
 
 def update_asset(

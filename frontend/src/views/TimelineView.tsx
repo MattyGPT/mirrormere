@@ -4,9 +4,11 @@ import {
   Activity,
   Camera,
   Check,
+  Clock,
   Film,
   FolderPlus,
   HelpCircle,
+  Layers,
   Search,
   Settings,
   Sparkles,
@@ -16,10 +18,16 @@ import {
 } from 'lucide-react';
 import type {
   AssetSummary,
+  CollectionOut,
   Library,
   PipelineStatusResponse,
+  SearchMode,
   TimelineBucket,
 } from '../api/types';
+import {
+  type ActiveHybridSearch,
+  hasActiveHybridCriteria,
+} from '../components/SearchCommandBar';
 
 export type QuickFilter = 'all' | 'picks' | 'four_plus' | 'videos' | 'unreviewed';
 
@@ -54,6 +62,14 @@ interface TimelineViewProps {
   onOpenPipeline: () => void;
   onOpenHelp: () => void;
   jumpSignal?: { type: 'top' | 'bottom'; seq: number } | null;
+  collapseBursts?: boolean;
+  onToggleCollapseBursts?: () => void;
+  activeSearch?: ActiveHybridSearch | null;
+  searchMeta?: { mode: SearchMode; queryMs: number } | null;
+  onOpenCommandSearch?: () => void;
+  onClearHybridSearch?: () => void;
+  manualCollections?: CollectionOut[];
+  onAddSelectedToCollection?: (collectionId: number, assetId: number) => Promise<void> | void;
 }
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -103,10 +119,19 @@ export function TimelineView({
   onOpenPipeline,
   onOpenHelp,
   jumpSignal,
+  collapseBursts = false,
+  onToggleCollapseBursts,
+  activeSearch = null,
+  searchMeta = null,
+  onOpenCommandSearch,
+  onClearHybridSearch,
+  manualCollections = [],
+  onAddSelectedToCollection,
 }: TimelineViewProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(1280);
   const [hoveredYear, setHoveredYear] = useState<number | null>(null);
+  const [collectionMenuOpen, setCollectionMenuOpen] = useState(false);
 
   // Responsive column sizing for 6K@2x HiDPI down to compact laptops
   useEffect(() => {
@@ -322,9 +347,58 @@ export function TimelineView({
           )}
         </div>
 
-        {/* Right: Search, Library Selector, Offline Pill, Pipeline Dot, Help, Settings */}
+        {/* Right: Search, Stack Bursts, Add to Collection, Library Selector, Offline Pill, Pipeline Dot, Help, Settings */}
         <div className="flex items-center gap-2 shrink-0">
-          {/* Quick Text Search (/) */}
+          {onToggleCollapseBursts && (
+            <button
+              type="button"
+              onClick={onToggleCollapseBursts}
+              aria-pressed={collapseBursts}
+              title="Collapse continuous burst shots into stacks"
+              className={`inline-flex items-center gap-1 px-2 h-7 text-[11px] font-medium border mm-radius transition-colors ${
+                collapseBursts
+                  ? 'border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/18 text-[var(--mm-accent)]'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <Layers className="w-3 h-3" />
+              <span>Stack Bursts</span>
+            </button>
+          )}
+
+          {onAddSelectedToCollection && manualCollections.length > 0 && assets[selectedIndex] && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setCollectionMenuOpen((o) => !o)}
+                className="inline-flex items-center gap-1 px-2 h-7 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+                title="Add selected photo to collection"
+              >
+                <FolderPlus className="w-3 h-3" />
+                <span className="hidden xl:inline">Collect</span>
+              </button>
+              {collectionMenuOpen && (
+                <div className="absolute right-0 mt-1 w-48 z-30 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-xl mm-radius py-1">
+                  {manualCollections.map((col) => (
+                    <button
+                      key={col.id}
+                      type="button"
+                      onClick={() => {
+                        const target = assets[selectedIndex];
+                        setCollectionMenuOpen(false);
+                        if (target) void onAddSelectedToCollection(col.id, target.id);
+                      }}
+                      className="w-full px-3 py-1.5 text-left text-xs hover:bg-[var(--mm-bg)] truncate"
+                    >
+                      {col.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Quick Text Search (/) + Ctrl+K button */}
           <div className="relative flex items-center">
             <Search className="w-3.5 h-3.5 text-[var(--mm-fg-muted)] absolute left-2 pointer-events-none" />
             <input
@@ -334,7 +408,7 @@ export function TimelineView({
               onChange={(e) => onFiltersChange({ ...filters, q: e.target.value })}
               placeholder="Search… (/)"
               aria-label="Search photos"
-              className="w-40 sm:w-56 h-7 pl-7 pr-6 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] mm-radius"
+              className="w-40 sm:w-52 h-7 pl-7 pr-6 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] mm-radius"
             />
             {filters.q && (
               <button
@@ -347,6 +421,17 @@ export function TimelineView({
               </button>
             )}
           </div>
+
+          {onOpenCommandSearch && (
+            <button
+              type="button"
+              onClick={onOpenCommandSearch}
+              title="Hybrid Search & Facets (Ctrl+K)"
+              className="px-2 h-7 text-[11px] font-mono-tabular border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] mm-radius"
+            >
+              Ctrl+K
+            </button>
+          )}
 
           {/* Library Selector */}
           {libraries.length > 0 && (
@@ -434,6 +519,77 @@ export function TimelineView({
           </button>
         </div>
       </header>
+
+      {/* Active Hybrid Search Summary Bar */}
+      {activeSearch && hasActiveHybridCriteria(activeSearch) && (
+        <div
+          data-testid="active-hybrid-search-bar"
+          className="shrink-0 px-3 py-1.5 border-b border-[var(--mm-accent)]/35 bg-[var(--mm-accent)]/10 flex items-center justify-between gap-2 text-xs"
+        >
+          <div className="flex items-center gap-2 flex-wrap min-w-0">
+            <span className="font-semibold text-[var(--mm-accent)] uppercase text-[10px] font-mono-tabular">
+              {searchMeta?.mode ?? activeSearch.mode} search
+            </span>
+            {activeSearch.q.trim() && (
+              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
+                &ldquo;{activeSearch.q.trim()}&rdquo;
+              </span>
+            )}
+            {activeSearch.country && (
+              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
+                Country: {activeSearch.country}
+              </span>
+            )}
+            {activeSearch.city && (
+              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
+                City: {activeSearch.city}
+              </span>
+            )}
+            {activeSearch.camera && (
+              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
+                Camera: {activeSearch.camera}
+              </span>
+            )}
+            {activeSearch.min_rating !== null && (
+              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
+                {activeSearch.min_rating}+ ★
+              </span>
+            )}
+            {activeSearch.tag && (
+              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
+                #{activeSearch.tag}
+              </span>
+            )}
+            {searchMeta && (
+              <span className="inline-flex items-center gap-1 font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
+                <Clock className="w-3 h-3" />
+                {searchMeta.queryMs.toFixed(1)} ms
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenCommandSearch && (
+              <button
+                type="button"
+                onClick={onOpenCommandSearch}
+                className="px-2 py-0.5 text-[11px] border border-[var(--mm-border)] bg-[var(--mm-bg)] hover:border-[var(--mm-accent)] rounded"
+              >
+                Edit / Save Smart
+              </button>
+            )}
+            {onClearHybridSearch && (
+              <button
+                type="button"
+                onClick={onClearHybridSearch}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] bg-[var(--mm-bg)] hover:border-[var(--mm-danger)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] rounded"
+              >
+                <X className="w-3 h-3" />
+                <span>Clear</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Main Content Area: Grid + Right-edge Date Scrubber */}
       <div className="flex-1 flex min-h-0 relative">
@@ -590,6 +746,15 @@ export function TimelineView({
                               {asset.has_raw_pair && (
                                 <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold bg-black/75 text-[var(--mm-accent)] rounded">
                                   RAW
+                                </span>
+                              )}
+                              {(asset.burst_count ?? 1) > 1 && (
+                                <span
+                                  data-testid={`burst-badge-${asset.id}`}
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold bg-black/80 text-white border border-white/20 rounded"
+                                >
+                                  <Layers className="w-2.5 h-2.5 text-[var(--mm-accent)]" />
+                                  <span>{asset.burst_count}</span>
                                 </span>
                               )}
                             </div>

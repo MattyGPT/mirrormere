@@ -171,4 +171,45 @@ describe('useVimRouter', () => {
     fireEvent.keyDown(input, { key: ',', ctrlKey: true });
     expect(cbs.onToggleSettings).toHaveBeenCalledTimes(1);
   });
+
+  it('handles M2 view chords (g t, g c, g r, g o, g d), Ctrl+K command bar, and Loupe burst keys ([ ] b)', () => {
+    const cbs = {
+      onNavigateView: vi.fn(),
+      onToggleCommandSearch: vi.fn(),
+      onBurstPrev: vi.fn(),
+      onBurstNext: vi.fn(),
+      onBurstPickWinner: vi.fn(),
+    };
+
+    const { rerender, getByTestId } = render(<RouterHarness mode="grid" callbacks={cbs} />);
+
+    for (const [second, expectedView] of [
+      ['t', 'timeline'],
+      ['c', 'collections'],
+      ['r', 'trips'],
+      ['o', 'on_this_day'],
+      ['d', 'duplicates'],
+    ] as const) {
+      fireEvent.keyDown(window, { key: 'g' });
+      fireEvent.keyDown(window, { key: second });
+      expect(cbs.onNavigateView).toHaveBeenLastCalledWith(expectedView);
+    }
+
+    // Ctrl+K works even when focused inside an input
+    const input = getByTestId('text-input');
+    input.focus();
+    fireEvent.keyDown(input, { key: 'k', ctrlKey: true });
+    expect(cbs.onToggleCommandSearch).toHaveBeenCalledTimes(1);
+    input.blur();
+
+    // Loupe burst navigation & pick winner
+    rerender(<RouterHarness mode="loupe" callbacks={cbs} />);
+    fireEvent.keyDown(window, { key: '[' });
+    fireEvent.keyDown(window, { key: ']' });
+    fireEvent.keyDown(window, { key: 'b' });
+
+    expect(cbs.onBurstPrev).toHaveBeenCalledTimes(1);
+    expect(cbs.onBurstNext).toHaveBeenCalledTimes(1);
+    expect(cbs.onBurstPickWinner).toHaveBeenCalledTimes(1);
+  });
 });

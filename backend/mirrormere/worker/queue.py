@@ -16,6 +16,8 @@ import httpx
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries.jobs import claim_job, complete_job, fail_job
+from mirrormere.worker.handlers.bursts_dedup import recompute_duplicates_and_bursts
+from mirrormere.worker.handlers.embeddings import process_text_embed
 from mirrormere.worker.handlers.geonames import resolve_asset_location
 from mirrormere.worker.handlers.metadata import ExifToolPool, extract_metadata
 from mirrormere.worker.handlers.proxies import generate_proxies_for_asset
@@ -49,6 +51,7 @@ class JobExecutionContext:
     exiftool_pool: ExifToolPool | None = None
     http_client: httpx.Client | None = None
     geonames_db_path: Path | None = None
+    embedder: Callable[[str], Any] | None = None
 
 
 def _parse_payload(raw_json: str | None) -> dict[str, Any]:
@@ -167,7 +170,27 @@ def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
         )
         return
 
-    raise ValueError(f"Unsupported M1 job_type: {job_type!r}")
+    if job_type == "text_embed":
+        if asset_id is None:
+            raise ValueError("text_embed job missing asset_id")
+        model_id = payload.get("model_id")
+        process_text_embed(
+            ctx.db,
+            asset_id,
+            embedder=ctx.embedder,
+            model_id=str(model_id) if model_id else None,
+        )
+        return
+
+    if job_type == "burst_group":
+        raw_lib = payload.get("library_id")
+        recompute_duplicates_and_bursts(
+            ctx.db,
+            library_id=int(raw_lib) if raw_lib is not None else None,
+        )
+        return
+
+    raise ValueError(f"Unsupported job_type: {job_type!r}")
 
 
 def process_one_job(
@@ -268,6 +291,7 @@ def run_worker_once(
     http_client: httpx.Client | None = None,
     exiftool_pool: ExifToolPool | None = None,
     geonames_db_path: Path | None = None,
+    embedder: Callable[[str], Any] | None = None,
     retry_delay_ms: int = 5_000,
     circuit_threshold: int = 3,
     circuit_base_backoff_ms: int = 15_000,
@@ -292,6 +316,7 @@ def run_worker_once(
         exiftool_pool=pool,
         http_client=http_client,
         geonames_db_path=geonames_db_path,
+        embedder=embedder,
     )
 
     processed = 0

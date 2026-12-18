@@ -14,11 +14,13 @@ from pathlib import Path
 from typing import Any
 
 import imagehash
+import numpy as np
 import pyvips
 from PIL import Image
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
+from mirrormere.db.queries.jobs import enqueue_job
 from mirrormere.db.queries.settings import get_setting
 
 logger = logging.getLogger(__name__)
@@ -70,6 +72,27 @@ def proxy_rel_path(asset_id: int, tier: str) -> str:
 def _hex_to_signed_i64(hex_str: str) -> int:
     val = int(hex_str, 16) & ((1 << 64) - 1)
     return val - (1 << 64) if val >= (1 << 63) else val
+
+
+def compute_sharpness_score_from_bytes(image_bytes: bytes) -> float:
+    """Compute a fast in-memory 2D discrete Laplacian variance sharpness score via NumPy."""
+    with Image.open(io.BytesIO(image_bytes)) as pil_img:
+        gray = pil_img.convert("L")
+        if max(gray.width, gray.height) > 256:
+            gray.thumbnail((256, 256))
+        arr = np.asarray(gray, dtype=np.float32)
+
+    if arr.shape[0] < 3 or arr.shape[1] < 3:
+        return 0.0
+
+    lap = (
+        -4.0 * arr[1:-1, 1:-1]
+        + arr[:-2, 1:-1]
+        + arr[2:, 1:-1]
+        + arr[1:-1, :-2]
+        + arr[1:-1, 2:]
+    )
+    return round(float(np.var(lap)), 4)
 
 
 def compute_perceptual_hashes_from_bytes(image_bytes: bytes) -> tuple[int, int]:
@@ -272,8 +295,8 @@ def _load_asset_info(db: Database, asset_id: int) -> dict[str, Any]:
         row = rconn.execute(
             """
             SELECT
-                a.id, a.rel_path, a.media_type, a.is_raw, a.mtime_ns,
-                a.duration_ms, a.dhash_64, a.phash_64, a.width, a.height,
+                a.id, a.library_id, a.rel_path, a.media_type, a.is_raw, a.mtime_ns,
+                a.duration_ms, a.dhash_64, a.phash_64, a.sharpness_score, a.width, a.height,
                 l.root_path
             FROM assets a
             JOIN libraries l ON l.id = a.library_id
@@ -366,16 +389,25 @@ def ensure_proxy(
             vips_img, target_path, spec.quality
         )
 
-        # Compute perceptual hashes in-memory from encoded WebP bytes (single libvips pass)
+        # Compute perceptual hashes & Laplacian variance sharpness in-memory (single libvips pass)
         dhash_64: int | None = asset["dhash_64"]
         phash_64: int | None = asset["phash_64"]
+        sharpness_score: float | None = asset["sharpness_score"]
         computed_hashes = False
+        computed_sharpness = False
         if dhash_64 is None or phash_64 is None:
             try:
                 dhash_64, phash_64 = compute_perceptual_hashes_from_bytes(webp_bytes)
                 computed_hashes = True
             except Exception as exc:
                 logger.warning("Failed to compute perceptual hashes for asset %d: %s", asset_id, exc)
+
+        if sharpness_score is None:
+            try:
+                sharpness_score = compute_sharpness_score_from_bytes(webp_bytes)
+                computed_sharpness = True
+            except Exception as exc:
+                logger.warning("Failed to compute sharpness score for asset %d: %s", asset_id, exc)
 
         with db.write_tx() as wconn:
             wconn.execute(
@@ -402,16 +434,19 @@ def ensure_proxy(
                 """,
                 (asset_id, tier, rel, width, height, byte_size, source_mtime_ns),
             )
-            if computed_hashes and dhash_64 is not None and phash_64 is not None:
+            if (computed_hashes and dhash_64 is not None and phash_64 is not None) or (
+                computed_sharpness and sharpness_score is not None
+            ):
                 wconn.execute(
                     """
                     UPDATE assets
                     SET dhash_64 = COALESCE(dhash_64, ?),
                         phash_64 = COALESCE(phash_64, ?),
+                        sharpness_score = COALESCE(sharpness_score, ?),
                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                     WHERE id = ?
                     """,
-                    (dhash_64, phash_64, asset_id),
+                    (dhash_64, phash_64, sharpness_score, asset_id),
                 )
 
         return target_path
@@ -423,12 +458,31 @@ def generate_proxies_for_asset(
     asset_id: int,
     *,
     tiers: tuple[str, ...] = ("micro_320", "grid_640"),
+    enqueue_burst_group: bool = True,
 ) -> dict[str, Path]:
     """Generate one or more proxy tiers for an asset (thumb_gen handler)."""
     results: dict[str, Path] = {}
     for tier in tiers:
         if tier in PROXY_TIERS:
             results[tier] = ensure_proxy(db, config, asset_id, tier)
+
+    if enqueue_burst_group and results:
+        with db.read_conn() as rconn:
+            row = rconn.execute(
+                "SELECT library_id FROM assets WHERE id = ?",
+                (asset_id,),
+            ).fetchone()
+        if row is not None:
+            lib_id = int(row["library_id"])
+            with db.write_tx() as wconn:
+                enqueue_job(
+                    wconn,
+                    lane="ingest_fast",
+                    job_type="burst_group",
+                    dedupe_key=f"burst_group:{lib_id}",
+                    priority=250,
+                    payload={"library_id": lib_id},
+                )
     return results
 
 
