@@ -1,0 +1,55 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mirrormere"
+version = "0.1.0"
+description = "Local-first, AI-assisted photo library manager for Omarchy Linux and cross-platform desktops"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "httpx>=0.27.0",
+    "typer>=0.12.0",
+    "pyvips>=2.2.3",
+    "sqlite-vec>=0.1.6",
+    "watchdog>=5.0.0",
+    "platformdirs>=4.3.0",
+    "keyring>=25.5.0",
+    "tomli-w>=1.1.0",
+    "pillow>=11.0.0",
+    "imagehash>=4.3.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+mirrormere = "mirrormere.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["backend/mirrormere"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/backend"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["mirrormere"]

@@ -1,0 +1,620 @@
+"""Six-lane atomic job queue, leasing, single-flight circuit-breaker canary, and lane control."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from typing import Any
+
+from mirrormere.db.queries.settings import get_setting, is_offline_mode
+from mirrormere.models import LaneState, LlamaStatusOut, PipelineCounts, PipelineStatus
+
+NO_RETRY_BURN_CODES = frozenset({"LLAMA_OFFLINE", "LLAMA_BUSY", "LLAMA_MODEL_MISMATCH"})
+CIRCUIT_TRIP_CODES = frozenset({"LLAMA_OFFLINE", "LLAMA_MODEL_MISMATCH"})
+
+
+def current_time_ms() -> int:
+    """Return current Unix epoch time in milliseconds."""
+    return int(time.time() * 1000)
+
+
+def enqueue_job(
+    conn: sqlite3.Connection,
+    *,
+    lane: str,
+    job_type: str,
+    dedupe_key: str,
+    priority: int = 100,
+    asset_id: int | None = None,
+    approval_id: int | None = None,
+    payload: dict[str, Any] | None = None,
+    max_attempts: int = 5,
+    run_after_ms: int = 0,
+) -> tuple[int, bool]:
+    """Idempotently enqueue a job; returns (job_id, created). Enforces DB cloud CHECK guardrail."""
+    existing = conn.execute(
+        """
+        SELECT id FROM jobs
+        WHERE dedupe_key = ?
+          AND status IN ('queued', 'leased', 'running', 'paused')
+        LIMIT 1
+        """,
+        (dedupe_key,),
+    ).fetchone()
+    if existing is not None:
+        return int(existing["id"]), False
+
+    payload_json = json.dumps(payload or {}, separators=(",", ":"))
+    cur = conn.execute(
+        """
+        INSERT INTO jobs (
+            lane, job_type, priority, asset_id, approval_id,
+            dedupe_key, payload_json, status, max_attempts, run_after
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+        RETURNING id
+        """,
+        (
+            lane,
+            job_type,
+            priority,
+            asset_id,
+            approval_id,
+            dedupe_key,
+            payload_json,
+            max_attempts,
+            run_after_ms,
+        ),
+    )
+    return int(cur.fetchone()["id"]), True
+
+
+def claim_job(
+    conn: sqlite3.Connection,
+    *,
+    lane: str,
+    worker_id: str,
+    lease_ttl_ms: int = 60_000,
+    now_ms: int | None = None,
+) -> dict[str, Any] | None:
+    """Atomically claim one job via Pattern E (normal closed circuit OR single-flight canary)."""
+    now = current_time_ms() if now_ms is None else int(now_ms)
+
+    # 1. Normal atomic single-statement lease (running lane + closed circuit + cloud defense-in-depth)
+    row = conn.execute(
+        """
+        UPDATE jobs
+        SET status = 'leased',
+            worker_id = ?,
+            leased_at = ?,
+            heartbeat_at = ?,
+            lease_expires_at = ?,
+            attempts = attempts + 1,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = (
+            SELECT j.id
+            FROM jobs j
+            JOIN pipeline_lanes pl ON pl.lane = j.lane
+            WHERE j.lane = ?
+              AND j.status = 'queued'
+              AND j.run_after <= ?
+              AND pl.state = 'running'
+              AND pl.circuit_state = 'closed'
+              AND (j.lane != 'cloud_optin' OR (
+                  COALESCE((SELECT value_json FROM app_settings WHERE key = 'offline_mode'), 'false') != 'true'
+                  AND EXISTS (
+                      SELECT 1 FROM ai_approvals ap
+                      WHERE ap.id = j.approval_id
+                        AND ap.status = 'approved'
+                        AND (ap.expires_at IS NULL OR ap.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                  )
+              ))
+            ORDER BY j.priority ASC, j.run_after ASC, j.id ASC
+            LIMIT 1
+        )
+        RETURNING *
+        """,
+        (worker_id, now, now, now + lease_ttl_ms, lane, now),
+    ).fetchone()
+    if row is not None:
+        result = dict(row)
+        result["is_canary"] = False
+        return result
+
+    # 2. Pattern E Step 3a: Single-flight open -> half_open canary probe acquisition
+    canary_lane = conn.execute(
+        """
+        UPDATE pipeline_lanes
+        SET circuit_state = 'half_open',
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE lane = ?
+          AND state = 'paused_circuit_breaker'
+          AND circuit_state = 'open'
+          AND circuit_open_until <= ?
+        RETURNING lane
+        """,
+        (lane, now),
+    ).fetchone()
+    if canary_lane is None:
+        return None
+
+    # 3. Pattern E Step 3b: Claim exactly 1 canary job (does not burn attempts)
+    canary_row = conn.execute(
+        """
+        UPDATE jobs
+        SET status = 'leased',
+            worker_id = ?,
+            leased_at = ?,
+            heartbeat_at = ?,
+            lease_expires_at = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = (
+            SELECT j.id
+            FROM jobs j
+            WHERE j.lane = ?
+              AND j.status = 'queued'
+              AND j.run_after <= ?
+            ORDER BY j.priority ASC, j.run_after ASC, j.id ASC
+            LIMIT 1
+        )
+        RETURNING *
+        """,
+        (worker_id, now, now, now + lease_ttl_ms, lane, now),
+    ).fetchone()
+    if canary_row is None:
+        # No eligible queued job to probe right now; return circuit to open so it never wedges.
+        conn.execute(
+            """
+            UPDATE pipeline_lanes
+            SET circuit_state = 'open',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE lane = ? AND circuit_state = 'half_open'
+            """,
+            (lane,),
+        )
+        return None
+
+    result = dict(canary_row)
+    result["is_canary"] = True
+    return result
+
+
+def heartbeat_job(
+    conn: sqlite3.Connection,
+    *,
+    job_id: int,
+    worker_id: str,
+    lease_ttl_ms: int = 60_000,
+    now_ms: int | None = None,
+) -> bool:
+    """Extend lease_expires_at and mark job running for an active worker lease."""
+    now = current_time_ms() if now_ms is None else int(now_ms)
+    cur = conn.execute(
+        """
+        UPDATE jobs
+        SET status = 'running',
+            heartbeat_at = ?,
+            lease_expires_at = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?
+          AND worker_id = ?
+          AND status IN ('leased', 'running')
+        """,
+        (now, now + lease_ttl_ms, job_id, worker_id),
+    )
+    return cur.rowcount > 0
+
+
+def complete_job(
+    conn: sqlite3.Connection,
+    *,
+    job_id: int,
+    worker_id: str | None = None,
+) -> bool:
+    """Mark a job succeeded and close any half-open circuit breaker on its lane."""
+    if worker_id is not None:
+        row = conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'succeeded',
+                completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+              AND worker_id = ?
+              AND status IN ('leased', 'running')
+            RETURNING lane
+            """,
+            (job_id, worker_id),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'succeeded',
+                completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+              AND status IN ('leased', 'running')
+            RETURNING lane
+            """,
+            (job_id,),
+        ).fetchone()
+
+    if row is None:
+        return False
+
+    lane = str(row["lane"])
+    conn.execute(
+        """
+        UPDATE pipeline_lanes
+        SET state = CASE WHEN circuit_state = 'half_open' THEN 'running' ELSE state END,
+            circuit_state = 'closed',
+            circuit_open_until = NULL,
+            consecutive_failures = 0,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE lane = ?
+          AND (circuit_state != 'closed' OR consecutive_failures > 0)
+        """,
+        (lane,),
+    )
+    return True
+
+
+def fail_job(
+    conn: sqlite3.Connection,
+    *,
+    job_id: int,
+    error_code: str,
+    error_message: str,
+    now_ms: int | None = None,
+    retry_delay_ms: int = 5_000,
+    circuit_threshold: int = 3,
+    circuit_base_backoff_ms: int = 15_000,
+    circuit_max_backoff_ms: int = 300_000,
+) -> dict[str, Any]:
+    """Handle job failure with no-retry-burn for LLAMA_OFFLINE/LLAMA_BUSY and circuit breaker."""
+    now = current_time_ms() if now_ms is None else int(now_ms)
+    job = conn.execute(
+        """
+        SELECT j.id, j.lane, j.attempts, j.max_attempts,
+               pl.circuit_state, pl.consecutive_failures
+        FROM jobs j
+        JOIN pipeline_lanes pl ON pl.lane = j.lane
+        WHERE j.id = ?
+        """,
+        (job_id,),
+    ).fetchone()
+    if job is None:
+        raise ValueError(f"Job {job_id} not found")
+
+    lane = str(job["lane"])
+    attempts = int(job["attempts"])
+    max_attempts = int(job["max_attempts"])
+    circuit_state = str(job["circuit_state"])
+    consecutive_failures = int(job["consecutive_failures"])
+
+    if error_code in NO_RETRY_BURN_CODES:
+        # Never burn retry attempts on transient local VLM offline/busy states.
+        # Normal claims incremented attempts by 1; half_open canary claims did not.
+        restored_attempts = attempts if circuit_state == "half_open" else max(0, attempts - 1)
+        next_run_after = now + retry_delay_ms
+
+        conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'queued',
+                attempts = ?,
+                run_after = ?,
+                worker_id = NULL,
+                leased_at = NULL,
+                lease_expires_at = NULL,
+                error_code = ?,
+                last_error = ?,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+            """,
+            (restored_attempts, next_run_after, error_code, error_message, job_id),
+        )
+
+        new_circuit_state = circuit_state
+        if error_code in CIRCUIT_TRIP_CODES:
+            new_failures = consecutive_failures + 1
+            if circuit_state == "half_open" or new_failures >= circuit_threshold:
+                exponent = max(0, new_failures - circuit_threshold)
+                backoff = min(circuit_max_backoff_ms, circuit_base_backoff_ms * (2**exponent))
+                new_circuit_state = "open"
+                conn.execute(
+                    """
+                    UPDATE pipeline_lanes
+                    SET state = 'paused_circuit_breaker',
+                        circuit_state = 'open',
+                        circuit_open_until = ?,
+                        consecutive_failures = ?,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE lane = ?
+                    """,
+                    (now + backoff, new_failures, lane),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE pipeline_lanes
+                    SET consecutive_failures = ?,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE lane = ?
+                    """,
+                    (new_failures, lane),
+                )
+        elif circuit_state == "half_open":
+            # LLAMA_BUSY during canary probe: re-open briefly without escalating failure count.
+            new_circuit_state = "open"
+            conn.execute(
+                """
+                UPDATE pipeline_lanes
+                SET state = 'paused_circuit_breaker',
+                    circuit_state = 'open',
+                    circuit_open_until = ?,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE lane = ?
+                """,
+                (now + retry_delay_ms, lane),
+            )
+
+        return {
+            "job_id": job_id,
+            "status": "queued",
+            "attempts": restored_attempts,
+            "circuit_state": new_circuit_state,
+        }
+
+    # Regular failure: escalate to dead_letter when attempts >= max_attempts
+    if attempts >= max_attempts:
+        new_status = "dead_letter"
+        next_run_after = now
+    else:
+        new_status = "queued"
+        next_run_after = now + retry_delay_ms * (2 ** max(0, attempts - 1))
+
+    conn.execute(
+        """
+        UPDATE jobs
+        SET status = ?,
+            run_after = ?,
+            worker_id = NULL,
+            leased_at = NULL,
+            lease_expires_at = NULL,
+            error_code = ?,
+            last_error = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?
+        """,
+        (new_status, next_run_after, error_code, error_message, job_id),
+    )
+
+    if circuit_state == "half_open":
+        conn.execute(
+            """
+            UPDATE pipeline_lanes
+            SET state = 'paused_circuit_breaker',
+                circuit_state = 'open',
+                circuit_open_until = ?,
+                consecutive_failures = consecutive_failures + 1,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE lane = ?
+            """,
+            (now + circuit_base_backoff_ms, lane),
+        )
+        circuit_state = "open"
+
+    return {
+        "job_id": job_id,
+        "status": new_status,
+        "attempts": attempts,
+        "circuit_state": circuit_state,
+    }
+
+
+def reap_stale_leases(conn: sqlite3.Connection, *, now_ms: int | None = None) -> int:
+    """Reclaim jobs whose worker lease expired (Pattern E step 1)."""
+    now = current_time_ms() if now_ms is None else int(now_ms)
+    cur = conn.execute(
+        """
+        UPDATE jobs
+        SET status = CASE WHEN attempts >= max_attempts THEN 'dead_letter' ELSE 'queued' END,
+            worker_id = NULL,
+            leased_at = NULL,
+            lease_expires_at = NULL,
+            error_code = 'LEASE_EXPIRED',
+            last_error = 'Worker heartbeat timed out',
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE status IN ('leased', 'running')
+          AND lease_expires_at < ?
+        """,
+        (now,),
+    )
+    return cur.rowcount
+
+
+def pause_lane(conn: sqlite3.Connection, lane: str) -> bool:
+    """Pause a specific pipeline lane by user request."""
+    cur = conn.execute(
+        """
+        UPDATE pipeline_lanes
+        SET state = 'paused_user',
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE lane = ?
+        """,
+        (lane,),
+    )
+    return cur.rowcount > 0
+
+
+def resume_lane(conn: sqlite3.Connection, lane: str) -> bool:
+    """Resume a specific pipeline lane (resets circuit breaker unless cloud_optin is offline)."""
+    if lane == "cloud_optin" and is_offline_mode(conn):
+        cur = conn.execute(
+            """
+            UPDATE pipeline_lanes
+            SET state = 'paused_offline',
+                circuit_state = 'closed',
+                circuit_open_until = NULL,
+                consecutive_failures = 0,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE lane = ?
+            """,
+            (lane,),
+        )
+        return cur.rowcount > 0
+
+    cur = conn.execute(
+        """
+        UPDATE pipeline_lanes
+        SET state = 'running',
+            circuit_state = 'closed',
+            circuit_open_until = NULL,
+            consecutive_failures = 0,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE lane = ?
+        """,
+        (lane,),
+    )
+    return cur.rowcount > 0
+
+
+def pause_all_lanes(conn: sqlite3.Connection) -> int:
+    """Pause all non-urgent background lanes (or all lanes) on user request."""
+    cur = conn.execute(
+        """
+        UPDATE pipeline_lanes
+        SET state = 'paused_user',
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE lane != 'ui_urgent'
+        """
+    )
+    return cur.rowcount
+
+
+def resume_all_lanes(conn: sqlite3.Connection) -> int:
+    """Resume all lanes (respecting global offline_mode for cloud_optin)."""
+    offline = is_offline_mode(conn)
+    if offline:
+        cur = conn.execute(
+            """
+            UPDATE pipeline_lanes
+            SET state = CASE WHEN lane = 'cloud_optin' THEN 'paused_offline' ELSE 'running' END,
+                circuit_state = 'closed',
+                circuit_open_until = NULL,
+                consecutive_failures = 0,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            """
+        )
+    else:
+        cur = conn.execute(
+            """
+            UPDATE pipeline_lanes
+            SET state = 'running',
+                circuit_state = 'closed',
+                circuit_open_until = NULL,
+                consecutive_failures = 0,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            """
+        )
+    return cur.rowcount
+
+
+def set_lane_concurrency(conn: sqlite3.Connection, lane: str, concurrency_limit: int) -> bool:
+    """Update concurrency_limit (>= 1) for a pipeline lane."""
+    if concurrency_limit < 1:
+        raise ValueError("concurrency_limit must be >= 1")
+    cur = conn.execute(
+        """
+        UPDATE pipeline_lanes
+        SET concurrency_limit = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE lane = ?
+        """,
+        (concurrency_limit, lane),
+    )
+    return cur.rowcount > 0
+
+
+def get_pipeline_status(
+    conn: sqlite3.Connection,
+    *,
+    llama_status: LlamaStatusOut | None = None,
+) -> PipelineStatus:
+    """Return full pipeline lane states and aggregate job counts."""
+    lane_rows = conn.execute(
+        """
+        SELECT
+            pl.lane,
+            pl.lane_order,
+            pl.state,
+            pl.concurrency_limit,
+            pl.circuit_state,
+            pl.circuit_open_until,
+            pl.consecutive_failures,
+            COALESCE(SUM(CASE WHEN j.status = 'queued' THEN 1 ELSE 0 END), 0) AS queued_cnt,
+            COALESCE(SUM(CASE WHEN j.status IN ('leased', 'running') THEN 1 ELSE 0 END), 0) AS running_cnt,
+            COALESCE(SUM(CASE WHEN j.status IN ('failed', 'dead_letter') THEN 1 ELSE 0 END), 0) AS failed_cnt
+        FROM pipeline_lanes pl
+        LEFT JOIN jobs j ON j.lane = pl.lane
+        GROUP BY pl.lane
+        ORDER BY pl.lane_order ASC
+        """
+    ).fetchall()
+
+    lanes = [
+        LaneState(
+            lane=r["lane"],
+            lane_order=int(r["lane_order"]),
+            state=r["state"],
+            concurrency_limit=int(r["concurrency_limit"]),
+            circuit_state=r["circuit_state"],
+            circuit_open_until=r["circuit_open_until"],
+            consecutive_failures=int(r["consecutive_failures"]),
+            queued=int(r["queued_cnt"]),
+            running=int(r["running_cnt"]),
+            failed=int(r["failed_cnt"]),
+        )
+        for r in lane_rows
+    ]
+
+    totals = conn.execute(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
+            COALESCE(SUM(CASE WHEN status IN ('leased', 'running') THEN 1 ELSE 0 END), 0) AS running,
+            COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded,
+            COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
+            COALESCE(SUM(CASE WHEN status = 'dead_letter' THEN 1 ELSE 0 END), 0) AS dead_letter
+        FROM jobs
+        """
+    ).fetchone()
+
+    counts = PipelineCounts(
+        queued=int(totals["queued"]),
+        running=int(totals["running"]),
+        succeeded=int(totals["succeeded"]),
+        failed=int(totals["failed"]),
+        dead_letter=int(totals["dead_letter"]),
+    )
+
+    if llama_status is None:
+        base_url = get_setting(conn, "vlm_base_url", "http://127.0.0.1:1234") or (
+            "http://127.0.0.1:1234"
+        )
+        llama_status = LlamaStatusOut(
+            reachable=False,
+            base_url=base_url,
+            loaded_models=[],
+            active_model=None,
+        )
+
+    return PipelineStatus(
+        lanes=lanes,
+        counts=counts,
+        llama_status=llama_status,
+        offline_mode=is_offline_mode(conn),
+    )

@@ -1,0 +1,698 @@
+"""Keyset-paginated timeline, asset detail, rating/flag/caption updates, and FTS5 sync."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+import sqlite3
+from typing import Any
+
+from mirrormere.models import (
+    AssetDetail,
+    AssetListResponse,
+    AssetLocationOut,
+    AssetMetadataOut,
+    AssetPairOut,
+    AssetSummary,
+    AssetUpdateRequest,
+    AssetVlmOut,
+    TimelineBucket,
+)
+
+_FTS_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def encode_cursor(captured_at_utc: str, asset_id: int) -> str:
+    """Encode a keyset pagination cursor for (captured_at_utc, id)."""
+    payload = json.dumps({"t": captured_at_utc, "id": asset_id}, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return base64.urlsafe_b64encode(payload).decode("ascii")
+
+
+def decode_cursor(cursor: str) -> tuple[str, int]:
+    """Decode a keyset pagination cursor back into (captured_at_utc, asset_id)."""
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
+        data = json.loads(raw.decode("utf-8"))
+        ts = str(data["t"])
+        aid = int(data["id"])
+        return ts, aid
+    except Exception as exc:
+        raise ValueError(f"Invalid pagination cursor: {cursor!r}") from exc
+
+
+def sanitize_fts_query(raw_query: str) -> str | None:
+    """Convert arbitrary user search text into a safe FTS5 prefix MATCH expression."""
+    tokens = _FTS_TOKEN_RE.findall(raw_query.strip())
+    if not tokens:
+        return None
+    return " AND ".join(f'"{tok}"*' for tok in tokens[:12])
+
+
+def _parse_json_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(item) for item in parsed]
+    except json.JSONDecodeError:
+        pass
+    return []
+
+
+def _format_location_short(
+    city_name: str | None,
+    admin1_name: str | None,
+    country_name: str | None,
+    display_path: str | None,
+) -> str | None:
+    if city_name and country_name:
+        return f"{city_name}, {country_name}"
+    if admin1_name and country_name:
+        return f"{admin1_name}, {country_name}"
+    if country_name:
+        return country_name
+    return display_path
+
+
+def _first_color(dominant_colors_json: str | None) -> str | None:
+    colors = _parse_json_list(dominant_colors_json)
+    return colors[0] if colors else None
+
+
+def _row_to_summary(row: sqlite3.Row) -> AssetSummary:
+    asset_id = int(row["id"])
+    return AssetSummary(
+        id=asset_id,
+        library_id=int(row["library_id"]),
+        rel_path=str(row["rel_path"]),
+        filename=str(row["filename"]),
+        media_type=row["media_type"],
+        width=row["width"],
+        height=row["height"],
+        aspect_ratio=row["aspect_ratio"],
+        captured_at=str(row["captured_at_utc"]),
+        rating=int(row["rating"]),
+        flag=row["flag"],
+        has_live_photo=bool(row["has_live_photo"]),
+        has_raw_pair=bool(row["has_raw_pair"]),
+        location_short=_format_location_short(
+            row["city_name"],
+            row["admin1_name"],
+            row["country_name"],
+            row["display_path"],
+        ),
+        scene_summary=row["scene_summary"],
+        blurhash_or_color=_first_color(row["dominant_colors_json"]),
+        micro_url=f"/media/proxy/{asset_id}/micro_320",
+        grid_url=f"/media/proxy/{asset_id}/grid_640",
+        duration_ms=row["duration_ms"],
+        duration_sec=(round(row["duration_ms"] / 1000.0, 2) if row["duration_ms"] is not None else None),
+    )
+
+
+def list_assets(
+    conn: sqlite3.Connection,
+    *,
+    cursor: str | None = None,
+    limit: int = 120,
+    library_id: int | None = None,
+    media_type: str | None = None,
+    min_rating: int | None = None,
+    flag: str | None = None,
+    country: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+    q: str | None = None,
+    year: int | None = None,
+    month: int | None = None,
+    include_hidden: bool = False,
+) -> AssetListResponse:
+    """Return keyset-paginated timeline assets ordered by (captured_at_utc DESC, id DESC)."""
+    clamped_limit = max(1, min(int(limit), 500))
+
+    base_where: list[str] = ["a.primary_asset_id IS NULL"]
+    base_params: list[Any] = []
+
+    if include_hidden:
+        base_where.append("a.status IN ('active', 'hidden_in_app')")
+    else:
+        base_where.append("a.status = 'active'")
+
+    if library_id is not None:
+        base_where.append("a.library_id = ?")
+        base_params.append(library_id)
+
+    if media_type is not None:
+        base_where.append("a.media_type = ?")
+        base_params.append(media_type)
+
+    if min_rating is not None:
+        base_where.append("a.rating >= ?")
+        base_params.append(min_rating)
+
+    if flag is not None:
+        base_where.append("a.flag = ?")
+        base_params.append(flag)
+
+    if year is not None:
+        base_where.append("a.captured_year = ?")
+        base_params.append(year)
+
+    if month is not None:
+        base_where.append("a.captured_month = ?")
+        base_params.append(month)
+
+    need_location_join = any(x is not None for x in (country, region, city))
+    if country is not None:
+        base_where.append("(l.country_code = ? OR LOWER(l.country_name) = LOWER(?))")
+        base_params.extend([country.upper(), country])
+
+    if region is not None:
+        base_where.append("LOWER(l.admin1_name) = LOWER(?)")
+        base_params.append(region)
+
+    if city is not None:
+        base_where.append("LOWER(l.city_name) = LOWER(?)")
+        base_params.append(city)
+
+    if q is not None and q.strip():
+        fts_expr = sanitize_fts_query(q)
+        if fts_expr:
+            base_where.append(
+                "a.id IN (SELECT rowid FROM fts_assets WHERE fts_assets MATCH ?)"
+            )
+            base_params.append(fts_expr)
+        else:
+            base_where.append("a.filename LIKE ?")
+            base_params.append(f"%{q.strip()}%")
+
+    count_join = "LEFT JOIN asset_locations l ON l.asset_id = a.id" if need_location_join else ""
+    count_sql = f"SELECT COUNT(*) FROM assets a {count_join} WHERE {' AND '.join(base_where)}"
+    total_count = int(conn.execute(count_sql, base_params).fetchone()[0])
+
+    page_where = list(base_where)
+    page_params = list(base_params)
+    if cursor:
+        cursor_ts, cursor_id = decode_cursor(cursor)
+        page_where.append(
+            "(a.captured_at_utc < ? OR (a.captured_at_utc = ? AND a.id < ?))"
+        )
+        page_params.extend([cursor_ts, cursor_ts, cursor_id])
+
+    page_params.append(clamped_limit + 1)
+
+    query_sql = f"""
+        SELECT
+            a.id,
+            a.library_id,
+            a.rel_path,
+            a.filename,
+            a.media_type,
+            a.width,
+            a.height,
+            a.aspect_ratio,
+            a.captured_at_utc,
+            a.rating,
+            a.flag,
+            a.duration_ms,
+            l.city_name,
+            l.admin1_name,
+            l.country_name,
+            l.display_path,
+            v.scene_summary,
+            v.dominant_colors_json,
+            EXISTS (
+                SELECT 1 FROM asset_pairs ap
+                WHERE ap.primary_asset_id = a.id
+                  AND ap.pair_type = 'live_photo'
+                  AND ap.status = 'active'
+            ) AS has_live_photo,
+            EXISTS (
+                SELECT 1 FROM asset_pairs ap
+                WHERE (ap.primary_asset_id = a.id OR ap.secondary_asset_id = a.id)
+                  AND ap.pair_type = 'raw_jpeg'
+                  AND ap.status = 'active'
+            ) AS has_raw_pair
+        FROM assets a
+        LEFT JOIN asset_locations l ON l.asset_id = a.id
+        LEFT JOIN vlm_annotations v ON v.asset_id = a.id AND v.is_active = 1
+        WHERE {' AND '.join(page_where)}
+        ORDER BY a.captured_at_utc DESC, a.id DESC
+        LIMIT ?
+    """
+    rows = conn.execute(query_sql, page_params).fetchall()
+
+    has_more = len(rows) > clamped_limit
+    page_rows = rows[:clamped_limit]
+    items = [_row_to_summary(row) for row in page_rows]
+
+    next_cursor: str | None = None
+    if has_more and page_rows:
+        last = page_rows[-1]
+        next_cursor = encode_cursor(str(last["captured_at_utc"]), int(last["id"]))
+
+    return AssetListResponse(items=items, next_cursor=next_cursor, total_count=total_count)
+
+
+def get_timeline_buckets(
+    conn: sqlite3.Connection,
+    *,
+    library_id: int | None = None,
+) -> list[TimelineBucket]:
+    """Return year/month asset counts for the right-edge timeline date scrubber."""
+    where = ["status = 'active'", "primary_asset_id IS NULL"]
+    params: list[Any] = []
+    if library_id is not None:
+        where.append("library_id = ?")
+        params.append(library_id)
+
+    rows = conn.execute(
+        f"""
+        SELECT captured_year, captured_month, COUNT(*) AS cnt
+        FROM assets
+        WHERE {' AND '.join(where)}
+        GROUP BY captured_year, captured_month
+        ORDER BY captured_year DESC, captured_month DESC
+        """,
+        params,
+    ).fetchall()
+    return [
+        TimelineBucket(
+            year=int(r["captured_year"]),
+            month=int(r["captured_month"]),
+            count=int(r["cnt"]),
+        )
+        for r in rows
+    ]
+
+
+def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | None:
+    """Fetch complete asset detail including metadata, location, active VLM, and pairs."""
+    row = conn.execute(
+        """
+        SELECT
+            a.id,
+            a.library_id,
+            a.rel_path,
+            a.filename,
+            a.media_type,
+            a.width,
+            a.height,
+            a.aspect_ratio,
+            a.captured_at_utc,
+            a.rating,
+            a.flag,
+            a.duration_ms,
+            a.file_size,
+            a.user_caption,
+            a.status,
+            l.city_name,
+            l.admin1_name,
+            l.country_name,
+            l.display_path,
+            v.scene_summary,
+            v.dominant_colors_json
+        FROM assets a
+        LEFT JOIN asset_locations l ON l.asset_id = a.id
+        LEFT JOIN vlm_annotations v ON v.asset_id = a.id AND v.is_active = 1
+        WHERE a.id = ?
+        """,
+        (asset_id,),
+    ).fetchone()
+    if row is None:
+        return None
+
+    meta_row = conn.execute(
+        """
+        SELECT
+            camera_make, camera_model, lens_model, focal_length_mm,
+            aperture_fnumber, shutter_display, shutter_speed_sec, iso,
+            gps_lat, gps_lon, date_source
+        FROM asset_metadata
+        WHERE asset_id = ?
+        """,
+        (asset_id,),
+    ).fetchone()
+    metadata: AssetMetadataOut | None = None
+    if meta_row is not None:
+        shutter = meta_row["shutter_display"]
+        if shutter is None and meta_row["shutter_speed_sec"] is not None:
+            shutter = f"{meta_row['shutter_speed_sec']}s"
+        metadata = AssetMetadataOut(
+            camera_make=meta_row["camera_make"],
+            camera_model=meta_row["camera_model"],
+            lens_model=meta_row["lens_model"],
+            focal_length_mm=meta_row["focal_length_mm"],
+            aperture=meta_row["aperture_fnumber"],
+            shutter_speed=shutter,
+            iso=meta_row["iso"],
+            gps_lat=meta_row["gps_lat"],
+            gps_lon=meta_row["gps_lon"],
+            date_source=meta_row["date_source"],
+        )
+
+    loc_row = conn.execute(
+        """
+        SELECT
+            country_name, admin1_name, city_name, neighborhood_or_landmark,
+            source, display_path, confidence
+        FROM asset_locations
+        WHERE asset_id = ?
+        """,
+        (asset_id,),
+    ).fetchone()
+    location: AssetLocationOut | None = None
+    if loc_row is not None:
+        location = AssetLocationOut(
+            country=loc_row["country_name"],
+            region=loc_row["admin1_name"],
+            city=loc_row["city_name"],
+            locality=loc_row["neighborhood_or_landmark"],
+            source=loc_row["source"],
+            display_path=loc_row["display_path"],
+            confidence=loc_row["confidence"],
+        )
+
+    vlm_row = conn.execute(
+        """
+        SELECT
+            mc.model_id,
+            v.scene_summary,
+            v.tags_json,
+            v.subjects_json,
+            v.objects_json,
+            v.setting,
+            v.lighting,
+            v.mood_json,
+            v.dominant_colors_json,
+            v.quality_sharpness,
+            v.quality_exposure,
+            v.quality_framing,
+            v.aesthetic_tier,
+            v.is_screenshot_or_doc,
+            v.ocr_text
+        FROM vlm_annotations v
+        JOIN ai_model_configs mc ON mc.id = v.model_config_id
+        WHERE v.asset_id = ? AND v.is_active = 1
+        """,
+        (asset_id,),
+    ).fetchone()
+    vlm: AssetVlmOut | None = None
+    if vlm_row is not None:
+        vlm = AssetVlmOut(
+            model_id=str(vlm_row["model_id"]),
+            scene_summary=str(vlm_row["scene_summary"]),
+            tags=_parse_json_list(vlm_row["tags_json"]),
+            subjects=_parse_json_list(vlm_row["subjects_json"]),
+            objects=_parse_json_list(vlm_row["objects_json"]),
+            setting=vlm_row["setting"],
+            lighting=vlm_row["lighting"],
+            mood=_parse_json_list(vlm_row["mood_json"]),
+            dominant_colors=_parse_json_list(vlm_row["dominant_colors_json"]),
+            quality_sharpness=vlm_row["quality_sharpness"],
+            quality_exposure=vlm_row["quality_exposure"],
+            quality_framing=vlm_row["quality_framing"],
+            aesthetic_tier=vlm_row["aesthetic_tier"],
+            is_screenshot_or_doc=bool(vlm_row["is_screenshot_or_doc"]),
+            ocr_text=vlm_row["ocr_text"],
+        )
+
+    pair_rows = conn.execute(
+        """
+        SELECT
+            ap.id,
+            ap.pair_type,
+            ap.primary_asset_id,
+            ap.secondary_asset_id,
+            CASE WHEN ap.primary_asset_id = ? THEN s.id ELSE p.id END AS partner_id,
+            CASE WHEN ap.primary_asset_id = ? THEN s.rel_path ELSE p.rel_path END AS partner_rel_path,
+            CASE WHEN ap.primary_asset_id = ? THEN s.media_type ELSE p.media_type END AS partner_media_type
+        FROM asset_pairs ap
+        JOIN assets p ON p.id = ap.primary_asset_id
+        JOIN assets s ON s.id = ap.secondary_asset_id
+        WHERE (ap.primary_asset_id = ? OR ap.secondary_asset_id = ?)
+          AND ap.status = 'active'
+        ORDER BY ap.id ASC
+        """,
+        (asset_id, asset_id, asset_id, asset_id, asset_id),
+    ).fetchall()
+
+    pairs: list[AssetPairOut] = []
+    has_live_photo = False
+    has_raw_pair = False
+    live_video_url: str | None = None
+
+    for pr in pair_rows:
+        pair_out = AssetPairOut(
+            id=int(pr["id"]),
+            pair_type=pr["pair_type"],
+            primary_asset_id=int(pr["primary_asset_id"]),
+            secondary_asset_id=int(pr["secondary_asset_id"]),
+            partner_asset_id=int(pr["partner_id"]),
+            partner_rel_path=str(pr["partner_rel_path"]),
+            partner_media_type=pr["partner_media_type"],
+        )
+        pairs.append(pair_out)
+        if pair_out.pair_type == "live_photo" and pair_out.primary_asset_id == asset_id:
+            has_live_photo = True
+            live_video_url = f"/media/original/{pair_out.secondary_asset_id}"
+        if pair_out.pair_type == "raw_jpeg":
+            has_raw_pair = True
+
+    return AssetDetail(
+        id=asset_id,
+        library_id=int(row["library_id"]),
+        rel_path=str(row["rel_path"]),
+        filename=str(row["filename"]),
+        media_type=row["media_type"],
+        width=row["width"],
+        height=row["height"],
+        aspect_ratio=row["aspect_ratio"],
+        captured_at=str(row["captured_at_utc"]),
+        rating=int(row["rating"]),
+        flag=row["flag"],
+        has_live_photo=has_live_photo,
+        has_raw_pair=has_raw_pair,
+        location_short=_format_location_short(
+            row["city_name"],
+            row["admin1_name"],
+            row["country_name"],
+            row["display_path"],
+        ),
+        scene_summary=row["scene_summary"],
+        blurhash_or_color=_first_color(row["dominant_colors_json"]),
+        micro_url=f"/media/proxy/{asset_id}/micro_320",
+        grid_url=f"/media/proxy/{asset_id}/grid_640",
+        duration_ms=row["duration_ms"],
+        duration_sec=(round(row["duration_ms"] / 1000.0, 2) if row["duration_ms"] is not None else None),
+        loupe_url=f"/media/proxy/{asset_id}/loupe_2560",
+        original_url=f"/media/original/{asset_id}",
+        live_video_url=live_video_url,
+        byte_size=int(row["file_size"]),
+        metadata=metadata,
+        location=location,
+        vlm=vlm,
+        pairs=pairs,
+        user_caption=row["user_caption"],
+        status=str(row["status"]),
+    )
+
+
+def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> str | None:
+    """Rebuild asset_search_docs for an asset so FTS5 stays transactionally consistent."""
+    asset = conn.execute(
+        "SELECT id, rel_path, filename, user_caption FROM assets WHERE id = ?",
+        (asset_id,),
+    ).fetchone()
+    if asset is None:
+        return None
+
+    meta = conn.execute(
+        """
+        SELECT title, caption, camera_make, camera_model, lens_model, keywords_json
+        FROM asset_metadata
+        WHERE asset_id = ?
+        """,
+        (asset_id,),
+    ).fetchone()
+
+    loc = conn.execute(
+        """
+        SELECT display_path, country_name, admin1_name, city_name, neighborhood_or_landmark
+        FROM asset_locations
+        WHERE asset_id = ?
+        """,
+        (asset_id,),
+    ).fetchone()
+
+    vlm = conn.execute(
+        """
+        SELECT scene_summary, tags_json, subjects_json, objects_json, mood_json, ocr_text
+        FROM vlm_annotations
+        WHERE asset_id = ? AND is_active = 1
+        """,
+        (asset_id,),
+    ).fetchone()
+
+    tag_rows = conn.execute(
+        """
+        SELECT DISTINCT t.display_name
+        FROM asset_tags at
+        JOIN tags t ON t.id = at.tag_id
+        WHERE at.asset_id = ?
+        ORDER BY t.display_name ASC
+        """,
+        (asset_id,),
+    ).fetchall()
+
+    people_rows = conn.execute(
+        """
+        SELECT DISTINCT p.display_name
+        FROM face_detections fd
+        JOIN people p ON p.id = fd.person_id
+        WHERE fd.asset_id = ?
+          AND fd.assignment_state IN ('auto_assigned', 'user_confirmed')
+        ORDER BY p.display_name ASC
+        """,
+        (asset_id,),
+    ).fetchall()
+
+    title_parts = [
+        asset["user_caption"],
+        meta["title"] if meta else None,
+        meta["caption"] if meta else None,
+    ]
+    title_caption = " ".join(p.strip() for p in title_parts if p and p.strip())
+
+    vlm_description = str(vlm["scene_summary"]).strip() if vlm and vlm["scene_summary"] else ""
+
+    tag_items: list[str] = [str(r["display_name"]) for r in tag_rows]
+    if meta and meta["keywords_json"]:
+        tag_items.extend(_parse_json_list(meta["keywords_json"]))
+    if vlm:
+        tag_items.extend(_parse_json_list(vlm["tags_json"]))
+        tag_items.extend(_parse_json_list(vlm["subjects_json"]))
+        tag_items.extend(_parse_json_list(vlm["objects_json"]))
+        tag_items.extend(_parse_json_list(vlm["mood_json"]))
+    tags_text = " ".join(dict.fromkeys(t.strip() for t in tag_items if t and t.strip()))
+
+    people_names = " ".join(str(r["display_name"]).strip() for r in people_rows)
+
+    loc_parts: list[str] = []
+    if loc:
+        for col in (
+            "display_path",
+            "country_name",
+            "admin1_name",
+            "city_name",
+            "neighborhood_or_landmark",
+        ):
+            val = loc[col]
+            if val and str(val).strip():
+                loc_parts.append(str(val).strip())
+    location_text = " ".join(dict.fromkeys(loc_parts))
+
+    cam_parts: list[str] = []
+    if meta:
+        for col in ("camera_make", "camera_model", "lens_model"):
+            val = meta[col]
+            if val and str(val).strip():
+                cam_parts.append(str(val).strip())
+    camera_text = " ".join(dict.fromkeys(cam_parts))
+
+    path_text = f"{asset['rel_path']} {asset['filename']}".strip()
+    ocr_text = str(vlm["ocr_text"]).strip() if vlm and vlm["ocr_text"] else ""
+
+    composed = "\n".join(
+        (
+            title_caption,
+            vlm_description,
+            tags_text,
+            people_names,
+            location_text,
+            camera_text,
+            path_text,
+            ocr_text,
+        )
+    )
+    doc_sha256 = hashlib.sha256(composed.encode("utf-8")).hexdigest()
+
+    conn.execute(
+        """
+        INSERT INTO asset_search_docs (
+            asset_id, title_caption, vlm_description, tags_text,
+            people_names, location_text, camera_text, path_text, ocr_text,
+            doc_sha256, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        ON CONFLICT(asset_id) DO UPDATE SET
+            title_caption = excluded.title_caption,
+            vlm_description = excluded.vlm_description,
+            tags_text = excluded.tags_text,
+            people_names = excluded.people_names,
+            location_text = excluded.location_text,
+            camera_text = excluded.camera_text,
+            path_text = excluded.path_text,
+            ocr_text = excluded.ocr_text,
+            doc_sha256 = excluded.doc_sha256,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        """,
+        (
+            asset_id,
+            title_caption,
+            vlm_description,
+            tags_text,
+            people_names,
+            location_text,
+            camera_text,
+            path_text,
+            ocr_text,
+            doc_sha256,
+        ),
+    )
+    return doc_sha256
+
+
+def update_asset(
+    conn: sqlite3.Connection,
+    asset_id: int,
+    patch: AssetUpdateRequest,
+) -> AssetDetail | None:
+    """Update rating, flag, visibility, and/or user_caption on an asset and sync FTS5."""
+    existing = conn.execute("SELECT id FROM assets WHERE id = ?", (asset_id,)).fetchone()
+    if existing is None:
+        return None
+
+    fields_set = patch.model_fields_set
+    assignments: list[str] = []
+    params: list[Any] = []
+
+    if "rating" in fields_set and patch.rating is not None:
+        assignments.append("rating = ?")
+        params.append(patch.rating)
+
+    if "flag" in fields_set and patch.flag is not None:
+        assignments.append("flag = ?")
+        params.append(patch.flag)
+
+    if "is_hidden" in fields_set and patch.is_hidden is not None:
+        assignments.append("status = ?")
+        params.append("hidden_in_app" if patch.is_hidden else "active")
+
+    if "user_caption" in fields_set:
+        assignments.append("user_caption = ?")
+        params.append(patch.user_caption)
+
+    if assignments:
+        assignments.append("updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
+        params.append(asset_id)
+        conn.execute(f"UPDATE assets SET {', '.join(assignments)} WHERE id = ?", params)
+        if "user_caption" in fields_set:
+            sync_asset_search_doc(conn, asset_id)
+
+    return get_asset_detail(conn, asset_id)

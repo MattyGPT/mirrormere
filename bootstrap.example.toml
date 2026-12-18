@@ -1,0 +1,11 @@
+# Mirrormere minimal pre-database bootstrap configuration.
+# Copy to your OS config directory as `bootstrap.toml` (e.g. ~/.config/mirrormere/bootstrap.toml)
+# only if you want to override the default XDG/OS paths or loopback bind address.
+# All other operational settings are managed live inside the Mirrormere Settings Screen.
+
+# Leave commented out to use platformdirs OS-native defaults.
+# data_dir = ""
+# cache_dir = ""
+
+bind_host = "127.0.0.1"
+port = 8742

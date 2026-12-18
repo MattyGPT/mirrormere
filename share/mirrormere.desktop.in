@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Mirrormere
+GenericName=Photo Library Manager
+Comment=Local-first, AI-assisted photo library manager
+Exec=@EXEC@
+Icon=@ICON@
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+StartupNotify=true
+StartupWMClass=Mirrormere
+Keywords=photos;gallery;exif;raw;library;

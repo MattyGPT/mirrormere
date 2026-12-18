@@ -1,0 +1,458 @@
+"""Shared Pydantic v2 DTOs matching the Mirrormere M1 API and VLM contracts."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+MediaType = Literal["photo", "video", "live_photo_motion", "animated"]
+FlagValue = Literal["none", "pick", "reject"]
+LaneName = Literal["ui_urgent", "ingest_fast", "thumbs", "face_cpu", "vlm_local", "cloud_optin"]
+LaneStateValue = Literal["running", "paused_user", "paused_circuit_breaker", "paused_offline"]
+CircuitStateValue = Literal["closed", "open", "half_open"]
+LocationSource = Literal["exif_gps", "vlm_inferred", "user_override"]
+
+VlmSetting = Literal["indoor", "outdoor", "studio", "vehicle", "underwater", "other"]
+VlmLighting = Literal[
+    "golden_hour",
+    "daylight",
+    "harsh_sun",
+    "overcast",
+    "blue_hour",
+    "night",
+    "artificial",
+    "backlit",
+    "low_light",
+]
+VlmSharpness = Literal["sharp", "slightly_soft", "motion_blur", "out_of_focus"]
+VlmExposure = Literal["balanced", "underexposed", "overexposed", "high_contrast"]
+VlmFraming = Literal["strong", "adequate", "clipped_subject", "tilted_horizon", "cluttered"]
+
+
+class SecretStatus(BaseModel):
+    configured: bool
+    hint: str | None = None
+
+
+class HardwareProfileOut(BaseModel):
+    cpu_cores: int
+    ram_gib: float
+    gpu_name: str | None = None
+    vram_mib: int | None = None
+    disk_free_gib: float
+    recommended_lanes: dict[str, int] = Field(default_factory=dict)
+    recommended_proxy_cache_gib: int = 30
+
+
+class ThemeTokens(BaseModel):
+    bg: str = "#1a1b26"
+    bg_elevated: str = "#24283b"
+    fg: str = "#c0caf5"
+    fg_muted: str = "#565f89"
+    accent: str = "#7aa2f7"
+    border: str = "#2f3549"
+    danger: str = "#f7768e"
+    warning: str = "#e0af68"
+    success: str = "#9ece6a"
+    radius_px: int = 6
+
+
+class ThemeResponse(BaseModel):
+    source: str = "fallback_dark"
+    tokens: ThemeTokens = Field(default_factory=ThemeTokens)
+
+
+class LibraryOut(BaseModel):
+    id: int
+    name: str
+    root_path: str
+    is_available: bool = True
+    is_read_only: bool = True
+    allow_in_place_xmp: bool = False
+    include_videos: bool = True
+    last_scan_at: str | None = None
+    asset_count: int = 0
+    created_at: str
+
+
+class LibraryCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    root_path: str = Field(min_length=1)
+    include_videos: bool = True
+
+
+class BootstrapResponse(BaseModel):
+    app_name: str = "Mirrormere"
+    version: str
+    csrf_token: str
+    theme: ThemeResponse
+    settings_version: int
+    libraries: list[LibraryOut]
+    offline_mode: bool
+
+
+class AssetSummary(BaseModel):
+    id: int
+    library_id: int
+    rel_path: str
+    filename: str
+    media_type: MediaType
+    width: int | None = None
+    height: int | None = None
+    aspect_ratio: float | None = None
+    captured_at: str
+    rating: int = Field(default=0, ge=0, le=5)
+    flag: FlagValue = "none"
+    has_live_photo: bool = False
+    has_raw_pair: bool = False
+    location_short: str | None = None
+    scene_summary: str | None = None
+    blurhash_or_color: str | None = None
+    micro_url: str
+    grid_url: str
+    duration_ms: int | None = None
+    duration_sec: float | None = None
+
+
+class AssetListResponse(BaseModel):
+    items: list[AssetSummary]
+    next_cursor: str | None = None
+    total_count: int
+
+
+class TimelineBucket(BaseModel):
+    year: int
+    month: int
+    count: int
+
+
+class TimelineBucketsResponse(BaseModel):
+    buckets: list[TimelineBucket]
+
+
+class AssetMetadataOut(BaseModel):
+    camera_make: str | None = None
+    camera_model: str | None = None
+    lens_model: str | None = None
+    focal_length_mm: float | None = None
+    aperture: float | None = None
+    shutter_speed: str | None = None
+    iso: int | None = None
+    gps_lat: float | None = None
+    gps_lon: float | None = None
+    date_source: str | None = None
+
+
+class AssetLocationOut(BaseModel):
+    country: str | None = None
+    region: str | None = None
+    city: str | None = None
+    locality: str | None = None
+    source: LocationSource
+    display_path: str | None = None
+    confidence: float | None = None
+
+
+class AssetVlmOut(BaseModel):
+    model_id: str
+    scene_summary: str
+    tags: list[str] = Field(default_factory=list)
+    subjects: list[str] = Field(default_factory=list)
+    objects: list[str] = Field(default_factory=list)
+    setting: VlmSetting | None = None
+    lighting: VlmLighting | None = None
+    mood: list[str] = Field(default_factory=list)
+    dominant_colors: list[str] = Field(default_factory=list)
+    quality_sharpness: VlmSharpness | None = None
+    quality_exposure: VlmExposure | None = None
+    quality_framing: VlmFraming | None = None
+    aesthetic_tier: int | None = Field(default=None, ge=1, le=5)
+    is_screenshot_or_doc: bool = False
+    ocr_text: str | None = None
+
+
+class AssetPairOut(BaseModel):
+    id: int
+    pair_type: Literal["raw_jpeg", "live_photo", "exact_duplicate", "near_duplicate"]
+    primary_asset_id: int
+    secondary_asset_id: int
+    partner_asset_id: int
+    partner_rel_path: str
+    partner_media_type: MediaType
+
+
+class AssetDetail(AssetSummary):
+    loupe_url: str
+    original_url: str
+    live_video_url: str | None = None
+    byte_size: int
+    metadata: AssetMetadataOut | None = None
+    location: AssetLocationOut | None = None
+    vlm: AssetVlmOut | None = None
+    pairs: list[AssetPairOut] = Field(default_factory=list)
+    user_caption: str | None = None
+    status: str = "active"
+
+
+class AssetUpdateRequest(BaseModel):
+    rating: int | None = Field(default=None, ge=0, le=5)
+    flag: FlagValue | None = None
+    is_hidden: bool | None = None
+    user_caption: str | None = Field(default=None, max_length=2000)
+
+
+class LaneState(BaseModel):
+    lane: LaneName
+    lane_order: int = 0
+    state: LaneStateValue
+    concurrency_limit: int
+    circuit_state: CircuitStateValue
+    circuit_open_until: int | None = None
+    consecutive_failures: int = 0
+    queued: int = 0
+    running: int = 0
+    failed: int = 0
+
+
+class PipelineCounts(BaseModel):
+    queued: int = 0
+    running: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    dead_letter: int = 0
+
+
+class LlamaStatusOut(BaseModel):
+    reachable: bool = False
+    base_url: str = "http://127.0.0.1:1234"
+    loaded_models: list[str] = Field(default_factory=list)
+    active_model: str | None = None
+
+
+class PipelineStatus(BaseModel):
+    lanes: list[LaneState]
+    counts: PipelineCounts
+    llama_status: LlamaStatusOut
+    offline_mode: bool
+
+
+class SettingsResponse(BaseModel):
+    settings_version: int
+    settings: dict[str, str]
+    secrets: dict[str, SecretStatus]
+    hardware_profile: HardwareProfileOut
+
+
+class SettingsPatch(BaseModel):
+    updates: dict[str, str] = Field(default_factory=dict)
+
+
+class LlamaModelInfo(BaseModel):
+    id: str
+    loaded: bool = False
+    is_vision: bool = False
+
+
+class LlamaProbeResponse(BaseModel):
+    reachable: bool
+    models: list[LlamaModelInfo] = Field(default_factory=list)
+    error: str | None = None
+
+
+class GeoNamesStatusResponse(BaseModel):
+    installed: bool
+    path: str
+    place_count: int = 0
+    has_landmarks: bool = False
+
+
+# ============================================================================
+# Local VLM structured output contract (photo_analysis_v1)
+# ============================================================================
+
+
+class VlmQuality(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sharpness: VlmSharpness
+    exposure: VlmExposure
+    framing: VlmFraming
+    is_screenshot_or_doc: bool
+    aesthetic_tier: int = Field(ge=1, le=5)
+
+
+class VlmInferredLocation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    landmark: str | None = None
+    city: str | None = None
+    region: str | None = None
+    country: str | None = None
+    confidence: float = Field(ge=0.0, le=1.0)
+    visual_cues: str = Field(max_length=160)
+
+
+class VlmPhotoAnalysis(BaseModel):
+    """Strict 1:1 Pydantic v2 model for llama-server photo_analysis_v1 JSON schema."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scene_summary: str = Field(max_length=320)
+    tags: list[str] = Field(min_length=1, max_length=15)
+    subjects: list[str] = Field(default_factory=list, max_length=10)
+    setting: VlmSetting
+    lighting: VlmLighting
+    mood: list[str] = Field(default_factory=list, max_length=4)
+    dominant_colors: list[str] = Field(default_factory=list, max_length=4)
+    quality: VlmQuality
+    ocr_text: str | None = Field(default=None, max_length=200)
+    inferred_location: VlmInferredLocation | None = None
+
+    @classmethod
+    def response_format_for_llama(cls) -> dict[str, Any]:
+        """Return OpenAI/llama-server strict json_schema response_format payload."""
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "photo_analysis_v1",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "scene_summary",
+                        "tags",
+                        "subjects",
+                        "setting",
+                        "lighting",
+                        "mood",
+                        "dominant_colors",
+                        "quality",
+                        "ocr_text",
+                        "inferred_location",
+                    ],
+                    "properties": {
+                        "scene_summary": {"type": "string", "maxLength": 320},
+                        "tags": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "minItems": 3,
+                            "maxItems": 15,
+                        },
+                        "subjects": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": 10,
+                        },
+                        "setting": {
+                            "type": "string",
+                            "enum": [
+                                "indoor",
+                                "outdoor",
+                                "studio",
+                                "vehicle",
+                                "underwater",
+                                "other",
+                            ],
+                        },
+                        "lighting": {
+                            "type": "string",
+                            "enum": [
+                                "golden_hour",
+                                "daylight",
+                                "harsh_sun",
+                                "overcast",
+                                "blue_hour",
+                                "night",
+                                "artificial",
+                                "backlit",
+                                "low_light",
+                            ],
+                        },
+                        "mood": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": 4,
+                        },
+                        "dominant_colors": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": 4,
+                        },
+                        "quality": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [
+                                "sharpness",
+                                "exposure",
+                                "framing",
+                                "is_screenshot_or_doc",
+                                "aesthetic_tier",
+                            ],
+                            "properties": {
+                                "sharpness": {
+                                    "type": "string",
+                                    "enum": [
+                                        "sharp",
+                                        "slightly_soft",
+                                        "motion_blur",
+                                        "out_of_focus",
+                                    ],
+                                },
+                                "exposure": {
+                                    "type": "string",
+                                    "enum": [
+                                        "balanced",
+                                        "underexposed",
+                                        "overexposed",
+                                        "high_contrast",
+                                    ],
+                                },
+                                "framing": {
+                                    "type": "string",
+                                    "enum": [
+                                        "strong",
+                                        "adequate",
+                                        "clipped_subject",
+                                        "tilted_horizon",
+                                        "cluttered",
+                                    ],
+                                },
+                                "is_screenshot_or_doc": {"type": "boolean"},
+                                "aesthetic_tier": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 5,
+                                },
+                            },
+                        },
+                        "ocr_text": {"type": ["string", "null"], "maxLength": 200},
+                        "inferred_location": {
+                            "type": ["object", "null"],
+                            "additionalProperties": False,
+                            "required": [
+                                "landmark",
+                                "city",
+                                "region",
+                                "country",
+                                "confidence",
+                                "visual_cues",
+                            ],
+                            "properties": {
+                                "landmark": {"type": ["string", "null"]},
+                                "city": {"type": ["string", "null"]},
+                                "region": {"type": ["string", "null"]},
+                                "country": {"type": ["string", "null"]},
+                                "confidence": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "maximum": 1,
+                                },
+                                "visual_cues": {"type": "string", "maxLength": 160},
+                            },
+                        },
+                    },
+                },
+            },
+        }
