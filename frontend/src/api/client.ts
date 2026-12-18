@@ -8,6 +8,7 @@ import type {
   BookExportRequest,
   BookExportResult,
   BootstrapResponse,
+  BrowseDirectoryResponse,
   BurstGroupDetail,
   CloudApprovalOut,
   CloudApproveRequest,
@@ -45,6 +46,8 @@ import type {
   PhotoBookDetailOut,
   PhotoBookListResponse,
   PhotoBookUpdateRequest,
+  PickDirectoryRequest,
+  PickDirectoryResponse,
   PipelineStatusResponse,
   SearchFacetsResponse,
   SearchQueryParams,
@@ -876,5 +879,24 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify({ settings }),
     });
+  },
+
+  // --------------------------------------------------------------------------
+  // Filesystem Folder Picker (Native File Manager + In-App Directory Browser)
+  // --------------------------------------------------------------------------
+
+  async pickDirectory(payload: PickDirectoryRequest = {}): Promise<PickDirectoryResponse> {
+    return request<PickDirectoryResponse>('/api/fs/pick-directory', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async browseDirectory(path?: string, showHidden = false): Promise<BrowseDirectoryResponse> {
+    const qs = buildQuery({
+      path: path && path.trim() ? path : undefined,
+      show_hidden: showHidden,
+    });
+    return request<BrowseDirectoryResponse>(`/api/fs/browse${qs}`);
   },
 };

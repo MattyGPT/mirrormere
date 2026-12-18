@@ -22,6 +22,7 @@ from mirrormere.api.routes import (
     cloud,
     collections_memories,
     edits_xmp,
+    fs,
     libraries,
     media,
     ops,
@@ -71,6 +72,7 @@ def create_app(
     sse_keepalive_sec: float = 15.0,
     query_embedder: Callable[[str], Any] | None = None,
     cloud_transport: Any | None = None,
+    native_folder_picker: Callable[..., Any] | None = None,
 ) -> FastAPI:
     """Create and configure the Mirrormere FastAPI application."""
     resolved_config = config if config is not None else load_bootstrap_config()
@@ -121,6 +123,7 @@ def create_app(
     app.state.sse_keepalive_sec = sse_keepalive_sec
     app.state.query_embedder = query_embedder
     app.state.cloud_transport = cloud_transport
+    app.state.native_folder_picker = native_folder_picker
     app.state.llama_status_cache = {}
     app.state.hardware_profile = None
 
@@ -166,6 +169,7 @@ def create_app(
     app.include_router(books.router)
     app.include_router(ops.router)
     app.include_router(media.router)
+    app.include_router(fs.router)
     app.include_router(libraries.router)
     app.include_router(pipeline.router)
     app.include_router(settings.router)

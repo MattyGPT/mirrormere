@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Cloud,
@@ -6,6 +6,7 @@ import {
   DatabaseBackup,
   Download,
   FolderOpen,
+  FolderTree,
   Gauge,
   Globe,
   KeyRound,
@@ -32,6 +33,7 @@ import type {
   SettingsResponse,
   VerifyHealthOut,
 } from '../api/types';
+import { FolderPickerModal, deriveFolderName } from '../components/FolderPickerModal';
 import { type ThemeMode, useTheme } from '../theme/ThemeProvider';
 
 interface SettingsViewProps {
@@ -86,13 +88,16 @@ export function SettingsView({
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
-  // Tab 1: Add library form + in-place XMP gate
+  // Tab 1: Add library form + visual folder picker + in-place XMP gate
   const [newLibName, setNewLibName] = useState('');
   const [newLibPath, setNewLibPath] = useState('');
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [confirmInPlaceXmp, setConfirmInPlaceXmp] = useState(false);
 
-  // Tab 2: Local AI URL draft
+  // Tab 2: Local AI URL draft + auto-probe guard
   const [llamaUrlDraft, setLlamaUrlDraft] = useState('http://127.0.0.1:1234');
+  const autoProbedLocalAiRef = useRef(false);
 
   // Tab 3: Write-only Gemini key input (never pre-populated from API!) + Cloud Ledger + Refreshed Models
   const [apiKeyDraft, setApiKeyDraft] = useState('');
@@ -152,6 +157,31 @@ export function SettingsView({
     };
   }, [open]);
 
+  // Auto-probe llama-server once when opening the Local AI tab so loaded/selected status appears immediately
+  useEffect(() => {
+    if (!open) {
+      autoProbedLocalAiRef.current = false;
+      return;
+    }
+    if (activeTab !== 1 || !data || autoProbedLocalAiRef.current) return;
+    autoProbedLocalAiRef.current = true;
+    let cancelled = false;
+    const baseUrl = strSetting(data.settings, 'llama_base_url', 'http://127.0.0.1:1234').trim();
+    apiClient
+      .probeLocalAi(baseUrl || undefined)
+      .then((res) => {
+        if (!cancelled) {
+          setProbeResult(res);
+        }
+      })
+      .catch(() => {
+        // Silent on auto-probe; explicit "Test & Refresh Models" reports errors
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, activeTab, data]);
+
   if (!open) return null;
 
   const settings = data?.settings ?? {};
@@ -179,6 +209,36 @@ export function SettingsView({
       showNotice('err', `Update failed: ${String(err)}`);
     } finally {
       setSavingKey(null);
+    }
+  };
+
+  const applySelectedLibraryFolder = (selectedPath: string, suggestedName?: string | null) => {
+    setNewLibPath(selectedPath);
+    if (!newLibName.trim()) {
+      const candidate = suggestedName?.trim() || deriveFolderName(selectedPath) || '';
+      if (candidate) {
+        setNewLibName(candidate);
+      }
+    }
+  };
+
+  const handleBrowseLibraryFolder = async () => {
+    setPickingFolder(true);
+    try {
+      const res = await apiClient.pickDirectory({
+        title: 'Choose Photo Library Folder',
+        initial_path: newLibPath.trim() || undefined,
+      });
+      if (res.status === 'selected' && res.path) {
+        applySelectedLibraryFolder(res.path, res.suggested_name);
+      } else if (res.status === 'unavailable') {
+        setFolderPickerOpen(true);
+      }
+    } catch {
+      // Seamless fallback to in-app directory browser on any native picker error
+      setFolderPickerOpen(true);
+    } finally {
+      setPickingFolder(false);
     }
   };
 
@@ -304,6 +364,11 @@ export function SettingsView({
   const proxyCapGib = Number(strSetting(settings, 'proxy_cache_max_gib', '30')) || 30;
   const xmpPolicy = strSetting(settings, 'xmp_export_default_mode', 'export_bundle');
   const vlmPolicy = strSetting(settings, 'vlm_backfill_policy', 'prefer_loaded_vision');
+  const pinnedVlmModel = (settings.vlm_backfill_model ?? '').trim();
+  const isPinnedVlmMode =
+    vlmPolicy === 'pinned' ||
+    vlmPolicy === 'pinned_model' ||
+    (vlmPolicy !== 'prefer_loaded_vision' && Boolean(pinnedVlmModel));
   const allowModelSwap = boolSetting(settings, 'vlm_allow_model_swap', false);
   const reasoningModel = strSetting(settings, 'cloud_model_reasoning', 'gemini-4-neon');
   const imageModel = strSetting(settings, 'cloud_model_image', 'gemini-nano-banana-3');
@@ -413,40 +478,66 @@ export function SettingsView({
                       <div>
                         <h3 className="text-sm font-semibold">Photo Libraries (Read-Only)</h3>
                         <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
-                          Mirrormere opens source folders strictly read-only. Proxies, catalog DB,
+                          Pick a photo folder visually with Browse (or type/paste a path).
+                          Mirrormere opens source folders strictly read-only — proxies, catalog DB,
                           and shadow XMPs live in app directories.
                         </p>
                       </div>
 
-                      <form onSubmit={(e) => void handleAddLibrary(e)} className="flex flex-wrap gap-2">
-                        <input
-                          type="text"
-                          value={newLibName}
-                          onChange={(e) => setNewLibName(e.target.value)}
-                          placeholder="Name (e.g. Personal)"
-                          className="w-36 px-2.5 py-1.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
-                        />
-                        <input
-                          type="text"
-                          value={newLibPath}
-                          onChange={(e) => setNewLibPath(e.target.value)}
-                          placeholder="~/photos"
-                          aria-label="Library folder path"
-                          className="flex-1 min-w-[200px] px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
-                        />
-                        <button
-                          type="submit"
-                          disabled={savingKey === 'add-lib' || !newLibPath.trim()}
-                          className="px-3 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-40 mm-radius"
-                        >
-                          Add Folder
-                        </button>
+                      <form onSubmit={(e) => void handleAddLibrary(e)} className="space-y-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            value={newLibName}
+                            onChange={(e) => setNewLibName(e.target.value)}
+                            placeholder="Name (auto-filled)"
+                            aria-label="Library name"
+                            className="w-36 px-2.5 py-1.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                          />
+                          <div className="flex flex-1 min-w-[240px] gap-1.5">
+                            <input
+                              type="text"
+                              value={newLibPath}
+                              onChange={(e) => setNewLibPath(e.target.value)}
+                              placeholder="Choose a folder or paste path…"
+                              aria-label="Library folder path"
+                              className="flex-1 min-w-[140px] px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                            />
+                            <button
+                              type="button"
+                              disabled={pickingFolder}
+                              onClick={() => void handleBrowseLibraryFolder()}
+                              data-testid="library-browse-button"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/25 disabled:opacity-50 mm-radius shrink-0"
+                            >
+                              <FolderOpen className="w-3.5 h-3.5" />
+                              <span>{pickingFolder ? 'Picking…' : 'Browse...'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setFolderPickerOpen(true)}
+                              data-testid="library-inapp-browser-button"
+                              title="Browse folders inside Mirrormere"
+                              className="inline-flex items-center gap-1 px-2 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius shrink-0"
+                            >
+                              <FolderTree className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">In-App Browser</span>
+                            </button>
+                          </div>
+                          <button
+                            type="submit"
+                            disabled={savingKey === 'add-lib' || !newLibPath.trim()}
+                            className="px-3 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-40 mm-radius"
+                          >
+                            Add Folder
+                          </button>
+                        </div>
                       </form>
 
                       <div className="space-y-2">
                         {libraries.length === 0 ? (
                           <div className="p-3 border border-dashed border-[var(--mm-border)] text-[var(--mm-fg-muted)] mm-radius">
-                            No folders added yet. Add a folder path above to begin indexing.
+                            No folders added yet. Click <span className="text-[var(--mm-fg)] font-medium">Browse...</span> above to pick a photo folder and begin indexing.
                           </div>
                         ) : (
                           libraries.map((lib) => (
@@ -471,34 +562,46 @@ export function SettingsView({
                                 <div className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] truncate">
                                   {lib.root_path}
                                 </div>
-                                <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--mm-fg-muted)] pt-0.5 cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={Boolean(lib.allow_in_place_xmp)}
-                                    onChange={async (e) => {
-                                      const allow = e.target.checked;
-                                      setSavingKey(`lib-xmp-${lib.id}`);
-                                      try {
-                                        await apiClient.updateLibrary(lib.id, {
-                                          allow_in_place_xmp: allow,
-                                        });
-                                        await onLibrariesChanged();
-                                        showNotice(
-                                          'ok',
-                                          allow
-                                            ? `Opt-in in-place XMP enabled for "${lib.name}" (originals stay read-only)`
-                                            : `Locked in-place XMP off for "${lib.name}"`,
-                                        );
-                                      } catch (err) {
-                                        showNotice('err', `Could not update library: ${String(err)}`);
-                                      } finally {
-                                        setSavingKey(null);
-                                      }
-                                    }}
-                                    className="accent-[var(--mm-warning)]"
-                                  />
-                                  <span>Allow Opt-In In-Place XMP Export (off by default)</span>
-                                </label>
+                                <div className="pt-1 space-y-0.5">
+                                  <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--mm-fg)] cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(lib.allow_in_place_xmp)}
+                                      onChange={async (e) => {
+                                        const allow = e.target.checked;
+                                        setSavingKey(`lib-xmp-${lib.id}`);
+                                        try {
+                                          await apiClient.updateLibrary(lib.id, {
+                                            allow_in_place_xmp: allow,
+                                          });
+                                          await onLibrariesChanged();
+                                          showNotice(
+                                            'ok',
+                                            allow
+                                              ? `Opt-in in-place XMP enabled for "${lib.name}" (originals stay read-only)`
+                                              : `Locked in-place XMP off for "${lib.name}"`,
+                                          );
+                                        } catch (err) {
+                                          showNotice(
+                                            'err',
+                                            `Could not update library: ${String(err)}`,
+                                          );
+                                        } finally {
+                                          setSavingKey(null);
+                                        }
+                                      }}
+                                      className="accent-[var(--mm-warning)]"
+                                    />
+                                    <span>Allow saving .xmp edit sidecars next to originals</span>
+                                  </label>
+                                  <p className="text-[10px] leading-snug text-[var(--mm-fg-muted)] pl-5">
+                                    Off by default so this folder stays 100% untouched. Enable only
+                                    if you want Mirrormere to export .xmp sidecar files (ratings,
+                                    tags, crops &amp; edits for Lightroom, Darktable, or DxO)
+                                    directly alongside your photos—original image files are still
+                                    never modified.
+                                  </p>
+                                </div>
                               </div>
 
                               <div className="flex items-center gap-1.5 shrink-0">
@@ -687,28 +790,119 @@ export function SettingsView({
                                 : `Unreachable: ${probeResult.error ?? 'Connection refused'}`}
                             </span>
                           </div>
+
+                          {probeResult.models.length > 0 && (
+                            <div
+                              data-testid="local-ai-mode-status"
+                              className="flex items-center justify-between gap-2 px-2.5 py-2 border border-[var(--mm-border)]/80 bg-[var(--mm-bg-elevated)]/80 mm-radius text-[11px] text-[var(--mm-fg-muted)]"
+                            >
+                              {isPinnedVlmMode ? (
+                                <>
+                                  <span>
+                                    Pinned model:{' '}
+                                    <code className="font-mono-tabular text-[var(--mm-accent)] font-medium">
+                                      {pinnedVlmModel || '(none selected)'}
+                                    </code>
+                                    . Click another Vision model to switch, or reset to Auto.
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={savingKey !== null}
+                                    onClick={() =>
+                                      void patchSettings(
+                                        {
+                                          vlm_backfill_policy: 'prefer_loaded_vision',
+                                          vlm_backfill_model: '',
+                                        },
+                                        'Switched Local AI back to Auto mode (prefer loaded Vision model)',
+                                      )
+                                    }
+                                    className="px-2 py-1 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius shrink-0"
+                                  >
+                                    Use Auto
+                                  </button>
+                                </>
+                              ) : (
+                                <span>
+                                  Auto mode: automatically uses whichever Vision model is currently
+                                  loaded in llama-server (no selection needed). Click any Vision
+                                  model below to pin a specific model instead.
+                                </span>
+                              )}
+                            </div>
+                          )}
+
                           {probeResult.models.length > 0 && (
                             <div className="space-y-1">
-                              {probeResult.models.map((m) => (
-                                <div
-                                  key={m.id}
-                                  className="flex items-center justify-between px-2.5 py-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)]/60 mm-radius font-mono-tabular text-[11px]"
-                                >
-                                  <span className="truncate">{m.id}</span>
-                                  <div className="flex items-center gap-1.5 shrink-0">
-                                    {m.is_vision && (
+                              {probeResult.models.map((m) => {
+                                const isPinnedSelected =
+                                  isPinnedVlmMode && pinnedVlmModel === m.id;
+                                if (!m.is_vision) {
+                                  return (
+                                    <div
+                                      key={m.id}
+                                      aria-disabled="true"
+                                      data-testid={`local-ai-model-${m.id}`}
+                                      className="flex items-center justify-between px-2.5 py-1.5 bg-[var(--mm-bg-elevated)]/50 border border-[var(--mm-border)]/40 mm-radius font-mono-tabular text-[11px] opacity-60 cursor-not-allowed"
+                                    >
+                                      <span className="truncate text-[var(--mm-fg-muted)]">
+                                        {m.id}
+                                      </span>
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        <span className="px-1.5 py-0.5 text-[10px] rounded border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)]">
+                                          Text Only
+                                        </span>
+                                        {m.loaded && (
+                                          <span className="px-1.5 py-0.5 text-[10px] rounded border border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]">
+                                            Loaded
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                }
+
+                                return (
+                                  <button
+                                    key={m.id}
+                                    type="button"
+                                    disabled={savingKey !== null}
+                                    aria-pressed={isPinnedSelected}
+                                    data-testid={`local-ai-model-${m.id}`}
+                                    onClick={() =>
+                                      void patchSettings(
+                                        {
+                                          vlm_backfill_model: m.id,
+                                          vlm_backfill_policy: 'pinned',
+                                        },
+                                        `Pinned Local AI Vision model to ${m.id}`,
+                                      )
+                                    }
+                                    className={`w-full text-left flex items-center justify-between px-2.5 py-1.5 border mm-radius font-mono-tabular text-[11px] transition-colors cursor-pointer ${
+                                      isPinnedSelected
+                                        ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-fg)]'
+                                        : 'border-[var(--mm-border)]/60 bg-[var(--mm-bg-elevated)] hover:border-[var(--mm-accent)]/60 hover:bg-[var(--mm-bg-elevated)]/90 text-[var(--mm-fg)]'
+                                    }`}
+                                  >
+                                    <span className="truncate">{m.id}</span>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      {isPinnedSelected && (
+                                        <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded border border-[var(--mm-accent)] bg-[var(--mm-accent)]/25 text-[var(--mm-accent)]">
+                                          Selected
+                                        </span>
+                                      )}
                                       <span className="px-1.5 py-0.5 text-[10px] rounded border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]">
                                         Vision
                                       </span>
-                                    )}
-                                    {m.loaded && (
-                                      <span className="px-1.5 py-0.5 text-[10px] rounded border border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]">
-                                        Loaded
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-                              ))}
+                                      {m.loaded && (
+                                        <span className="px-1.5 py-0.5 text-[10px] rounded border border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]">
+                                          Loaded
+                                        </span>
+                                      )}
+                                    </div>
+                                  </button>
+                                );
+                              })}
                             </div>
                           )}
                         </div>
@@ -726,7 +920,7 @@ export function SettingsView({
                         </div>
                         <select
                           aria-label="Backfill policy"
-                          value={vlmPolicy}
+                          value={vlmPolicy === 'pinned_model' ? 'pinned' : vlmPolicy}
                           onChange={(e) =>
                             void patchSettings(
                               { vlm_backfill_policy: e.target.value },
@@ -737,7 +931,7 @@ export function SettingsView({
                         >
                           <option value="prefer_loaded_vision">prefer_loaded_vision (Default)</option>
                           <option value="fast_overnight">fast_overnight (qwen/qwen3.5-4b)</option>
-                          <option value="pinned_model">pinned_model</option>
+                          <option value="pinned">pinned</option>
                         </select>
                       </div>
 
@@ -1776,6 +1970,18 @@ export function SettingsView({
           </div>
         </div>
       </div>
+
+      <FolderPickerModal
+        open={folderPickerOpen}
+        title="Choose Photo Library Folder"
+        initialPath={newLibPath.trim() || undefined}
+        selectLabel="Select Folder"
+        onSelect={(selectedPath, suggestedName) => {
+          applySelectedLibraryFolder(selectedPath, suggestedName);
+          setFolderPickerOpen(false);
+        }}
+        onClose={() => setFolderPickerOpen(false)}
+      />
     </div>
   );
 }

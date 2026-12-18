@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { AlertTriangle, CheckCircle2, FileCode2, ShieldCheck, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, FileCode2, FolderOpen, ShieldCheck, X } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type { XmpExportMode, XmpExportResult, XmpNamingStyle } from '../api/types';
+import { FolderPickerModal } from './FolderPickerModal';
 
 interface XmpExportModalProps {
   open: boolean;
@@ -22,12 +23,33 @@ export function XmpExportModal({
   const [confirmInPlace, setConfirmInPlace] = useState(false);
   const [overwriteForeign, setOverwriteForeign] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [result, setResult] = useState<XmpExportResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   if (!open) return null;
 
   const inPlaceBlocked = mode === 'in_place' && (!allowInPlaceXmp || !confirmInPlace);
+
+  const handleBrowseOutputDir = async () => {
+    setPickingFolder(true);
+    try {
+      const res = await apiClient.pickDirectory({
+        title: 'Choose XMP Export Directory',
+        initial_path: outputDir.trim() || undefined,
+      });
+      if (res.status === 'selected' && res.path) {
+        setOutputDir(res.path);
+      } else if (res.status === 'unavailable') {
+        setFolderPickerOpen(true);
+      }
+    } catch {
+      setFolderPickerOpen(true);
+    } finally {
+      setPickingFolder(false);
+    }
+  };
 
   const handleExport = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -52,14 +74,15 @@ export function XmpExportModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Export XMP Sidecars"
-      data-testid="xmp-export-modal"
-      onClick={onClose}
-    >
+    <>
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Export XMP Sidecars"
+        data-testid="xmp-export-modal"
+        onClick={onClose}
+      >
       <form
         onSubmit={(e) => void handleExport(e)}
         onClick={(e) => e.stopPropagation()}
@@ -157,18 +180,35 @@ export function XmpExportModal({
           </div>
 
           {mode !== 'in_place' && (
-            <label className="space-y-1 block">
-              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
+            <div className="space-y-1">
+              <label
+                htmlFor="xmp-output-dir"
+                className="text-[10px] uppercase text-[var(--mm-fg-muted)] block"
+              >
                 Output Directory (optional — defaults to Mirrormere export dir)
-              </span>
-              <input
-                type="text"
-                value={outputDir}
-                onChange={(e) => setOutputDir(e.target.value)}
-                placeholder="~/Exports/mirrormere"
-                className="w-full h-8 px-2.5 font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
-              />
-            </label>
+              </label>
+              <div className="flex gap-1.5">
+                <input
+                  id="xmp-output-dir"
+                  type="text"
+                  value={outputDir}
+                  onChange={(e) => setOutputDir(e.target.value)}
+                  placeholder="Choose a folder or leave blank for default…"
+                  aria-label="XMP output directory"
+                  className="flex-1 h-8 px-2.5 font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                />
+                <button
+                  type="button"
+                  disabled={pickingFolder}
+                  onClick={() => void handleBrowseOutputDir()}
+                  data-testid="xmp-browse-button"
+                  className="inline-flex items-center gap-1.5 h-8 px-2.5 font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/25 disabled:opacity-50 mm-radius shrink-0"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>{pickingFolder ? 'Picking…' : 'Browse...'}</span>
+                </button>
+              </div>
+            </div>
           )}
 
           <label className="flex items-center gap-2 text-[11px] text-[var(--mm-fg-muted)] cursor-pointer">
@@ -221,5 +261,18 @@ export function XmpExportModal({
         </div>
       </form>
     </div>
+
+    <FolderPickerModal
+      open={folderPickerOpen}
+      title="Choose XMP Export Directory"
+      initialPath={outputDir.trim() || undefined}
+      selectLabel="Select Folder"
+      onSelect={(selectedPath) => {
+        setOutputDir(selectedPath);
+        setFolderPickerOpen(false);
+      }}
+      onClose={() => setFolderPickerOpen(false)}
+    />
+    </>
   );
 }

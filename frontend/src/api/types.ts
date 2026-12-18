@@ -982,3 +982,44 @@ export interface SettingsImportResult {
   imported_count: number;
   settings_version: number;
 }
+
+// ============================================================================
+// Filesystem Folder Picker (Native OS File Manager + In-App Directory Browser)
+// ============================================================================
+
+export type PickDirectoryStatus = 'selected' | 'cancelled' | 'unavailable';
+
+export interface PickDirectoryRequest {
+  title?: string;
+  initial_path?: string;
+}
+
+export interface PickDirectoryResponse {
+  status: PickDirectoryStatus;
+  path: string | null;
+  suggested_name: string | null;
+  backend: string | null;
+  message?: string | null;
+}
+
+export interface FsQuickLink {
+  label: string;
+  path: string;
+}
+
+export interface FsDirectoryEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  readable: boolean;
+  has_children: boolean;
+}
+
+export interface BrowseDirectoryResponse {
+  current_path: string;
+  parent_path: string | null;
+  home_path: string;
+  quick_links: FsQuickLink[];
+  entries: FsDirectoryEntry[];
+  native_picker_available: boolean;
+}
