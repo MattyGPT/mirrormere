@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -11,8 +12,14 @@ import subprocess
 import sys
 import time
 import webbrowser
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import httpx
 import typer
@@ -55,16 +62,62 @@ def _is_api_healthy(url: str, *, timeout: float = 1.0) -> bool:
         return False
 
 
+def _append_open_log(log_path: Path, message: str) -> None:
+    """Append a timestamped diagnostic entry to the launcher log without failing."""
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {message}\n")
+    except OSError:
+        pass
+
+
+def _notify_desktop_error(title: str, body: str) -> None:
+    """Emit a best-effort desktop notification when launched outside an interactive terminal."""
+    if sys.stderr.isatty():
+        return
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return
+    notifier = shutil.which("notify-send")
+    if not notifier:
+        return
+    with contextlib.suppress(OSError):
+        subprocess.Popen(
+            [notifier, "-u", "critical", "-a", APP_NAME, title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def _find_omarchy_webapp_launcher() -> str | None:
+    """Locate Omarchy's webapp launcher even under minimal desktop launcher PATHs."""
+    found = shutil.which("omarchy-launch-webapp")
+    if found:
+        return found
+    for candidate in (
+        Path("/usr/share/omarchy/bin/omarchy-launch-webapp"),
+        Path("/usr/local/share/omarchy/bin/omarchy-launch-webapp"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
 def _find_chromium_binary() -> str | None:
-    """Locate Chromium/Chrome/Edge across Linux, macOS, and Windows for --app= launches."""
+    """Locate Chromium/Chrome/Vivaldi/Brave/Edge across Linux, macOS, and Windows for --app= launches."""
     for name in (
         "chromium",
         "chromium-browser",
         "google-chrome",
         "google-chrome-stable",
+        "vivaldi",
+        "vivaldi-stable",
+        "brave",
+        "brave-browser",
         "msedge",
         "microsoft-edge",
-        "brave-browser",
     ):
         found = shutil.which(name)
         if found:
@@ -75,6 +128,7 @@ def _find_chromium_binary() -> str | None:
         for mac_path in (
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
             "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
             "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
         ):
@@ -89,6 +143,7 @@ def _find_chromium_binary() -> str | None:
                 r"Google\Chrome\Application\chrome.exe",
                 r"Microsoft\Edge\Application\msedge.exe",
                 r"Chromium\Application\chrome.exe",
+                r"Vivaldi\Application\vivaldi.exe",
             ):
                 candidate = Path(base) / rel
                 if candidate.is_file():
@@ -96,26 +151,43 @@ def _find_chromium_binary() -> str | None:
     return None
 
 
-def _launch_app_window(url: str) -> str:
+def _launch_app_window(url: str, *, log_path: Path | None = None) -> str:
     """Launch Mirrormere UI using Omarchy webapp launcher, browser --app=, or webbrowser fallback."""
-    omarchy_launcher = shutil.which("omarchy-launch-webapp")
+    omarchy_launcher = _find_omarchy_webapp_launcher()
     if omarchy_launcher:
-        subprocess.Popen(
-            [omarchy_launcher, url],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        env = os.environ.copy()
+        launcher_dir = str(Path(omarchy_launcher).resolve().parent)
+        path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+        if launcher_dir not in path_parts:
+            env["PATH"] = os.pathsep.join([launcher_dir, *path_parts])
+
+        log_fh = log_path.open("ab") if log_path is not None else None
+        try:
+            subprocess.Popen(
+                [omarchy_launcher, url],
+                env=env,
+                stdout=log_fh if log_fh is not None else subprocess.DEVNULL,
+                stderr=subprocess.STDOUT if log_fh is not None else subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        finally:
+            if log_fh is not None:
+                log_fh.close()
         return "omarchy-launch-webapp"
 
     chromium = _find_chromium_binary()
     if chromium:
-        subprocess.Popen(
-            [chromium, f"--app={url}", "--class=Mirrormere"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        log_fh = log_path.open("ab") if log_path is not None else None
+        try:
+            subprocess.Popen(
+                [chromium, f"--app={url}", "--class=Mirrormere"],
+                stdout=log_fh if log_fh is not None else subprocess.DEVNULL,
+                stderr=subprocess.STDOUT if log_fh is not None else subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        finally:
+            if log_fh is not None:
+                log_fh.close()
         return chromium
 
     webbrowser.open(url)
@@ -124,13 +196,60 @@ def _launch_app_window(url: str) -> str:
 
 def _resolve_cli_command() -> list[str]:
     """Resolve the command prefix to spawn sibling `mirrormere` subprocesses cleanly."""
-    exe = shutil.which("mirrormere")
-    if exe:
-        return [exe]
     venv_bin = Path(sys.executable).parent / "mirrormere"
     if venv_bin.is_file() and os.access(venv_bin, os.X_OK):
         return [str(venv_bin)]
+    exe = shutil.which("mirrormere")
+    if exe:
+        return [exe]
     return [sys.executable, "-m", "mirrormere.cli"]
+
+
+def _acquire_worker_lock(config: BootstrapConfig) -> int | None:
+    """Acquire an exclusive non-blocking lock for the background worker; returns fd or None if active."""
+    if fcntl is None:
+        return -1
+    config.ensure_directories()
+    lock_path = config.data_dir / "worker.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode())
+    return fd
+
+
+def _release_worker_lock(fd: int | None) -> None:
+    """Release a worker advisory lock acquired by `_acquire_worker_lock`."""
+    if fd is None or fd < 0:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _is_worker_running(config: BootstrapConfig) -> bool:
+    """Return True if another `mirrormere worker` process holds the data_dir worker lock."""
+    if fcntl is None:
+        return False
+    lock_path = config.data_dir / "worker.lock"
+    if not lock_path.exists():
+        return False
+    fd = os.open(lock_path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
 
 
 def _load_build_geonames_module():
@@ -187,32 +306,41 @@ def serve(
 def worker() -> None:
     """Run the background ingestion, proxy, GeoNames, and local VLM worker supervisor."""
     config = load_bootstrap_config()
-    db = _open_migrated_db(config)
-    try:
-        from mirrormere.worker.supervisor import WorkerSupervisor
-    except ImportError as exc:
-        db.close()
-        typer.secho(
-            f"Background worker module is not available: {exc}",
-            fg=typer.colors.RED,
-            err=True,
-        )
-        raise typer.Exit(code=1) from exc
+    lock_fd = _acquire_worker_lock(config)
+    if lock_fd is None:
+        typer.echo("Mirrormere worker is already running; skipping duplicate instance.")
+        return
 
-    supervisor = WorkerSupervisor(db, config)
+    db: Database | None = None
+    supervisor: Any | None = None
     try:
-        if hasattr(supervisor, "run_forever"):
-            supervisor.run_forever()
-        elif hasattr(supervisor, "run"):
-            supervisor.run()
-        else:
-            supervisor.start()
-    except KeyboardInterrupt:
-        pass
+        db = _open_migrated_db(config)
+        try:
+            from mirrormere.worker.supervisor import WorkerSupervisor
+        except ImportError as exc:
+            typer.secho(
+                f"Background worker module is not available: {exc}",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=1) from exc
+
+        supervisor = WorkerSupervisor(db, config)
+        try:
+            if hasattr(supervisor, "run_forever"):
+                supervisor.run_forever()
+            elif hasattr(supervisor, "run"):
+                supervisor.run()
+            else:
+                supervisor.start()
+        except KeyboardInterrupt:
+            pass
     finally:
-        if hasattr(supervisor, "stop"):
+        if supervisor is not None and hasattr(supervisor, "stop"):
             supervisor.stop()
-        db.close()
+        if db is not None:
+            db.close()
+        _release_worker_lock(lock_fd)
 
 
 @app.command(name="open")
@@ -241,53 +369,86 @@ def open_app(
         typer.secho(f"Security error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2) from exc
 
+    config.ensure_directories()
+    logs_dir = config.data_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    open_log = logs_dir / "open.log"
+
     if not _is_api_healthy(url, timeout=1.0):
-        config.ensure_directories()
-        logs_dir = config.data_dir / "logs"
-        logs_dir.mkdir(parents=True, exist_ok=True)
+        # Migrate synchronously once before spawning daemons to eliminate startup lock contention.
+        try:
+            db = _open_migrated_db(config)
+            db.close()
+        except Exception as exc:
+            msg = f"Failed to initialize Mirrormere catalog database: {exc}"
+            _append_open_log(open_log, msg)
+            _notify_desktop_error("Mirrormere failed to start", msg)
+            typer.secho(msg, fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1) from exc
+
         cli_cmd = _resolve_cli_command()
+        _append_open_log(open_log, f"Starting API and worker via {cli_cmd} for {url}")
 
         api_log = (logs_dir / "api.log").open("ab")
         worker_log = (logs_dir / "worker.log").open("ab")
         try:
-            subprocess.Popen(
+            api_proc = subprocess.Popen(
                 [*cli_cmd, "serve", "--host", host, "--port", str(target_port)],
                 stdout=api_log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-            subprocess.Popen(
-                [*cli_cmd, "worker"],
-                stdout=worker_log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+            with contextlib.suppress(OSError):
+                (config.data_dir / "api.pid").write_text(f"{api_proc.pid}\n", encoding="utf-8")
+            if not _is_worker_running(config):
+                subprocess.Popen(
+                    [*cli_cmd, "worker"],
+                    stdout=worker_log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            else:
+                _append_open_log(open_log, "Background worker already running; reusing existing instance.")
         finally:
             api_log.close()
             worker_log.close()
 
         deadline = time.monotonic() + wait_seconds
         ready = False
+        exited_code: int | None = None
         while time.monotonic() < deadline:
             if _is_api_healthy(url, timeout=0.5):
                 ready = True
                 break
+            poll_rc = api_proc.poll()
+            if poll_rc is not None:
+                exited_code = poll_rc
+                break
             time.sleep(0.25)
 
         if not ready:
-            typer.secho(
-                f"Timed out waiting for Mirrormere API at {url}/api/bootstrap "
-                f"(check {logs_dir / 'api.log'})",
-                fg=typer.colors.RED,
-                err=True,
-            )
+            if exited_code is not None:
+                msg = (
+                    f"Mirrormere API exited early with code {exited_code} "
+                    f"(check {logs_dir / 'api.log'})"
+                )
+            else:
+                msg = (
+                    f"Timed out waiting for Mirrormere API at {url}/api/bootstrap "
+                    f"(check {logs_dir / 'api.log'})"
+                )
+            _append_open_log(open_log, msg)
+            _notify_desktop_error("Mirrormere failed to start", msg)
+            typer.secho(msg, fg=typer.colors.RED, err=True)
             raise typer.Exit(code=1)
 
     if no_browser:
+        _append_open_log(open_log, f"Mirrormere ready at {url} (--no-browser)")
         typer.echo(f"Mirrormere is ready at {url}")
         return
 
-    launcher = _launch_app_window(url)
+    launcher = _launch_app_window(url, log_path=open_log)
+    _append_open_log(open_log, f"Opened {APP_NAME} at {url} via {launcher}")
     typer.echo(f"Opened {APP_NAME} at {url} via {launcher}")
 
 

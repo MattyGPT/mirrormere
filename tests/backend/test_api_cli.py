@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import stat
@@ -857,3 +858,163 @@ def test_media_proxy_on_demand_generation(tmp_path: Path) -> None:
             assert resp.content[:4] == b"RIFF" and resp.content[8:12] == b"WEBP"
     finally:
         db.close()
+
+
+def test_concurrent_cross_process_migrations_are_race_free(tmp_path: Path) -> None:
+    """Simultaneous migrations from multiple processes on a fresh DB must never collide."""
+    import subprocess
+    import sys
+
+    db_path = tmp_path / "catalog.db"
+    backups_dir = tmp_path / "backups"
+    snippet = (
+        "from pathlib import Path; "
+        "from mirrormere.db.connection import Database; "
+        f"db = Database(Path({str(db_path)!r})); "
+        f"res = db.migrate(backups_dir=Path({str(backups_dir)!r})); "
+        "db.close(); "
+        "assert res.current_version >= 5"
+    )
+
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", snippet],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(4)
+    ]
+
+    failures: list[str] = []
+    for proc in procs:
+        out, err = proc.communicate(timeout=20)
+        if proc.returncode != 0:
+            failures.append(f"rc={proc.returncode} out={out} err={err}")
+    assert not failures, f"Concurrent migration race failed: {failures}"
+
+
+def test_cli_open_from_outside_repo_root_and_desktop_entry(tmp_path: Path) -> None:
+    """Running the generated .desktop Exec command from outside the repo under minimal PATH succeeds."""
+    import shlex
+    import signal
+    import socket
+    import subprocess
+    import time
+
+    from mirrormere import cli as cli_mod
+
+    # Allocate an ephemeral localhost port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+
+    data_dir = tmp_path / "data"
+    cache_dir = tmp_path / "cache"
+    config_dir = tmp_path / "config"
+    xdg_dir = tmp_path / "xdg_share"
+    work_dir = tmp_path / "outside_cwd"
+    work_dir.mkdir()
+
+    minimal_env = {
+        "HOME": str(tmp_path),
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "MIRRORMERE_DATA_DIR": str(data_dir),
+        "MIRRORMERE_CACHE_DIR": str(cache_dir),
+        "MIRRORMERE_CONFIG_DIR": str(config_dir),
+    }
+
+    cli_cmd = cli_mod._resolve_cli_command()
+    inst = subprocess.run(
+        [*cli_cmd, "install-desktop", "--xdg-data-home", str(xdg_dir)],
+        cwd=work_dir,
+        env=minimal_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert inst.returncode == 0, inst.stdout + inst.stderr
+
+    desktop_file = xdg_dir / "applications" / "mirrormere.desktop"
+    assert desktop_file.is_file()
+    desktop_text = desktop_file.read_text(encoding="utf-8")
+    assert "Terminal=false" in desktop_text
+    assert "StartupWMClass=Mirrormere" in desktop_text
+
+    exec_line = next(
+        line.split("=", 1)[1].strip()
+        for line in desktop_text.splitlines()
+        if line.startswith("Exec=")
+    )
+    exec_argv = shlex.split(exec_line)
+    assert exec_argv[-1] == "open"
+
+    try:
+        launch = subprocess.run(
+            [*exec_argv, "--port", str(port), "--no-browser", "--wait-seconds", "15"],
+            cwd=work_dir,
+            env=minimal_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=25,
+        )
+        assert launch.returncode == 0, f"stdout={launch.stdout}\nstderr={launch.stderr}"
+        assert f"http://127.0.0.1:{port}" in launch.stdout
+
+        boot = httpx.get(f"http://127.0.0.1:{port}/api/bootstrap", timeout=3.0)
+        assert boot.status_code == 200
+        assert boot.json()["app_name"] == "Mirrormere"
+
+        open_log = data_dir / "logs" / "open.log"
+        assert open_log.is_file()
+        assert "Mirrormere ready" in open_log.read_text(encoding="utf-8")
+    finally:
+        for pid_file in (data_dir / "api.pid", data_dir / "worker.lock"):
+            if pid_file.is_file():
+                raw = pid_file.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(int(raw), signal.SIGTERM)
+        # Give spawned daemons a brief moment to terminate cleanly
+        time.sleep(0.2)
+        for pid_file in (data_dir / "api.pid", data_dir / "worker.lock"):
+            if pid_file.is_file():
+                raw = pid_file.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(int(raw), signal.SIGKILL)
+
+
+def test_launch_app_window_prepends_omarchy_bin_under_minimal_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Omarchy webapp launcher receives its own bin dir in PATH even when launched with minimal PATH."""
+    import subprocess
+
+    from mirrormere import cli as cli_mod
+
+    fake_bin_dir = tmp_path / "omarchy-bin"
+    fake_bin_dir.mkdir()
+    fake_launcher = fake_bin_dir / "omarchy-launch-webapp"
+    fake_launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_launcher.chmod(0o755)
+
+    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    monkeypatch.setattr(cli_mod, "_find_omarchy_webapp_launcher", lambda: str(fake_launcher))
+
+    captured: dict[str, Any] = {}
+
+    def _fake_popen(args: list[str], **kwargs: Any) -> Any:
+        captured["args"] = args
+        captured["env"] = kwargs.get("env")
+        return object()
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+
+    log_path = tmp_path / "open.log"
+    used = cli_mod._launch_app_window("http://127.0.0.1:8742", log_path=log_path)
+    assert used == "omarchy-launch-webapp"
+    assert captured["args"] == [str(fake_launcher), "http://127.0.0.1:8742"]
+    assert str(fake_bin_dir.resolve()) in captured["env"]["PATH"].split(os.pathsep)

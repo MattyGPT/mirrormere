@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from mirrormere.config import get_migrations_dir
 
@@ -238,6 +246,26 @@ def create_vacuum_backup(
     return backup_path
 
 
+@contextmanager
+def _migration_file_lock(db_file: Path | None) -> Iterator[None]:
+    """Serialize cross-process migrations on file-backed SQLite databases."""
+    if db_file is None or fcntl is None:
+        yield
+        return
+
+    lock_path = db_file.parent / f"{db_file.name}.migrate.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def apply_migrations(
     conn: sqlite3.Connection,
     *,
@@ -245,64 +273,84 @@ def apply_migrations(
     backups_dir: Path | None = None,
 ) -> MigrationResult:
     """Verify checksums of applied migrations, backup existing DB if upgrading, and apply pending SQL."""
-    migrations = discover_migrations(migrations_dir)
-    applied = _get_applied_migrations(conn)
-
-    # Verify checksums of every previously applied migration.
-    for mig in migrations:
-        if mig.version in applied:
-            applied_name, applied_checksum = applied[mig.version]
-            if applied_checksum != mig.checksum_sha256:
-                raise MigrationChecksumError(
-                    f"Migration {mig.version:04d}_{applied_name} checksum mismatch: "
-                    f"expected {applied_checksum}, found {mig.checksum_sha256}"
-                )
-
-    pending = [m for m in migrations if m.version not in applied]
-    current_version = max(applied.keys(), default=0)
-
-    if not pending:
-        return MigrationResult(
-            applied_versions=[],
-            current_version=current_version,
-            backup_path=None,
-        )
-
-    backup_path: Path | None = None
     db_file = _get_main_db_file(conn)
-    if applied and db_file is not None:
-        target_backups_dir = backups_dir if backups_dir is not None else db_file.parent / "backups"
-        backup_path = create_vacuum_backup(conn, target_backups_dir, current_version)
+    with _migration_file_lock(db_file):
+        migrations = discover_migrations(migrations_dir)
+        applied = _get_applied_migrations(conn)
 
-    applied_now: list[int] = []
-    for mig in pending:
-        statements = split_sql_statements(mig.sql)
-        manage_tx = not conn.in_transaction
-        if manage_tx:
-            conn.execute("BEGIN IMMEDIATE")
-        try:
-            for stmt in statements:
-                conn.execute(stmt)
-            conn.execute(
-                """
-                INSERT INTO schema_migrations (version, name, checksum_sha256)
-                VALUES (?, ?, ?)
-                """,
-                (mig.version, mig.name, mig.checksum_sha256),
+        # Verify checksums of every previously applied migration.
+        for mig in migrations:
+            if mig.version in applied:
+                applied_name, applied_checksum = applied[mig.version]
+                if applied_checksum != mig.checksum_sha256:
+                    raise MigrationChecksumError(
+                        f"Migration {mig.version:04d}_{applied_name} checksum mismatch: "
+                        f"expected {applied_checksum}, found {mig.checksum_sha256}"
+                    )
+
+        pending = [m for m in migrations if m.version not in applied]
+        current_version = max(applied.keys(), default=0)
+
+        if not pending:
+            return MigrationResult(
+                applied_versions=[],
+                current_version=current_version,
+                backup_path=None,
             )
-            if manage_tx:
-                conn.execute("COMMIT")
-            applied_now.append(mig.version)
-            current_version = mig.version
-        except Exception as exc:
-            if manage_tx and conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise MigrationError(
-                f"Failed applying migration {mig.version:04d}_{mig.name}: {exc}"
-            ) from exc
 
-    return MigrationResult(
-        applied_versions=applied_now,
-        current_version=current_version,
-        backup_path=backup_path,
-    )
+        backup_path: Path | None = None
+        if applied and db_file is not None:
+            target_backups_dir = (
+                backups_dir if backups_dir is not None else db_file.parent / "backups"
+            )
+            backup_path = create_vacuum_backup(conn, target_backups_dir, current_version)
+
+        applied_now: list[int] = []
+        for mig in pending:
+            statements = split_sql_statements(mig.sql)
+            manage_tx = not conn.in_transaction
+            if manage_tx:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                live_applied = _get_applied_migrations(conn)
+                if mig.version in live_applied:
+                    applied_name, applied_checksum = live_applied[mig.version]
+                    if applied_checksum != mig.checksum_sha256:
+                        raise MigrationChecksumError(
+                            f"Migration {mig.version:04d}_{applied_name} checksum mismatch: "
+                            f"expected {applied_checksum}, found {mig.checksum_sha256}"
+                        )
+                    if manage_tx and conn.in_transaction:
+                        conn.execute("COMMIT")
+                    current_version = max(current_version, mig.version)
+                    continue
+
+                for stmt in statements:
+                    conn.execute(stmt)
+                conn.execute(
+                    """
+                    INSERT INTO schema_migrations (version, name, checksum_sha256)
+                    VALUES (?, ?, ?)
+                    """,
+                    (mig.version, mig.name, mig.checksum_sha256),
+                )
+                if manage_tx:
+                    conn.execute("COMMIT")
+                applied_now.append(mig.version)
+                current_version = max(current_version, mig.version)
+            except MigrationChecksumError:
+                if manage_tx and conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            except Exception as exc:
+                if manage_tx and conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise MigrationError(
+                    f"Failed applying migration {mig.version:04d}_{mig.name}: {exc}"
+                ) from exc
+
+        return MigrationResult(
+            applied_versions=applied_now,
+            current_version=current_version,
+            backup_path=backup_path,
+        )
