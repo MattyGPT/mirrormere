@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 import numpy as np
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from mirrormere.api.routes.assets import parse_person_ids_param
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import search as search_q
 from mirrormere.models import (
@@ -73,10 +74,12 @@ async def search_assets_endpoint(
     quality_framing: Annotated[str | None, Query()] = None,
     tag: Annotated[str | None, Query()] = None,
     library_id: Annotated[int | None, Query()] = None,
+    person_ids: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 120,
     cursor: Annotated[str | None, Query()] = None,
 ) -> SearchResponse:
     """Execute hybrid RRF (FTS5 + sqlite-vec), keyword, semantic, or structured facet search."""
+    parsed_person_ids = parse_person_ids_param(person_ids)
     query_vector = await _embed_query_if_needed(request, q, mode)
     db: Database = request.app.state.db
     try:
@@ -101,6 +104,7 @@ async def search_assets_endpoint(
                 quality_framing=quality_framing,
                 tag=tag,
                 library_id=library_id,
+                person_ids=parsed_person_ids,
                 limit=limit,
                 cursor=cursor,
             )

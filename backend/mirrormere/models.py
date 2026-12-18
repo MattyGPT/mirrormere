@@ -28,6 +28,14 @@ VlmLighting = Literal[
 VlmSharpness = Literal["sharp", "slightly_soft", "motion_blur", "out_of_focus"]
 VlmExposure = Literal["balanced", "underexposed", "overexposed", "high_contrast"]
 VlmFraming = Literal["strong", "adequate", "clipped_subject", "tilted_horizon", "cluttered"]
+FaceAssignmentState = Literal[
+    "unassigned",
+    "auto_suggested",
+    "auto_assigned",
+    "user_confirmed",
+    "user_rejected",
+    "ignored_non_face",
+]
 
 
 class SecretStatus(BaseModel):
@@ -186,6 +194,27 @@ class AssetPairOut(BaseModel):
     partner_media_type: MediaType
 
 
+class FaceDetectionOut(BaseModel):
+    id: int
+    asset_id: int
+    bbox_x: float
+    bbox_y: float
+    bbox_w: float
+    bbox_h: float
+    det_score: float
+    quality_score: float
+    cluster_eligible: bool = True
+    assignment_state: FaceAssignmentState = "unassigned"
+    person_id: int | None = None
+    person_name: str | None = None
+    suggested_person_id: int | None = None
+    suggested_person_name: str | None = None
+    suggestion_confidence: float | None = None
+    cluster_id: int | None = None
+    crop_url: str
+    is_exemplar: bool = False
+
+
 class AssetDetail(AssetSummary):
     loupe_url: str
     original_url: str
@@ -195,6 +224,7 @@ class AssetDetail(AssetSummary):
     location: AssetLocationOut | None = None
     vlm: AssetVlmOut | None = None
     pairs: list[AssetPairOut] = Field(default_factory=list)
+    faces: list[FaceDetectionOut] = Field(default_factory=list)
     user_caption: str | None = None
     status: str = "active"
 
@@ -295,6 +325,7 @@ SmartRuleField = Literal[
     "quality_exposure",
     "quality_framing",
     "has_vlm",
+    "person",
     "text",
 ]
 SmartRuleOp = Literal["eq", "neq", "gt", "gte", "lt", "lte", "contains", "in"]
@@ -324,6 +355,7 @@ class SearchFacetsResponse(BaseModel):
     tags: list[str] = Field(default_factory=list)
     years: list[int] = Field(default_factory=list)
     media_types: list[str] = Field(default_factory=list)
+    people: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class BurstFrameOut(AssetSummary):
@@ -446,6 +478,116 @@ class OnThisDayResponse(BaseModel):
     month: int
     day: int
     groups: list[OnThisDayYearGroup]
+
+
+# ============================================================================
+# Milestone 3 DTOs: Deterministic People, Faces, Prototypes & Transactional Undo
+# ============================================================================
+
+
+class PersonPrototypeOut(BaseModel):
+    id: int
+    person_id: int
+    prototype_type: Literal["primary_centroid", "era_subcentroid", "user_exemplar"]
+    source_face_id: int | None = None
+    era_year_start: int | None = None
+    era_year_end: int | None = None
+    sample_count: int = 1
+    crop_url: str | None = None
+    updated_at: str
+
+
+class PersonSummaryOut(BaseModel):
+    id: int
+    name: str
+    face_count: int = 0
+    asset_count: int = 0
+    suggestion_count: int = 0
+    cover_face_id: int | None = None
+    cover_crop_url: str | None = None
+    is_favorite: bool = False
+    created_at: str
+
+
+class PersonDetailOut(PersonSummaryOut):
+    prototypes: list[PersonPrototypeOut] = Field(default_factory=list)
+    suggestions: list[FaceDetectionOut] = Field(default_factory=list)
+    recent_faces: list[FaceDetectionOut] = Field(default_factory=list)
+
+
+class FaceClusterOut(BaseModel):
+    id: int
+    face_count: int
+    sample_faces: list[FaceDetectionOut] = Field(default_factory=list)
+    suggested_person_id: int | None = None
+    suggested_person_name: str | None = None
+    suggestion_confidence: float | None = None
+
+
+class PeopleStatsOut(BaseModel):
+    total_faces: int = 0
+    assigned_faces: int = 0
+    suggested_faces: int = 0
+    unnamed_clusters: int = 0
+    named_people: int = 0
+
+
+class PeopleOverviewResponse(BaseModel):
+    people: list[PersonSummaryOut]
+    clusters: list[FaceClusterOut]
+    latest_undo_batch_uuid: str | None = None
+    stats: PeopleStatsOut
+
+
+class PersonCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class PersonUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    is_favorite: bool | None = None
+    cover_face_id: int | None = None
+
+
+class ClusterNameRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    person_id: int | None = None
+
+
+class FaceAssignRequest(BaseModel):
+    person_id: int | None = None
+    new_person_name: str | None = Field(default=None, min_length=1, max_length=120)
+
+
+class FaceRejectRequest(BaseModel):
+    person_id: int | None = None
+
+
+class PersonMergeRequest(BaseModel):
+    source_person_ids: list[int] = Field(min_length=1)
+    target_person_id: int
+
+
+class PersonSplitRequest(BaseModel):
+    face_ids: list[int] = Field(min_length=1)
+    new_person_name: str | None = Field(default=None, min_length=1, max_length=120)
+    add_negative_constraint: bool = True
+
+
+class FacePinRequest(BaseModel):
+    face_id: int
+    set_as_cover: bool = False
+
+
+class UndoRequest(BaseModel):
+    batch_uuid: str | None = None
+
+
+class UndoResponse(BaseModel):
+    undone_batch_uuid: str
+    action_type: str
+    affected_faces: int
+    affected_people: int
 
 
 # ============================================================================

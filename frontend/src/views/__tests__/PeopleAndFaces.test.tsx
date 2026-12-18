@@ -1,0 +1,433 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { apiClient } from '../../api/client';
+import type {
+  AssetDetail,
+  AssetSummary,
+  FaceDetectionOut,
+  PeopleOverviewResponse,
+  PersonDetailOut,
+  PersonSummaryOut,
+} from '../../api/types';
+import { EMPTY_HYBRID_SEARCH, SearchCommandBar } from '../../components/SearchCommandBar';
+import { useVimRouter } from '../../keyboard/useVimRouter';
+import { LoupeView } from '../LoupeView';
+import { PeopleView } from '../PeopleView';
+import { useState } from 'react';
+
+const PERSON_EVIE: PersonSummaryOut = {
+  id: 1,
+  name: 'Evie',
+  face_count: 42,
+  asset_count: 38,
+  suggestion_count: 2,
+  cover_face_id: 501,
+  cover_crop_url: '/media/face/501',
+  is_favorite: true,
+  created_at: '2026-12-18T14:00:00Z',
+};
+
+const PERSON_MATT: PersonSummaryOut = {
+  id: 2,
+  name: 'Matt',
+  face_count: 30,
+  asset_count: 27,
+  suggestion_count: 0,
+  cover_face_id: 502,
+  cover_crop_url: '/media/face/502',
+  is_favorite: false,
+  created_at: '2026-12-18T14:00:00Z',
+};
+
+const SAMPLE_FACE_CONFIRMED: FaceDetectionOut = {
+  id: 501,
+  asset_id: 900,
+  bbox_x: 0.15,
+  bbox_y: 0.2,
+  bbox_w: 0.2,
+  bbox_h: 0.25,
+  det_score: 0.98,
+  quality_score: 0.91,
+  cluster_eligible: true,
+  assignment_state: 'user_confirmed',
+  person_id: 1,
+  person_name: 'Evie',
+  suggested_person_id: null,
+  suggested_person_name: null,
+  suggestion_confidence: null,
+  cluster_id: null,
+  crop_url: '/media/face/501',
+  is_exemplar: true,
+};
+
+const SAMPLE_FACE_SUGGESTED: FaceDetectionOut = {
+  ...SAMPLE_FACE_CONFIRMED,
+  id: 503,
+  bbox_x: 0.55,
+  bbox_y: 0.22,
+  assignment_state: 'auto_suggested',
+  person_id: null,
+  person_name: null,
+  suggested_person_id: 1,
+  suggested_person_name: 'Evie',
+  suggestion_confidence: 0.58,
+  crop_url: '/media/face/503',
+  is_exemplar: false,
+};
+
+const SAMPLE_FACE_UNKNOWN: FaceDetectionOut = {
+  ...SAMPLE_FACE_CONFIRMED,
+  id: 504,
+  bbox_x: 0.72,
+  bbox_y: 0.3,
+  assignment_state: 'unassigned',
+  person_id: null,
+  person_name: null,
+  suggested_person_id: null,
+  suggested_person_name: null,
+  suggestion_confidence: null,
+  crop_url: '/media/face/504',
+  is_exemplar: false,
+};
+
+const SAMPLE_FACE_IGNORED: FaceDetectionOut = {
+  ...SAMPLE_FACE_UNKNOWN,
+  id: 505,
+  assignment_state: 'ignored_non_face',
+};
+
+const SAMPLE_ASSET: AssetSummary = {
+  id: 900,
+  library_id: 1,
+  rel_path: '2024/Germany/IMG_900.JPG',
+  filename: 'IMG_900.JPG',
+  media_type: 'photo',
+  width: 6000,
+  height: 4000,
+  aspect_ratio: 1.5,
+  captured_at: '2024-10-05T18:00:00Z',
+  rating: 5,
+  flag: 'pick',
+  has_live_photo: false,
+  has_raw_pair: false,
+  location_short: 'Munich',
+  scene_summary: 'Evening portrait',
+  blurhash_or_color: '#1a1b26',
+  micro_url: '/media/micro/900.webp',
+  grid_url: '/media/grid/900.webp',
+};
+
+const SAMPLE_ASSET_DETAIL: AssetDetail = {
+  ...SAMPLE_ASSET,
+  loupe_url: '/media/loupe/900.webp',
+  original_url: '/media/original/900.jpg',
+  live_video_url: null,
+  byte_size: 4_000_000,
+  metadata: null,
+  location: null,
+  vlm: null,
+  pairs: [],
+  user_caption: null,
+  faces: [SAMPLE_FACE_CONFIRMED, SAMPLE_FACE_SUGGESTED, SAMPLE_FACE_UNKNOWN, SAMPLE_FACE_IGNORED],
+};
+
+function PeopleWithCtrlZHarness() {
+  const [undoSignal, setUndoSignal] = useState(0);
+  useVimRouter({
+    mode: 'grid',
+    pipelineOpen: false,
+    onUndo: () => setUndoSignal((s) => s + 1),
+  });
+  return <PeopleView undoSignal={undoSignal} onOpenLoupeWithAssets={vi.fn()} />;
+}
+
+function LoupeWithFaceShortcutHarness() {
+  const [facesOpen, setFacesOpen] = useState(false);
+  useVimRouter({
+    mode: 'loupe',
+    pipelineOpen: false,
+    onToggleFaces: () => setFacesOpen((v) => !v),
+  });
+  return (
+    <LoupeView
+      summary={SAMPLE_ASSET}
+      detail={SAMPLE_ASSET_DETAIL}
+      loadingDetail={false}
+      index={0}
+      totalCount={1}
+      hasPrev={false}
+      hasNext={false}
+      inspectorOpen={false}
+      playToggleSeq={0}
+      onClose={vi.fn()}
+      onPrev={vi.fn()}
+      onNext={vi.fn()}
+      onToggleInspector={vi.fn()}
+      onRate={vi.fn()}
+      onFlag={vi.fn()}
+      onSaveCaption={vi.fn()}
+      onRetagVlm={vi.fn()}
+      facesOverlayOpen={facesOpen}
+      onToggleFacesOverlay={() => setFacesOpen((v) => !v)}
+      peopleList={[PERSON_EVIE, PERSON_MATT]}
+    />
+  );
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('Milestone 3 People & Face Management UI', () => {
+  it('names an unnamed cluster, merges two people, and triggers Ctrl+Z undo via POST /api/people/undo', async () => {
+    const overview: PeopleOverviewResponse = {
+      people: [PERSON_EVIE, PERSON_MATT],
+      clusters: [
+        {
+          id: 30,
+          face_count: 6,
+          sample_faces: [SAMPLE_FACE_UNKNOWN],
+          suggested_person_id: null,
+          suggested_person_name: null,
+          suggestion_confidence: null,
+        },
+      ],
+      latest_undo_batch_uuid: 'batch-merge-999',
+      stats: {
+        total_faces: 78,
+        assigned_faces: 72,
+        suggested_faces: 2,
+        unnamed_clusters: 1,
+        named_people: 2,
+      },
+    };
+
+    vi.spyOn(apiClient, 'getPeople').mockResolvedValue(overview);
+    const nameClusterSpy = vi.spyOn(apiClient, 'nameCluster').mockResolvedValue({
+      person: { ...PERSON_MATT, id: 3, name: 'Grandpa' },
+      batch_uuid: 'batch-name-30',
+    });
+    const mergeSpy = vi.spyOn(apiClient, 'mergePeople').mockResolvedValue({
+      target_person: PERSON_EVIE,
+      batch_uuid: 'batch-merge-999',
+    });
+    const undoSpy = vi.spyOn(apiClient, 'undoFaceAction').mockResolvedValue({
+      undone_batch_uuid: 'batch-merge-999',
+      action_type: 'merge_people',
+      affected_faces: 30,
+      affected_people: 2,
+    });
+
+    render(<PeopleWithCtrlZHarness />);
+
+    // 1. Name unnamed cluster #30
+    const clusterInput = await screen.findByLabelText('Name cluster 30');
+    fireEvent.change(clusterInput, { target: { value: 'Grandpa' } });
+    fireEvent.submit(clusterInput.closest('form')!);
+
+    await waitFor(() => {
+      expect(nameClusterSpy).toHaveBeenCalledWith(30, { name: 'Grandpa' });
+    });
+
+    // 2. Select Evie & Matt and merge into Evie
+    fireEvent.click(screen.getByLabelText('Select Evie for merge'));
+    fireEvent.click(screen.getByLabelText('Select Matt for merge'));
+
+    const mergeBar = await screen.findByTestId('merge-selected-bar');
+    fireEvent.click(within(mergeBar).getByRole('button', { name: 'Merge Selected' }));
+
+    await waitFor(() => {
+      expect(mergeSpy).toHaveBeenCalledWith({
+        source_person_ids: [2],
+        target_person_id: 1,
+      });
+    });
+
+    // 3. Trigger Ctrl+Z undo
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+
+    await waitFor(() => {
+      expect(undoSpy).toHaveBeenCalledWith('batch-merge-999');
+    });
+    expect(await screen.findByTestId('people-toast')).toHaveTextContent(/Undid merge_people/i);
+  });
+
+  it('confirms & rejects suggestions on Person Detail and splits selected faces into a new person', async () => {
+    const personDetail: PersonDetailOut = {
+      ...PERSON_EVIE,
+      prototypes: [{ id: 1, prototype_type: 'primary_centroid', source_face_id: 501, face_count: 42 }],
+      suggestions: [
+        SAMPLE_FACE_SUGGESTED,
+        { ...SAMPLE_FACE_SUGGESTED, id: 506, crop_url: '/media/face/506' },
+      ],
+      recent_faces: [
+        SAMPLE_FACE_CONFIRMED,
+        { ...SAMPLE_FACE_CONFIRMED, id: 507, is_exemplar: false, crop_url: '/media/face/507' },
+      ],
+    };
+
+    vi.spyOn(apiClient, 'getPeople').mockResolvedValue({
+      people: [PERSON_EVIE],
+      clusters: [],
+      latest_undo_batch_uuid: 'batch-1',
+      stats: {
+        total_faces: 44,
+        assigned_faces: 42,
+        suggested_faces: 2,
+        unnamed_clusters: 0,
+        named_people: 1,
+      },
+    });
+    vi.spyOn(apiClient, 'getPerson').mockResolvedValue(personDetail);
+    vi.spyOn(apiClient, 'getPersonAssets').mockResolvedValue({
+      items: [SAMPLE_ASSET],
+      next_cursor: null,
+      total_count: 1,
+    });
+
+    const confirmSpy = vi.spyOn(apiClient, 'confirmFace').mockResolvedValue({
+      face: { ...SAMPLE_FACE_SUGGESTED, assignment_state: 'user_confirmed', person_id: 1 },
+      batch_uuid: 'b-confirm',
+    });
+    const rejectSpy = vi.spyOn(apiClient, 'rejectFace').mockResolvedValue({
+      face: { ...SAMPLE_FACE_SUGGESTED, id: 506, assignment_state: 'unassigned' },
+      batch_uuid: 'b-reject',
+    });
+    const splitSpy = vi.spyOn(apiClient, 'splitPerson').mockResolvedValue({
+      new_person: { ...PERSON_EVIE, id: 9, name: 'Evie Twin' },
+      batch_uuid: 'b-split',
+    });
+
+    render(<PeopleView initialPersonId={1} onOpenLoupeWithAssets={vi.fn()} />);
+
+    expect(await screen.findByTestId('suggestions-ribbon')).toBeInTheDocument();
+
+    // Confirm suggestion 503
+    fireEvent.click(screen.getByLabelText('Confirm suggestion 503'));
+    await waitFor(() => {
+      expect(confirmSpy).toHaveBeenCalledWith(503);
+    });
+
+    // Reject suggestion 506 ("Not This Person")
+    fireEvent.click(screen.getByLabelText('Not This Person 506'));
+    await waitFor(() => {
+      expect(rejectSpy).toHaveBeenCalledWith(506, { person_id: 1 });
+    });
+
+    // Switch to Faces tab & split face 507 into "Evie Twin"
+    fireEvent.click(screen.getByRole('tab', { name: 'faces' }));
+    const selectFace507 = await screen.findByLabelText('Select face 507 for split');
+    fireEvent.click(selectFace507);
+
+    const splitInput = screen.getByLabelText('Split new person name');
+    fireEvent.change(splitInput, { target: { value: 'Evie Twin' } });
+    fireEvent.submit(splitInput.closest('form')!);
+
+    await waitFor(() => {
+      expect(splitSpy).toHaveBeenCalledWith(1, {
+        face_ids: [507],
+        new_person_name: 'Evie Twin',
+        add_negative_constraint: true,
+      });
+    });
+  });
+
+  it('Loupe f shortcut toggles face bounding-box overlay and assigns/ignores faces via popover', async () => {
+    const assignSpy = vi.spyOn(apiClient, 'assignFace').mockResolvedValue({
+      face: {
+        ...SAMPLE_FACE_UNKNOWN,
+        assignment_state: 'user_confirmed',
+        person_id: 2,
+        person_name: 'Matt',
+      },
+      batch_uuid: 'b-assign',
+    });
+    const ignoreSpy = vi.spyOn(apiClient, 'ignoreFace').mockResolvedValue({
+      face: { ...SAMPLE_FACE_SUGGESTED, assignment_state: 'ignored_non_face' },
+      batch_uuid: 'b-ignore',
+    });
+
+    render(<LoupeWithFaceShortcutHarness />);
+
+    expect(screen.queryByTestId('loupe-face-overlay')).not.toBeInTheDocument();
+
+    // Press 'f' to show face overlay
+    fireEvent.keyDown(window, { key: 'f' });
+
+    expect(await screen.findByTestId('loupe-face-overlay')).toBeInTheDocument();
+    const evieBox = screen.getByTestId('face-box-501');
+    expect(evieBox).toBeInTheDocument();
+    expect(evieBox).toHaveTextContent('Evie');
+    expect(screen.getByTestId('face-box-503')).toBeInTheDocument();
+    expect(screen.getByTestId('face-box-504')).toBeInTheDocument();
+    // Ignored non-face box must remain hidden
+    expect(screen.queryByTestId('face-box-505')).not.toBeInTheDocument();
+
+    // Click unknown face #504 and assign to existing person "Matt"
+    fireEvent.click(screen.getByTestId('face-box-504'));
+    const assignInput = await screen.findByLabelText('Assign face to person');
+    fireEvent.change(assignInput, { target: { value: 'Matt' } });
+    fireEvent.submit(assignInput.closest('form')!);
+
+    await waitFor(() => {
+      expect(assignSpy).toHaveBeenCalledWith(504, { person_id: 2 });
+    });
+
+    // Click suggested face #503 and click Ignore Non-Face
+    fireEvent.click(screen.getByTestId('face-box-503'));
+    const popover = await screen.findByTestId('face-popover');
+    fireEvent.click(within(popover).getByRole('button', { name: /Ignore Non-Face/i }));
+
+    await waitFor(() => {
+      expect(ignoreSpy).toHaveBeenCalledWith(503);
+      expect(screen.queryByTestId('face-box-503')).not.toBeInTheDocument();
+    });
+  });
+
+  it('SearchCommandBar supports multi-person person_ids AND filtering', async () => {
+    vi.spyOn(apiClient, 'getSearchFacets').mockResolvedValue({
+      cameras: [],
+      lenses: [],
+      countries: ['Germany'],
+      regions: [],
+      cities: [],
+      tags: [],
+      years: [2024],
+      media_types: ['photo'],
+      people: [
+        { id: 1, name: 'Evie', asset_count: 38 },
+        { id: 2, name: 'Matt', asset_count: 27 },
+      ],
+    });
+
+    const searchSpy = vi.spyOn(apiClient, 'search').mockResolvedValue({
+      items: [SAMPLE_ASSET],
+      total_count: 5,
+      mode: 'hybrid',
+      query_ms: 9.2,
+      next_cursor: null,
+    });
+
+    render(
+      <SearchCommandBar
+        open
+        initialSearch={EMPTY_HYBRID_SEARCH}
+        libraryId={null}
+        onClose={vi.fn()}
+        onApplySearch={vi.fn()}
+      />,
+    );
+
+    const peopleSection = await screen.findByTestId('search-people-facets');
+    fireEvent.click(within(peopleSection).getByRole('button', { name: /Evie/i }));
+    fireEvent.click(within(peopleSection).getByRole('button', { name: /Matt/i }));
+
+    await waitFor(() => {
+      expect(searchSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          person_ids: [1, 2],
+        }),
+      );
+    });
+  });
+});

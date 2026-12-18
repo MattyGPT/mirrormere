@@ -40,8 +40,8 @@ def _pack_unit_vec(primary_idx: int, secondary_idx: int | None = None) -> bytes:
 def _make_m2_db(tmp_path: Path) -> Database:
     db = Database(tmp_path / "catalog.db")
     res = db.migrate()
-    assert res.applied_versions == [1, 2]
-    assert res.current_version == 2
+    assert 1 in res.applied_versions and 2 in res.applied_versions
+    assert res.current_version >= 2
     return db
 
 

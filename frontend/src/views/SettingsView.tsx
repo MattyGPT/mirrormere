@@ -285,7 +285,11 @@ export function SettingsView({
   const allowModelSwap = boolSetting(settings, 'vlm_allow_model_swap', false);
   const reasoningModel = strSetting(settings, 'cloud_model_reasoning', 'gemini-4-neon');
   const imageModel = strSetting(settings, 'cloud_model_image', 'gemini-nano-banana-3');
-  const faceThreads = Number(strSetting(settings, 'face_cpu_threads', '8')) || 8;
+  const faceThreads = Number(strSetting(settings, 'face_cpu_threads', '4')) || 4;
+  const faceAutoAssign = Number(strSetting(settings, 'face_auto_assign_threshold', '0.62')) || 0.62;
+  const faceSuggest = Number(strSetting(settings, 'face_suggest_threshold', '0.52')) || 0.52;
+  const faceMinMargin = Number(strSetting(settings, 'face_min_margin', '0.06')) || 0.06;
+  const faceDetMinScore = Number(strSetting(settings, 'face_det_min_score', '0.60')) || 0.6;
   const vlmMissingGps = boolSetting(settings, 'vlm_infer_missing_gps', true);
   const perfProfile = strSetting(settings, 'performance_profile', 'auto');
   const pauseOnBattery = boolSetting(settings, 'pause_on_battery', true);
@@ -932,7 +936,7 @@ export function SettingsView({
                       </p>
                     </div>
 
-                    <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2">
+                    <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
                       <div className="flex items-center justify-between gap-4">
                         <div>
                           <div className="font-medium">InsightFace CPU Thread Budget</div>
@@ -959,6 +963,121 @@ export function SettingsView({
                             {faceThreads} threads
                           </span>
                         </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[var(--mm-border)]/60">
+                        <label className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-[var(--mm-fg-muted)]">Auto-Assign Similarity</span>
+                            <span className="font-mono-tabular">{faceAutoAssign.toFixed(2)}</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.45}
+                            max={0.85}
+                            step={0.01}
+                            value={faceAutoAssign}
+                            onChange={(e) =>
+                              void patchSettings(
+                                { face_auto_assign_threshold: e.target.value },
+                                `Auto-assign threshold set to ${e.target.value}`,
+                              )
+                            }
+                            aria-label="Face auto-assign threshold"
+                            className="w-full accent-[var(--mm-accent)]"
+                          />
+                        </label>
+
+                        <label className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-[var(--mm-fg-muted)]">Suggest Similarity</span>
+                            <span className="font-mono-tabular">{faceSuggest.toFixed(2)}</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.35}
+                            max={0.75}
+                            step={0.01}
+                            value={faceSuggest}
+                            onChange={(e) =>
+                              void patchSettings(
+                                { face_suggest_threshold: e.target.value },
+                                `Suggest threshold set to ${e.target.value}`,
+                              )
+                            }
+                            aria-label="Face suggest threshold"
+                            className="w-full accent-[var(--mm-accent)]"
+                          />
+                        </label>
+
+                        <label className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-[var(--mm-fg-muted)]">Min Distinct-Person Margin</span>
+                            <span className="font-mono-tabular">{faceMinMargin.toFixed(2)}</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.01}
+                            max={0.2}
+                            step={0.01}
+                            value={faceMinMargin}
+                            onChange={(e) =>
+                              void patchSettings(
+                                { face_min_margin: e.target.value },
+                                `Minimum face margin set to ${e.target.value}`,
+                              )
+                            }
+                            aria-label="Face minimum margin"
+                            className="w-full accent-[var(--mm-accent)]"
+                          />
+                        </label>
+
+                        <label className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-[var(--mm-fg-muted)]">Detection Min Score</span>
+                            <span className="font-mono-tabular">{faceDetMinScore.toFixed(2)}</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.3}
+                            max={0.9}
+                            step={0.02}
+                            value={faceDetMinScore}
+                            onChange={(e) =>
+                              void patchSettings(
+                                { face_det_min_score: e.target.value },
+                                `Face detection min score set to ${e.target.value}`,
+                              )
+                            }
+                            aria-label="Face detection min score"
+                            className="w-full accent-[var(--mm-accent)]"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="pt-2 border-t border-[var(--mm-border)]/60 flex items-center justify-between gap-3">
+                        <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                          Run deterministic Chinese Whispers clustering over unassigned faces.
+                        </div>
+                        <button
+                          type="button"
+                          disabled={savingKey === 'recluster'}
+                          onClick={async () => {
+                            setSavingKey('recluster');
+                            try {
+                              const res = await apiClient.reclusterFaces();
+                              showNotice('ok', `Face re-clustering ${res.status}`);
+                            } catch (err) {
+                              showNotice('err', `Re-cluster failed: ${String(err)}`);
+                            } finally {
+                              setSavingKey(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/25 font-medium mm-radius shrink-0"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${savingKey === 'recluster' ? 'animate-spin' : ''}`} />
+                          <span>Re-cluster Faces Now</span>
+                        </button>
                       </div>
                     </div>
 

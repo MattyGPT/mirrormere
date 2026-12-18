@@ -164,6 +164,7 @@ def list_assets(
     month: int | None = None,
     include_hidden: bool = False,
     collapse_bursts: bool = False,
+    person_ids: list[int] | None = None,
 ) -> AssetListResponse:
     """Return keyset-paginated timeline assets ordered by (captured_at_utc DESC, id DESC)."""
     clamped_limit = max(1, min(int(limit), 500))
@@ -218,6 +219,18 @@ def list_assets(
             "(a.burst_group_id IS NULL OR a.id = COALESCE(bg.best_asset_id, bg.representative_asset_id, a.id))"
         )
 
+    clean_person_ids = [int(pid) for pid in dict.fromkeys(person_ids or [])]
+    for pid in clean_person_ids:
+        base_where.append(
+            """EXISTS (
+                SELECT 1 FROM face_detections fd
+                WHERE fd.asset_id = a.id
+                  AND fd.person_id = ?
+                  AND fd.assignment_state IN ('auto_assigned', 'user_confirmed')
+            )"""
+        )
+        base_params.append(pid)
+
     if q is not None and q.strip():
         fts_expr = sanitize_fts_query(q)
         if fts_expr:
@@ -241,6 +254,7 @@ def list_assets(
         is_unfiltered_active = (
             not include_hidden
             and not collapse_bursts
+            and not clean_person_ids
             and library_id is None
             and media_type is None
             and min_rating is None
@@ -552,6 +566,10 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
         if pair_out.pair_type == "raw_jpeg":
             has_raw_pair = True
 
+    from mirrormere.db.queries.faces import list_asset_faces
+
+    asset_faces = list_asset_faces(conn, asset_id)
+
     return AssetDetail(
         id=asset_id,
         library_id=int(row["library_id"]),
@@ -595,6 +613,7 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
         location=location,
         vlm=vlm,
         pairs=pairs,
+        faces=asset_faces,
         user_caption=row["user_caption"],
         status=str(row["status"]),
     )
@@ -658,6 +677,8 @@ def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> bool:
         JOIN people p ON p.id = fd.person_id
         WHERE fd.asset_id = ?
           AND fd.assignment_state IN ('auto_assigned', 'user_confirmed')
+          AND p.merged_into_person_id IS NULL
+          AND p.is_hidden = 0
         ORDER BY p.display_name ASC
         """,
         (asset_id,),

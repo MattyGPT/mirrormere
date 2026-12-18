@@ -283,6 +283,74 @@ def _compile_smart_rule(rule: SmartRule) -> tuple[str, list[Any]]:
             return f"(NOT {exists_sql})", [sval, sval, sval]
         return exists_sql, [sval, sval, sval]
 
+    if field == "person":
+        if op not in _TEXT_OPS:
+            raise ValueError(f"Operator {op!r} is not supported for field 'person'")
+        if op == "in":
+            if not isinstance(val, list) or not val:
+                raise ValueError("Field 'person' with op 'in' requires a non-empty list")
+            id_vals: list[int] = []
+            name_vals: list[str] = []
+            for item in val:
+                if isinstance(item, int) or (isinstance(item, str) and item.strip().isdigit()):
+                    id_vals.append(int(item))
+                else:
+                    name_vals.append(str(item).strip().lower())
+            sub_clauses: list[str] = []
+            sub_params: list[Any] = []
+            if id_vals:
+                ph = ",".join("?" for _ in id_vals)
+                sub_clauses.append(f"fd.person_id IN ({ph})")
+                sub_params.extend(id_vals)
+            if name_vals:
+                ph = ",".join("?" for _ in name_vals)
+                sub_clauses.append(f"LOWER(p.display_name) IN ({ph})")
+                sub_params.extend(name_vals)
+            return (
+                f"""(EXISTS (
+                    SELECT 1 FROM face_detections fd
+                    JOIN people p ON p.id = fd.person_id
+                    WHERE fd.asset_id = a.id
+                      AND fd.assignment_state IN ('auto_assigned', 'user_confirmed')
+                      AND p.merged_into_person_id IS NULL
+                      AND ({' OR '.join(sub_clauses)})
+                ))""",
+                sub_params,
+            )
+
+        if isinstance(val, int) or (isinstance(val, str) and val.strip().isdigit()):
+            pid = int(val)
+            exists_sql = """(EXISTS (
+                SELECT 1 FROM face_detections fd
+                WHERE fd.asset_id = a.id
+                  AND fd.person_id = ?
+                  AND fd.assignment_state IN ('auto_assigned', 'user_confirmed')
+            ))"""
+            return (f"(NOT {exists_sql})" if op == "neq" else exists_sql), [pid]
+
+        sval = str(val).strip().lower()
+        if op == "contains":
+            return (
+                """(EXISTS (
+                    SELECT 1 FROM face_detections fd
+                    JOIN people p ON p.id = fd.person_id
+                    WHERE fd.asset_id = a.id
+                      AND fd.assignment_state IN ('auto_assigned', 'user_confirmed')
+                      AND p.merged_into_person_id IS NULL
+                      AND LOWER(p.display_name) LIKE ?
+                ))""",
+                [f"%{sval}%"],
+            )
+        exists_name_sql = """(EXISTS (
+            SELECT 1 FROM face_detections fd
+            JOIN people p ON p.id = fd.person_id
+            WHERE fd.asset_id = a.id
+              AND fd.assignment_state IN ('auto_assigned', 'user_confirmed')
+              AND p.merged_into_person_id IS NULL
+              AND LOWER(p.display_name) = ?
+        ))"""
+        return (f"(NOT {exists_name_sql})" if op == "neq" else exists_name_sql), [sval]
+
     if field == "text":
         if op not in ("eq", "contains"):
             raise ValueError(f"Operator {op!r} is not supported for field 'text'")

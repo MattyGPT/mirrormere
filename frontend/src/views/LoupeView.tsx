@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Crown,
+  EyeOff,
   FolderPlus,
   Info,
   Layers,
@@ -13,8 +14,10 @@ import {
   Pause,
   Play,
   RefreshCw,
+  ScanFace,
   Sparkles,
   Star,
+  UserCheck,
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
@@ -25,7 +28,9 @@ import type {
   BurstFrameItem,
   BurstGroupDetail,
   CollectionOut,
+  FaceDetectionOut,
   LocationSource,
+  PersonSummaryOut,
 } from '../api/types';
 
 interface LoupeViewProps {
@@ -52,6 +57,11 @@ interface LoupeViewProps {
   burstPickSignal?: number;
   manualCollections?: CollectionOut[];
   onAddToCollection?: (collectionId: number, assetId: number) => Promise<void> | void;
+  facesOverlayOpen?: boolean;
+  onToggleFacesOverlay?: () => void;
+  peopleList?: PersonSummaryOut[];
+  onViewPerson?: (personId: number) => void;
+  onFacesChanged?: () => void;
 }
 
 function formatBytes(bytes: number | null): string {
@@ -120,6 +130,11 @@ export function LoupeView({
   burstPickSignal = 0,
   manualCollections = [],
   onAddToCollection,
+  facesOverlayOpen = false,
+  onToggleFacesOverlay,
+  peopleList = [],
+  onViewPerson,
+  onFacesChanged,
 }: LoupeViewProps) {
   const baseAsset = detail ?? summary;
   const burstGroupId = baseAsset.burst_group_id ?? null;
@@ -129,6 +144,21 @@ export function LoupeView({
   const [pickingWinner, setPickingWinner] = useState(false);
   const [collectionMenuOpen, setCollectionMenuOpen] = useState(false);
   const [collectedNotice, setCollectedNotice] = useState<string | null>(null);
+
+  // Face Overlay & Popover State
+  const [internalFacesOpen, setInternalFacesOpen] = useState(false);
+  const showFacesOverlay = onToggleFacesOverlay ? facesOverlayOpen : internalFacesOpen;
+  const handleToggleFaces = () => {
+    if (onToggleFacesOverlay) {
+      onToggleFacesOverlay();
+    } else {
+      setInternalFacesOpen((v) => !v);
+    }
+  };
+  const [faces, setFaces] = useState<FaceDetectionOut[]>(detail?.faces ?? []);
+  const [activeFaceId, setActiveFaceId] = useState<number | null>(null);
+  const [assignNameDraft, setAssignNameDraft] = useState('');
+  const [faceActionBusy, setFaceActionBusy] = useState(false);
 
   const activeBurst = externalBurstDetail ?? fetchedBurst;
   const activeBurstFrame: BurstFrameItem | null =
@@ -219,6 +249,94 @@ export function LoupeView({
     setCaptionSaved(false);
     setCaptionDraft(detail?.user_caption ?? '');
   }, [summary.id, detail?.user_caption]);
+
+  // Sync faces from AssetDetail or fetch on demand when overlay is toggled
+  useEffect(() => {
+    setActiveFaceId(null);
+    setAssignNameDraft('');
+    if (detail?.faces) {
+      setFaces(detail.faces);
+    } else {
+      setFaces([]);
+    }
+  }, [summary.id, detail?.faces]);
+
+  useEffect(() => {
+    if (!showFacesOverlay || detail?.faces) return;
+    let cancelled = false;
+    apiClient
+      .getAssetFaces(asset.id)
+      .then((res) => {
+        if (!cancelled) setFaces(res.faces ?? []);
+      })
+      .catch(() => {
+        // ignore if faces endpoint unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showFacesOverlay, asset.id, detail?.faces]);
+
+  const updateLocalFace = (updated: FaceDetectionOut) => {
+    setFaces((prev) => prev.map((f) => (f.id === updated.id ? updated : f)));
+    onFacesChanged?.();
+  };
+
+  const handleConfirmFace = async (face: FaceDetectionOut) => {
+    setFaceActionBusy(true);
+    try {
+      const res = await apiClient.confirmFace(face.id);
+      updateLocalFace(res.face);
+      setActiveFaceId(null);
+    } finally {
+      setFaceActionBusy(false);
+    }
+  };
+
+  const handleRejectFaceBox = async (face: FaceDetectionOut) => {
+    setFaceActionBusy(true);
+    try {
+      const targetPersonId = face.person_id ?? face.suggested_person_id ?? undefined;
+      const res = await apiClient.rejectFace(face.id, targetPersonId ? { person_id: targetPersonId } : {});
+      updateLocalFace(res.face);
+      setActiveFaceId(null);
+    } finally {
+      setFaceActionBusy(false);
+    }
+  };
+
+  const handleIgnoreFaceBox = async (face: FaceDetectionOut) => {
+    setFaceActionBusy(true);
+    try {
+      const res = await apiClient.ignoreFace(face.id);
+      updateLocalFace(res.face);
+      setActiveFaceId(null);
+    } finally {
+      setFaceActionBusy(false);
+    }
+  };
+
+  const handleAssignFaceSubmit = async (face: FaceDetectionOut, e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = assignNameDraft.trim();
+    if (!trimmed) return;
+    const exactMatch = peopleList.find((p) => p.name.toLowerCase() === trimmed.toLowerCase());
+    setFaceActionBusy(true);
+    try {
+      const res = await apiClient.assignFace(
+        face.id,
+        exactMatch ? { person_id: exactMatch.id } : { new_person_name: trimmed },
+      );
+      updateLocalFace(res.face);
+      setAssignNameDraft('');
+      setActiveFaceId(null);
+    } finally {
+      setFaceActionBusy(false);
+    }
+  };
+
+  const visibleFaces = faces.filter((f) => f.assignment_state !== 'ignored_non_face');
+  const activeFace = visibleFaces.find((f) => f.id === activeFaceId) ?? null;
 
   // Handle Space shortcut toggle for video or Live Photo companion
   useEffect(() => {
@@ -376,8 +494,31 @@ export function LoupeView({
           )}
         </div>
 
-        {/* Right: Add to Collection + Inspector Toggle */}
+        {/* Right: Faces Overlay Toggle + Add to Collection + Inspector Toggle */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {!isVideo && (
+            <button
+              type="button"
+              onClick={handleToggleFaces}
+              aria-label="Toggle Face Boxes"
+              aria-pressed={showFacesOverlay}
+              title="Toggle Face Bounding-Box Overlay (f)"
+              className={`flex items-center gap-1 px-2 py-1 text-xs border mm-radius transition-colors ${
+                showFacesOverlay
+                  ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <ScanFace className="w-3.5 h-3.5" />
+              <span>Faces</span>
+              {visibleFaces.length > 0 && (
+                <span className="font-mono-tabular text-[10px] opacity-80">
+                  {visibleFaces.length}
+                </span>
+              )}
+            </button>
+          )}
+
           {onAddToCollection && manualCollections.length > 0 && (
             <div className="relative">
               <button
@@ -466,11 +607,186 @@ export function LoupeView({
                   className="max-w-full max-h-full object-contain mm-radius shadow-2xl"
                 />
               ) : imageUrl ? (
-                <img
-                  src={imageUrl}
-                  alt={asset.filename}
-                  className="max-w-full max-h-full object-contain select-none"
-                />
+                <div
+                  className="relative inline-flex max-w-full max-h-full items-center justify-center"
+                  onClick={() => setActiveFaceId(null)}
+                >
+                  <img
+                    src={imageUrl}
+                    alt={asset.filename}
+                    className="max-w-full max-h-[calc(100vh-110px)] object-contain select-none block"
+                  />
+
+                  {/* Face Bounding-Box Overlay (f) */}
+                  {showFacesOverlay && visibleFaces.length > 0 && (
+                    <div
+                      data-testid="loupe-face-overlay"
+                      className="absolute inset-0 pointer-events-none"
+                    >
+                      {visibleFaces.map((face) => {
+                        const isAssigned =
+                          face.assignment_state === 'user_confirmed' ||
+                          face.assignment_state === 'confirmed' ||
+                          face.assignment_state === 'auto_assigned';
+                        const isSuggested = face.assignment_state === 'auto_suggested';
+                        const borderClass = isAssigned
+                          ? 'border-2 border-[var(--mm-accent)]'
+                          : isSuggested
+                            ? 'border-2 border-dashed border-[var(--mm-warning)]'
+                            : 'border border-white/60';
+                        const label = isAssigned
+                          ? face.person_name ?? 'Assigned'
+                          : isSuggested
+                            ? `Suggested: ${face.suggested_person_name ?? 'Person'}`
+                            : 'Unknown';
+
+                        return (
+                          <button
+                            key={face.id}
+                            type="button"
+                            data-testid={`face-box-${face.id}`}
+                            data-state={face.assignment_state}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setActiveFaceId(face.id);
+                              setAssignNameDraft(
+                                face.person_name ?? face.suggested_person_name ?? '',
+                              );
+                            }}
+                            style={{
+                              left: `${face.bbox_x * 100}%`,
+                              top: `${face.bbox_y * 100}%`,
+                              width: `${face.bbox_w * 100}%`,
+                              height: `${face.bbox_h * 100}%`,
+                            }}
+                            className={`absolute pointer-events-auto cursor-pointer rounded-sm transition-colors hover:bg-[var(--mm-accent)]/10 ${borderClass}`}
+                          >
+                            <span
+                              className={`absolute -bottom-5 left-1/2 -translate-x-1/2 whitespace-nowrap px-1.5 py-0.5 text-[10px] font-medium rounded shadow ${
+                                isAssigned
+                                  ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                                  : isSuggested
+                                    ? 'bg-[var(--mm-warning)] text-[#11121a]'
+                                    : 'bg-black/80 text-white/90'
+                              }`}
+                            >
+                              {label}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Anchored Face Popover */}
+                  {showFacesOverlay && activeFace && (
+                    <div
+                      data-testid="face-popover"
+                      onClick={(e) => e.stopPropagation()}
+                      style={{
+                        left: `${Math.min(72, Math.max(4, activeFace.bbox_x * 100))}%`,
+                        top: `${Math.min(75, Math.max(4, (activeFace.bbox_y + activeFace.bbox_h) * 100 + 2))}%`,
+                      }}
+                      className="absolute z-20 w-64 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius p-3 text-xs space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold truncate">
+                          {activeFace.person_name
+                            ? activeFace.person_name
+                            : activeFace.suggested_person_name
+                              ? `Suggested: ${activeFace.suggested_person_name}`
+                              : 'Unknown Face'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveFaceId(null)}
+                          className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      {/* Quick Confirm / Not This Person */}
+                      <div className="flex flex-wrap gap-1.5">
+                        {activeFace.assignment_state === 'auto_suggested' && (
+                          <button
+                            type="button"
+                            disabled={faceActionBusy}
+                            onClick={() => void handleConfirmFace(activeFace)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium bg-[var(--mm-success)] text-[#11121a] rounded"
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>Confirm</span>
+                          </button>
+                        )}
+                        {(activeFace.person_id || activeFace.suggested_person_id) && (
+                          <button
+                            type="button"
+                            disabled={faceActionBusy}
+                            onClick={() => void handleRejectFaceBox(activeFace)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/12 rounded"
+                          >
+                            <X className="w-3 h-3" />
+                            <span>Not This Person</span>
+                          </button>
+                        )}
+                        {activeFace.person_id && onViewPerson && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const pid = activeFace.person_id;
+                              if (pid) onViewPerson(pid);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-accent)]/50 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/12 rounded"
+                          >
+                            <UserCheck className="w-3 h-3" />
+                            <span>View Person</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Assign / Name Person with autocomplete */}
+                      <form
+                        onSubmit={(e) => void handleAssignFaceSubmit(activeFace, e)}
+                        className="flex gap-1.5"
+                      >
+                        <input
+                          type="text"
+                          list="loupe-people-datalist"
+                          value={assignNameDraft}
+                          onChange={(e) => setAssignNameDraft(e.target.value)}
+                          placeholder="Assign or name person…"
+                          aria-label="Assign face to person"
+                          className="flex-1 h-7 px-2 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                        />
+                        <datalist id="loupe-people-datalist">
+                          {peopleList.map((p) => (
+                            <option key={p.id} value={p.name} />
+                          ))}
+                        </datalist>
+                        <button
+                          type="submit"
+                          disabled={!assignNameDraft.trim() || faceActionBusy}
+                          className="px-2.5 h-7 text-[11px] font-medium bg-[var(--mm-accent)] text-[#11121a] disabled:opacity-40 mm-radius"
+                        >
+                          Assign
+                        </button>
+                      </form>
+
+                      <div className="pt-1 border-t border-[var(--mm-border)]/70">
+                        <button
+                          type="button"
+                          disabled={faceActionBusy}
+                          onClick={() => void handleIgnoreFaceBox(activeFace)}
+                          className="inline-flex items-center gap-1 text-[11px] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                        >
+                          <EyeOff className="w-3 h-3" />
+                          <span>Ignore Non-Face</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               ) : (
                 <div className="text-xs text-[var(--mm-fg-muted)] font-mono-tabular">
                   Preview unavailable for {asset.filename}

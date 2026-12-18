@@ -176,6 +176,8 @@ describe('useVimRouter', () => {
     const cbs = {
       onNavigateView: vi.fn(),
       onToggleCommandSearch: vi.fn(),
+      onToggleFaces: vi.fn(),
+      onUndo: vi.fn(),
       onBurstPrev: vi.fn(),
       onBurstNext: vi.fn(),
       onBurstPickWinner: vi.fn(),
@@ -185,6 +187,7 @@ describe('useVimRouter', () => {
 
     for (const [second, expectedView] of [
       ['t', 'timeline'],
+      ['f', 'people'],
       ['c', 'collections'],
       ['r', 'trips'],
       ['o', 'on_this_day'],
@@ -195,19 +198,28 @@ describe('useVimRouter', () => {
       expect(cbs.onNavigateView).toHaveBeenLastCalledWith(expectedView);
     }
 
-    // Ctrl+K works even when focused inside an input
+    // Ctrl+Z triggers onUndo outside inputs, NOT inside inputs
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    expect(cbs.onUndo).toHaveBeenCalledTimes(1);
+
     const input = getByTestId('text-input');
     input.focus();
+    fireEvent.keyDown(input, { key: 'z', ctrlKey: true });
+    expect(cbs.onUndo).toHaveBeenCalledTimes(1);
+
+    // Ctrl+K works even when focused inside an input
     fireEvent.keyDown(input, { key: 'k', ctrlKey: true });
     expect(cbs.onToggleCommandSearch).toHaveBeenCalledTimes(1);
     input.blur();
 
-    // Loupe burst navigation & pick winner
+    // Loupe face toggle (f) and burst navigation & pick winner
     rerender(<RouterHarness mode="loupe" callbacks={cbs} />);
+    fireEvent.keyDown(window, { key: 'f' });
     fireEvent.keyDown(window, { key: '[' });
     fireEvent.keyDown(window, { key: ']' });
     fireEvent.keyDown(window, { key: 'b' });
 
+    expect(cbs.onToggleFaces).toHaveBeenCalledTimes(1);
     expect(cbs.onBurstPrev).toHaveBeenCalledTimes(1);
     expect(cbs.onBurstNext).toHaveBeenCalledTimes(1);
     expect(cbs.onBurstPickWinner).toHaveBeenCalledTimes(1);

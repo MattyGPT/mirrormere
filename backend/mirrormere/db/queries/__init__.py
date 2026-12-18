@@ -1,12 +1,21 @@
 """SQL query modules for Mirrormere catalog operations."""
 
-from mirrormere.db.queries import assets, collections, dedup_bursts, jobs, libraries, settings
-from mirrormere.db.queries import search as search
+from mirrormere.db.queries import (
+    assets,
+    collections,
+    dedup_bursts,
+    faces,
+    jobs,
+    libraries,
+    search,
+    settings,
+)
 
 __all__ = [
     "assets",
     "collections",
     "dedup_bursts",
+    "faces",
     "jobs",
     "libraries",
     "search",

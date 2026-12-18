@@ -21,6 +21,7 @@ from mirrormere.api.routes import (
     collections_memories,
     libraries,
     media,
+    people_faces,
     pipeline,
     search,
     settings,
@@ -153,6 +154,7 @@ def create_app(
     app.include_router(search.router)
     app.include_router(bursts_duplicates.router)
     app.include_router(collections_memories.router)
+    app.include_router(people_faces.router)
     app.include_router(media.router)
     app.include_router(libraries.router)
     app.include_router(pipeline.router)

@@ -153,6 +153,66 @@ async def get_media_proxy(request: Request, asset_id: int, tier: str) -> FileRes
     )
 
 
+@router.get("/face/{face_id}")
+async def get_media_face_crop(request: Request, face_id: int) -> FileResponse:
+    """Serve cached 160x160 face crop WebP with immutable Cache-Control, building on-demand if absent."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+
+    with db.read_conn() as conn:
+        face_row = conn.execute(
+            "SELECT id, face_crop_rel_path FROM face_detections WHERE id = ?",
+            (face_id,),
+        ).fetchone()
+    if face_row is None:
+        raise HTTPException(status_code=404, detail=f"Face {face_id} not found")
+
+    crop_path: Path | None = None
+    rel_crop = face_row["face_crop_rel_path"]
+    if rel_crop:
+        rel_str = str(rel_crop)
+        # Support paths stored relative to CACHE_DIR (e.g. 'faces/01/1.webp') or face_crops_dir
+        for base_dir in (config.cache_dir, config.face_crops_dir, config.cache_dir / "faces"):
+            try:
+                candidate = _resolve_safe_path(base_dir, rel_str)
+            except HTTPException:
+                continue
+            if candidate.is_file():
+                crop_path = candidate
+                break
+
+    if crop_path is None:
+        try:
+            from mirrormere.worker.handlers.faces import ensure_face_crop
+        except ImportError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Face crop generator is not available yet",
+            ) from exc
+
+        try:
+            generated = await asyncio.to_thread(ensure_face_crop, db, config, face_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            msg = str(exc)
+            status_code = 404 if "not found" in msg.lower() else 400
+            raise HTTPException(status_code=status_code, detail=msg) from exc
+
+        resolved_cache = config.cache_dir.expanduser().resolve()
+        candidate = Path(generated).expanduser().resolve()
+        if not candidate.is_relative_to(resolved_cache) or not candidate.is_file():
+            raise HTTPException(status_code=404, detail="Generated face crop could not be located")
+        crop_path = candidate
+
+    media_type = _FORMAT_MIME.get(crop_path.suffix.lstrip(".").lower(), "image/webp")
+    return FileResponse(
+        path=crop_path,
+        media_type=media_type,
+        headers={"Cache-Control": PROXY_CACHE_CONTROL},
+    )
+
+
 @router.get("/original/{asset_id}")
 def get_media_original(request: Request, asset_id: int) -> Response:
     """Stream an original asset file strictly O_RDONLY with anti-traversal guard and HTTP Range."""

@@ -8,6 +8,7 @@ import type {
   AssetSummary,
   CollectionOut,
   Library,
+  PersonSummaryOut,
   PipelineStatusResponse,
   SearchMode,
   SearchResponse,
@@ -28,6 +29,7 @@ import { CollectionsView } from './views/CollectionsView';
 import { DuplicatesView } from './views/DuplicatesView';
 import { LoupeView } from './views/LoupeView';
 import { OnThisDayView } from './views/OnThisDayView';
+import { PeopleView } from './views/PeopleView';
 import { PipelineDrawer } from './views/PipelineDrawer';
 import { SettingsView } from './views/SettingsView';
 import { type TimelineFilterState, TimelineView } from './views/TimelineView';
@@ -77,6 +79,9 @@ function MirrormereShell() {
   // Core catalog state
   const [libraries, setLibraries] = useState<Library[]>([]);
   const [manualCollections, setManualCollections] = useState<CollectionOut[]>([]);
+  const [peopleList, setPeopleList] = useState<PersonSummaryOut[]>([]);
+  const [focusedPersonId, setFocusedPersonId] = useState<number | null>(null);
+  const [peopleUndoSignal, setPeopleUndoSignal] = useState(0);
   const [collectionsRefreshSeq, setCollectionsRefreshSeq] = useState(0);
   const [offlineMode, setOfflineMode] = useState(false);
   const [assets, setAssets] = useState<AssetSummary[]>([]);
@@ -112,6 +117,7 @@ function MirrormereShell() {
   const [loupeDetail, setLoupeDetail] = useState<AssetDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [facesOverlayOpen, setFacesOverlayOpen] = useState(false);
   const [playToggleSeq, setPlayToggleSeq] = useState(0);
   const [burstStepSignal, setBurstStepSignal] = useState<{ dir: -1 | 1; seq: number } | null>(null);
   const [burstPickSignal, setBurstPickSignal] = useState(0);
@@ -178,6 +184,15 @@ function MirrormereShell() {
     }
   }, []);
 
+  const refreshPeopleList = useCallback(async () => {
+    try {
+      const res = await apiClient.getPeople();
+      setPeopleList(res.people ?? []);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const fetchFirstPage = useCallback(
     async (
       activeFilters: TimelineFilterState,
@@ -203,6 +218,7 @@ function MirrormereShell() {
             quality_exposure: activeHybrid.quality_exposure,
             tag: activeHybrid.tag,
             library_id: activeFilters.libraryId,
+            person_ids: activeHybrid.person_ids.length > 0 ? activeHybrid.person_ids : undefined,
             limit: 120,
           });
           if (reqId !== assetReqIdRef.current) return;
@@ -262,6 +278,7 @@ function MirrormereShell() {
             quality_exposure: hybridSearch.quality_exposure,
             tag: hybridSearch.tag,
             library_id: effectiveFilters.libraryId,
+            person_ids: hybridSearch.person_ids.length > 0 ? hybridSearch.person_ids : undefined,
             limit: 120,
             cursor: nextCursor,
           })
@@ -315,13 +332,14 @@ function MirrormereShell() {
           setBootstrapping(false);
           void refreshPipeline();
           void refreshManualCollections();
+          void refreshPeopleList();
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [setServerTheme, refreshPipeline, refreshManualCollections]);
+  }, [setServerTheme, refreshPipeline, refreshManualCollections, refreshPeopleList]);
 
   // Fetch assets & buckets when filters, hybridSearch, or collapseBursts change
   useEffect(() => {
@@ -575,6 +593,14 @@ function MirrormereShell() {
     onToggleInspector: () => {
       setInspectorOpen((prev) => !prev);
     },
+    onToggleFaces: () => {
+      setFacesOverlayOpen((prev) => !prev);
+    },
+    onUndo: () => {
+      if (activeView === 'people') {
+        setPeopleUndoSignal((s) => s + 1);
+      }
+    },
     onTogglePlay: () => {
       setPlayToggleSeq((s) => s + 1);
     },
@@ -709,6 +735,16 @@ function MirrormereShell() {
           />
         )}
 
+        {activeView === 'people' && (
+          <PeopleView
+            initialPersonId={focusedPersonId}
+            undoSignal={peopleUndoSignal}
+            onClearInitialPerson={() => setFocusedPersonId(null)}
+            onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+            onPeopleChanged={setPeopleList}
+          />
+        )}
+
         {activeView === 'collections' && (
           <CollectionsView
             onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
@@ -767,6 +803,18 @@ function MirrormereShell() {
           burstPickSignal={burstPickSignal}
           manualCollections={manualCollections}
           onAddToCollection={handleAddToCollection}
+          facesOverlayOpen={facesOverlayOpen}
+          onToggleFacesOverlay={() => setFacesOverlayOpen((prev) => !prev)}
+          peopleList={peopleList}
+          onViewPerson={(personId) => {
+            setLoupeIndex(null);
+            setLoupeSourceAssets(null);
+            setFocusedPersonId(personId);
+            setActiveView('people');
+          }}
+          onFacesChanged={() => {
+            void refreshPeopleList();
+          }}
           onBurstUpdated={() => {
             if (collapseBursts) {
               void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);

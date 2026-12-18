@@ -5,18 +5,27 @@ import type {
   AssetQueryParams,
   BootstrapResponse,
   BurstGroupDetail,
+  ClusterNameResponse,
   CollectionCreateRequest,
   CollectionListResponse,
   CollectionOut,
   CollectionUpdateRequest,
+  ConfirmAllSuggestionsResponse,
   DuplicateFilterType,
   DuplicateListResponse,
   DuplicateResolveAction,
   DuplicateResolveResponse,
+  FaceDetectionOut,
+  FaceMutationResponse,
   GeoNamesStatusResponse,
   Library,
   LocalAiProbeResponse,
   OnThisDayResponse,
+  PeopleOverviewResponse,
+  PersonDetailOut,
+  PersonMergeResponse,
+  PersonSplitResponse,
+  PersonSummaryOut,
   PipelineStatusResponse,
   SearchFacetsResponse,
   SearchQueryParams,
@@ -27,6 +36,7 @@ import type {
   ThemeResponse,
   TimelineBucketsResponse,
   TripDetectResponse,
+  UndoFaceActionResponse,
 } from './types';
 
 export const CSRF_HEADER = 'X-Mirrormere-CSRF';
@@ -155,6 +165,10 @@ export const apiClient = {
       year: params.year,
       month: params.month,
       collapse_bursts: params.collapse_bursts,
+      person_ids:
+        params.person_ids && params.person_ids.length > 0
+          ? params.person_ids.join(',')
+          : undefined,
     });
     return request<AssetListResponse>(`/api/assets${qs}`);
   },
@@ -299,6 +313,10 @@ export const apiClient = {
       quality_framing: params.quality_framing,
       tag: params.tag,
       library_id: params.library_id,
+      person_ids:
+        params.person_ids && params.person_ids.length > 0
+          ? params.person_ids.join(',')
+          : undefined,
       limit: params.limit ?? 120,
       cursor: params.cursor,
     });
@@ -437,6 +455,167 @@ export const apiClient = {
     return request<{ ok: boolean }>('/api/memories/dismiss', {
       method: 'POST',
       body: JSON.stringify({ memory_key: memoryKey }),
+    });
+  },
+
+  // --------------------------------------------------------------------------
+  // Milestone 3: Deterministic People & Face Management
+  // --------------------------------------------------------------------------
+
+  async getPeople(): Promise<PeopleOverviewResponse> {
+    return request<PeopleOverviewResponse>('/api/people');
+  },
+
+  async getPerson(personId: number): Promise<PersonDetailOut> {
+    return request<PersonDetailOut>(`/api/people/${encodeURIComponent(String(personId))}`);
+  },
+
+  async getPersonAssets(
+    personId: number,
+    params: { cursor?: string | null; limit?: number } = {},
+  ): Promise<AssetListResponse> {
+    const qs = buildQuery({
+      cursor: params.cursor,
+      limit: params.limit ?? 120,
+    });
+    return request<AssetListResponse>(
+      `/api/people/${encodeURIComponent(String(personId))}/assets${qs}`,
+    );
+  },
+
+  async updatePerson(
+    personId: number,
+    patch: { name?: string; is_favorite?: boolean; cover_face_id?: number },
+  ): Promise<PersonSummaryOut> {
+    return request<PersonSummaryOut>(`/api/people/${encodeURIComponent(String(personId))}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  async mergePeople(payload: {
+    source_person_ids: number[];
+    target_person_id: number;
+  }): Promise<PersonMergeResponse> {
+    return request<PersonMergeResponse>('/api/people/merge', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async splitPerson(
+    personId: number,
+    payload: {
+      face_ids: number[];
+      new_person_name?: string;
+      add_negative_constraint?: boolean;
+    },
+  ): Promise<PersonSplitResponse> {
+    return request<PersonSplitResponse>(
+      `/api/people/${encodeURIComponent(String(personId))}/split`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  async pinPersonExemplar(
+    personId: number,
+    payload: { face_id: number; set_as_cover?: boolean },
+  ): Promise<PersonDetailOut> {
+    return request<PersonDetailOut>(
+      `/api/people/${encodeURIComponent(String(personId))}/prototypes/pin`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  async confirmAllPersonSuggestions(personId: number): Promise<ConfirmAllSuggestionsResponse> {
+    return request<ConfirmAllSuggestionsResponse>(
+      `/api/people/${encodeURIComponent(String(personId))}/suggestions/confirm-all`,
+      { method: 'POST' },
+    );
+  },
+
+  async undoFaceAction(batchUuid?: string): Promise<UndoFaceActionResponse> {
+    return request<UndoFaceActionResponse>('/api/people/undo', {
+      method: 'POST',
+      body: JSON.stringify(batchUuid ? { batch_uuid: batchUuid } : {}),
+    });
+  },
+
+  async nameCluster(
+    clusterId: number,
+    payload: { name?: string; person_id?: number },
+  ): Promise<ClusterNameResponse> {
+    return request<ClusterNameResponse>(
+      `/api/people/clusters/${encodeURIComponent(String(clusterId))}/name`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  async ignoreCluster(clusterId: number): Promise<{ batch_uuid: string }> {
+    return request<{ batch_uuid: string }>(
+      `/api/people/clusters/${encodeURIComponent(String(clusterId))}/ignore`,
+      { method: 'POST' },
+    );
+  },
+
+  async getAssetFaces(assetId: number): Promise<{ faces: FaceDetectionOut[] }> {
+    return request<{ faces: FaceDetectionOut[] }>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/faces`,
+    );
+  },
+
+  async assignFace(
+    faceId: number,
+    payload: { person_id?: number; new_person_name?: string },
+  ): Promise<FaceMutationResponse> {
+    return request<FaceMutationResponse>(
+      `/api/faces/${encodeURIComponent(String(faceId))}/assign`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  async confirmFace(faceId: number): Promise<FaceMutationResponse> {
+    return request<FaceMutationResponse>(
+      `/api/faces/${encodeURIComponent(String(faceId))}/confirm`,
+      { method: 'POST' },
+    );
+  },
+
+  async rejectFace(
+    faceId: number,
+    payload?: { person_id?: number },
+  ): Promise<FaceMutationResponse> {
+    return request<FaceMutationResponse>(
+      `/api/faces/${encodeURIComponent(String(faceId))}/reject`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      },
+    );
+  },
+
+  async ignoreFace(faceId: number): Promise<FaceMutationResponse> {
+    return request<FaceMutationResponse>(
+      `/api/faces/${encodeURIComponent(String(faceId))}/ignore`,
+      { method: 'POST' },
+    );
+  },
+
+  async reclusterFaces(): Promise<{ status: 'queued' | 'completed'; job_id?: number }> {
+    return request<{ status: 'queued' | 'completed'; job_id?: number }>('/api/people/recluster', {
+      method: 'POST',
     });
   },
 };

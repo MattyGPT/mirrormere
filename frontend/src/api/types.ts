@@ -89,6 +89,7 @@ export interface AssetQueryParams {
   year?: number | null;
   month?: number | null;
   collapse_bursts?: boolean;
+  person_ids?: number[] | null;
 }
 
 export interface TimelineBucket {
@@ -157,6 +158,7 @@ export interface AssetDetail extends AssetSummary {
   vlm: AssetVlmAnnotation | null;
   pairs: AssetPairInfo[];
   user_caption: string | null;
+  faces?: FaceDetectionOut[];
 }
 
 export interface AssetPatchRequest {
@@ -291,6 +293,7 @@ export interface SearchQueryParams {
   quality_framing?: string | null;
   tag?: string | null;
   library_id?: number | null;
+  person_ids?: number[] | null;
   limit?: number;
   cursor?: string | null;
 }
@@ -310,6 +313,12 @@ export interface SearchResponse {
   next_cursor: string | null;
 }
 
+export interface SearchFacetPerson {
+  id: number;
+  name: string;
+  asset_count: number;
+}
+
 export interface SearchFacetsResponse {
   cameras: string[];
   lenses: string[];
@@ -319,6 +328,7 @@ export interface SearchFacetsResponse {
   tags: string[];
   years: number[];
   media_types: string[];
+  people?: SearchFacetPerson[];
 }
 
 export interface BurstGroupOut {
@@ -378,6 +388,7 @@ export type SmartRuleField =
   | 'quality_exposure'
   | 'quality_framing'
   | 'has_vlm'
+  | 'person'
   | 'text';
 
 export type SmartRuleOp = 'eq' | 'neq' | 'gte' | 'lte' | 'contains' | 'in';
@@ -443,4 +454,126 @@ export interface OnThisDayResponse {
   month: number;
   day: number;
   groups: OnThisDayYearGroup[];
+}
+
+// ============================================================================
+// Milestone 3: Deterministic People & Face Management
+// ============================================================================
+
+export type FaceAssignmentState =
+  | 'user_confirmed'
+  | 'confirmed'
+  | 'auto_assigned'
+  | 'auto_suggested'
+  | 'unassigned'
+  | 'user_rejected'
+  | 'ignored_non_face'
+  | string;
+
+export interface FaceDetectionOut {
+  id: number;
+  asset_id: number;
+  bbox_x: number;
+  bbox_y: number;
+  bbox_w: number;
+  bbox_h: number;
+  det_score: number;
+  quality_score: number | null;
+  cluster_eligible: boolean;
+  assignment_state: FaceAssignmentState;
+  person_id: number | null;
+  person_name: string | null;
+  suggested_person_id: number | null;
+  suggested_person_name: string | null;
+  suggestion_confidence: number | null;
+  cluster_id: number | null;
+  crop_url: string | null;
+  is_exemplar: boolean;
+}
+
+export interface PersonPrototypeOut {
+  id?: number;
+  person_id?: number;
+  prototype_type?: string;
+  source_face_id?: number | null;
+  sample_count?: number;
+  face_count?: number;
+  era_year_start?: number | null;
+  era_year_end?: number | null;
+  crop_url?: string | null;
+  updated_at?: string | null;
+}
+
+export interface PersonSummaryOut {
+  id: number;
+  name: string;
+  face_count: number;
+  asset_count: number;
+  suggestion_count: number;
+  cover_face_id: number | null;
+  cover_crop_url: string | null;
+  is_favorite: boolean;
+  created_at: string;
+}
+
+export interface PersonDetailOut extends PersonSummaryOut {
+  prototypes: PersonPrototypeOut[];
+  suggestions: FaceDetectionOut[];
+  recent_faces: FaceDetectionOut[];
+}
+
+export interface FaceClusterOut {
+  id: number;
+  face_count: number;
+  sample_faces: FaceDetectionOut[];
+  suggested_person_id: number | null;
+  suggested_person_name: string | null;
+  suggestion_confidence: number | null;
+}
+
+export interface PeopleStats {
+  total_faces: number;
+  assigned_faces: number;
+  suggested_faces: number;
+  unnamed_clusters: number;
+  named_people: number;
+}
+
+export interface PeopleOverviewResponse {
+  people: PersonSummaryOut[];
+  clusters: FaceClusterOut[];
+  latest_undo_batch_uuid: string | null;
+  stats: PeopleStats;
+}
+
+export interface PersonMergeResponse {
+  target_person: PersonSummaryOut;
+  batch_uuid: string;
+}
+
+export interface PersonSplitResponse {
+  new_person?: PersonSummaryOut | null;
+  batch_uuid: string;
+}
+
+export interface ConfirmAllSuggestionsResponse {
+  confirmed_count: number;
+  batch_uuid: string;
+}
+
+export interface UndoFaceActionResponse {
+  undone_batch_uuid: string;
+  action_type: string;
+  affected_faces: number;
+  affected_people: number;
+}
+
+export interface ClusterNameResponse {
+  person: PersonSummaryOut;
+  batch_uuid: string;
+}
+
+export interface FaceMutationResponse {
+  face: FaceDetectionOut;
+  batch_uuid: string;
 }

@@ -9,6 +9,7 @@ import {
   Search,
   Settings,
   Sparkles,
+  Users,
 } from 'lucide-react';
 import type { NavView } from '../keyboard/useVimRouter';
 
@@ -29,6 +30,7 @@ const NAV_ITEMS: Array<{
   icon: typeof Images;
 }> = [
   { id: 'timeline', label: 'Timeline', shortcut: 'g t', icon: Images },
+  { id: 'people', label: 'People', shortcut: 'g f', icon: Users },
   { id: 'collections', label: 'Collections', shortcut: 'g c', icon: FolderKanban },
   { id: 'trips', label: 'Trips', shortcut: 'g r', icon: Compass },
   { id: 'on_this_day', label: 'On This Day', shortcut: 'g o', icon: CalendarHeart },

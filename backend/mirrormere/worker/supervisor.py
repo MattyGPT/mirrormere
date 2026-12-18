@@ -20,15 +20,24 @@ from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries.jobs import heartbeat_job, reap_stale_leases
 from mirrormere.db.queries.settings import get_settings_version
+from mirrormere.worker.handlers.faces import FaceEngine
 from mirrormere.worker.handlers.metadata import ExifToolPool
 from mirrormere.worker.handlers.scanner import LibraryWatcher
 from mirrormere.worker.handlers.vlm_local import (
     DEFAULT_LLAMA_BASE_URL,
     _read_setting_with_aliases,
 )
-from mirrormere.worker.queue import DEFAULT_WORKER_LANES, JobExecutionContext, process_one_job
+from mirrormere.worker.queue import JobExecutionContext, process_one_job
 
 logger = logging.getLogger(__name__)
+
+SUPERVISOR_DEFAULT_LANES: tuple[str, ...] = (
+    "ui_urgent",
+    "ingest_fast",
+    "thumbs",
+    "face_cpu",
+    "vlm_local",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +52,7 @@ class WorkerRuntimeConfig:
     vlm_yield_on_busy: bool = True
     vlm_missing_gps_fallback: bool = True
     proxy_cache_max_gib: float = 30.0
+    face_cpu_threads: int = 4
     performance_profile: str = "auto"
     pause_on_battery: bool = True
     offline_mode: bool = False
@@ -147,7 +157,7 @@ class WorkerSupervisor:
         db: Database,
         config: BootstrapConfig,
         *,
-        lanes: Sequence[str] = DEFAULT_WORKER_LANES,
+        lanes: Sequence[str] = SUPERVISOR_DEFAULT_LANES,
         poll_interval_s: float = 0.25,
         settings_poll_s: float = 1.0,
         reaper_interval_s: float = 30.0,
@@ -158,6 +168,7 @@ class WorkerSupervisor:
         http_client: httpx.Client | None = None,
         geonames_db_path: Path | None = None,
         embedder: Callable[[str], Any] | None = None,
+        face_engine: FaceEngine | None = None,
     ) -> None:
         self.db = db
         self.config = config
@@ -172,6 +183,7 @@ class WorkerSupervisor:
         self._http_client = http_client
         self._geonames_db_path = geonames_db_path
         self._embedder = embedder
+        self._face_engine = face_engine
 
         self.stop_event = threading.Event()
         self._state_lock = threading.RLock()
@@ -261,6 +273,12 @@ class WorkerSupervisor:
                 )
             except ValueError:
                 proxy_cache_max_gib = 30.0
+            try:
+                face_cpu_threads = max(
+                    1, int(_read_setting_with_aliases(rconn, ("face_cpu_threads",), "4"))
+                )
+            except ValueError:
+                face_cpu_threads = 4
             performance_profile = _read_setting_with_aliases(
                 rconn, ("performance_profile",), "auto"
             ).strip()
@@ -305,6 +323,7 @@ class WorkerSupervisor:
             vlm_yield_on_busy=vlm_yield_on_busy,
             vlm_missing_gps_fallback=vlm_missing_gps_fallback,
             proxy_cache_max_gib=proxy_cache_max_gib,
+            face_cpu_threads=face_cpu_threads,
             performance_profile=performance_profile,
             pause_on_battery=pause_on_battery,
             offline_mode=offline_mode,
@@ -419,6 +438,7 @@ class WorkerSupervisor:
                 http_client=self._http_client,
                 geonames_db_path=self._geonames_db_path,
                 embedder=self._embedder,
+                face_engine=self._face_engine,
             )
 
             self._runtime_config = self._load_runtime_config()

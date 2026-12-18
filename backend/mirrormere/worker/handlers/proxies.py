@@ -459,6 +459,7 @@ def generate_proxies_for_asset(
     *,
     tiers: tuple[str, ...] = ("micro_320", "grid_640"),
     enqueue_burst_group: bool = True,
+    enqueue_face_detect: bool = True,
 ) -> dict[str, Path]:
     """Generate one or more proxy tiers for an asset (thumb_gen handler)."""
     results: dict[str, Path] = {}
@@ -466,23 +467,36 @@ def generate_proxies_for_asset(
         if tier in PROXY_TIERS:
             results[tier] = ensure_proxy(db, config, asset_id, tier)
 
-    if enqueue_burst_group and results:
+    if (enqueue_burst_group or enqueue_face_detect) and results:
         with db.read_conn() as rconn:
             row = rconn.execute(
-                "SELECT library_id FROM assets WHERE id = ?",
+                "SELECT library_id, media_type, primary_asset_id FROM assets WHERE id = ?",
                 (asset_id,),
             ).fetchone()
         if row is not None:
             lib_id = int(row["library_id"])
+            is_top_level_photo = (
+                str(row["media_type"]) == "photo" and row["primary_asset_id"] is None
+            )
             with db.write_tx() as wconn:
-                enqueue_job(
-                    wconn,
-                    lane="ingest_fast",
-                    job_type="burst_group",
-                    dedupe_key=f"burst_group:{lib_id}",
-                    priority=250,
-                    payload={"library_id": lib_id},
-                )
+                if enqueue_burst_group:
+                    enqueue_job(
+                        wconn,
+                        lane="ingest_fast",
+                        job_type="burst_group",
+                        dedupe_key=f"burst_group:{lib_id}",
+                        priority=250,
+                        payload={"library_id": lib_id},
+                    )
+                if enqueue_face_detect and is_top_level_photo:
+                    enqueue_job(
+                        wconn,
+                        lane="face_cpu",
+                        job_type="face_detect",
+                        dedupe_key=f"face_detect:{asset_id}",
+                        priority=150,
+                        asset_id=asset_id,
+                    )
     return results
 
 

@@ -18,6 +18,7 @@ from mirrormere.db.connection import Database
 from mirrormere.db.queries.jobs import claim_job, complete_job, fail_job
 from mirrormere.worker.handlers.bursts_dedup import recompute_duplicates_and_bursts
 from mirrormere.worker.handlers.embeddings import process_text_embed
+from mirrormere.worker.handlers.faces import FaceEngine, process_face_detect, run_face_clustering
 from mirrormere.worker.handlers.geonames import resolve_asset_location
 from mirrormere.worker.handlers.metadata import ExifToolPool, extract_metadata
 from mirrormere.worker.handlers.proxies import generate_proxies_for_asset
@@ -52,6 +53,7 @@ class JobExecutionContext:
     http_client: httpx.Client | None = None
     geonames_db_path: Path | None = None
     embedder: Callable[[str], Any] | None = None
+    face_engine: FaceEngine | None = None
 
 
 def _parse_payload(raw_json: str | None) -> dict[str, Any]:
@@ -190,6 +192,22 @@ def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
         )
         return
 
+    if job_type == "face_detect":
+        if asset_id is None:
+            raise ValueError("face_detect job missing asset_id")
+        process_face_detect(
+            ctx.db,
+            ctx.config,
+            asset_id,
+            face_engine=ctx.face_engine,
+            enqueue_downstream=bool(payload.get("enqueue_downstream", True)),
+        )
+        return
+
+    if job_type == "face_cluster":
+        run_face_clustering(ctx.db)
+        return
+
     raise ValueError(f"Unsupported job_type: {job_type!r}")
 
 
@@ -292,6 +310,7 @@ def run_worker_once(
     exiftool_pool: ExifToolPool | None = None,
     geonames_db_path: Path | None = None,
     embedder: Callable[[str], Any] | None = None,
+    face_engine: FaceEngine | None = None,
     retry_delay_ms: int = 5_000,
     circuit_threshold: int = 3,
     circuit_base_backoff_ms: int = 15_000,
@@ -317,6 +336,7 @@ def run_worker_once(
         http_client=http_client,
         geonames_db_path=geonames_db_path,
         embedder=embedder,
+        face_engine=face_engine,
     )
 
     processed = 0

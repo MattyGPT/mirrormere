@@ -364,6 +364,7 @@ def _build_filter_clauses(
     quality_exposure: str | None = None,
     quality_framing: str | None = None,
     tag: str | None = None,
+    person_ids: list[int] | None = None,
 ) -> tuple[list[str], list[Any]]:
     where: list[str] = ["a.status = 'active'", "a.primary_asset_id IS NULL"]
     params: list[Any] = []
@@ -444,6 +445,17 @@ def _build_filter_clauses(
             )"""
         )
         params.extend([t_clean, t_clean, t_clean])
+
+    for pid in dict.fromkeys(int(p) for p in (person_ids or [])):
+        where.append(
+            """EXISTS (
+                SELECT 1 FROM face_detections fd
+                WHERE fd.asset_id = a.id
+                  AND fd.person_id = ?
+                  AND fd.assignment_state IN ('auto_assigned', 'user_confirmed')
+            )"""
+        )
+        params.append(pid)
 
     return where, params
 
@@ -609,6 +621,7 @@ def hybrid_search(
     quality_framing: str | None = None,
     tag: str | None = None,
     library_id: int | None = None,
+    person_ids: list[int] | None = None,
     limit: int = 120,
     cursor: str | None = None,
     k_rrf: float = 60.0,
@@ -654,6 +667,7 @@ def hybrid_search(
         quality_exposure=quality_exposure,
         quality_framing=quality_framing,
         tag=tag,
+        person_ids=person_ids,
     )
     where_sql = " AND ".join(filter_where)
 
@@ -1033,6 +1047,31 @@ def get_search_facets(
         ).fetchall()
     ]
 
+    people_facets = [
+        {
+            "id": int(r["id"]),
+            "name": str(r["display_name"]),
+            "asset_count": int(r["asset_count"]),
+        }
+        for r in conn.execute(
+            f"""
+            SELECT p.id, p.display_name, COUNT(DISTINCT fd.asset_id) AS asset_count
+            FROM people p
+            JOIN face_detections fd ON fd.person_id = p.id
+            JOIN assets a ON a.id = fd.asset_id
+            WHERE p.is_hidden = 0
+              AND p.merged_into_person_id IS NULL
+              AND fd.assignment_state IN ('auto_assigned', 'user_confirmed')
+              AND a.status = 'active'
+              AND a.primary_asset_id IS NULL
+              {lib_clause}
+            GROUP BY p.id
+            ORDER BY asset_count DESC, p.sort_name ASC
+            """,
+            params,
+        ).fetchall()
+    ]
+
     return SearchFacetsResponse(
         cameras=cameras,
         lenses=lenses,
@@ -1042,6 +1081,7 @@ def get_search_facets(
         tags=sorted(tag_set, key=str.lower),
         years=years,
         media_types=media_types,
+        people=people_facets,
     )
 
 

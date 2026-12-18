@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import type { AssetFlag } from '../api/types';
 
 export type RouterMode = 'grid' | 'loupe' | 'settings' | 'help' | 'search';
-export type NavView = 'timeline' | 'collections' | 'trips' | 'on_this_day' | 'duplicates';
+export type NavView = 'timeline' | 'people' | 'collections' | 'trips' | 'on_this_day' | 'duplicates';
 
 export interface VimRouterCallbacks {
   mode: RouterMode;
@@ -24,6 +24,8 @@ export interface VimRouterCallbacks {
   onToggleHelp?: () => void;
   onToggleInspector?: () => void;
   onTogglePlay?: () => void;
+  onToggleFaces?: () => void;
+  onUndo?: () => void;
   onBurstPrev?: () => void;
   onBurstNext?: () => void;
   onBurstPickWinner?: () => void;
@@ -95,6 +97,21 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         return;
       }
 
+      // Ctrl+Z / Cmd+Z (outside text inputs) triggers transactional Undo (e.g. PeopleView)
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === 'z'
+      ) {
+        if (cb.onUndo && cb.mode === 'grid') {
+          event.preventDefault();
+          clearPrefix();
+          cb.onUndo();
+          return;
+        }
+      }
+
       // Ignore modified combos (except Shift for ? and G)
       if (event.ctrlKey || event.metaKey || event.altKey) {
         clearPrefix();
@@ -144,6 +161,11 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         if (key === 't') {
           event.preventDefault();
           cb.onNavigateView?.('timeline');
+          return;
+        }
+        if (key === 'f') {
+          event.preventDefault();
+          cb.onNavigateView?.('people');
           return;
         }
         if (key === 'c') {
@@ -267,6 +289,10 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
           case 'i':
             event.preventDefault();
             cb.onToggleInspector?.();
+            return;
+          case 'f':
+            event.preventDefault();
+            cb.onToggleFaces?.();
             return;
           case ' ':
             event.preventDefault();

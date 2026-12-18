@@ -22,6 +22,32 @@ from mirrormere.models import (
 router = APIRouter(prefix="/api/assets", tags=["assets"])
 
 
+def parse_person_ids_param(raw: str | None) -> list[int] | None:
+    """Parse a comma-separated person_ids query string (e.g. '1,2') into validated ints."""
+    if raw is None or not raw.strip():
+        return None
+    parsed: list[int] = []
+    for token in raw.split(","):
+        cleaned = token.strip()
+        if not cleaned:
+            continue
+        try:
+            pid = int(cleaned)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid person_ids parameter: {raw!r} (expected comma-separated integers)",
+            ) from exc
+        if pid <= 0:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid person_ids parameter: {raw!r} (IDs must be positive integers)",
+            )
+        if pid not in parsed:
+            parsed.append(pid)
+    return parsed or None
+
+
 @router.get("", response_model=AssetListResponse)
 def list_assets_endpoint(
     request: Request,
@@ -39,8 +65,10 @@ def list_assets_endpoint(
     month: Annotated[int | None, Query(ge=1, le=12)] = None,
     include_hidden: Annotated[bool, Query()] = False,
     collapse_bursts: Annotated[bool, Query()] = False,
+    person_ids: Annotated[str | None, Query()] = None,
 ) -> AssetListResponse:
     """Return keyset-paginated timeline assets ordered newest-first."""
+    parsed_person_ids = parse_person_ids_param(person_ids)
     db: Database = request.app.state.db
     try:
         with db.read_conn() as conn:
@@ -60,6 +88,7 @@ def list_assets_endpoint(
                 month=month,
                 include_hidden=include_hidden,
                 collapse_bursts=collapse_bursts,
+                person_ids=parsed_person_ids,
             )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -27,6 +27,7 @@ const GROUPS: ShortcutGroup[] = [
     items: [
       { keys: ['h', 'l'], desc: 'Previous / Next photo (or ← / →)' },
       { keys: ['i'], desc: 'Toggle right EXIF / Geo / VLM Inspector' },
+      { keys: ['f'], desc: 'Toggle Face Bounding-Box Overlay' },
       { keys: ['Space'], desc: 'Play / Pause video or Live Photo motion' },
       { keys: ['[', ']'], desc: 'Step Previous / Next burst frame' },
       { keys: ['b'], desc: 'Pick current frame as Burst Winner' },
@@ -37,6 +38,7 @@ const GROUPS: ShortcutGroup[] = [
     title: 'Views & Panels (g + key)',
     items: [
       { keys: ['g t'], desc: 'Go to Timeline' },
+      { keys: ['g f'], desc: 'Go to People & Faces' },
       { keys: ['g c'], desc: 'Go to Collections (Manual & Smart)' },
       { keys: ['g r'], desc: 'Go to Trips' },
       { keys: ['g o'], desc: 'Go to On This Day memories' },
@@ -50,6 +52,7 @@ const GROUPS: ShortcutGroup[] = [
       { keys: ['1', '…', '5'], desc: 'Set star rating (1–5)' },
       { keys: ['0'], desc: 'Clear star rating' },
       { keys: ['p', 'x', 'u'], desc: 'Pick / Reject / Clear flag' },
+      { keys: ['Ctrl+Z'], desc: 'Undo last People/Face action' },
       { keys: [','], desc: 'Open Settings (also Ctrl+,)' },
       { keys: ['?'], desc: 'Toggle this Keyboard Shortcuts guide' },
       { keys: ['Esc'], desc: 'Close overlay, modal, or blur input' },

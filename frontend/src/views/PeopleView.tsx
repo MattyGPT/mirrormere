@@ -1,0 +1,1092 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Check,
+  CheckCheck,
+  EyeOff,
+  GitMerge,
+  Image as ImageIcon,
+  Pencil,
+  Pin,
+  RefreshCw,
+  Scissors,
+  Sparkles,
+  Undo2,
+  UserCheck,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
+import { apiClient } from '../api/client';
+import type {
+  AssetSummary,
+  FaceClusterOut,
+  PeopleOverviewResponse,
+  PersonDetailOut,
+  PersonSummaryOut,
+} from '../api/types';
+
+interface PeopleViewProps {
+  initialPersonId?: number | null;
+  undoSignal?: number;
+  onClearInitialPerson?: () => void;
+  onOpenLoupeWithAssets: (assets: AssetSummary[], index: number) => void;
+  onPeopleChanged?: (people: PersonSummaryOut[]) => void;
+}
+
+export function PeopleView({
+  initialPersonId = null,
+  undoSignal = 0,
+  onClearInitialPerson,
+  onOpenLoupeWithAssets,
+  onPeopleChanged,
+}: PeopleViewProps) {
+  const [overview, setOverview] = useState<PeopleOverviewResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Merge multi-select state
+  const [selectedPersonIds, setSelectedPersonIds] = useState<number[]>([]);
+  const [mergeTargetId, setMergeTargetId] = useState<number | null>(null);
+
+  // Cluster naming drafts keyed by cluster.id
+  const [clusterNameDrafts, setClusterNameDrafts] = useState<Record<number, string>>({});
+  const [clusterAssignDrafts, setClusterAssignDrafts] = useState<Record<number, string>>({});
+
+  // Person Detail sub-view
+  const [selectedPersonId, setSelectedPersonId] = useState<number | null>(initialPersonId);
+  const [personDetail, setPersonDetail] = useState<PersonDetailOut | null>(null);
+  const [personAssets, setPersonAssets] = useState<AssetSummary[]>([]);
+  const [detailTab, setDetailTab] = useState<'photos' | 'faces'>('photos');
+  const [loadingDetail, setLoadingDetail] = useState(false);
+
+  // Inline rename state
+  const [editingName, setEditingName] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
+
+  // Split faces state
+  const [selectedFaceIds, setSelectedFaceIds] = useState<number[]>([]);
+  const [splitNameDraft, setSplitNameDraft] = useState('');
+  const [splitAddNegative, setSplitAddNegative] = useState(true);
+
+  const lastUndoSignalRef = useRef<number>(undoSignal);
+
+  const showToast = useCallback((text: string) => {
+    setToast(text);
+  }, []);
+
+  const loadOverview = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await apiClient.getPeople();
+      setOverview(res);
+      onPeopleChanged?.(res.people ?? []);
+    } catch {
+      setOverview(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [onPeopleChanged]);
+
+  const loadPersonDetail = useCallback(async (personId: number) => {
+    setLoadingDetail(true);
+    try {
+      const [detailRes, assetsRes] = await Promise.all([
+        apiClient.getPerson(personId),
+        apiClient.getPersonAssets(personId, { limit: 120 }),
+      ]);
+      setPersonDetail(detailRes);
+      setPersonAssets(assetsRes.items ?? []);
+      setRenameDraft(detailRes.name);
+      setSelectedFaceIds([]);
+      setSplitNameDraft('');
+    } catch {
+      setPersonDetail(null);
+      setPersonAssets([]);
+    } finally {
+      setLoadingDetail(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadOverview();
+  }, [loadOverview]);
+
+  useEffect(() => {
+    if (initialPersonId !== null) {
+      setSelectedPersonId(initialPersonId);
+      setDetailTab('photos');
+    }
+  }, [initialPersonId]);
+
+  useEffect(() => {
+    if (selectedPersonId !== null) {
+      void loadPersonDetail(selectedPersonId);
+    } else {
+      setPersonDetail(null);
+      setPersonAssets([]);
+    }
+  }, [selectedPersonId, loadPersonDetail]);
+
+  const handleUndo = useCallback(async () => {
+    const batchUuid = overview?.latest_undo_batch_uuid ?? undefined;
+    setBusy('undo');
+    try {
+      const res = await apiClient.undoFaceAction(batchUuid);
+      showToast(
+        `Undid ${res.action_type} (${res.affected_faces} faces, ${res.affected_people} people)`,
+      );
+      await loadOverview();
+      if (selectedPersonId !== null) {
+        await loadPersonDetail(selectedPersonId);
+      }
+    } catch (err) {
+      showToast(`Undo failed: ${String(err)}`);
+    } finally {
+      setBusy(null);
+    }
+  }, [overview?.latest_undo_batch_uuid, showToast, loadOverview, selectedPersonId, loadPersonDetail]);
+
+  // Trigger undo when Ctrl+Z signal increments from App's vim router
+  useEffect(() => {
+    if (undoSignal === lastUndoSignalRef.current) return;
+    lastUndoSignalRef.current = undoSignal;
+    if (overview?.latest_undo_batch_uuid) {
+      void handleUndo();
+    }
+  }, [undoSignal, overview?.latest_undo_batch_uuid, handleUndo]);
+
+  const toggleSelectPerson = (personId: number) => {
+    setSelectedPersonIds((prev) => {
+      const next = prev.includes(personId)
+        ? prev.filter((id) => id !== personId)
+        : [...prev, personId];
+      if (next.length > 0 && (!mergeTargetId || !next.includes(mergeTargetId))) {
+        setMergeTargetId(next[0]!);
+      } else if (next.length === 0) {
+        setMergeTargetId(null);
+      }
+      return next;
+    });
+  };
+
+  const handleMergeSelected = async () => {
+    if (selectedPersonIds.length < 2) return;
+    const targetId =
+      mergeTargetId && selectedPersonIds.includes(mergeTargetId)
+        ? mergeTargetId
+        : selectedPersonIds[0]!;
+    const sourceIds = selectedPersonIds.filter((id) => id !== targetId);
+    setBusy('merge');
+    try {
+      const res = await apiClient.mergePeople({
+        source_person_ids: sourceIds,
+        target_person_id: targetId,
+      });
+      setSelectedPersonIds([]);
+      setMergeTargetId(null);
+      showToast(`Merged into "${res.target_person.name}" (Ctrl+Z to undo)`);
+      await loadOverview();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleNameCluster = async (cluster: FaceClusterOut) => {
+    const name = (clusterNameDrafts[cluster.id] ?? '').trim();
+    if (!name) return;
+    setBusy(`cluster-${cluster.id}`);
+    try {
+      const res = await apiClient.nameCluster(cluster.id, { name });
+      setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
+      showToast(`Named cluster as "${res.person.name}"`);
+      await loadOverview();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleAssignClusterToExisting = async (cluster: FaceClusterOut) => {
+    const rawId = clusterAssignDrafts[cluster.id];
+    if (!rawId) return;
+    setBusy(`cluster-assign-${cluster.id}`);
+    try {
+      const res = await apiClient.nameCluster(cluster.id, { person_id: Number(rawId) });
+      setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
+      showToast(`Assigned cluster to "${res.person.name}"`);
+      await loadOverview();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleIgnoreCluster = async (clusterId: number) => {
+    setBusy(`cluster-ignore-${clusterId}`);
+    try {
+      await apiClient.ignoreCluster(clusterId);
+      showToast('Cluster ignored (Ctrl+Z to undo)');
+      await loadOverview();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRecluster = async () => {
+    setBusy('recluster');
+    try {
+      const res = await apiClient.reclusterFaces();
+      showToast(`Face clustering ${res.status}`);
+      await loadOverview();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRenamePerson = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!personDetail) return;
+    const trimmed = renameDraft.trim();
+    if (!trimmed) return;
+    setBusy('rename');
+    try {
+      await apiClient.updatePerson(personDetail.id, { name: trimmed });
+      setEditingName(false);
+      await Promise.all([loadOverview(), loadPersonDetail(personDetail.id)]);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleConfirmSuggestion = async (faceId: number) => {
+    if (!personDetail) return;
+    setBusy(`confirm-${faceId}`);
+    try {
+      await apiClient.confirmFace(faceId);
+      showToast('Confirmed face suggestion');
+      await Promise.all([loadOverview(), loadPersonDetail(personDetail.id)]);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRejectFace = async (faceId: number) => {
+    if (!personDetail) return;
+    setBusy(`reject-${faceId}`);
+    try {
+      await apiClient.rejectFace(faceId, { person_id: personDetail.id });
+      showToast(`Marked "Not ${personDetail.name}" (permanent constraint)`);
+      await Promise.all([loadOverview(), loadPersonDetail(personDetail.id)]);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleConfirmAllSuggestions = async () => {
+    if (!personDetail) return;
+    setBusy('confirm-all');
+    try {
+      const res = await apiClient.confirmAllPersonSuggestions(personDetail.id);
+      showToast(`Confirmed ${res.confirmed_count} suggestions (Ctrl+Z to undo)`);
+      await Promise.all([loadOverview(), loadPersonDetail(personDetail.id)]);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handlePinExemplar = async (faceId: number, setAsCover = false) => {
+    if (!personDetail) return;
+    setBusy(`pin-${faceId}`);
+    try {
+      const updated = await apiClient.pinPersonExemplar(personDetail.id, {
+        face_id: faceId,
+        set_as_cover: setAsCover,
+      });
+      setPersonDetail(updated);
+      showToast(setAsCover ? 'Updated cover portrait & pinned exemplar' : 'Pinned era exemplar');
+      await loadOverview();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleIgnoreFace = async (faceId: number) => {
+    if (!personDetail) return;
+    setBusy(`ignore-${faceId}`);
+    try {
+      await apiClient.ignoreFace(faceId);
+      showToast('Marked as non-face');
+      await Promise.all([loadOverview(), loadPersonDetail(personDetail.id)]);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSplitSelectedFaces = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!personDetail || selectedFaceIds.length === 0) return;
+    setBusy('split');
+    try {
+      const res = await apiClient.splitPerson(personDetail.id, {
+        face_ids: selectedFaceIds,
+        new_person_name: splitNameDraft.trim() || undefined,
+        add_negative_constraint: splitAddNegative,
+      });
+      showToast(
+        res.new_person
+          ? `Split ${selectedFaceIds.length} face(s) into "${res.new_person.name}" (Ctrl+Z to undo)`
+          : `Split ${selectedFaceIds.length} face(s) (Ctrl+Z to undo)`,
+      );
+      setSelectedFaceIds([]);
+      setSplitNameDraft('');
+      await Promise.all([loadOverview(), loadPersonDetail(personDetail.id)]);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const people = overview?.people ?? [];
+  const clusters = overview?.clusters ?? [];
+  const canUndo = Boolean(overview?.latest_undo_batch_uuid);
+
+  // ============================================================================
+  // PERSON DETAIL SUB-VIEW
+  // ============================================================================
+  if (selectedPersonId !== null) {
+    return (
+      <div
+        className="flex flex-col h-full w-full bg-[var(--mm-bg)] text-[var(--mm-fg)]"
+        data-testid="person-detail-view"
+      >
+        {/* Detail Header */}
+        <header className="shrink-0 px-4 py-2.5 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/75 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedPersonId(null);
+                onClearInitialPerson?.();
+              }}
+              className="flex items-center gap-1 px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>People</span>
+            </button>
+
+            {personDetail?.cover_crop_url ? (
+              <img
+                src={personDetail.cover_crop_url}
+                alt={personDetail.name}
+                className="w-9 h-9 rounded-full object-cover border border-[var(--mm-border)] shrink-0"
+              />
+            ) : (
+              <div className="w-9 h-9 rounded-full bg-[var(--mm-bg)] border border-[var(--mm-border)] flex items-center justify-center shrink-0">
+                <Users className="w-4 h-4 text-[var(--mm-fg-muted)]" />
+              </div>
+            )}
+
+            {editingName ? (
+              <form onSubmit={(e) => void handleRenamePerson(e)} className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  aria-label="Rename person"
+                  className="h-7 px-2 text-xs bg-[var(--mm-bg)] border border-[var(--mm-accent)] focus:outline-none mm-radius"
+                />
+                <button
+                  type="submit"
+                  disabled={busy === 'rename'}
+                  className="px-2 py-1 text-xs bg-[var(--mm-accent)] text-[#11121a] font-medium mm-radius"
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingName(false)}
+                  className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </form>
+            ) : (
+              <div className="flex items-center gap-2 min-w-0">
+                <h1 className="text-sm font-semibold truncate">
+                  {personDetail?.name ?? 'Loading…'}
+                </h1>
+                {personDetail && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenameDraft(personDetail.name);
+                      setEditingName(true);
+                    }}
+                    aria-label="Edit person name"
+                    className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                  >
+                    <Pencil className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            )}
+
+            {personDetail && (
+              <span className="font-mono-tabular text-xs text-[var(--mm-fg-muted)] shrink-0">
+                {personDetail.asset_count} photos · {personDetail.face_count} faces
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1">
+              {(['photos', 'faces'] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  role="tab"
+                  aria-selected={detailTab === tab}
+                  onClick={() => setDetailTab(tab)}
+                  className={`px-2.5 py-1 text-xs capitalize border mm-radius ${
+                    detailTab === tab
+                      ? 'border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/18 text-[var(--mm-accent)]'
+                      : 'border-transparent text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                  }`}
+                >
+                  {tab}
+                </button>
+              ))}
+            </div>
+
+            {canUndo && (
+              <button
+                type="button"
+                disabled={busy === 'undo'}
+                onClick={() => void handleUndo()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius"
+                title="Undo last face action (Ctrl+Z)"
+              >
+                <Undo2 className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                <span>Undo</span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        {toast && (
+          <div className="shrink-0 px-4 py-1.5 text-xs border-b border-[var(--mm-accent)]/30 bg-[var(--mm-accent)]/10 text-[var(--mm-accent)] flex items-center justify-between">
+            <span>{toast}</span>
+            <button type="button" onClick={() => setToast(null)}>
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-5">
+          {loadingDetail && !personDetail ? (
+            <div className="text-xs font-mono-tabular text-[var(--mm-fg-muted)] py-10 text-center">
+              Loading person details…
+            </div>
+          ) : (
+            <>
+              {/* Review Suggestions Ribbon */}
+              {personDetail && personDetail.suggestions.length > 0 && (
+                <section
+                  data-testid="suggestions-ribbon"
+                  className="border border-[var(--mm-warning)]/40 bg-[var(--mm-warning)]/8 p-3.5 mm-radius space-y-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-[var(--mm-warning)]" />
+                      <h2 className="text-xs font-semibold">
+                        Review Suggestions ({personDetail.suggestions.length})
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy === 'confirm-all'}
+                      onClick={() => void handleConfirmAllSuggestions()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-[var(--mm-success)] text-[#11121a] hover:opacity-90 mm-radius disabled:opacity-50"
+                    >
+                      <CheckCheck className="w-3.5 h-3.5" />
+                      <span>Confirm All</span>
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-3 overflow-x-auto pb-1">
+                    {personDetail.suggestions.map((face) => (
+                      <div
+                        key={face.id}
+                        data-testid={`suggestion-face-${face.id}`}
+                        className="w-28 shrink-0 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] mm-radius overflow-hidden"
+                      >
+                        <div className="relative w-28 h-28 bg-[var(--mm-bg)]">
+                          {face.crop_url ? (
+                            <img
+                              src={face.crop_url}
+                              alt={`Suggested face ${face.id}`}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                              Face #{face.id}
+                            </div>
+                          )}
+                          {face.suggestion_confidence !== null && (
+                            <span className="absolute bottom-1 right-1 px-1 py-0.5 text-[10px] font-mono-tabular bg-black/75 text-[var(--mm-warning)] rounded">
+                              {Math.round(face.suggestion_confidence * 100)}%
+                            </span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-2 divide-x divide-[var(--mm-border)] border-t border-[var(--mm-border)]">
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => void handleConfirmSuggestion(face.id)}
+                            aria-label={`Confirm suggestion ${face.id}`}
+                            title="Confirm"
+                            className="py-1.5 flex items-center justify-center text-[var(--mm-success)] hover:bg-[var(--mm-success)]/15"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => void handleRejectFace(face.id)}
+                            aria-label={`Not This Person ${face.id}`}
+                            title="Not This Person (permanent negative constraint)"
+                            className="py-1.5 flex items-center justify-center text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {/* Sub-tab 1: Photos */}
+              {detailTab === 'photos' && (
+                <section className="space-y-3" data-testid="person-photos-tab">
+                  {personAssets.length === 0 ? (
+                    <div className="text-center py-10 text-xs text-[var(--mm-fg-muted)]">
+                      No photos linked to this person yet.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
+                      {personAssets.map((asset, idx) => (
+                        <button
+                          key={asset.id}
+                          type="button"
+                          onClick={() => onOpenLoupeWithAssets(personAssets, idx)}
+                          className="aspect-square overflow-hidden mm-radius border border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] cursor-pointer text-left"
+                        >
+                          {asset.grid_url || asset.micro_url ? (
+                            <img
+                              src={asset.grid_url || asset.micro_url || ''}
+                              alt={asset.filename}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)] px-1">
+                              {asset.filename}
+                            </div>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {/* Sub-tab 2: Faces (Split, Pin Exemplar, Set Cover, Reject, Ignore) */}
+              {detailTab === 'faces' && personDetail && (
+                <section className="space-y-3" data-testid="person-faces-tab">
+                  {/* Split Faces Bar */}
+                  {selectedFaceIds.length > 0 && (
+                    <form
+                      onSubmit={(e) => void handleSplitSelectedFaces(e)}
+                      className="flex flex-wrap items-center gap-2 p-3 border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/10 mm-radius text-xs"
+                    >
+                      <Scissors className="w-4 h-4 text-[var(--mm-accent)]" />
+                      <span className="font-medium">
+                        {selectedFaceIds.length} face{selectedFaceIds.length === 1 ? '' : 's'} selected
+                      </span>
+                      <input
+                        type="text"
+                        value={splitNameDraft}
+                        onChange={(e) => setSplitNameDraft(e.target.value)}
+                        placeholder="New person name (optional)…"
+                        aria-label="Split new person name"
+                        className="h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+                      />
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--mm-fg-muted)] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={splitAddNegative}
+                          onChange={(e) => setSplitAddNegative(e.target.checked)}
+                          className="accent-[var(--mm-accent)]"
+                        />
+                        <span>Add negative constraint</span>
+                      </label>
+                      <button
+                        type="submit"
+                        disabled={busy === 'split'}
+                        className="px-3 py-1 font-medium bg-[var(--mm-accent)] text-[#11121a] mm-radius"
+                      >
+                        Split into New Person
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedFaceIds([])}
+                        className="px-2 py-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                      >
+                        Cancel
+                      </button>
+                    </form>
+                  )}
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-3">
+                    {personDetail.recent_faces.map((face) => {
+                      const checked = selectedFaceIds.includes(face.id);
+                      const isCover = personDetail.cover_face_id === face.id;
+                      return (
+                        <div
+                          key={face.id}
+                          data-testid={`person-face-card-${face.id}`}
+                          className={`border mm-radius overflow-hidden bg-[var(--mm-bg-elevated)]/80 ${
+                            checked ? 'border-[var(--mm-accent)] ring-1 ring-[var(--mm-accent)]' : 'border-[var(--mm-border)]'
+                          }`}
+                        >
+                          <div className="relative aspect-square bg-[var(--mm-bg)]">
+                            {face.crop_url ? (
+                              <img
+                                src={face.crop_url}
+                                alt={`Face ${face.id}`}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                                Face #{face.id}
+                              </div>
+                            )}
+
+                            <input
+                              type="checkbox"
+                              aria-label={`Select face ${face.id} for split`}
+                              checked={checked}
+                              onChange={() =>
+                                setSelectedFaceIds((prev) =>
+                                  prev.includes(face.id)
+                                    ? prev.filter((id) => id !== face.id)
+                                    : [...prev, face.id],
+                                )
+                              }
+                              className="absolute top-1.5 left-1.5 w-4 h-4 accent-[var(--mm-accent)]"
+                            />
+
+                            {(face.is_exemplar || isCover) && (
+                              <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 text-[9px] font-mono-tabular bg-black/75 text-[var(--mm-accent)] rounded">
+                                {isCover ? 'COVER' : 'EXEMPLAR'}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="p-1.5 flex items-center justify-between gap-1 border-t border-[var(--mm-border)]/70">
+                            <button
+                              type="button"
+                              onClick={() => void handlePinExemplar(face.id, false)}
+                              title="Pin Era Exemplar"
+                              aria-label={`Pin Era Exemplar ${face.id}`}
+                              className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)]"
+                            >
+                              <Pin className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handlePinExemplar(face.id, true)}
+                              title="Set Cover"
+                              aria-label={`Set Cover ${face.id}`}
+                              className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-warning)]"
+                            >
+                              <ImageIcon className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleRejectFace(face.id)}
+                              title="Not This Person"
+                              aria-label={`Not This Person face ${face.id}`}
+                              className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)]"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleIgnoreFace(face.id)}
+                              title="Ignore Non-Face"
+                              aria-label={`Ignore Non-Face ${face.id}`}
+                              className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                            >
+                              <EyeOff className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // ============================================================================
+  // PEOPLE OVERVIEW (NAMED PEOPLE + UNNAMED CLUSTERS)
+  // ============================================================================
+  return (
+    <div
+      className="flex flex-col h-full w-full bg-[var(--mm-bg)] text-[var(--mm-fg)]"
+      data-testid="people-view"
+    >
+      {/* Top Bar */}
+      <header className="shrink-0 h-11 px-4 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/70 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-1.5">
+            <Users className="w-4 h-4 text-[var(--mm-accent)]" />
+            <h1 className="text-sm font-semibold">People</h1>
+          </div>
+
+          {overview?.stats && (
+            <div className="hidden sm:flex items-center gap-1.5 font-mono-tabular text-[11px]">
+              <span className="px-2 py-0.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] rounded text-[var(--mm-fg)]">
+                {overview.stats.named_people} Named
+              </span>
+              <span className="px-2 py-0.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] rounded text-[var(--mm-fg-muted)]">
+                {overview.stats.unnamed_clusters} Clusters
+              </span>
+              {overview.stats.suggested_faces > 0 && (
+                <span className="px-2 py-0.5 border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/12 rounded text-[var(--mm-warning)]">
+                  {overview.stats.suggested_faces} Suggestions
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {canUndo && (
+            <button
+              type="button"
+              disabled={busy === 'undo'}
+              onClick={() => void handleUndo()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 mm-radius"
+              title="Undo last People/Face action (Ctrl+Z)"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+              <span>Undo (Ctrl+Z)</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={busy === 'recluster'}
+            onClick={() => void handleRecluster()}
+            className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${busy === 'recluster' ? 'animate-spin' : ''}`} />
+            <span>Re-cluster Faces</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Toast Banner */}
+      {toast && (
+        <div
+          data-testid="people-toast"
+          className="shrink-0 px-4 py-2 text-xs border-b border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)] flex items-center justify-between"
+        >
+          <span>{toast}</span>
+          <button type="button" onClick={() => setToast(null)}>
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Merge Selected Sticky Bar */}
+      {selectedPersonIds.length >= 2 && (
+        <div
+          data-testid="merge-selected-bar"
+          className="shrink-0 px-4 py-2 border-b border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/12 flex flex-wrap items-center justify-between gap-2 text-xs"
+        >
+          <div className="flex items-center gap-2">
+            <GitMerge className="w-4 h-4 text-[var(--mm-accent)]" />
+            <span className="font-medium">{selectedPersonIds.length} people selected</span>
+            <span className="text-[var(--mm-fg-muted)]">Keep name:</span>
+            <select
+              aria-label="Merge target person"
+              value={mergeTargetId ?? selectedPersonIds[0] ?? ''}
+              onChange={(e) => setMergeTargetId(Number(e.target.value))}
+              className="h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+            >
+              {selectedPersonIds.map((id) => {
+                const p = people.find((x) => x.id === id);
+                return (
+                  <option key={id} value={id}>
+                    {p?.name ?? `Person #${id}`}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedPersonIds([]);
+                setMergeTargetId(null);
+              }}
+              className="px-2.5 py-1 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius text-[var(--mm-fg-muted)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={busy === 'merge'}
+              onClick={() => void handleMergeSelected()}
+              className="px-3 py-1 font-medium bg-[var(--mm-accent)] text-[#11121a] mm-radius"
+            >
+              Merge Selected
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="flex-1 overflow-y-auto p-4 space-y-6">
+        {loading && !overview ? (
+          <div className="text-xs font-mono-tabular text-[var(--mm-fg-muted)] py-10 text-center">
+            Loading people & face clusters…
+          </div>
+        ) : (
+          <>
+            {/* Named People Grid */}
+            <section className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                  Named People ({people.length})
+                </h2>
+                <span className="text-[11px] text-[var(--mm-fg-muted)]">
+                  Select 2+ portraits to merge
+                </span>
+              </div>
+
+              {people.length === 0 ? (
+                <div className="p-5 border border-dashed border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/40 mm-radius text-center text-xs text-[var(--mm-fg-muted)]">
+                  No named people yet. Name a cluster below or tag a face in Loupe (<kbd className="font-mono-tabular">f</kbd>).
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-7 gap-4">
+                  {people.map((person) => {
+                    const selected = selectedPersonIds.includes(person.id);
+                    return (
+                      <div
+                        key={person.id}
+                        data-testid={`person-card-${person.id}`}
+                        className={`group relative flex flex-col items-center p-3 border mm-radius bg-[var(--mm-bg-elevated)]/65 transition-colors ${
+                          selected
+                            ? 'border-[var(--mm-accent)] ring-1 ring-[var(--mm-accent)]'
+                            : 'border-[var(--mm-border)] hover:border-[var(--mm-accent)]/60'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${person.name} for merge`}
+                          checked={selected}
+                          onChange={() => toggleSelectPerson(person.id)}
+                          className="absolute top-2 left-2 w-4 h-4 accent-[var(--mm-accent)] cursor-pointer"
+                        />
+
+                        {person.suggestion_count > 0 && (
+                          <span
+                            title={`${person.suggestion_count} unreviewed suggestions`}
+                            className="absolute top-2 right-2 px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold rounded-full bg-[var(--mm-warning)] text-[#11121a]"
+                          >
+                            +{person.suggestion_count}
+                          </span>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedPersonId(person.id);
+                            setDetailTab('photos');
+                          }}
+                          className="flex flex-col items-center text-center w-full cursor-pointer"
+                        >
+                          <div className="w-28 h-28 sm:w-32 sm:h-32 rounded-full overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg)] mb-2.5">
+                            {person.cover_crop_url ? (
+                              <img
+                                src={person.cover_crop_url}
+                                alt={person.name}
+                                className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex items-center justify-center text-[var(--mm-fg-muted)]">
+                                <Users className="w-8 h-8 opacity-40" />
+                              </div>
+                            )}
+                          </div>
+                          <div className="text-xs font-semibold truncate max-w-full">
+                            {person.name}
+                          </div>
+                          <div className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
+                            {person.asset_count.toLocaleString()} photos
+                          </div>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Unnamed Clusters Section */}
+            <section className="space-y-3 pt-4 border-t border-[var(--mm-border)]">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                Unnamed Clusters ({clusters.length})
+              </h2>
+
+              {clusters.length === 0 ? (
+                <div className="p-4 border border-dashed border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/30 mm-radius text-xs text-[var(--mm-fg-muted)]">
+                  No unnamed face clusters awaiting review.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+                  {clusters.map((cluster) => (
+                    <div
+                      key={cluster.id}
+                      data-testid={`cluster-card-${cluster.id}`}
+                      className="border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/65 p-3.5 mm-radius space-y-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-xs">
+                          <span className="font-semibold">Cluster #{cluster.id}</span>
+                          <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+                            {cluster.face_count} faces
+                          </span>
+                          {cluster.suggested_person_name && (
+                            <span className="px-1.5 py-0.5 text-[10px] rounded border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)]">
+                              Maybe {cluster.suggested_person_name}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busy !== null}
+                          onClick={() => void handleIgnoreCluster(cluster.id)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-danger)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] mm-radius"
+                        >
+                          <EyeOff className="w-3 h-3" />
+                          <span>Ignore</span>
+                        </button>
+                      </div>
+
+                      {/* Sample Face Strip */}
+                      <div className="flex items-center gap-2 overflow-x-auto">
+                        {cluster.sample_faces.map((face) => (
+                          <div
+                            key={face.id}
+                            className="w-16 h-16 shrink-0 rounded-full overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg)]"
+                          >
+                            {face.crop_url ? (
+                              <img
+                                src={face.crop_url}
+                                alt={`Cluster ${cluster.id} face ${face.id}`}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                                #{face.id}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+
+                      {/* Name New or Assign Existing */}
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleNameCluster(cluster);
+                          }}
+                          className="flex items-center gap-1.5 flex-1 min-w-[180px]"
+                        >
+                          <input
+                            type="text"
+                            value={clusterNameDrafts[cluster.id] ?? ''}
+                            onChange={(e) =>
+                              setClusterNameDrafts((prev) => ({
+                                ...prev,
+                                [cluster.id]: e.target.value,
+                              }))
+                            }
+                            placeholder="Name as new person…"
+                            aria-label={`Name cluster ${cluster.id}`}
+                            className="flex-1 h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                          />
+                          <button
+                            type="submit"
+                            disabled={!(clusterNameDrafts[cluster.id] ?? '').trim() || busy !== null}
+                            className="inline-flex items-center gap-1 h-7 px-2.5 font-medium bg-[var(--mm-accent)] text-[#11121a] disabled:opacity-40 mm-radius"
+                          >
+                            <UserPlus className="w-3 h-3" />
+                            <span>Name</span>
+                          </button>
+                        </form>
+
+                        {people.length > 0 && (
+                          <div className="flex items-center gap-1.5">
+                            <select
+                              aria-label={`Assign cluster ${cluster.id} to existing person`}
+                              value={clusterAssignDrafts[cluster.id] ?? ''}
+                              onChange={(e) =>
+                                setClusterAssignDrafts((prev) => ({
+                                  ...prev,
+                                  [cluster.id]: e.target.value,
+                                }))
+                              }
+                              className="h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+                            >
+                              <option value="">Existing person…</option>
+                              {people.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={!clusterAssignDrafts[cluster.id] || busy !== null}
+                              onClick={() => void handleAssignClusterToExisting(cluster)}
+                              className="inline-flex items-center gap-1 h-7 px-2 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] disabled:opacity-40 mm-radius"
+                            >
+                              <UserCheck className="w-3 h-3" />
+                              <span>Assign</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

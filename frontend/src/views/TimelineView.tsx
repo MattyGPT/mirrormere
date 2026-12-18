@@ -560,6 +560,11 @@ export function TimelineView({
                 #{activeSearch.tag}
               </span>
             )}
+            {activeSearch.person_ids.length > 0 && (
+              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
+                People: {activeSearch.person_ids.length} selected
+              </span>
+            )}
             {searchMeta && (
               <span className="inline-flex items-center gap-1 font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
                 <Clock className="w-3 h-3" />

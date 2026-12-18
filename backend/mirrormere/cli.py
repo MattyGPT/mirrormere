@@ -24,6 +24,7 @@ from mirrormere.api.security import validate_bind_host
 from mirrormere.config import BootstrapConfig, get_repo_root, load_bootstrap_config
 from mirrormere.db.connection import Database
 from mirrormere.db.geonames import get_geonames_status
+from mirrormere.db.queries import faces as faces_q
 from mirrormere.db.queries import jobs as jobs_q
 from mirrormere.db.queries import libraries as libs_q
 from mirrormere.db.queries import search as search_q
@@ -459,6 +460,13 @@ def search(
         int | None,
         typer.Option("--min-rating", help="Minimum star rating (0-5)."),
     ] = None,
+    person_id: Annotated[
+        list[int] | None,
+        typer.Option(
+            "--person-id",
+            help="Filter to photos containing this person ID (repeatable for AND).",
+        ),
+    ] = None,
     limit: Annotated[
         int,
         typer.Option("--limit", help="Maximum number of results to return."),
@@ -501,6 +509,7 @@ def search(
                 year_max=year_max,
                 country=country,
                 min_rating=min_rating,
+                person_ids=person_id if person_id else None,
                 limit=limit,
             )
 
@@ -518,6 +527,49 @@ def search(
                 f"  #{item.id:<6} {item.captured_at[:10]}  {item.filename}{loc}{stars}  "
                 f"(score={item.score:.4f})"
             )
+    finally:
+        db.close()
+
+
+@app.command()
+def people(
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Display named people, unnamed face clusters, and face indexing statistics."""
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        with db.read_conn() as conn:
+            overview = faces_q.list_people_overview(conn)
+
+        if as_json:
+            typer.echo(overview.model_dump_json(indent=2))
+            return
+
+        st = overview.stats
+        typer.echo(
+            f"People: {st.named_people} named, {st.unnamed_clusters} unnamed clusters "
+            f"(faces={st.total_faces}, assigned={st.assigned_faces}, suggested={st.suggested_faces})"
+        )
+        if overview.people:
+            typer.echo("  Named People:")
+            for p in overview.people:
+                sugg = f", {p.suggestion_count} suggestions" if p.suggestion_count else ""
+                typer.echo(
+                    f"    - [{p.id}] {p.name}: {p.asset_count} photo(s), {p.face_count} face(s){sugg}"
+                )
+        if overview.clusters:
+            typer.echo("  Unnamed Clusters:")
+            for c in overview.clusters:
+                hint = (
+                    f" (suggested: {c.suggested_person_name})"
+                    if c.suggested_person_name
+                    else ""
+                )
+                typer.echo(f"    - Cluster #{c.id}: {c.face_count} face(s){hint}")
     finally:
         db.close()
 

@@ -6,6 +6,7 @@ import {
   Search,
   Sparkles,
   Star,
+  Users,
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
@@ -33,6 +34,7 @@ export interface ActiveHybridSearch {
   quality_sharpness: string | null;
   quality_exposure: string | null;
   tag: string | null;
+  person_ids: number[];
 }
 
 export const EMPTY_HYBRID_SEARCH: ActiveHybridSearch = {
@@ -49,6 +51,7 @@ export const EMPTY_HYBRID_SEARCH: ActiveHybridSearch = {
   quality_sharpness: null,
   quality_exposure: null,
   tag: null,
+  person_ids: [],
 };
 
 export function hasActiveHybridCriteria(s: ActiveHybridSearch): boolean {
@@ -64,7 +67,8 @@ export function hasActiveHybridCriteria(s: ActiveHybridSearch): boolean {
       s.media_type ||
       s.quality_sharpness ||
       s.quality_exposure ||
-      s.tag,
+      s.tag ||
+      s.person_ids.length > 0,
   );
 }
 
@@ -86,6 +90,9 @@ export function buildSmartAstFromSearch(s: ActiveHybridSearch): SmartQueryAst {
     rules.push({ field: 'quality_exposure', op: 'eq', value: s.quality_exposure });
   }
   if (s.tag) rules.push({ field: 'tag', op: 'eq', value: s.tag });
+  for (const pid of s.person_ids) {
+    rules.push({ field: 'person', op: 'eq', value: pid });
+  }
   return { match: 'all', rules };
 }
 
@@ -172,6 +179,7 @@ export function SearchCommandBar({
         quality_exposure: draft.quality_exposure,
         tag: draft.tag,
         library_id: libraryId,
+        person_ids: draft.person_ids.length > 0 ? draft.person_ids : undefined,
         limit: 120,
       };
       apiClient
@@ -486,6 +494,44 @@ export function SearchCommandBar({
               </button>
             </div>
           </div>
+
+          {/* People Multi-Select Chips (AND filter) */}
+          {facets?.people && facets.people.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1" data-testid="search-people-facets">
+              <span className="inline-flex items-center gap-1 text-[10px] uppercase text-[var(--mm-fg-muted)] mr-1">
+                <Users className="w-3 h-3 text-[var(--mm-accent)]" />
+                <span>People:</span>
+              </span>
+              {facets.people.map((person) => {
+                const selected = draft.person_ids.includes(person.id);
+                return (
+                  <button
+                    key={person.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        person_ids: selected
+                          ? draft.person_ids.filter((id) => id !== person.id)
+                          : [...draft.person_ids, person.id],
+                      })
+                    }
+                    className={`px-2 py-0.5 text-[11px] border mm-radius transition-colors ${
+                      selected
+                        ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] font-medium'
+                        : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                    }`}
+                  >
+                    {person.name}
+                    <span className="ml-1 font-mono-tabular text-[10px] opacity-70">
+                      {person.asset_count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {/* Tag Chips */}
           {facets && facets.tags.length > 0 && (
