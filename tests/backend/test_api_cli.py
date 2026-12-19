@@ -1239,3 +1239,94 @@ def test_media_proxy_regenerates_missing_file_and_serves_loupe_under_sqlite_lock
             releaser.join(timeout=2.0)
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_pipeline_sse_broadcaster_publishes_on_db_transition_and_idle_when_no_subscribers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mirrormere.api.routes import pipeline as pipeline_routes
+    from mirrormere.db.queries import jobs as jobs_q
+
+    cfg = _make_config(tmp_path)
+    db = Database(cfg.catalog_db_path)
+    db.migrate(backups_dir=cfg.backups_dir)
+
+    poll_calls = 0
+    real_build = pipeline_routes.build_pipeline_status
+
+    async def _counting_build(app_arg: Any) -> Any:
+        nonlocal poll_calls
+        poll_calls += 1
+        return await real_build(app_arg)
+
+    monkeypatch.setattr(pipeline_routes, "build_pipeline_status", _counting_build)
+
+    app = create_app(
+        config=cfg,
+        db=db,
+        theme_dir=tmp_path / "no-omarchy-theme",
+        enable_theme_watcher=False,
+        allow_hyprctl=False,
+        use_keyring=False,
+        probe_llama_in_status=False,
+        pipeline_sse_interval_sec=0.04,
+    )
+
+    try:
+        async with app.router.lifespan_context(app):
+            hub: EventHub = app.state.event_hub
+            assert hub.subscriber_count == 0
+
+            # 1. Zero work while no SSE subscribers are connected
+            await asyncio.sleep(0.15)
+            assert poll_calls == 0
+
+            # Seed one queued job before subscriber connects
+            with db.write_tx() as conn:
+                job_id, created = jobs_q.enqueue_job(
+                    conn,
+                    lane="thumbs",
+                    job_type="thumb_gen",
+                    dedupe_key="sse_test:thumb:1",
+                )
+                assert created is True
+
+            # 2. Subscriber connects -> initial snapshot broadcasts, then idle produces zero chatter
+            async with hub.subscribe() as queue:
+                assert hub.subscriber_count == 1
+                event_name, initial_payload = await asyncio.wait_for(queue.get(), timeout=1.0)
+                assert event_name == "pipeline_progress"
+                assert initial_payload["counts"]["queued"] == 1
+                assert initial_payload["counts"]["succeeded"] == 0
+                lane_names = {lane["lane"] for lane in initial_payload["lanes"]}
+                assert "audio_cpu" in lane_names
+                assert len(lane_names) == 9
+                assert initial_payload["system_health"] is not None
+
+                # No DB change over multiple intervals -> zero duplicate broadcasts
+                await asyncio.sleep(0.14)
+                assert queue.empty()
+
+                # 3. Simulate separate `mirrormere worker` process completing the job in SQLite WAL
+                with db.write_tx() as conn:
+                    claimed = jobs_q.claim_job(conn, lane="thumbs", worker_id="ext-worker-1")
+                    assert claimed is not None and int(claimed["id"]) == job_id
+                    assert jobs_q.complete_job(conn, job_id=job_id, worker_id="ext-worker-1") is True
+
+                event_name2, updated_payload = await asyncio.wait_for(queue.get(), timeout=1.0)
+                assert event_name2 == "pipeline_progress"
+                assert updated_payload["counts"]["queued"] == 0
+                assert updated_payload["counts"]["succeeded"] == 1
+
+            # 4. After last subscriber disconnects, broadcaster returns to zero work
+            assert hub.subscriber_count == 0
+            await asyncio.sleep(0.08)
+            settled_polls = poll_calls
+            await asyncio.sleep(0.16)
+            assert poll_calls == settled_polls
+
+        assert app.state.pipeline_watcher_task is not None
+        assert app.state.pipeline_watcher_task.done()
+    finally:
+        db.close()

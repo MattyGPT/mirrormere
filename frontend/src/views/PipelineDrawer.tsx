@@ -69,6 +69,11 @@ const CANONICAL_LANES: Array<{ lane: LaneName; label: string; desc: string }> = 
     desc: 'Reads text inside signs, menus & screenshots',
   },
   {
+    lane: 'audio_cpu',
+    label: 'Video Speech Transcription',
+    desc: 'Transcribes spoken dialogue in your videos privately on your processor',
+  },
+  {
     lane: 'vlm_local',
     label: 'Local AI Tagging',
     desc: 'Describes scenes and adds searchable tags using your local AI model',
@@ -133,8 +138,10 @@ export function PipelineDrawer({
     if (!open) return;
     if (deadLetterCount > 0) {
       setDeadLetterOpen(true);
+    } else if (!deadLetterOpen) {
+      setDeadLetterJobs([]);
     }
-  }, [open, deadLetterCount]);
+  }, [open, deadLetterCount, deadLetterOpen]);
 
   useEffect(() => {
     if (!open || !deadLetterOpen) return;
@@ -162,6 +169,17 @@ export function PipelineDrawer({
   for (const l of status?.lanes ?? []) {
     laneMap.set(l.lane, l);
   }
+  const canonicalSet = new Set<string>(CANONICAL_LANES.map((m) => m.lane));
+  const displayLanes: Array<{ lane: string; label: string; desc: string }> = [
+    ...CANONICAL_LANES,
+    ...(status?.lanes ?? [])
+      .filter((l) => !canonicalSet.has(l.lane))
+      .map((l) => ({
+        lane: l.lane,
+        label: formatLaneLabel(l.lane),
+        desc: 'Background processing queue',
+      })),
+  ];
 
   const runAction = async (key: string, fn: () => Promise<void> | void) => {
     setBusyKey(key);
@@ -189,6 +207,17 @@ export function PipelineDrawer({
           <div className="flex items-center gap-2">
             <Activity className="w-4 h-4 text-[var(--mm-accent)]" />
             <h2 className="text-sm font-semibold text-[var(--mm-fg)]">Background Tasks</h2>
+            <span
+              data-testid="pipeline-live-indicator"
+              title="Updating live via server events"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-success)]/40 bg-[var(--mm-success)]/10 text-[var(--mm-success)]"
+            >
+              <span className="relative flex h-1.5 w-1.5">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--mm-success)] opacity-75" />
+                <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-[var(--mm-success)]" />
+              </span>
+              <span>Live</span>
+            </span>
             {status?.offline_mode && (
               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)] rounded">
                 <WifiOff className="w-2.5 h-2.5" />
@@ -243,7 +272,7 @@ export function PipelineDrawer({
 
           {/* Global Counts Summary */}
           {status && (
-            <div className="grid grid-cols-5 gap-1.5 font-mono-tabular text-center">
+            <div className="grid grid-cols-5 gap-1.5 font-mono-tabular tabular-nums text-center">
               {[
                 { label: 'QUEUED', val: status.counts.queued, color: 'var(--mm-fg)', title: 'Tasks waiting to run' },
                 { label: 'ACTIVE', val: status.counts.running, color: 'var(--mm-accent)', title: 'Tasks running right now' },
@@ -263,7 +292,7 @@ export function PipelineDrawer({
                   className="bg-[var(--mm-bg)] border border-[var(--mm-border)]/70 py-1.5 px-1 mm-radius"
                 >
                   <div className="text-[9px] text-[var(--mm-fg-muted)]">{stat.label}</div>
-                  <div className="text-xs font-semibold" style={{ color: stat.color }}>
+                  <div className="text-xs font-semibold tabular-nums" style={{ color: stat.color }}>
                     {stat.val.toLocaleString()}
                   </div>
                 </div>
@@ -358,7 +387,7 @@ export function PipelineDrawer({
               Task Queues
             </div>
 
-            {CANONICAL_LANES.map((meta) => {
+            {displayLanes.map((meta) => {
               const data = laneMap.get(meta.lane) ?? {
                 lane: meta.lane,
                 state: 'running',
@@ -410,22 +439,28 @@ export function PipelineDrawer({
                   </div>
 
                   <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--mm-border)]/60 text-[11px]">
-                    <div className="flex items-center gap-3 font-mono-tabular text-[var(--mm-fg-muted)]">
+                    <div className="flex items-center gap-3 font-mono-tabular tabular-nums text-[var(--mm-fg-muted)]">
                       <span>
-                        Queued: <strong className="text-[var(--mm-fg)]">{data.queued}</strong>
+                        Queued:{' '}
+                        <strong className="text-[var(--mm-fg)] tabular-nums">
+                          {data.queued.toLocaleString()}
+                        </strong>
                       </span>
                       <span>
-                        Active: <strong className="text-[var(--mm-accent)]">{data.running}</strong>/
-                        {data.concurrency_limit}
+                        Active:{' '}
+                        <strong className="text-[var(--mm-accent)] tabular-nums">
+                          {data.running.toLocaleString()}
+                        </strong>
+                        /{data.concurrency_limit.toLocaleString()}
                       </span>
                       <span>
                         Failed:{' '}
                         <strong
-                          className={
+                          className={`tabular-nums ${
                             data.failed > 0 ? 'text-[var(--mm-danger)]' : 'text-[var(--mm-fg)]'
-                          }
+                          }`}
                         >
-                          {data.failed}
+                          {data.failed.toLocaleString()}
                         </strong>
                       </span>
                     </div>
@@ -470,13 +505,13 @@ export function PipelineDrawer({
                 )}
                 <span>Failed Tasks (Stopped Retrying)</span>
                 <span
-                  className={`font-mono-tabular text-[10px] px-1.5 py-0.5 rounded ${
+                  className={`font-mono-tabular tabular-nums text-[10px] px-1.5 py-0.5 rounded ${
                     deadLetterCount > 0
                       ? 'bg-[var(--mm-danger)]/20 text-[var(--mm-danger)]'
                       : 'bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)]'
                   }`}
                 >
-                  {deadLetterCount}
+                  {deadLetterCount.toLocaleString()}
                 </span>
               </span>
             </button>
@@ -487,7 +522,7 @@ export function PipelineDrawer({
                   Tasks that failed multiple times and were set aside so they don&apos;t block the
                   queue. You can retry or dismiss them anytime.
                 </p>
-                {loadingDeadLetter ? (
+                {loadingDeadLetter && deadLetterJobs.length === 0 ? (
                   <div className="text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] py-2 text-center">
                     Loading failed tasks…
                   </div>

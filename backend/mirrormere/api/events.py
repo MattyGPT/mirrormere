@@ -38,15 +38,25 @@ class EventHub:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._subscribers: set[asyncio.Queue[tuple[str, dict[str, Any]] | None]] = set()
         self._closed = False
+        self._has_subscribers = asyncio.Event()
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Attach the running asyncio event loop so background threads can publish safely."""
         self._loop = loop
         self._closed = False
+        self._has_subscribers = asyncio.Event()
+        if self._subscribers:
+            self._has_subscribers.set()
 
     @property
     def subscriber_count(self) -> int:
         return len(self._subscribers)
+
+    async def wait_for_subscribers(self) -> None:
+        """Block without polling until at least one SSE subscriber is connected."""
+        if self._subscribers:
+            return
+        await self._has_subscribers.wait()
 
     @asynccontextmanager
     async def subscribe(self) -> AsyncIterator[asyncio.Queue[tuple[str, dict[str, Any]] | None]]:
@@ -58,10 +68,13 @@ class EventHub:
             maxsize=self._max_queue_size
         )
         self._subscribers.add(queue)
+        self._has_subscribers.set()
         try:
             yield queue
         finally:
             self._subscribers.discard(queue)
+            if not self._subscribers:
+                self._has_subscribers.clear()
 
     def _enqueue_nowait(self, item: tuple[str, dict[str, Any]] | None) -> None:
         for queue in list(self._subscribers):
@@ -89,6 +102,7 @@ class EventHub:
     def close(self) -> None:
         """Signal all active SSE subscribers to terminate cleanly."""
         self._closed = True
+        self._has_subscribers.clear()
         if self._loop is not None and self._loop.is_running():
             try:
                 running = asyncio.get_running_loop()
@@ -109,8 +123,8 @@ async def stream_events(request: Request) -> StreamingResponse:
     keepalive_sec: float = float(getattr(request.app.state, "sse_keepalive_sec", 15.0))
 
     async def event_generator() -> AsyncIterator[str]:
-        yield ": connected\n\n"
         async with hub.subscribe() as queue:
+            yield ": connected\n\n"
             while True:
                 if await request.is_disconnected():
                     break

@@ -1,5 +1,7 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../../App';
+import { apiClient } from '../../api/client';
 import type { PipelineStatusResponse } from '../../api/types';
 import { ThemeProvider, useTheme } from '../../theme/ThemeProvider';
 import { PipelineDrawer } from '../PipelineDrawer';
@@ -179,5 +181,323 @@ describe('PipelineDrawer & ThemeProvider', () => {
     expect(document.documentElement.style.getPropertyValue('--mm-bg')).toBe('#10121a');
     expect(document.documentElement.style.getPropertyValue('--mm-accent')).toBe('#bb9af7');
     expect(document.documentElement.style.getPropertyValue('--mm-radius')).toBe('8px');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('renders Live indicator, all 9 lanes including audio_cpu, locale-formatted counts, and refreshes dead-letter list on count change', async () => {
+    const deadLetterSpy = vi
+      .spyOn(apiClient, 'getDeadLetterJobs')
+      .mockResolvedValueOnce({
+        items: [
+          {
+            id: 501,
+            lane: 'audio_cpu',
+            job_type: 'video_transcribe',
+            asset_id: 42,
+            attempts: 5,
+            error_code: 'TIMEOUT',
+            last_error: 'Audio transcription timed out',
+            updated_at: '2026-04-01T12:00:00Z',
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        items: [
+          {
+            id: 501,
+            lane: 'audio_cpu',
+            job_type: 'video_transcribe',
+            asset_id: 42,
+            attempts: 5,
+            error_code: 'TIMEOUT',
+            last_error: 'Audio transcription timed out',
+            updated_at: '2026-04-01T12:00:00Z',
+          },
+          {
+            id: 502,
+            lane: 'ingest_fast',
+            job_type: 'ingest',
+            asset_id: 43,
+            attempts: 5,
+            error_code: 'DECODE_ERROR',
+            last_error: 'Corrupt EXIF header',
+            updated_at: '2026-04-01T12:01:00Z',
+          },
+        ],
+      });
+
+    const nineLaneStatus: PipelineStatusResponse = {
+      ...SAMPLE_PIPELINE,
+      lanes: [
+        ...SAMPLE_PIPELINE.lanes.map((l) =>
+          l.lane === 'ingest_fast' ? { ...l, queued: 91449, failed: 1234 } : l,
+        ),
+        {
+          lane: 'visual_embed_cpu',
+          state: 'running',
+          concurrency_limit: 2,
+          circuit_state: 'closed',
+          queued: 12,
+          running: 1,
+          failed: 0,
+        },
+        {
+          lane: 'ocr_cpu',
+          state: 'running',
+          concurrency_limit: 2,
+          circuit_state: 'closed',
+          queued: 3,
+          running: 0,
+          failed: 0,
+        },
+        {
+          lane: 'audio_cpu',
+          state: 'running',
+          concurrency_limit: 1,
+          circuit_state: 'closed',
+          queued: 1024,
+          running: 1,
+          failed: 0,
+        },
+      ],
+      counts: {
+        queued: 93125,
+        running: 9,
+        succeeded: 156218,
+        failed: 1234,
+        dead_letter: 1,
+      },
+    };
+
+    const { rerender } = render(
+      <PipelineDrawer
+        open
+        status={nineLaneStatus}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('pipeline-live-indicator')).toHaveTextContent('Live');
+
+    for (const lane of [
+      'ui_urgent',
+      'ingest_fast',
+      'thumbs',
+      'face_cpu',
+      'visual_embed_cpu',
+      'ocr_cpu',
+      'audio_cpu',
+      'vlm_local',
+      'cloud_optin',
+    ]) {
+      expect(screen.getByTestId(`pipeline-lane-${lane}`)).toBeInTheDocument();
+    }
+
+    const ingestCard = screen.getByTestId('pipeline-lane-ingest_fast');
+    expect(within(ingestCard).getByText('91,449')).toBeInTheDocument();
+    expect(within(ingestCard).getByText('1,234')).toBeInTheDocument();
+
+    const audioCard = screen.getByTestId('pipeline-lane-audio_cpu');
+    expect(within(audioCard).getByText('Video Speech Transcription')).toBeInTheDocument();
+    expect(within(audioCard).getByText('1,024')).toBeInTheDocument();
+
+    expect(await screen.findByTestId('dead-letter-job-501')).toBeInTheDocument();
+    expect(deadLetterSpy).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <PipelineDrawer
+        open
+        status={{
+          ...nineLaneStatus,
+          counts: { ...nineLaneStatus.counts, dead_letter: 2 },
+        }}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByTestId('dead-letter-job-502')).toBeInTheDocument();
+    expect(deadLetterSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('updates PipelineDrawer and top-bar counter live on SSE pipeline_progress without clicking Refresh', async () => {
+    const listeners = new Map<string, Array<(ev: MessageEvent<string>) => void>>();
+
+    class MockEventSource {
+      onerror: (() => void) | null = null;
+      constructor(_url: string) {}
+      addEventListener(type: string, cb: (ev: MessageEvent<string>) => void): void {
+        const list = listeners.get(type) ?? [];
+        list.push(cb);
+        listeners.set(type, list);
+      }
+      close(): void {}
+    }
+
+    vi.stubGlobal('EventSource', MockEventSource);
+
+    const initialStatus: PipelineStatusResponse = {
+      ...SAMPLE_PIPELINE,
+      lanes: [
+        ...SAMPLE_PIPELINE.lanes.map((l) =>
+          l.lane === 'ingest_fast' ? { ...l, queued: 91449, running: 4 } : l,
+        ),
+        {
+          lane: 'visual_embed_cpu',
+          state: 'running',
+          concurrency_limit: 2,
+          circuit_state: 'closed',
+          queued: 0,
+          running: 0,
+          failed: 0,
+        },
+        {
+          lane: 'ocr_cpu',
+          state: 'running',
+          concurrency_limit: 2,
+          circuit_state: 'closed',
+          queued: 0,
+          running: 0,
+          failed: 0,
+        },
+        {
+          lane: 'audio_cpu',
+          state: 'running',
+          concurrency_limit: 1,
+          circuit_state: 'closed',
+          queued: 7,
+          running: 1,
+          failed: 0,
+        },
+      ],
+      counts: {
+        queued: 91456,
+        running: 5,
+        succeeded: 150000,
+        failed: 0,
+        dead_letter: 0,
+      },
+      offline_mode: false,
+    };
+
+    vi.spyOn(apiClient, 'getBootstrap').mockResolvedValue({
+      app_name: 'Mirrormere',
+      version: '2.0.0',
+      csrf_token: 'test-csrf',
+      theme: {
+        source: 'fallback_tokyo_night',
+        tokens: {
+          bg: '#1a1b26',
+          bg_elevated: '#24283b',
+          fg: '#c0caf5',
+          fg_muted: '#7882b0',
+          accent: '#7aa2f7',
+          border: '#2f3549',
+          danger: '#f7768e',
+          warning: '#e0af68',
+          success: '#9ece6a',
+          radius_px: 6,
+        },
+      },
+      settings_version: 1,
+      libraries: [],
+      offline_mode: false,
+    });
+    const pipelineStatusSpy = vi
+      .spyOn(apiClient, 'getPipelineStatus')
+      .mockResolvedValue(initialStatus);
+    vi.spyOn(apiClient, 'getAssets').mockResolvedValue({
+      items: [],
+      next_cursor: null,
+      total_count: 0,
+    });
+    vi.spyOn(apiClient, 'getTimelineBuckets').mockResolvedValue({ buckets: [] });
+    vi.spyOn(apiClient, 'getCollections').mockResolvedValue({ items: [] });
+    vi.spyOn(apiClient, 'getPeople').mockResolvedValue({
+      people: [],
+      clusters: [],
+      latest_undo_batch_uuid: null,
+      stats: {
+        total_faces: 0,
+        assigned_faces: 0,
+        suggested_faces: 0,
+        unnamed_clusters: 0,
+        named_people: 0,
+      },
+    });
+    vi.spyOn(apiClient, 'getSettings').mockResolvedValue({
+      settings_version: 1,
+      settings: {},
+      secrets: { gemini_api_key: { configured: false, hint: null } },
+      hardware_profile: {
+        cpu_cores: 8,
+        ram_gib: 32,
+        gpu_name: null,
+        vram_mib: null,
+        disk_free_gib: 500,
+      },
+    });
+
+    render(<App />);
+
+    // Wait for initial top-bar counter to reflect initial pipeline status
+    expect(await screen.findByTestId('topbar-pipeline-count')).toHaveTextContent('91,461');
+
+    // Open Background Tasks drawer
+    fireEvent.click(screen.getByRole('button', { name: 'Open background tasks' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Background Tasks' });
+    expect(within(dialog).getByTestId('pipeline-lane-audio_cpu')).toBeInTheDocument();
+    expect(
+      within(within(dialog).getByTestId('pipeline-lane-ingest_fast')).getByText('91,449'),
+    ).toBeInTheDocument();
+
+    const httpCallsBeforeSse = pipelineStatusSpy.mock.calls.length;
+
+    // Push live SSE `pipeline_progress` update (no Refresh click!)
+    const updatedStatus: PipelineStatusResponse = {
+      ...initialStatus,
+      lanes: initialStatus.lanes.map((l) => {
+        if (l.lane === 'ingest_fast') return { ...l, queued: 91440, running: 3 };
+        if (l.lane === 'audio_cpu') return { ...l, queued: 5, running: 1 };
+        return l;
+      }),
+      counts: {
+        queued: 91445,
+        running: 4,
+        succeeded: 150012,
+        failed: 0,
+        dead_letter: 0,
+      },
+    };
+
+    act(() => {
+      for (const cb of listeners.get('pipeline_progress') ?? []) {
+        cb({ data: JSON.stringify(updatedStatus) } as MessageEvent<string>);
+      }
+    });
+
+    // Both PipelineDrawer and top-bar counter update immediately with zero extra HTTP call
+    expect(
+      within(within(dialog).getByTestId('pipeline-lane-ingest_fast')).getByText('91,440'),
+    ).toBeInTheDocument();
+    expect(
+      within(within(dialog).getByTestId('pipeline-lane-audio_cpu')).getByText('5'),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText('150,012')).toBeInTheDocument();
+    expect(screen.getByTestId('topbar-pipeline-count')).toHaveTextContent('91,449');
+    expect(pipelineStatusSpy).toHaveBeenCalledTimes(httpCallsBeforeSse);
   });
 });

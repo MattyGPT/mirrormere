@@ -596,8 +596,11 @@ export function TimelineView({
             </span>
             <Activity className="w-3.5 h-3.5 text-[var(--mm-fg-muted)]" />
             {pipelineStatus && pipelineStatus.counts.queued + pipelineStatus.counts.running > 0 && (
-              <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
-                {pipelineStatus.counts.running + pipelineStatus.counts.queued}
+              <span
+                data-testid="topbar-pipeline-count"
+                className="font-mono-tabular tabular-nums text-[11px] text-[var(--mm-fg-muted)]"
+              >
+                {(pipelineStatus.counts.running + pipelineStatus.counts.queued).toLocaleString()}
               </span>
             )}
           </button>

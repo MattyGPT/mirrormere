@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Iterable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +73,7 @@ def create_app(
     use_keyring: bool = True,
     probe_llama_in_status: bool = True,
     sse_keepalive_sec: float = 15.0,
+    pipeline_sse_interval_sec: float = 2.0,
     query_embedder: Callable[[str], Any] | None = None,
     visual_query_embedder: Callable[[str], Any] | None = None,
     visual_image_embedder: Callable[[Any], Any] | None = None,
@@ -106,9 +107,24 @@ def create_app(
             watcher.start()
         app.state.theme_watcher = watcher
 
+        pipeline_watcher_task: asyncio.Task[None] | None = None
+        if pipeline_sse_interval_sec > 0:
+            pipeline_watcher_task = asyncio.create_task(
+                pipeline.run_pipeline_progress_broadcaster(
+                    app,
+                    interval_sec=pipeline_sse_interval_sec,
+                ),
+                name="mirrormere-pipeline-sse-broadcaster",
+            )
+        app.state.pipeline_watcher_task = pipeline_watcher_task
+
         try:
             yield
         finally:
+            if pipeline_watcher_task is not None:
+                pipeline_watcher_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pipeline_watcher_task
             if watcher is not None:
                 watcher.stop()
             event_hub.close()
@@ -140,6 +156,7 @@ def create_app(
     app.state.cloud_transport = cloud_transport
     app.state.native_folder_picker = native_folder_picker
     app.state.llama_status_cache = {}
+    app.state.pipeline_last_fingerprint = None
     app.state.hardware_profile = None
 
     @app.get("/api/bootstrap", response_model=BootstrapResponse, tags=["bootstrap"])

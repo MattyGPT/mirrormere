@@ -434,8 +434,25 @@ function MirrormereShell() {
     });
 
     const unsubPipeline = bus.on<Partial<PipelineStatusResponse>>('pipeline_progress', (payload) => {
-      if (payload && Array.isArray(payload.lanes) && payload.counts && payload.llama_status) {
-        setPipelineStatus(payload as PipelineStatusResponse);
+      if (payload && Array.isArray(payload.lanes) && payload.counts) {
+        const lanes = payload.lanes;
+        const counts = payload.counts;
+        setPipelineStatus((prev) => ({
+          lanes,
+          counts,
+          llama_status: payload.llama_status ?? prev?.llama_status ?? {
+            reachable: false,
+            base_url: 'http://127.0.0.1:1234',
+            loaded_models: [],
+            active_model: null,
+          },
+          offline_mode:
+            typeof payload.offline_mode === 'boolean'
+              ? payload.offline_mode
+              : (prev?.offline_mode ?? false),
+          system_health:
+            payload.system_health !== undefined ? payload.system_health : prev?.system_health,
+        }));
         if (typeof payload.offline_mode === 'boolean') {
           setOfflineMode(payload.offline_mode);
         }
