@@ -7,6 +7,7 @@ import io
 import logging
 import os
 import shutil
+import sqlite3
 import subprocess
 import threading
 from dataclasses import dataclass
@@ -16,10 +17,10 @@ from typing import Any
 import imagehash
 import numpy as np
 import pyvips
-from PIL import Image
+from PIL import Image, ImageOps
 
 from mirrormere.config import BootstrapConfig
-from mirrormere.db.connection import Database
+from mirrormere.db.connection import Database, is_sqlite_lock_error
 from mirrormere.db.queries.jobs import enqueue_job
 from mirrormere.db.queries.settings import get_setting
 
@@ -49,6 +50,7 @@ _EVICTION_TIER_PRIORITY: dict[str, int] = {
 
 # Bound concurrent full RAW demosaics to cap peak worker RAM
 _RAW_SEMAPHORE = threading.Semaphore(2)
+_PILLOW_FALLBACK_LOCK = threading.Lock()
 _GENERATION_LOCKS_GUARD = threading.Lock()
 _GENERATION_LOCKS: dict[tuple[int, str], threading.Lock] = {}
 
@@ -252,20 +254,29 @@ def _decode_to_vips_thumbnail(
         )
         return _normalize_srgb(img)
     except pyvips.Error:
-        # Fallback via Pillow strictly O_RDONLY for exotic/corrupt headers
+        # Fallback via Pillow strictly O_RDONLY for exotic/corrupt headers (EXIF-aware, resized before PNG)
         fd = os.open(src_path, os.O_RDONLY)
         try:
-            with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as pil_img:
-                pil_rgb = pil_img.convert("RGB")
-                buf = io.BytesIO()
-                pil_rgb.save(buf, format="PNG")
-                img = pyvips.Image.thumbnail_buffer(
-                    buf.getvalue(),
-                    max_edge,
-                    size=pyvips.enums.Size.DOWN,
-                    linear=False,
-                )
-                return _normalize_srgb(img)
+            with _PILLOW_FALLBACK_LOCK:
+                prev_max_pixels = Image.MAX_IMAGE_PIXELS
+                Image.MAX_IMAGE_PIXELS = max(prev_max_pixels or 0, 250_000_000)
+                try:
+                    with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as pil_img:
+                        pil_oriented = ImageOps.exif_transpose(pil_img)
+                        pil_rgb = pil_oriented.convert("RGB")
+                        if max(pil_rgb.width, pil_rgb.height) > max_edge:
+                            pil_rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                        buf = io.BytesIO()
+                        pil_rgb.save(buf, format="PNG")
+                finally:
+                    Image.MAX_IMAGE_PIXELS = prev_max_pixels
+            img = pyvips.Image.thumbnail_buffer(
+                buf.getvalue(),
+                max_edge,
+                size=pyvips.enums.Size.DOWN,
+                linear=False,
+            )
+            return _normalize_srgb(img)
         finally:
             os.close(fd)
 
@@ -309,6 +320,30 @@ def _load_asset_info(db: Database, asset_id: int) -> dict[str, Any]:
     return dict(row)
 
 
+def _best_effort_touch_proxy(db: Database, asset_id: int, tier: str) -> None:
+    """Update LRU last_accessed_at without failing proxy serving on transient SQLite lock."""
+    try:
+        with db.write_tx() as wconn:
+            wconn.execute(
+                """
+                UPDATE asset_proxies
+                SET last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE asset_id = ? AND tier = ?
+                """,
+                (asset_id, tier),
+            )
+    except sqlite3.OperationalError as exc:
+        if is_sqlite_lock_error(exc):
+            logger.warning(
+                "Deferred last_accessed_at update for asset %d (%s) due to SQLite lock: %s",
+                asset_id,
+                tier,
+                exc,
+            )
+            return
+        raise
+
+
 def ensure_proxy(
     db: Database,
     config: BootstrapConfig,
@@ -341,15 +376,7 @@ def ensure_proxy(
     if existing is not None and int(existing["source_mtime_ns"]) == source_mtime_ns:
         cached_path = config.proxies_dir / str(existing["rel_path"])
         if cached_path.is_file() and cached_path.stat().st_size > 0:
-            with db.write_tx() as wconn:
-                wconn.execute(
-                    """
-                    UPDATE asset_proxies
-                    SET last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                    WHERE asset_id = ? AND tier = ?
-                    """,
-                    (asset_id, tier),
-                )
+            _best_effort_touch_proxy(db, asset_id, tier)
             return cached_path
 
     # Serialize concurrent on-demand requests for the exact same (asset_id, tier)
@@ -409,45 +436,58 @@ def ensure_proxy(
             except Exception as exc:
                 logger.warning("Failed to compute sharpness score for asset %d: %s", asset_id, exc)
 
-        with db.write_tx() as wconn:
-            wconn.execute(
-                """
-                INSERT INTO asset_proxies (
-                    asset_id, tier, rel_path, format, width, height,
-                    byte_size, color_space, source_mtime_ns, created_at, last_accessed_at
-                )
-                VALUES (
-                    ?, ?, ?, 'webp', ?, ?,
-                    ?, 'sRGB', ?,
-                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                )
-                ON CONFLICT(asset_id, tier) DO UPDATE SET
-                    rel_path         = excluded.rel_path,
-                    format           = excluded.format,
-                    width            = excluded.width,
-                    height           = excluded.height,
-                    byte_size        = excluded.byte_size,
-                    color_space      = excluded.color_space,
-                    source_mtime_ns  = excluded.source_mtime_ns,
-                    last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                """,
-                (asset_id, tier, rel, width, height, byte_size, source_mtime_ns),
-            )
-            if (computed_hashes and dhash_64 is not None and phash_64 is not None) or (
-                computed_sharpness and sharpness_score is not None
-            ):
+        try:
+            with db.write_tx() as wconn:
                 wconn.execute(
                     """
-                    UPDATE assets
-                    SET dhash_64 = COALESCE(dhash_64, ?),
-                        phash_64 = COALESCE(phash_64, ?),
-                        sharpness_score = COALESCE(sharpness_score, ?),
-                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                    WHERE id = ?
+                    INSERT INTO asset_proxies (
+                        asset_id, tier, rel_path, format, width, height,
+                        byte_size, color_space, source_mtime_ns, created_at, last_accessed_at
+                    )
+                    VALUES (
+                        ?, ?, ?, 'webp', ?, ?,
+                        ?, 'sRGB', ?,
+                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    )
+                    ON CONFLICT(asset_id, tier) DO UPDATE SET
+                        rel_path         = excluded.rel_path,
+                        format           = excluded.format,
+                        width            = excluded.width,
+                        height           = excluded.height,
+                        byte_size        = excluded.byte_size,
+                        color_space      = excluded.color_space,
+                        source_mtime_ns  = excluded.source_mtime_ns,
+                        last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                     """,
-                    (dhash_64, phash_64, sharpness_score, asset_id),
+                    (asset_id, tier, rel, width, height, byte_size, source_mtime_ns),
                 )
+                if (computed_hashes and dhash_64 is not None and phash_64 is not None) or (
+                    computed_sharpness and sharpness_score is not None
+                ):
+                    wconn.execute(
+                        """
+                        UPDATE assets
+                        SET dhash_64 = COALESCE(dhash_64, ?),
+                            phash_64 = COALESCE(phash_64, ?),
+                            sharpness_score = COALESCE(sharpness_score, ?),
+                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        WHERE id = ?
+                        """,
+                        (dhash_64, phash_64, sharpness_score, asset_id),
+                    )
+        except sqlite3.OperationalError as exc:
+            if is_sqlite_lock_error(exc):
+                # File is already atomically written to disk; serve it immediately rather than 500ing
+                logger.warning(
+                    "Generated %s proxy at %s for asset %d, but deferred catalog write due to SQLite lock: %s",
+                    tier,
+                    target_path,
+                    asset_id,
+                    exc,
+                )
+            else:
+                raise
 
         return target_path
 

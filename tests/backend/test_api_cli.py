@@ -1114,3 +1114,128 @@ def test_launch_app_window_prepends_omarchy_bin_under_minimal_path(
     assert used == "omarchy-launch-webapp"
     assert captured["args"] == [str(fake_launcher), "http://127.0.0.1:8742"]
     assert str(fake_bin_dir.resolve()) in captured["env"]["PATH"].split(os.pathsep)
+
+
+def test_media_proxy_regenerates_missing_file_and_serves_loupe_under_sqlite_lock(
+    tmp_path: Path,
+) -> None:
+    """On-demand loupe_2560 recovers from missing/truncated files and active SQLite write locks."""
+    import sqlite3
+    import threading
+    import time
+
+    from PIL import Image
+
+    from mirrormere.db.connection import open_write_connection
+
+    cfg = BootstrapConfig(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    cfg.ensure_directories()
+    # Short busy_timeout to exercise write_tx retry & best-effort proxy serving quickly
+    db = Database(cfg.catalog_db_path, busy_timeout_ms=50)
+    db.migrate()
+    app = create_app(config=cfg, db=db)
+
+    lib_dir = tmp_path / "photos"
+    lib_dir.mkdir()
+    img_path = lib_dir / "highres_50mp_sample.jpg"
+    Image.new("RGB", (3200, 2134), color=(18, 96, 164)).save(img_path, format="JPEG", quality=85)
+
+    try:
+        with TestClient(app) as client:
+            csrf = client.get("/api/bootstrap").json()["csrf_token"]
+            lib_resp = client.post(
+                "/api/libraries",
+                json={"name": "Photos", "root_path": str(lib_dir)},
+                headers={CSRF_HEADER: csrf},
+            )
+            assert lib_resp.status_code == 201
+            lib_id = lib_resp.json()["id"]
+            asset_id = _insert_asset(
+                db,
+                lib_id,
+                rel_path="highres_50mp_sample.jpg",
+                media_type="photo",
+                mime_type="image/jpeg",
+                file_size=img_path.stat().st_size,
+            )
+
+            # 1. On-demand loupe_2560 generates cleanly and returns 200 image/webp
+            r1 = client.get(f"/media/proxy/{asset_id}/loupe_2560")
+            assert r1.status_code == 200
+            assert r1.headers["content-type"].startswith("image/webp")
+            assert r1.content[:4] == b"RIFF" and r1.content[8:12] == b"WEBP"
+
+            with db.read_conn() as rconn:
+                row = rconn.execute(
+                    "SELECT rel_path, width, height FROM asset_proxies WHERE asset_id = ? AND tier = 'loupe_2560'",
+                    (asset_id,),
+                ).fetchone()
+            assert row is not None
+            assert int(row["width"]) == 2560
+            proxy_file = cfg.proxies_dir / str(row["rel_path"])
+            assert proxy_file.is_file()
+
+            # 2. Delete cached file while stale asset_proxies row remains -> must regenerate (not 404!)
+            proxy_file.unlink()
+            assert not proxy_file.exists()
+            r2 = client.get(f"/media/proxy/{asset_id}/loupe_2560")
+            assert r2.status_code == 200
+            assert r2.headers["content-type"].startswith("image/webp")
+            assert proxy_file.is_file() and proxy_file.stat().st_size > 0
+
+            # 3. Truncate cached file to 0 bytes -> must regenerate cleanly
+            proxy_file.write_bytes(b"")
+            r3 = client.get(f"/media/proxy/{asset_id}/loupe_2560")
+            assert r3.status_code == 200
+            assert r3.content[:4] == b"RIFF" and r3.content[8:12] == b"WEBP"
+            assert proxy_file.stat().st_size > 0
+
+            # 4. Hold an exclusive SQLite write lock in another connection while regenerating loupe_2560
+            #    -> must STILL serve 200 image/webp instead of crashing with HTTP 500!
+            proxy_file.unlink()
+            with db.write_tx() as wconn:
+                wconn.execute(
+                    "DELETE FROM asset_proxies WHERE asset_id = ? AND tier = 'loupe_2560'",
+                    (asset_id,),
+                )
+
+            blocker: sqlite3.Connection = open_write_connection(
+                cfg.catalog_db_path, busy_timeout_ms=50
+            )
+            try:
+                blocker.execute("BEGIN IMMEDIATE")
+                r4 = client.get(f"/media/proxy/{asset_id}/loupe_2560")
+                assert r4.status_code == 200
+                assert r4.headers["content-type"].startswith("image/webp")
+                assert r4.content[:4] == b"RIFF" and r4.content[8:12] == b"WEBP"
+                assert proxy_file.is_file() and proxy_file.stat().st_size > 0
+            finally:
+                if blocker.in_transaction:
+                    blocker.execute("ROLLBACK")
+                blocker.close()
+
+            # 5. Transient write lock released mid-retry -> Database.write_tx() retries and succeeds
+            transient_blocker: sqlite3.Connection = open_write_connection(
+                cfg.catalog_db_path, busy_timeout_ms=20
+            )
+            transient_blocker.execute("BEGIN IMMEDIATE")
+
+            def _release_soon() -> None:
+                time.sleep(0.12)
+                if transient_blocker.in_transaction:
+                    transient_blocker.execute("ROLLBACK")
+                transient_blocker.close()
+
+            releaser = threading.Thread(target=_release_soon, daemon=True)
+            releaser.start()
+            with db.write_tx() as wconn:
+                wconn.execute(
+                    "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('lock_retry_test', '\"ok\"')"
+                )
+            releaser.join(timeout=2.0)
+    finally:
+        db.close()

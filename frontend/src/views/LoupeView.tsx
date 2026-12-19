@@ -300,7 +300,8 @@ export function LoupeView({
   onFindSimilar,
   onOpenLoupeWithAssets,
 }: LoupeViewProps) {
-  const baseAsset = detail ?? summary;
+  const matchingDetail = detail && detail.id === summary.id ? detail : null;
+  const baseAsset = matchingDetail ?? summary;
   const burstGroupId = baseAsset.burst_group_id ?? null;
 
   const [fetchedBurst, setFetchedBurst] = useState<BurstGroupDetail | null>(null);
@@ -1032,10 +1033,99 @@ export function LoupeView({
     }
   };
 
-  const imageUrl = activeBurstFrame
-    ? activeBurstFrame.grid_url || activeBurstFrame.micro_url
-    : detail?.loupe_url || detail?.original_url || summary.grid_url || summary.micro_url;
-  const videoSrc = detail?.original_url || detail?.loupe_url || '';
+  const imageCandidates = useMemo(() => {
+    const raw = activeBurstFrame
+      ? [activeBurstFrame.grid_url, activeBurstFrame.micro_url]
+      : [
+          matchingDetail?.loupe_url,
+          summary.grid_url,
+          summary.micro_url,
+          matchingDetail?.original_url,
+        ];
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const url of raw) {
+      if (url && !seen.has(url)) {
+        seen.add(url);
+        list.push(url);
+      }
+    }
+    return list;
+  }, [
+    activeBurstFrame,
+    matchingDetail?.loupe_url,
+    matchingDetail?.original_url,
+    summary.grid_url,
+    summary.micro_url,
+  ]);
+
+  const variantSelected = Boolean(activeVariant && activeCompareMode === 'variant');
+  const displayCandidates = useMemo(() => {
+    if (!variantSelected || !activeVariant?.variant_url) {
+      return imageCandidates;
+    }
+    return [
+      activeVariant.variant_url,
+      ...imageCandidates.filter((url) => url !== activeVariant.variant_url),
+    ];
+  }, [variantSelected, activeVariant?.variant_url, imageCandidates]);
+
+  // Progressive image loading & graceful fallback state keyed by asset.id so stepping h/l resets immediately
+  const [imgLoadState, setImgLoadState] = useState<{
+    assetId: number;
+    failedUrls: string[];
+    loadedUrl: string | null;
+  }>({ assetId: asset.id, failedUrls: [], loadedUrl: null });
+
+  const failedImageUrls = imgLoadState.assetId === asset.id ? imgLoadState.failedUrls : [];
+  const loadedImageUrl = imgLoadState.assetId === asset.id ? imgLoadState.loadedUrl : null;
+
+  const markImageLoaded = (url: string) => {
+    setImgLoadState((prev) =>
+      prev.assetId === asset.id
+        ? { ...prev, loadedUrl: url }
+        : { assetId: asset.id, failedUrls: [], loadedUrl: url },
+    );
+  };
+
+  const markImageFailed = (url: string) => {
+    setImgLoadState((prev) => {
+      if (prev.assetId !== asset.id) {
+        return { assetId: asset.id, failedUrls: [url], loadedUrl: null };
+      }
+      if (prev.failedUrls.includes(url)) return prev;
+      return { ...prev, failedUrls: [...prev.failedUrls, url] };
+    });
+  };
+
+  const imageUrl = imageCandidates.find((url) => !failedImageUrls.includes(url)) ?? null;
+  const displayImageUrl = displayCandidates.find((url) => !failedImageUrls.includes(url)) ?? null;
+
+  // Keep cached lower-res preview (grid_640 / micro_320) visible while high-res loupe_2560 loads
+  const progressiveUnderlayUrl = useMemo(() => {
+    if (variantSelected || !displayImageUrl || loadedImageUrl === displayImageUrl) {
+      return null;
+    }
+    const previewCandidates = activeBurstFrame
+      ? [activeBurstFrame.micro_url]
+      : [summary.grid_url, summary.micro_url];
+    for (const url of previewCandidates) {
+      if (url && url !== displayImageUrl && !failedImageUrls.includes(url)) {
+        return url;
+      }
+    }
+    return null;
+  }, [
+    variantSelected,
+    displayImageUrl,
+    loadedImageUrl,
+    activeBurstFrame,
+    summary.grid_url,
+    summary.micro_url,
+    failedImageUrls,
+  ]);
+
+  const videoSrc = matchingDetail?.original_url || matchingDetail?.loupe_url || '';
 
   const matchedTimestampSec =
     summary.matched_timestamp_sec ?? detail?.matched_timestamp_sec ?? null;
@@ -1435,20 +1525,35 @@ export function LoupeView({
                   }
                   imageStyle={previewStyle}
                 />
-              ) : imageUrl ? (
+              ) : displayImageUrl ? (
                 <div
                   className="relative inline-flex max-w-full max-h-full items-center justify-center"
                   onClick={() => setActiveFaceId(null)}
                 >
+                  {progressiveUnderlayUrl && (
+                    <img
+                      key={`underlay-${asset.id}-${progressiveUnderlayUrl}`}
+                      src={progressiveUnderlayUrl}
+                      alt=""
+                      aria-hidden="true"
+                      data-testid="loupe-preview-underlay"
+                      style={previewStyle}
+                      onError={() => markImageFailed(progressiveUnderlayUrl)}
+                      className="max-w-full max-h-[calc(100vh-110px)] object-contain select-none block"
+                    />
+                  )}
                   <img
-                    src={
-                      activeVariant && activeCompareMode === 'variant'
-                        ? activeVariant.variant_url
-                        : imageUrl
-                    }
+                    key={`primary-${asset.id}`}
+                    src={displayImageUrl}
                     alt={asset.filename}
                     style={previewStyle}
-                    className="max-w-full max-h-[calc(100vh-110px)] object-contain select-none block"
+                    onLoad={() => markImageLoaded(displayImageUrl)}
+                    onError={() => markImageFailed(displayImageUrl)}
+                    className={
+                      progressiveUnderlayUrl
+                        ? 'absolute inset-0 w-full h-full object-contain select-none opacity-0 pointer-events-none'
+                        : 'max-w-full max-h-[calc(100vh-110px)] object-contain select-none block'
+                    }
                   />
 
                   {/* Translucent Ruby Overlay for Active Selective Mask */}

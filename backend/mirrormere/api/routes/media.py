@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import mimetypes
 import os
+import sqlite3
 import stat
 from collections.abc import Iterator
 from pathlib import Path
@@ -13,11 +15,12 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 
 from mirrormere.config import BootstrapConfig
-from mirrormere.db.connection import Database
+from mirrormere.db.connection import Database, is_sqlite_lock_error
 from mirrormere.db.queries import masks as masks_q
 from mirrormere.db.queries import video_intel as video_intel_q
 from mirrormere.models import MaskType
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/media", tags=["media"])
 
 VALID_PROXY_TIERS = frozenset({"micro_320", "grid_640", "loupe_2560", "vlm_1024"})
@@ -124,7 +127,7 @@ async def get_media_proxy(request: Request, asset_id: int, tier: str) -> FileRes
 
     if proxy_row is not None:
         candidate = _resolve_safe_path(config.proxies_dir, str(proxy_row["rel_path"]))
-        if candidate.is_file():
+        if candidate.is_file() and candidate.stat().st_size > 0:
             proxy_path = candidate
             fmt = str(proxy_row["format"]).lower()
             media_type = _FORMAT_MIME.get(fmt, "image/webp")
@@ -144,10 +147,35 @@ async def get_media_proxy(request: Request, asset_id: int, tier: str) -> FileRes
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except sqlite3.OperationalError as exc:
+            if is_sqlite_lock_error(exc):
+                logger.warning(
+                    "SQLite busy while generating %s proxy for asset %d: %s",
+                    tier,
+                    asset_id,
+                    exc,
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail="Catalog temporarily busy generating proxy; please retry",
+                    headers={"Retry-After": "1"},
+                ) from exc
+            logger.exception("SQLite error generating %s proxy for asset %d", tier, asset_id)
+            raise HTTPException(status_code=500, detail="Catalog error generating proxy") from exc
+        except Exception as exc:
+            logger.exception("Failed to generate %s proxy for asset %d", tier, asset_id)
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to generate {tier} proxy",
+            ) from exc
 
         resolved_proxies = config.proxies_dir.expanduser().resolve()
         candidate = Path(generated).expanduser().resolve()
-        if not candidate.is_relative_to(resolved_proxies) or not candidate.is_file():
+        if (
+            not candidate.is_relative_to(resolved_proxies)
+            or not candidate.is_file()
+            or candidate.stat().st_size <= 0
+        ):
             raise HTTPException(status_code=404, detail="Generated proxy could not be located")
         proxy_path = candidate
         media_type = _FORMAT_MIME.get(proxy_path.suffix.lstrip(".").lower(), "image/webp")

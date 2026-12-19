@@ -213,6 +213,79 @@ describe('TimelineView & LoupeView', () => {
     expect(await screen.findByText('Queued')).toBeInTheDocument();
   });
 
+  it('loads loupe_2560 progressively over grid_640 underlay, falls back cleanly on error, and resets when stepping photos', () => {
+    const PHOTO_B: AssetSummary = {
+      ...SAMPLE_ASSETS[0]!,
+      id: 103,
+      rel_path: '2024/Japan/DSC02634.JPG',
+      filename: 'DSC02634.JPG',
+      micro_url: '/media/micro/103.webp',
+      grid_url: '/media/grid/103.webp',
+    };
+    const PHOTO_B_DETAIL: AssetDetail = {
+      ...SAMPLE_DETAIL,
+      ...PHOTO_B,
+      loupe_url: '/media/loupe/103.webp',
+      original_url: '/media/original/103.jpg',
+    };
+
+    const baseProps = {
+      loadingDetail: false,
+      index: 0,
+      totalCount: 2,
+      hasPrev: false,
+      hasNext: true,
+      inspectorOpen: false,
+      playToggleSeq: 0,
+      onClose: vi.fn(),
+      onPrev: vi.fn(),
+      onNext: vi.fn(),
+      onToggleInspector: vi.fn(),
+      onRate: vi.fn(),
+      onFlag: vi.fn(),
+      onSaveCaption: vi.fn(),
+      onRetagVlm: vi.fn(),
+    };
+
+    const { rerender } = render(
+      <LoupeView {...baseProps} summary={SAMPLE_ASSETS[0]!} detail={SAMPLE_DETAIL} />,
+    );
+
+    // While loupe_2560 is loading, grid_640 stays visible as progressive underlay
+    const underlay = screen.getByTestId('loupe-preview-underlay') as HTMLImageElement;
+    expect(underlay.src).toContain('/media/grid/101.webp');
+    let img = screen.getByAltText('DSC01024.JPG') as HTMLImageElement;
+    expect(img.src).toContain('/media/loupe/101.webp');
+
+    // If loupe_2560 fails (e.g. transient 500/503), fall back smoothly to grid_640 -> micro_320
+    fireEvent.error(img);
+    img = screen.getByAltText('DSC01024.JPG') as HTMLImageElement;
+    expect(img.src).toContain('/media/grid/101.webp');
+
+    fireEvent.error(img);
+    img = screen.getByAltText('DSC01024.JPG') as HTMLImageElement;
+    expect(img.src).toContain('/media/micro/101.webp');
+
+    // Step to next photo while previous asset detail is still momentarily passed:
+    // must NOT flash photo 101's loupe_url or retain failed URL state
+    rerender(<LoupeView {...baseProps} index={1} summary={PHOTO_B} detail={SAMPLE_DETAIL} />);
+    img = screen.getByAltText('DSC02634.JPG') as HTMLImageElement;
+    expect(img.src).toContain('/media/grid/103.webp');
+    expect(img.src).not.toContain('/media/loupe/101.webp');
+
+    // Once photo B detail arrives, loupe_2560 loads over grid_640 underlay and promotes cleanly onLoad
+    rerender(<LoupeView {...baseProps} index={1} summary={PHOTO_B} detail={PHOTO_B_DETAIL} />);
+    expect((screen.getByTestId('loupe-preview-underlay') as HTMLImageElement).src).toContain(
+      '/media/grid/103.webp',
+    );
+    img = screen.getByAltText('DSC02634.JPG') as HTMLImageElement;
+    expect(img.src).toContain('/media/loupe/103.webp');
+
+    fireEvent.load(img);
+    expect(screen.queryByTestId('loupe-preview-underlay')).not.toBeInTheDocument();
+    expect(img.className).not.toContain('opacity-0');
+  });
+
   it('measures scroller width synchronously and keeps column count stable without ResizeObserver oscillation', () => {
     let observedEl: HTMLElement | null = null;
     const observerCallbacks: ResizeObserverCallback[] = [];

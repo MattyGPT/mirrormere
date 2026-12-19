@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import random
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -11,9 +13,18 @@ from urllib.parse import quote
 
 import sqlite_vec
 
-DEFAULT_BUSY_TIMEOUT_MS = 5000
+DEFAULT_BUSY_TIMEOUT_MS = 15_000
 DEFAULT_MMAP_SIZE_BYTES = 268_435_456  # 256 MiB safe default (2 GiB optional for large libraries)
 DEFAULT_CACHE_SIZE_KIB = -65_536  # 64 MiB page cache
+_WRITE_TX_RETRY_DELAYS_S: tuple[float, ...] = (0.05, 0.1, 0.2, 0.4)
+
+
+def is_sqlite_lock_error(exc: BaseException) -> bool:
+    """Return True if an exception is a transient SQLite lock/busy OperationalError."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
 
 
 def _load_sqlite_vec(conn: sqlite3.Connection) -> None:
@@ -169,7 +180,15 @@ class Database:
             conn = self._get_write_conn()
             in_nested = conn.in_transaction
             if not in_nested:
-                conn.execute("BEGIN IMMEDIATE")
+                for attempt in range(len(_WRITE_TX_RETRY_DELAYS_S) + 1):
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if not is_sqlite_lock_error(exc) or attempt >= len(_WRITE_TX_RETRY_DELAYS_S):
+                            raise
+                        delay = _WRITE_TX_RETRY_DELAYS_S[attempt] * random.uniform(0.75, 1.25)
+                        time.sleep(delay)
             try:
                 yield conn
             except Exception:
