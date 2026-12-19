@@ -208,14 +208,21 @@ export function PipelineDrawer({
           {status && (
             <div className="grid grid-cols-5 gap-1.5 font-mono-tabular text-center">
               {[
-                { label: 'QUEUED', val: status.counts.queued, color: 'var(--mm-fg)' },
-                { label: 'RUN', val: status.counts.running, color: 'var(--mm-accent)' },
-                { label: 'DONE', val: status.counts.succeeded, color: 'var(--mm-success)' },
-                { label: 'FAIL', val: status.counts.failed, color: 'var(--mm-warning)' },
-                { label: 'DEAD', val: status.counts.dead_letter, color: 'var(--mm-danger)' },
+                { label: 'QUEUED', val: status.counts.queued, color: 'var(--mm-fg)', title: 'Tasks waiting to run' },
+                { label: 'RUN', val: status.counts.running, color: 'var(--mm-accent)', title: 'Tasks currently running' },
+                { label: 'DONE', val: status.counts.succeeded, color: 'var(--mm-success)', title: 'Completed tasks' },
+                { label: 'FAIL', val: status.counts.failed, color: 'var(--mm-warning)', title: 'Tasks that failed and may retry' },
+                {
+                  label: 'STOPPED',
+                  val: status.counts.dead_letter,
+                  color: 'var(--mm-danger)',
+                  title:
+                    "Tasks that failed multiple times and were set aside so they don't block the queue. You can retry or dismiss them anytime.",
+                },
               ].map((stat) => (
                 <div
                   key={stat.label}
+                  title={stat.title}
                   className="bg-[var(--mm-bg)] border border-[var(--mm-border)]/70 py-1.5 px-1 mm-radius"
                 >
                   <div className="text-[9px] text-[var(--mm-fg-muted)]">{stat.label}</div>
@@ -406,7 +413,7 @@ export function PipelineDrawer({
             })}
           </div>
 
-          {/* Expandable Dead-Letter Jobs Section */}
+          {/* Expandable Failed Tasks (Stopped Retrying) Section */}
           <div
             data-testid="pipeline-dead-letter"
             className="border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius overflow-hidden"
@@ -414,6 +421,7 @@ export function PipelineDrawer({
             <button
               type="button"
               onClick={() => setDeadLetterOpen((o) => !o)}
+              title="Tasks that failed multiple times and were set aside so they don't block the queue. You can retry or dismiss them anytime."
               className="w-full px-3 py-2 flex items-center justify-between text-xs font-medium hover:bg-[var(--mm-bg-elevated)]/60"
             >
               <span className="flex items-center gap-1.5">
@@ -422,7 +430,7 @@ export function PipelineDrawer({
                 ) : (
                   <ChevronRight className="w-3.5 h-3.5" />
                 )}
-                <span>Dead-Letter Jobs</span>
+                <span>Failed Tasks (Stopped Retrying)</span>
                 <span
                   className={`font-mono-tabular text-[10px] px-1.5 py-0.5 rounded ${
                     deadLetterCount > 0
@@ -437,13 +445,17 @@ export function PipelineDrawer({
 
             {deadLetterOpen && (
               <div className="border-t border-[var(--mm-border)] p-2.5 space-y-2 text-xs">
+                <p className="text-[11px] text-[var(--mm-fg-muted)] leading-snug">
+                  Tasks that failed multiple times and were set aside so they don&apos;t block the
+                  queue. You can retry or dismiss them anytime.
+                </p>
                 {loadingDeadLetter ? (
                   <div className="text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] py-2 text-center">
-                    Loading dead-letter jobs…
+                    Loading failed tasks…
                   </div>
                 ) : deadLetterJobs.length === 0 ? (
                   <div className="text-[11px] text-[var(--mm-fg-muted)] py-2 text-center">
-                    No dead-letter jobs.
+                    No failed tasks.
                   </div>
                 ) : (
                   deadLetterJobs.map((job) => (

@@ -148,4 +148,59 @@ describe('SettingsView', () => {
     fireEvent.click(screen.getByRole('tab', { name: /Appearance/i }));
     expect(await screen.findByText(/Live Omarchy colors\.toml Theme Sync/i)).toBeInTheDocument();
   });
+
+  it('applies Overnight Preset with active status badge while preserving auto-probed model list', async () => {
+    const probeSpy = vi.spyOn(apiClient, 'probeLocalAi').mockResolvedValue({
+      reachable: true,
+      models: [
+        { id: 'qwen/qwen3.5-4b', loaded: false, is_vision: true },
+        { id: 'granite-4.2-8b', loaded: false, is_vision: false },
+      ],
+    });
+    const patchSpy = vi.spyOn(apiClient, 'patchSettings').mockImplementation(async (updates) => ({
+      settings_version: 5,
+      settings: updates,
+    }));
+
+    render(
+      <ThemeProvider>
+        <SettingsView
+          open
+          initialTab={0}
+          libraries={[]}
+          onClose={vi.fn()}
+          onLibrariesChanged={vi.fn()}
+          onSettingsChanged={vi.fn()}
+        />
+      </ThemeProvider>,
+    );
+
+    await screen.findByTestId('settings-tab-libraries');
+    // Switch to Local AI tab -> triggers auto-probe reliably
+    fireEvent.click(screen.getByRole('tab', { name: /Local AI/i }));
+    await screen.findByTestId('settings-tab-local-ai');
+    expect(await screen.findByTestId('local-ai-model-qwen/qwen3.5-4b')).toBeInTheDocument();
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+
+    // Click Apply Overnight Preset
+    const presetBtn = screen.getByTestId('overnight-preset-button');
+    expect(presetBtn).toHaveTextContent('Apply Overnight Preset');
+    fireEvent.click(presetBtn);
+
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith({
+        vlm_backfill_policy: 'fast_overnight',
+        vlm_backfill_model: 'qwen/qwen3.5-4b',
+        vlm_allow_model_swap: 'true',
+      });
+    });
+
+    expect(await screen.findByTestId('overnight-preset-active-badge')).toHaveTextContent('Active');
+    expect(screen.getByTestId('overnight-preset-button')).toHaveTextContent(
+      'Applied — Local VLM tagging active',
+    );
+    expect(screen.getByTestId('local-ai-mode-status')).toHaveTextContent(
+      /Overnight preset: qwen\/qwen3\.5-4b/i,
+    );
+  });
 });

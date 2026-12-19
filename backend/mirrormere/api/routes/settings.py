@@ -261,6 +261,42 @@ def get_settings_endpoint(request: Request) -> SettingsResponse:
     )
 
 
+def _is_vlm_setting_key(key: str) -> bool:
+    return key.startswith("vlm_") or key == "llama_base_url"
+
+
+def _reset_vlm_circuit_breaker(conn: Any) -> bool:
+    """Reset vlm_local circuit breaker to running/closed and clear transient retry delays."""
+    cur = conn.execute(
+        """
+        UPDATE pipeline_lanes
+        SET state = CASE WHEN state = 'paused_circuit_breaker' THEN 'running' ELSE state END,
+            circuit_state = 'closed',
+            circuit_open_until = NULL,
+            consecutive_failures = 0,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE lane = 'vlm_local'
+          AND (
+              state = 'paused_circuit_breaker'
+              OR circuit_state != 'closed'
+              OR consecutive_failures > 0
+          )
+        """
+    )
+    conn.execute(
+        """
+        UPDATE jobs
+        SET run_after = 0,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE lane = 'vlm_local'
+          AND status = 'queued'
+          AND run_after > 0
+          AND error_code IN ('LLAMA_OFFLINE', 'LLAMA_BUSY', 'LLAMA_MODEL_MISMATCH')
+        """
+    )
+    return cur.rowcount > 0
+
+
 @router.patch("", response_model=SettingsPatchResponse)
 def patch_settings_endpoint(request: Request, body: SettingsPatch) -> SettingsPatchResponse:
     """Atomically patch app_settings, bump settings_version, and broadcast settings_updated SSE."""
@@ -268,14 +304,17 @@ def patch_settings_endpoint(request: Request, body: SettingsPatch) -> SettingsPa
     hub: EventHub = request.app.state.event_hub
 
     expanded = expand_setting_aliases(body.updates)
+    touched_vlm = any(_is_vlm_setting_key(k) for k in expanded)
     with db.write_tx() as conn:
         new_version, raw = settings_q.patch_settings(conn, expanded)
+        if touched_vlm:
+            _reset_vlm_circuit_breaker(conn)
 
     mirrored = mirror_setting_aliases(raw)
     offline_mode = mirrored.get("offline_mode", "false").strip().lower() == "true"
 
-    # Invalidate cached llama status if base URL changed
-    if "llama_base_url" in expanded or "vlm_base_url" in expanded:
+    # Invalidate cached llama status whenever Local AI / llama-server settings change
+    if touched_vlm:
         request.app.state.llama_status_cache = {}
 
     hub.publish(
@@ -361,13 +400,16 @@ def import_settings_endpoint(
     hub: EventHub = request.app.state.event_hub
 
     expanded = expand_setting_aliases(body.settings)
+    touched_vlm = any(_is_vlm_setting_key(k) for k in expanded)
     with db.write_tx() as conn:
         imported_count, new_version, updated = settings_q.import_non_secret_settings(
             conn, expanded
         )
+        if touched_vlm:
+            _reset_vlm_circuit_breaker(conn)
 
     offline_mode = updated.get("offline_mode", "false").strip().lower() == "true"
-    if "llama_base_url" in expanded or "vlm_base_url" in expanded:
+    if touched_vlm:
         request.app.state.llama_status_cache = {}
 
     hub.publish(

@@ -560,6 +560,102 @@ def test_local_ai_probe_mocked_httpx(tmp_path: Path, monkeypatch: pytest.MonkeyP
         db.close()
 
 
+def test_patch_vlm_settings_resets_vlm_local_circuit_breaker(tmp_path: Path) -> None:
+    app, _cfg, db = _make_app(tmp_path)
+    try:
+        with db.write_tx() as wconn:
+            # Put vlm_local into paused_circuit_breaker / open with a delayed transient job
+            wconn.execute(
+                """
+                UPDATE pipeline_lanes
+                SET state = 'paused_circuit_breaker',
+                    circuit_state = 'open',
+                    circuit_open_until = 9999999999999,
+                    consecutive_failures = 6
+                WHERE lane = 'vlm_local'
+                """
+            )
+            wconn.execute(
+                """
+                INSERT INTO jobs (
+                    lane, job_type, priority, dedupe_key, payload_json,
+                    status, attempts, max_attempts, run_after, error_code, last_error
+                )
+                VALUES (
+                    'vlm_local', 'vlm_tag', 50, 'vlm_cb_reset:1', '{}',
+                    'queued', 0, 5, 9999999999999, 'LLAMA_MODEL_MISMATCH', 'No model loaded'
+                )
+                """
+            )
+
+        with TestClient(app) as client:
+            csrf = client.get("/api/bootstrap").json()["csrf_token"]
+            headers = {CSRF_HEADER: csrf}
+
+            # 1. Patching an unrelated setting must NOT reset the vlm_local circuit breaker
+            r_other = client.patch(
+                "/api/settings",
+                json={"updates": {"proxy_cache_max_gib": "25"}},
+                headers=headers,
+            )
+            assert r_other.status_code == 200
+            with db.read_conn() as rconn:
+                lane_row = rconn.execute(
+                    "SELECT state, circuit_state, circuit_open_until, consecutive_failures "
+                    "FROM pipeline_lanes WHERE lane = 'vlm_local'"
+                ).fetchone()
+                assert lane_row["state"] == "paused_circuit_breaker"
+                assert lane_row["circuit_state"] == "open"
+                assert lane_row["consecutive_failures"] == 6
+
+            # 2. Patching VLM settings (e.g. Apply Overnight Preset) immediately resets circuit breaker
+            r_vlm = client.patch(
+                "/api/settings",
+                json={
+                    "updates": {
+                        "vlm_backfill_policy": "fast_overnight",
+                        "vlm_backfill_model": "qwen/qwen3.5-4b",
+                        "vlm_allow_model_swap": "true",
+                    }
+                },
+                headers=headers,
+            )
+            assert r_vlm.status_code == 200
+            with db.read_conn() as rconn:
+                lane_row = rconn.execute(
+                    "SELECT state, circuit_state, circuit_open_until, consecutive_failures "
+                    "FROM pipeline_lanes WHERE lane = 'vlm_local'"
+                ).fetchone()
+                assert lane_row["state"] == "running"
+                assert lane_row["circuit_state"] == "closed"
+                assert lane_row["circuit_open_until"] is None
+                assert lane_row["consecutive_failures"] == 0
+
+                job_row = rconn.execute(
+                    "SELECT run_after FROM jobs WHERE dedupe_key = 'vlm_cb_reset:1'"
+                ).fetchone()
+                assert int(job_row["run_after"]) == 0
+
+            # 3. Respect explicit manual user pause (do not override paused_user)
+            with db.write_tx() as wconn:
+                wconn.execute(
+                    "UPDATE pipeline_lanes SET state = 'paused_user' WHERE lane = 'vlm_local'"
+                )
+            r_vlm2 = client.patch(
+                "/api/settings",
+                json={"updates": {"llama_base_url": "http://127.0.0.1:1234"}},
+                headers=headers,
+            )
+            assert r_vlm2.status_code == 200
+            with db.read_conn() as rconn:
+                lane_row = rconn.execute(
+                    "SELECT state FROM pipeline_lanes WHERE lane = 'vlm_local'"
+                ).fetchone()
+                assert lane_row["state"] == "paused_user"
+    finally:
+        db.close()
+
+
 def test_media_http_range_proxy_and_anti_traversal(tmp_path: Path) -> None:
     app, cfg, db = _make_app(tmp_path)
     lib_dir = tmp_path / "library"

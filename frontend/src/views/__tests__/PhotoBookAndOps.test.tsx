@@ -266,6 +266,8 @@ describe('Milestone 5 Photo Book Builder, Pipeline Health & Ops UI', () => {
     const healthBox = screen.getByTestId('pipeline-system-health');
     expect(healthBox).toHaveTextContent('Battery 42%');
     expect(healthBox).toHaveTextContent('Low free disk space (14.5 GiB)');
+    expect(screen.getByText('STOPPED')).toBeInTheDocument();
+    expect(screen.getByText('Failed Tasks (Stopped Retrying)')).toBeInTheDocument();
 
     const job901 = await screen.findByTestId('dead-letter-job-901');
     fireEvent.click(within(job901).getByRole('button', { name: /Retry/i }));

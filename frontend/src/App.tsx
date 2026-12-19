@@ -900,6 +900,7 @@ function MirrormereShell() {
           if (updated.offline_mode !== undefined) {
             setOfflineMode(updated.offline_mode === 'true' || updated.offline_mode === '1');
           }
+          void refreshPipeline();
         }}
       />
 

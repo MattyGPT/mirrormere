@@ -961,3 +961,253 @@ def test_proxy_lru_eviction_and_inotify_guard(tmp_path: Path) -> None:
         watcher.stop()
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# Regression Tests: llama-server Router Idle / Overnight Preset / /slots / Thinking
+# ---------------------------------------------------------------------------
+
+
+def test_vlm_router_idle_zero_loaded_fast_overnight_and_slots_handling(tmp_path: Path) -> None:
+    from mirrormere.worker.handlers.vlm_local import (
+        VlmTransientError,
+        _check_slots_busy,
+        _extract_json_content,
+        _select_vision_model,
+    )
+
+    db, cfg = _make_env(tmp_path)
+    lib_root = tmp_path / "router_lib"
+    _create_synthetic_jpeg(lib_root / "photo_a.jpg", seed_offset=11)
+    _create_synthetic_jpeg(lib_root / "photo_b.jpg", seed_offset=12)
+
+    try:
+        with db.write_tx() as wconn:
+            lib = libs_q.create_library(wconn, LibraryCreate(name="Router", root_path=str(lib_root)))
+
+        reconcile_library(db, lib.id, enqueue_downstream=False)
+        with db.read_conn() as rconn:
+            aids = [int(r["id"]) for r in rconn.execute("SELECT id FROM assets ORDER BY id").fetchall()]
+
+        # 1. Router mode with 0 loaded models (unloaded + sleeping after sleep-idle-seconds=600)
+        #    + fast_overnight preset + /slots returning HTTP 400 without ?model=
+        calls_idle: list[dict[str, Any]] = []
+
+        def _idle_router_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            calls_idle.append(
+                {
+                    "path": path,
+                    "query": str(request.url.query),
+                    "body": json.loads(request.content.decode("utf-8")) if request.content else None,
+                }
+            )
+            if path == "/v1/models":
+                return httpx.Response(
+                    200,
+                    json={
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": "granite-4.2-8b",
+                                "status": {"value": "unloaded"},
+                                "architecture": {"input_modalities": ["text"]},
+                            },
+                            {
+                                "id": "qwen/qwen3.5-4b",
+                                "status": {"value": "unloaded"},
+                                "architecture": {"input_modalities": ["text", "image"]},
+                            },
+                            {
+                                "id": "qwen/qwen4-35b-a3b",
+                                "status": {"value": "sleeping"},
+                                "architecture": {"input_modalities": ["text", "image", "video"]},
+                            },
+                        ],
+                    },
+                )
+            if path == "/slots":
+                return httpx.Response(
+                    400,
+                    json={"error": {"code": 400, "message": "model name is missing from the request"}},
+                )
+            if path == "/v1/chat/completions":
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": json.dumps(
+                                        _sample_vlm_payload(scene_summary="Tagged on idle router")
+                                    ),
+                                },
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 180, "completion_tokens": 110},
+                    },
+                )
+            return httpx.Response(404)
+
+        with db.write_tx() as wconn:
+            settings_q.patch_settings(
+                wconn,
+                {
+                    "vlm_backfill_policy": "fast_overnight",
+                    "vlm_backfill_model": "qwen/qwen3.5-4b",
+                    "vlm_pinned_model": "qwen/qwen3.5-4b",
+                    "vlm_allow_model_swap": "true",
+                },
+            )
+            jobs_q.enqueue_job(
+                wconn,
+                lane="vlm_local",
+                job_type="vlm_tag",
+                dedupe_key=f"vlm_idle:{aids[0]}",
+                asset_id=aids[0],
+            )
+
+        idle_client = httpx.Client(transport=httpx.MockTransport(_idle_router_handler))
+        try:
+            assert run_worker_once(db, cfg, lanes=("vlm_local",), max_jobs=1, http_client=idle_client) == 1
+        finally:
+            idle_client.close()
+
+        # Verify /slots was skipped when 0 models were loaded, and chat/completions disabled thinking
+        assert not any(c["path"] == "/slots" for c in calls_idle)
+        chat_call = next(c for c in calls_idle if c["path"] == "/v1/chat/completions")
+        assert chat_call["body"]["model"] == "qwen/qwen3.5-4b"
+        assert chat_call["body"]["chat_template_kwargs"] == {"enable_thinking": False}
+        assert chat_call["body"]["max_tokens"] >= 1536
+
+        with db.read_conn() as rconn:
+            detail = assets_q.get_asset_detail(rconn, aids[0])
+            assert detail is not None and detail.vlm is not None
+            assert detail.vlm.model_id == "qwen/qwen3.5-4b"
+            assert detail.vlm.scene_summary == "Tagged on idle router"
+
+        # 2. Router mode with another model currently loaded:
+        #    - /slots without ?model= returns 400 -> retries /slots?model=<already_loaded_model> (NOT unloaded!)
+        #    - fast_overnight + allow_model_swap=true still selects qwen/qwen3.5-4b
+        calls_loaded: list[dict[str, Any]] = []
+
+        def _loaded_router_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            calls_loaded.append({"path": path, "query": str(request.url.query)})
+            if path == "/v1/models":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "qwen/qwen4-35b-a3b",
+                                "status": {"value": "loaded"},
+                                "architecture": {"input_modalities": ["text", "image"]},
+                            },
+                            {
+                                "id": "qwen/qwen3.5-4b",
+                                "status": {"value": "unloaded"},
+                                "architecture": {"input_modalities": ["text", "image"]},
+                            },
+                        ]
+                    },
+                )
+            if path == "/slots":
+                if request.url.params.get("model") == "qwen/qwen4-35b-a3b":
+                    return httpx.Response(200, json=[{"id": 0, "is_processing": False}])
+                return httpx.Response(400, json={"error": {"message": "model name is missing"}})
+            if path == "/v1/chat/completions":
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": "<think>brief thought</think>\n"
+                                    + json.dumps(_sample_vlm_payload(scene_summary="Swapped cleanly"))
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+        with db.write_tx() as wconn:
+            jobs_q.enqueue_job(
+                wconn,
+                lane="vlm_local",
+                job_type="vlm_tag",
+                dedupe_key=f"vlm_swap:{aids[1]}",
+                asset_id=aids[1],
+            )
+
+        loaded_client = httpx.Client(transport=httpx.MockTransport(_loaded_router_handler))
+        try:
+            assert run_worker_once(db, cfg, lanes=("vlm_local",), max_jobs=1, http_client=loaded_client) == 1
+        finally:
+            loaded_client.close()
+
+        slot_calls = [c for c in calls_loaded if c["path"] == "/slots"]
+        assert any("model=qwen%2Fqwen4-35b-a3b" in c["query"] for c in slot_calls)
+        assert not any("qwen3.5-4b" in c["query"] for c in slot_calls)
+
+        with db.read_conn() as rconn:
+            detail_b = assets_q.get_asset_detail(rconn, aids[1])
+            assert detail_b is not None and detail_b.vlm is not None
+            assert detail_b.vlm.model_id == "qwen/qwen3.5-4b"
+            assert detail_b.vlm.scene_summary == "Swapped cleanly"
+
+        # 3. Policy matrix unit checks:
+        #    (a) prefer_loaded_vision + allow_model_swap=False + 0 loaded models -> wakes vision model (no eviction!)
+        from mirrormere.models import LlamaModelInfo, LlamaProbeResponse
+
+        idle_probe = LlamaProbeResponse(
+            reachable=True,
+            models=[
+                LlamaModelInfo(id="granite-4.2-8b", loaded=False, is_vision=False),
+                LlamaModelInfo(id="qwen/qwen3.5-4b", loaded=False, is_vision=True),
+            ],
+        )
+        assert (
+            _select_vision_model(
+                idle_probe,
+                policy="prefer_loaded_vision",
+                pinned_model="qwen/qwen3.5-4b",
+                allow_model_swap=False,
+            )
+            == "qwen/qwen3.5-4b"
+        )
+
+        #    (b) prefer_loaded_vision + allow_model_swap=False + text-only model IS loaded -> strictly refuses!
+        text_loaded_probe = LlamaProbeResponse(
+            reachable=True,
+            models=[
+                LlamaModelInfo(id="granite-4.2-8b", loaded=True, is_vision=False),
+                LlamaModelInfo(id="qwen/qwen3.5-4b", loaded=False, is_vision=True),
+            ],
+        )
+        try:
+            _select_vision_model(
+                text_loaded_probe,
+                policy="prefer_loaded_vision",
+                pinned_model="qwen/qwen3.5-4b",
+                allow_model_swap=False,
+            )
+            raise AssertionError("Expected LLAMA_MODEL_MISMATCH when text-only model is loaded")
+        except VlmTransientError as exc:
+            assert exc.error_code == "LLAMA_MODEL_MISMATCH"
+
+        # 4. /slots 404 or 400 never trips errors; inline <think> stripping works cleanly
+        slots_404_client = httpx.Client(
+            transport=httpx.MockTransport(lambda _req: httpx.Response(404))
+        )
+        try:
+            _check_slots_busy("http://127.0.0.1:1234", client=slots_404_client, loaded_models=["m1"])
+        finally:
+            slots_404_client.close()
+
+        assert _extract_json_content("<think>reasoning</think>\n{\"a\": 1}") == '{"a": 1}'
+    finally:
+        db.close()

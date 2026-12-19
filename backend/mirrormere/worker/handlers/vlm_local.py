@@ -8,6 +8,7 @@ import json
 import logging
 import sqlite3
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from mirrormere.worker.handlers.proxies import ensure_proxy
 logger = logging.getLogger(__name__)
 
 DEFAULT_LLAMA_BASE_URL = "http://127.0.0.1:1234"
+DEFAULT_FAST_OVERNIGHT_MODEL = "qwen/qwen3.5-4b"
 COLD_WAKE_TIMEOUT_S = 120.0
 
 _VISION_NAME_HINTS = (
@@ -204,18 +206,32 @@ def _check_slots_busy(
     *,
     client: httpx.Client,
     timeout: float = 3.0,
+    loaded_models: Sequence[str] | None = None,
 ) -> None:
-    """Politely check `GET /slots`; raise VlmTransientError if busy or offline."""
+    """Politely check `GET /slots`; raise VlmTransientError if busy or offline.
+
+    In llama-server router mode, `GET /slots` without `?model=` returns HTTP 400.
+    When zero models are loaded (`loaded_models == []`), the router is idle so we
+    skip `/slots` entirely (never triggering accidental autoload). When a model is
+    loaded and `/slots` returns 400, we query `/slots?model=<loaded_model>` only
+    for an already-loaded model.
+    """
+    if loaded_models is not None and len(loaded_models) == 0:
+        return
+
     url = f"{base_url.rstrip('/')}/slots"
     try:
         resp = client.get(url, timeout=timeout)
+        if resp.status_code == 400 and loaded_models:
+            # llama-server router mode requires ?model=<already_loaded_model>
+            resp = client.get(url, params={"model": loaded_models[0]}, timeout=timeout)
     except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
         raise VlmTransientError("LLAMA_OFFLINE", f"llama-server unreachable on /slots: {exc}") from exc
     except httpx.HTTPError:
         return
 
-    if resp.status_code in (404, 405, 501):
-        # /slots endpoint disabled or not exposed on this server build
+    if resp.status_code in (400, 404, 405, 501):
+        # /slots endpoint disabled, unsupported, or router has no active model context
         return
     if resp.status_code in (503, 429):
         raise VlmTransientError("LLAMA_BUSY", f"llama-server /slots returned HTTP {resp.status_code}")
@@ -252,6 +268,7 @@ def _select_vision_model(
 ) -> str:
     loaded_vision = [m for m in probe.models if m.loaded and m.is_vision]
     all_vision = [m for m in probe.models if m.is_vision]
+    all_vision_ids = {m.id for m in all_vision}
     loaded_ids = {m.id for m in probe.models if m.loaded}
 
     if model_override:
@@ -262,8 +279,17 @@ def _select_vision_model(
             f"Requested model {model_override!r} is not loaded and vlm_allow_model_swap=false",
         )
 
-    if policy == "pinned" and pinned_model:
-        if allow_model_swap or pinned_model in loaded_ids:
+    if policy == "fast_overnight":
+        target = pinned_model or DEFAULT_FAST_OVERNIGHT_MODEL
+        if allow_model_swap or target in loaded_ids or not loaded_ids:
+            return target
+        raise VlmTransientError(
+            "LLAMA_MODEL_MISMATCH",
+            f"Overnight model {target!r} is not loaded and vlm_allow_model_swap=false",
+        )
+
+    if policy in ("pinned", "pinned_model") and pinned_model:
+        if allow_model_swap or pinned_model in loaded_ids or not loaded_ids:
             return pinned_model
         raise VlmTransientError(
             "LLAMA_MODEL_MISMATCH",
@@ -273,6 +299,14 @@ def _select_vision_model(
     # Default policy: prefer_loaded_vision
     if loaded_vision:
         return loaded_vision[0].id
+
+    # When zero models are loaded (e.g. llama-server router slept after sleep-idle-seconds),
+    # waking a vision model never evicts an active interactive model.
+    if not loaded_ids:
+        if pinned_model and (not probe.models or pinned_model in all_vision_ids):
+            return pinned_model
+        if all_vision:
+            return all_vision[0].id
 
     if allow_model_swap:
         if pinned_model:
@@ -306,6 +340,11 @@ def _extract_json_content(raw_content: Any) -> str:
         text = "".join(parts).strip()
     else:
         text = str(raw_content or "").strip()
+
+    if text.startswith("<think>"):
+        end_idx = text.find("</think>")
+        if end_idx != -1:
+            text = text[end_idx + len("</think>") :].strip()
 
     if text.startswith("```"):
         lines = text.splitlines()
@@ -446,8 +485,14 @@ def process_vlm_tag(
         )
 
         # 2. Polite /slots check before committing inference
+        loaded_models = [m.id for m in probe.models if m.loaded]
         if yield_on_busy:
-            _check_slots_busy(base_url, client=client, timeout=3.0)
+            _check_slots_busy(
+                base_url,
+                client=client,
+                timeout=3.0,
+                loaded_models=loaded_models,
+            )
 
         # 3. Ensure vlm_1024 proxy exists (strictly proxy cache, never original file)
         proxy_path = ensure_proxy(db, config, asset_id, "vlm_1024")
@@ -466,7 +511,10 @@ def process_vlm_tag(
         body = {
             "model": selected_model,
             "temperature": 0.1,
-            "max_tokens": 450,
+            "max_tokens": 1536,
+            # Disable chain-of-thought thinking tokens on reasoning VLMs (e.g. Qwen3.5/Qwen4)
+            # so strict JSON output lands directly in message.content without exhausting max_tokens.
+            "chat_template_kwargs": {"enable_thinking": False},
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {

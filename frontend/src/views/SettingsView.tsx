@@ -97,6 +97,7 @@ export function SettingsView({
 
   // Tab 2: Local AI URL draft + auto-probe guard
   const [llamaUrlDraft, setLlamaUrlDraft] = useState('http://127.0.0.1:1234');
+  const [autoProbing, setAutoProbing] = useState(false);
   const autoProbedLocalAiRef = useRef(false);
 
   // Tab 3: Write-only Gemini key input (never pre-populated from API!) + Cloud Ledger + Refreshed Models
@@ -157,30 +158,43 @@ export function SettingsView({
     };
   }, [open]);
 
-  // Auto-probe llama-server once when opening the Local AI tab so loaded/selected status appears immediately
+  // Auto-probe llama-server once when opening the Local AI tab so loaded/selected status appears immediately.
+  // Depend on stable primitives (hasSettingsData, loadedLlamaBaseUrl) instead of the `data` object so
+  // React StrictMode double-invocations or mid-flight settings patches never drop the probe result.
+  const hasSettingsData = data !== null;
+  const loadedLlamaBaseUrl = data
+    ? strSetting(data.settings, 'llama_base_url', 'http://127.0.0.1:1234').trim()
+    : '';
+
   useEffect(() => {
     if (!open) {
       autoProbedLocalAiRef.current = false;
+      setAutoProbing(false);
       return;
     }
-    if (activeTab !== 1 || !data || autoProbedLocalAiRef.current) return;
-    autoProbedLocalAiRef.current = true;
+    if (activeTab !== 1 || !hasSettingsData || autoProbedLocalAiRef.current) return;
     let cancelled = false;
-    const baseUrl = strSetting(data.settings, 'llama_base_url', 'http://127.0.0.1:1234').trim();
+    setAutoProbing(true);
     apiClient
-      .probeLocalAi(baseUrl || undefined)
+      .probeLocalAi(loadedLlamaBaseUrl || undefined)
       .then((res) => {
         if (!cancelled) {
+          autoProbedLocalAiRef.current = true;
           setProbeResult(res);
         }
       })
       .catch(() => {
         // Silent on auto-probe; explicit "Test & Refresh Models" reports errors
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setAutoProbing(false);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [open, activeTab, data]);
+  }, [open, activeTab, hasSettingsData, loadedLlamaBaseUrl]);
 
   if (!open) return null;
 
@@ -310,7 +324,7 @@ export function SettingsView({
         vlm_backfill_model: 'qwen/qwen3.5-4b',
         vlm_allow_model_swap: 'true',
       },
-      'Applied fast overnight backfill preset (qwen/qwen3.5-4b)',
+      'Applied — Local VLM tagging active (qwen/qwen3.5-4b overnight preset)',
     );
   };
 
@@ -370,6 +384,10 @@ export function SettingsView({
     vlmPolicy === 'pinned_model' ||
     (vlmPolicy !== 'prefer_loaded_vision' && Boolean(pinnedVlmModel));
   const allowModelSwap = boolSetting(settings, 'vlm_allow_model_swap', false);
+  const isOvernightPresetActive =
+    vlmPolicy === 'fast_overnight' &&
+    pinnedVlmModel === 'qwen/qwen3.5-4b' &&
+    allowModelSwap;
   const reasoningModel = strSetting(settings, 'cloud_model_reasoning', 'gemini-4-neon');
   const imageModel = strSetting(settings, 'cloud_model_image', 'gemini-nano-banana-3');
   const faceThreads = Number(strSetting(settings, 'face_cpu_threads', '4')) || 4;
@@ -775,6 +793,12 @@ export function SettingsView({
                         </div>
                       </label>
 
+                      {!probeResult && autoProbing && (
+                        <div className="pt-2 border-t border-[var(--mm-border)]/70 text-[11px] text-[var(--mm-fg-muted)] font-mono-tabular">
+                          Probing llama-server models…
+                        </div>
+                      )}
+
                       {probeResult && (
                         <div className="space-y-2 pt-2 border-t border-[var(--mm-border)]/70">
                           <div className="flex items-center justify-between text-[11px]">
@@ -799,7 +823,7 @@ export function SettingsView({
                               {isPinnedVlmMode ? (
                                 <>
                                   <span>
-                                    Pinned model:{' '}
+                                    {vlmPolicy === 'fast_overnight' ? 'Overnight preset:' : 'Pinned model:'}{' '}
                                     <code className="font-mono-tabular text-[var(--mm-accent)] font-medium">
                                       {pinnedVlmModel || '(none selected)'}
                                     </code>
@@ -958,7 +982,17 @@ export function SettingsView({
 
                       <div className="pt-2 border-t border-[var(--mm-border)]/60 flex items-center justify-between gap-3">
                         <div>
-                          <div className="font-medium">Fast Overnight Backfill Preset</div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-medium">Fast Overnight Backfill Preset</span>
+                            {isOvernightPresetActive && (
+                              <span
+                                data-testid="overnight-preset-active-badge"
+                                className="px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold rounded border border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]"
+                              >
+                                Active
+                              </span>
+                            )}
+                          </div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
                             1-click switch to <code className="font-mono-tabular">qwen/qwen3.5-4b</code>{' '}
                             (fits wholly in 8 GiB VRAM for high-speed overnight tagging).
@@ -966,11 +1000,26 @@ export function SettingsView({
                         </div>
                         <button
                           type="button"
+                          disabled={savingKey !== null}
                           onClick={() => void handleOvernightPreset()}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/25 font-medium mm-radius shrink-0"
+                          data-testid="overnight-preset-button"
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 border font-medium mm-radius shrink-0 transition-colors ${
+                            isOvernightPresetActive
+                              ? 'border-[var(--mm-success)]/60 bg-[var(--mm-success)]/15 text-[var(--mm-success)] hover:bg-[var(--mm-success)]/25'
+                              : 'border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/25'
+                          }`}
                         >
-                          <Zap className="w-3.5 h-3.5" />
-                          <span>Apply Overnight Preset</span>
+                          {isOvernightPresetActive ? (
+                            <>
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Applied — Local VLM tagging active</span>
+                            </>
+                          ) : (
+                            <>
+                              <Zap className="w-3.5 h-3.5" />
+                              <span>Apply Overnight Preset</span>
+                            </>
+                          )}
                         </button>
                       </div>
                     </div>
