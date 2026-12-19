@@ -316,12 +316,13 @@ class EditProposalOut(BaseModel):
 class AssetVariantOut(BaseModel):
     id: int
     asset_id: int
-    variant_type: Literal["generative_cleanup", "rendered_export"]
+    variant_type: Literal["generative_cleanup", "rendered_export", "best_take_synthesis"]
     proposal_id: int | None = None
     approval_id: int | None = None
     usage_ledger_id: int | None = None
     model_id: str | None = None
     prompt_text: str | None = None
+    source_asset_ids: list[int] = Field(default_factory=list)
     rel_path: str
     variant_url: str
     format: Literal["png", "webp", "jpeg", "tiff"] = "png"
@@ -535,6 +536,43 @@ class DuplicateResolveResponse(BaseModel):
     status: str
 
 
+DuplicateGroupType = Literal["exact", "near", "mixed"]
+
+
+class DuplicateGroupMemberOut(AssetSummary):
+    face_count: int = 0
+    is_recommended: bool = False
+    recommended_reason: str | None = None
+
+
+class DuplicateGroupOut(BaseModel):
+    group_key: str
+    group_type: DuplicateGroupType
+    min_distance: float | None = None
+    recommended_best_id: int
+    members: list[DuplicateGroupMemberOut]
+    pair_ids: list[int] = Field(default_factory=list)
+    existing_synthesized_variants: list[AssetVariantOut] = Field(default_factory=list)
+
+
+class DuplicateGroupListResponse(BaseModel):
+    items: list[DuplicateGroupOut]
+    total_count: int
+
+
+class DuplicatePickBestRequest(BaseModel):
+    asset_ids: list[int] = Field(min_length=2)
+    best_asset_id: int
+    hide_others: bool = True
+    mark_pick: bool = True
+
+
+class DuplicatePickBestResponse(BaseModel):
+    best_asset_id: int
+    hidden_asset_ids: list[int] = Field(default_factory=list)
+    resolved_pair_count: int = 0
+
+
 class SmartRule(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -730,6 +768,7 @@ CloudOperationType = Literal[
     "cloud_edit_propose",
     "cloud_cleanup_nano",
     "cloud_book_curate",
+    "cloud_synthesize_best",
 ]
 CloudOutputResolution = Literal["1K", "2K", "4K"]
 XmpExportMode = Literal["export_bundle", "sidecar_tree", "in_place"]
@@ -784,6 +823,7 @@ class XmpExportResult(BaseModel):
 class CloudEstimateRequest(BaseModel):
     operation_type: CloudOperationType
     asset_ids: list[int] = Field(default_factory=list)
+    base_asset_id: int | None = None
     burst_group_id: int | None = None
     book_id: int | None = None
     pseudonymize_people: bool = True
@@ -830,6 +870,8 @@ class CloudApprovalOut(BaseModel):
     model_id: str
     proxy_tier: Literal["micro_320", "grid_640", "vlm_1024", "loupe_2560"]
     max_proxy_long_edge: int
+    variant_id: int | None = None
+    variant_url: str | None = None
 
 
 class CloudLedgerEntryOut(BaseModel):

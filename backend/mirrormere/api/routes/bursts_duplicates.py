@@ -14,7 +14,10 @@ from mirrormere.db.queries import jobs as jobs_q
 from mirrormere.models import (
     BurstGroupDetail,
     BurstPickRequest,
+    DuplicateGroupListResponse,
     DuplicateListResponse,
+    DuplicatePickBestRequest,
+    DuplicatePickBestResponse,
     DuplicateResolveRequest,
     DuplicateResolveResponse,
 )
@@ -127,6 +130,70 @@ def list_duplicates_endpoint(
             limit=limit,
             offset=offset,
         )
+
+
+@router.get("/api/duplicates/groups", response_model=DuplicateGroupListResponse)
+def list_duplicate_groups_endpoint(
+    request: Request,
+    pair_type: Annotated[
+        Literal["all", "exact", "near", "exact_duplicate", "near_duplicate"],
+        Query(alias="type"),
+    ] = "all",
+    include_resolved: Annotated[bool, Query()] = False,
+    limit: Annotated[int, Query(ge=1, le=200)] = 30,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> DuplicateGroupListResponse:
+    """List multi-photo exact/near duplicate connected-component groups with recommended-best ranking."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        return dedup_q.list_duplicate_groups(
+            conn,
+            pair_type=pair_type,
+            include_resolved=include_resolved,
+            limit=limit,
+            offset=offset,
+        )
+
+
+@router.post("/api/duplicates/groups/pick-best", response_model=DuplicatePickBestResponse)
+def pick_best_in_duplicate_group_endpoint(
+    request: Request,
+    body: DuplicatePickBestRequest,
+) -> DuplicatePickBestResponse:
+    """Non-destructively pick the best photo in a duplicate group and optionally hide redundant copies."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+
+    try:
+        with db.write_tx() as conn:
+            result = dedup_q.pick_best_in_duplicate_group(
+                conn,
+                body.asset_ids,
+                body.best_asset_id,
+                hide_others=body.hide_others,
+                mark_pick=body.mark_pick,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    hub.publish(
+        "asset_updated",
+        {
+            "id": result.best_asset_id,
+            "asset_id": result.best_asset_id,
+            "flag": "pick" if body.mark_pick else None,
+        },
+    )
+    for hidden_id in result.hidden_asset_ids:
+        hub.publish(
+            "asset_updated",
+            {
+                "id": hidden_id,
+                "asset_id": hidden_id,
+                "status": "hidden_in_app",
+            },
+        )
+    return result
 
 
 @router.post("/api/duplicates/{pair_id}/resolve", response_model=DuplicateResolveResponse)

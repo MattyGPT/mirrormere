@@ -53,6 +53,7 @@ import { BeforeAfterSlider } from '../components/BeforeAfterSlider';
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
 import { XmpExportModal } from '../components/XmpExportModal';
 import {
+  formatCloudModelName,
   formatMediaType,
   formatProposalStatus,
   formatProposalTrack,
@@ -750,7 +751,13 @@ export function LoupeView({
               {(
                 [
                   { id: 'original', label: 'Original' },
-                  { id: 'variant', label: 'Cleaned' },
+                  {
+                    id: 'variant',
+                    label:
+                      activeVariant.variant_type === 'best_take_synthesis'
+                        ? 'Best Take'
+                        : 'Cleaned',
+                  },
                   { id: 'split', label: 'Compare (\\)' },
                 ] as const
               ).map((m) => (
@@ -911,7 +918,13 @@ export function LoupeView({
                   variantSrc={activeVariant.variant_url}
                   alt={asset.filename}
                   originalLabel="Original"
-                  variantLabel={activeVariant.model_id ?? 'Cleaned'}
+                  variantLabel={
+                    activeVariant.variant_type === 'best_take_synthesis'
+                      ? 'Synthesized Best Photo'
+                      : activeVariant.model_id
+                        ? formatCloudModelName(activeVariant.model_id)
+                        : 'Cleaned'
+                  }
                   imageStyle={previewStyle}
                 />
               ) : imageUrl ? (
@@ -1208,6 +1221,44 @@ export function LoupeView({
                   >
                     <Cloud className="w-3.5 h-3.5" />
                     <span>Pick Best Shot with Gemini</span>
+                  </button>
+                )}
+
+                {onOpenCloudApproval && activeBurst.frames.length >= 2 && (
+                  <button
+                    type="button"
+                    data-testid="burst-synthesize-best-btn"
+                    onClick={() => {
+                      const currentId = activeBurstFrameId ?? asset.id;
+                      const currentFrame = activeBurst.frames.find((f) => f.id === currentId);
+                      const others = activeBurst.frames.filter((f) => f.id !== currentId);
+                      const selectedFrames = currentFrame
+                        ? [currentFrame, ...others].slice(0, 6)
+                        : activeBurst.frames.slice(0, 6);
+                      const baseId = selectedFrames[0]!.id;
+                      onOpenCloudApproval({
+                        operationType: 'cloud_synthesize_best',
+                        assets: selectedFrames,
+                        baseAssetId: baseId,
+                        burstGroupId: activeBurst.group.id,
+                        syncExecute: true,
+                        onCompleted: (approval) => {
+                          if (approval.variant_id && approval.variant_url) {
+                            setSelectedVariantId(approval.variant_id);
+                            setCompareMode('split');
+                            void apiClient
+                              .getAssetEdits(summary.id)
+                              .then(setEditsData)
+                              .catch(() => {});
+                          }
+                        },
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/30 font-medium mm-radius"
+                    title="Combine best expressions and sharpest details across up to 6 burst frames"
+                  >
+                    <Wand2 className="w-3.5 h-3.5" />
+                    <span>Synthesize Best (Best Take)</span>
                   </button>
                 )}
 

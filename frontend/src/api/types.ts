@@ -378,6 +378,42 @@ export interface DuplicateResolveResponse {
   status: string;
 }
 
+export type DuplicateGroupType = 'exact' | 'near' | 'mixed';
+
+export interface DuplicateGroupMemberOut extends AssetSummary {
+  face_count: number;
+  is_recommended: boolean;
+  recommended_reason: string | null;
+}
+
+export interface DuplicateGroupOut {
+  group_key: string;
+  group_type: DuplicateGroupType;
+  min_distance: number | null;
+  recommended_best_id: number;
+  members: DuplicateGroupMemberOut[];
+  pair_ids: number[];
+  existing_synthesized_variants: AssetVariantOut[];
+}
+
+export interface DuplicateGroupListResponse {
+  items: DuplicateGroupOut[];
+  total_count: number;
+}
+
+export interface DuplicatePickBestRequest {
+  asset_ids: number[];
+  best_asset_id: number;
+  hide_others?: boolean;
+  mark_pick?: boolean;
+}
+
+export interface DuplicatePickBestResponse {
+  best_asset_id: number;
+  hidden_asset_ids: number[];
+  resolved_pair_count: number;
+}
+
 export type SmartRuleField =
   | 'rating'
   | 'flag'
@@ -667,6 +703,7 @@ export interface AssetVariantOut {
   model_id?: string | null;
   prompt_text?: string | null;
   proposal_id?: number | null;
+  source_asset_ids?: number[];
   width?: number | null;
   height?: number | null;
   byte_size?: number | null;
@@ -707,13 +744,15 @@ export type CloudOperationType =
   | 'cloud_burst_score'
   | 'cloud_edit_propose'
   | 'cloud_cleanup_nano'
-  | 'cloud_book_curate';
+  | 'cloud_book_curate'
+  | 'cloud_synthesize_best';
 
 export type CloudOutputResolution = '1K' | '2K' | '4K';
 
 export interface CloudEstimateRequest {
   operation_type: CloudOperationType;
   asset_ids: number[];
+  base_asset_id?: number | null;
   burst_group_id?: number;
   book_id?: number;
   pseudonymize_people?: boolean;
@@ -760,6 +799,8 @@ export interface CloudApprovalOut {
   model_id: string;
   proxy_tier: string;
   max_proxy_long_edge: number;
+  variant_id?: number | null;
+  variant_url?: string | null;
 }
 
 export interface CloudLedgerEntryOut {

@@ -23,11 +23,14 @@ import { formatCloudModelName, formatCloudStatus } from '../utils/labels';
 export interface CloudApprovalLaunch {
   operationType: CloudOperationType;
   assets: AssetSummary[];
+  baseAssetId?: number;
   burstGroupId?: number;
   bookId?: number;
   pseudonymizePeople?: boolean;
   instruction?: string;
   proposalId?: number;
+  syncExecute?: boolean;
+  onCompleted?: (approval: CloudApprovalOut) => void;
 }
 
 interface CloudApprovalModalProps {
@@ -49,16 +52,25 @@ function operationTitle(op: CloudOperationType): string {
       return 'Remove Distraction (Nano Banana 3)';
     case 'cloud_book_curate':
       return 'Curate Photo Book (Gemini)';
+    case 'cloud_synthesize_best':
+      return 'Synthesize Best Photo (Best Take)';
   }
 }
 
 export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprovalModalProps) {
-  const isImageOp = launch?.operationType === 'cloud_cleanup_nano';
+  const isSynthesizeOp = launch?.operationType === 'cloud_synthesize_best';
+  const isImageOp =
+    launch?.operationType === 'cloud_cleanup_nano' ||
+    launch?.operationType === 'cloud_synthesize_best';
   const isBookOp = launch?.operationType === 'cloud_book_curate';
   const [modelId, setModelId] = useState<string>(
     isImageOp ? 'gemini-nano-banana-3' : 'gemini-4-neon',
   );
   const [resolution, setResolution] = useState<CloudOutputResolution>('2K');
+  const [baseAssetId, setBaseAssetId] = useState<number | null>(
+    launch?.baseAssetId ?? launch?.assets[0]?.id ?? null,
+  );
+  const [guidancePrompt, setGuidancePrompt] = useState<string>(launch?.instruction ?? '');
   const [pseudonymizePeople, setPseudonymizePeople] = useState<boolean>(
     launch?.pseudonymizePeople ?? true,
   );
@@ -70,8 +82,13 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
 
   useEffect(() => {
     if (!launch) return;
-    setModelId(launch.operationType === 'cloud_cleanup_nano' ? 'gemini-nano-banana-3' : 'gemini-4-neon');
+    const isImg =
+      launch.operationType === 'cloud_cleanup_nano' ||
+      launch.operationType === 'cloud_synthesize_best';
+    setModelId(isImg ? 'gemini-nano-banana-3' : 'gemini-4-neon');
     setResolution('2K');
+    setBaseAssetId(launch.baseAssetId ?? launch.assets[0]?.id ?? null);
+    setGuidancePrompt(launch.instruction ?? '');
     setPseudonymizePeople(launch.pseudonymizePeople ?? true);
     setApproval(null);
     setError(null);
@@ -83,10 +100,16 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
     setLoading(true);
     setError(null);
 
+    const effectiveBaseId =
+      launch.operationType === 'cloud_synthesize_best'
+        ? (baseAssetId ?? launch.baseAssetId ?? launch.assets[0]?.id)
+        : undefined;
+
     apiClient
       .estimateCloud({
         operation_type: launch.operationType,
         asset_ids: launch.assets.map((a) => a.id),
+        base_asset_id: effectiveBaseId,
         burst_group_id: launch.burstGroupId,
         book_id: launch.bookId,
         pseudonymize_people: isBookOp ? pseudonymizePeople : undefined,
@@ -111,7 +134,7 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
     return () => {
       cancelled = true;
     };
-  }, [launch, modelId, resolution, isImageOp, isBookOp, pseudonymizePeople]);
+  }, [launch, modelId, resolution, isImageOp, isBookOp, pseudonymizePeople, baseAssetId]);
 
   if (!launch) return null;
 
@@ -132,22 +155,31 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
     setSubmitting(true);
     setError(null);
     try {
+      const effectiveInstruction = isSynthesizeOp
+        ? guidancePrompt.trim() || undefined
+        : launch.instruction;
+      const effectiveBaseId = isSynthesizeOp
+        ? (baseAssetId ?? launch.baseAssetId ?? launch.assets[0]?.id)
+        : undefined;
       const res = await apiClient.approveCloud({
         operation_type: launch.operationType,
         asset_ids: launch.assets.map((a) => a.id),
+        base_asset_id: effectiveBaseId,
         burst_group_id: launch.burstGroupId,
         book_id: launch.bookId,
         pseudonymize_people: isBookOp ? pseudonymizePeople : undefined,
         model_id: modelId,
         proxy_tier: estimate.proxy_tier,
-        instruction: launch.instruction,
+        instruction: effectiveInstruction,
         proposal_id: launch.proposalId,
         output_resolution: isImageOp ? resolution : undefined,
         user_confirmed: true,
         max_budget_usd: Math.max(0.05, Number((estimate.estimated_cost_usd * 1.5).toFixed(4))),
+        sync_execute: isSynthesizeOp || launch.syncExecute ? true : undefined,
       });
       setApproval(res);
       onApproved?.(res);
+      launch.onCompleted?.(res);
     } catch (err) {
       setError(`Approval failed: ${String(err)}`);
     } finally {
@@ -179,16 +211,25 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-4 py-3 border-b border-[var(--mm-border)] flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Cloud className="w-4 h-4 text-[var(--mm-accent)]" />
-            <h2 className="text-sm font-semibold">{operationTitle(launch.operationType)}</h2>
+        <div className="px-4 py-3 border-b border-[var(--mm-border)] flex items-start justify-between gap-2">
+          <div className="space-y-0.5 min-w-0">
+            <div className="flex items-center gap-2">
+              <Cloud className="w-4 h-4 text-[var(--mm-accent)] shrink-0" />
+              <h2 className="text-sm font-semibold">{operationTitle(launch.operationType)}</h2>
+            </div>
+            {isSynthesizeOp && (
+              <p className="text-[11px] text-[var(--mm-fg-muted)] leading-snug">
+                Combines the sharpest details, open eyes, and best expressions from your selected
+                photos into one natural composite using Nano Banana 3. All original photos remain
+                untouched.
+              </p>
+            )}
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close cloud approval modal"
-            className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+            className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -264,13 +305,30 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
             </label>
           )}
 
-          {launch.instruction && (
-            <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius">
-              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block mb-0.5">
-                Instruction
+          {isSynthesizeOp ? (
+            <label className="block space-y-1">
+              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
+                Guidance (Optional)
               </span>
-              <p className="text-xs text-[var(--mm-fg)]">{launch.instruction}</p>
-            </div>
+              <input
+                type="text"
+                aria-label="Best Take guidance prompt"
+                value={guidancePrompt}
+                onChange={(e) => setGuidancePrompt(e.target.value)}
+                disabled={Boolean(approval) || submitting}
+                placeholder="Everyone smiling with eyes open, natural lighting"
+                className="w-full h-8 px-2.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-xs"
+              />
+            </label>
+          ) : (
+            launch.instruction && (
+              <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius">
+                <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block mb-0.5">
+                  Instruction
+                </span>
+                <p className="text-xs text-[var(--mm-fg)]">{launch.instruction}</p>
+              </div>
+            )
           )}
 
           {/* Asset Preview Strip */}
@@ -278,6 +336,7 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
             <div className="flex items-center justify-between text-[11px] text-[var(--mm-fg-muted)]">
               <span>
                 Photos included ({launch.assets.length})
+                {isSynthesizeOp && ' · click a photo to set base framing'}
               </span>
               {estimate && (
                 <span className="font-mono-tabular">
@@ -287,24 +346,46 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
               )}
             </div>
             <div className="flex items-center gap-1.5 overflow-x-auto py-0.5">
-              {launch.assets.slice(0, 8).map((a) => (
-                <div
-                  key={a.id}
-                  className="w-12 h-12 shrink-0 overflow-hidden mm-radius border border-[var(--mm-border)] bg-[var(--mm-bg)]"
-                >
-                  {a.micro_url || a.grid_url ? (
-                    <img
-                      src={a.micro_url || a.grid_url || ''}
-                      alt={a.filename}
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-[9px] font-mono-tabular text-[var(--mm-fg-muted)]">
-                      #{a.id}
-                    </div>
-                  )}
-                </div>
-              ))}
+              {launch.assets.slice(0, 8).map((a) => {
+                const isBase =
+                  isSynthesizeOp &&
+                  a.id === (baseAssetId ?? launch.baseAssetId ?? launch.assets[0]?.id);
+                return (
+                  <button
+                    key={a.id}
+                    type="button"
+                    disabled={!isSynthesizeOp || Boolean(approval) || submitting}
+                    onClick={() => isSynthesizeOp && setBaseAssetId(a.id)}
+                    title={
+                      isSynthesizeOp
+                        ? `${a.filename}${isBase ? ' (Base Framing)' : ' — click to use as base framing'}`
+                        : a.filename
+                    }
+                    className={`relative w-14 h-14 shrink-0 overflow-hidden mm-radius border bg-[var(--mm-bg)] ${
+                      isBase
+                        ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)]/60'
+                        : 'border-[var(--mm-border)]'
+                    } ${isSynthesizeOp ? 'cursor-pointer' : 'cursor-default'}`}
+                  >
+                    {a.micro_url || a.grid_url ? (
+                      <img
+                        src={a.micro_url || a.grid_url || ''}
+                        alt={a.filename}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center text-[9px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                        #{a.id}
+                      </div>
+                    )}
+                    {isBase && (
+                      <span className="absolute bottom-0 inset-x-0 bg-[var(--mm-accent)] text-[#11121a] text-[9px] font-semibold text-center leading-tight py-0.5">
+                        Base
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -394,8 +475,9 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
             >
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>
-                Approved (#{approval.approval_id}) — {formatCloudStatus(approval.status)}. Expires
-                automatically in 30 minutes if unused.
+                {approval.variant_url
+                  ? `Synthesized Best Photo ready (#${approval.approval_id}) — saved as a new version while originals stay untouched.`
+                  : `Approved (#${approval.approval_id}) — ${formatCloudStatus(approval.status)}. Expires automatically in 30 minutes if unused.`}
               </span>
             </div>
           )}
@@ -423,7 +505,13 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-40 mm-radius"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>{submitting ? 'Approving…' : 'Approve & Send to Cloud'}</span>
+                <span>
+                  {submitting
+                    ? isSynthesizeOp
+                      ? 'Synthesizing Best Photo…'
+                      : 'Approving…'
+                    : 'Approve & Send to Cloud'}
+                </span>
               </button>
             )}
           </div>

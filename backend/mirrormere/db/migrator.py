@@ -309,7 +309,10 @@ def apply_migrations(
         for mig in pending:
             statements = split_sql_statements(mig.sql)
             manage_tx = not conn.in_transaction
+            orig_fk = int(conn.execute("PRAGMA foreign_keys").fetchone()[0]) if manage_tx else 0
             if manage_tx:
+                if orig_fk:
+                    conn.execute("PRAGMA foreign_keys = OFF")
                 conn.execute("BEGIN IMMEDIATE")
             try:
                 live_applied = _get_applied_migrations(conn)
@@ -334,11 +337,22 @@ def apply_migrations(
                     """,
                     (mig.version, mig.name, mig.checksum_sha256),
                 )
+                if manage_tx and orig_fk:
+                    fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                    if fk_violations:
+                        raise MigrationError(
+                            f"Migration {mig.version:04d}_{mig.name} introduced "
+                            f"{len(fk_violations)} foreign key violation(s)"
+                        )
                 if manage_tx:
                     conn.execute("COMMIT")
                 applied_now.append(mig.version)
                 current_version = max(current_version, mig.version)
             except MigrationChecksumError:
+                if manage_tx and conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            except MigrationError:
                 if manage_tx and conn.in_transaction:
                     conn.execute("ROLLBACK")
                 raise
@@ -348,6 +362,9 @@ def apply_migrations(
                 raise MigrationError(
                     f"Failed applying migration {mig.version:04d}_{mig.name}: {exc}"
                 ) from exc
+            finally:
+                if manage_tx and orig_fk:
+                    conn.execute("PRAGMA foreign_keys = ON")
 
         return MigrationResult(
             applied_versions=applied_now,

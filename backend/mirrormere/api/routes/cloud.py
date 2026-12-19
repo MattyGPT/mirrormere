@@ -88,6 +88,8 @@ async def approve_cloud_endpoint(request: Request, body: CloudApproveRequest) ->
                     payload_dict = json.loads(str(job_row["payload_json"]))
                 if body.book_id is not None:
                     payload_dict.setdefault("book_id", body.book_id)
+                if body.base_asset_id is not None:
+                    payload_dict.setdefault("base_asset_id", body.base_asset_id)
                 if body.operation_type == "cloud_book_curate":
                     payload_dict.setdefault("pseudonymize_people", body.pseudonymize_people)
     except CloudGuardrailError as exc:
@@ -106,7 +108,7 @@ async def approve_cloud_endpoint(request: Request, body: CloudApproveRequest) ->
 
         transport = getattr(request.app.state, "cloud_transport", None)
         try:
-            await asyncio.to_thread(
+            exec_result = await asyncio.to_thread(
                 execute_cloud_job,
                 db,
                 config,
@@ -161,7 +163,13 @@ async def approve_cloud_endpoint(request: Request, body: CloudApproveRequest) ->
         for aid in affected_ids:
             hub.publish("asset_updated", {"id": aid, "asset_id": aid})
 
-        return approval.model_copy(update={"status": "consumed"})
+        updates: dict[str, Any] = {"status": "consumed"}
+        if isinstance(exec_result, dict) and exec_result.get("variant_id") is not None:
+            vid = int(exec_result["variant_id"])
+            updates["variant_id"] = vid
+            updates["variant_url"] = str(exec_result.get("variant_url") or f"/media/variant/{vid}")
+
+        return approval.model_copy(update=updates)
 
     return approval
 

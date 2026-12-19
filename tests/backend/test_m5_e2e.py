@@ -815,7 +815,7 @@ def test_m5_e2e_ops_health_dead_letter_non_secret_settings_and_cli(
             verify_data = verify_resp.json()
             assert verify_data["ok"] is True
             assert verify_data["integrity_status"] == "ok"
-            assert verify_data["schema_version"] == 5
+            assert verify_data["schema_version"] >= 5
             assert verify_data["dead_letter_count"] == 1
 
             status_resp = client.get("/api/pipeline/status")

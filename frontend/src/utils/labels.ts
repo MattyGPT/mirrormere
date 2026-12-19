@@ -147,6 +147,8 @@ export function formatCloudOperation(op: CloudOperationType | string): string {
       return 'Remove Distraction';
     case 'cloud_book_curate':
       return 'Curate Photo Book';
+    case 'cloud_synthesize_best':
+      return 'Synthesize Best Photo (Best Take)';
     default:
       return titleCaseFallback(op);
   }
@@ -172,6 +174,7 @@ export function formatCloudModelName(modelId: string): string {
 export function formatCloudStatus(status: string): string {
   switch (status.toLowerCase()) {
     case 'succeeded':
+    case 'consumed':
       return 'Completed';
     case 'queued':
       return 'Queued';
@@ -295,6 +298,8 @@ export function formatJobType(jobType: string): string {
       return 'Cloud Cleanup';
     case 'cloud_book_curate':
       return 'Cloud Book Curation';
+    case 'cloud_synthesize_best':
+      return 'Best Take Synthesis';
     default:
       return titleCaseFallback(jobType);
   }

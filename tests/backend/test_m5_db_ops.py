@@ -46,8 +46,8 @@ def _make_m5_db(tmp_path: Path) -> tuple[Database, BootstrapConfig]:
     cfg.ensure_directories()
     db = Database(cfg.catalog_db_path)
     res = db.migrate()
-    assert res.applied_versions == [1, 2, 3, 4, 5]
-    assert res.current_version == 5
+    assert {1, 2, 3, 4, 5}.issubset(set(res.applied_versions))
+    assert res.current_version >= 5
     return db, cfg
 
 
@@ -355,7 +355,7 @@ def test_online_backup_restore_rotation_health_deadletter_and_settings_portabili
 
         health = verify_catalog_health(db, cfg)
         assert health.integrity_status == "ok"
-        assert health.schema_version == 5
+        assert health.schema_version >= 5
         assert health.orphan_proxy_count == 1
         assert health.missing_variant_count == 1
         assert health.ok is False

@@ -24,7 +24,10 @@ import type {
   ConfirmAllSuggestionsResponse,
   DeadLetterListResponse,
   DuplicateFilterType,
+  DuplicateGroupListResponse,
   DuplicateListResponse,
+  DuplicatePickBestRequest,
+  DuplicatePickBestResponse,
   DuplicateResolveAction,
   DuplicateResolveResponse,
   EditProposalOut,
@@ -374,11 +377,18 @@ export const apiClient = {
     );
   },
 
-  async recomputeBursts(): Promise<{ status: 'queued' | 'completed'; job_id?: number }> {
-    return request<{ status: 'queued' | 'completed'; job_id?: number }>(
-      '/api/bursts/recompute',
-      { method: 'POST' },
-    );
+  async recomputeBursts(
+    params: { sync?: boolean; library_id?: number | null } = {},
+  ): Promise<{ status: 'queued' | 'completed'; job_id?: number; summary?: Record<string, unknown> }> {
+    const qs = buildQuery({
+      sync: params.sync ? 'true' : undefined,
+      library_id: params.library_id,
+    });
+    return request<{
+      status: 'queued' | 'completed';
+      job_id?: number;
+      summary?: Record<string, unknown>;
+    }>(`/api/bursts/recompute${qs}`, { method: 'POST' });
   },
 
   async getDuplicates(
@@ -390,6 +400,32 @@ export const apiClient = {
       offset: params.offset ?? 0,
     });
     return request<DuplicateListResponse>(`/api/duplicates${qs}`);
+  },
+
+  async getDuplicateGroups(
+    params: {
+      type?: DuplicateFilterType;
+      include_resolved?: boolean;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Promise<DuplicateGroupListResponse> {
+    const qs = buildQuery({
+      type: params.type ?? 'all',
+      include_resolved: params.include_resolved ? 'true' : undefined,
+      limit: params.limit ?? 30,
+      offset: params.offset ?? 0,
+    });
+    return request<DuplicateGroupListResponse>(`/api/duplicates/groups${qs}`);
+  },
+
+  async pickBestInDuplicateGroup(
+    payload: DuplicatePickBestRequest,
+  ): Promise<DuplicatePickBestResponse> {
+    return request<DuplicatePickBestResponse>('/api/duplicates/groups/pick-best', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 
   async resolveDuplicate(

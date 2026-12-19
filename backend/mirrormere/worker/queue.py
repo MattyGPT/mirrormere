@@ -228,6 +228,7 @@ def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
         "cloud_edit_propose",
         "cloud_cleanup_nano",
         "cloud_book_curate",
+        "cloud_synthesize_best",
     ):
         raw_approval = job.get("approval_id")
         if raw_approval is None and payload.get("approval_id") is not None:

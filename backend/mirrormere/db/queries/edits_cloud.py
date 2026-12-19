@@ -140,6 +140,14 @@ def _row_to_variant(row: sqlite3.Row) -> AssetVariantOut:
         else row["instruction_prompt"]
     )
     is_active = bool(row["is_active"]) if "is_active" in keys else (row["status"] != "deleted")
+    source_asset_ids: list[int] = []
+    if "source_asset_ids_json" in keys and row["source_asset_ids_json"]:
+        try:
+            parsed_src = json.loads(str(row["source_asset_ids_json"]))
+            if isinstance(parsed_src, list):
+                source_asset_ids = [int(x) for x in parsed_src]
+        except (ValueError, TypeError, json.JSONDecodeError):
+            source_asset_ids = []
     return AssetVariantOut(
         id=vid,
         asset_id=int(row["asset_id"]),
@@ -149,6 +157,7 @@ def _row_to_variant(row: sqlite3.Row) -> AssetVariantOut:
         usage_ledger_id=int(row["usage_ledger_id"]) if row["usage_ledger_id"] is not None else None,
         model_id=row["model_id"],
         prompt_text=prompt_text,
+        source_asset_ids=source_asset_ids,
         rel_path=str(row["rel_path"]),
         variant_url=f"/media/variant/{vid}",
         format=row["format"],
@@ -471,7 +480,7 @@ def create_asset_variant(
     conn: sqlite3.Connection,
     *,
     asset_id: int,
-    variant_type: Literal["generative_cleanup", "rendered_export"],
+    variant_type: Literal["generative_cleanup", "rendered_export", "best_take_synthesis"],
     rel_path: str,
     width: int,
     height: int,
@@ -484,18 +493,25 @@ def create_asset_variant(
     model_id: str | None = None,
     prompt_text: str | None = None,
     mask_json: str | None = None,
+    source_asset_ids: list[int] | None = None,
     status: Literal["proposed", "accepted", "rejected", "deleted"] = "accepted",
     is_active: bool = True,
 ) -> AssetVariantOut:
     """Register a side-by-side generative variant stored in DATA_DIR/variants/ (never modifies originals)."""
+    source_asset_ids_json = (
+        json.dumps([int(x) for x in source_asset_ids], separators=(",", ":"))
+        if source_asset_ids
+        else None
+    )
     row = conn.execute(
         """
         INSERT INTO asset_variants (
             asset_id, variant_type, proposal_id, approval_id, usage_ledger_id,
             model_id, instruction_prompt, prompt_text, mask_json,
-            rel_path, format, width, height, byte_size, sha256, status, is_active
+            rel_path, format, width, height, byte_size, sha256, status, is_active,
+            source_asset_ids_json
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING *
         """,
         (
@@ -516,6 +532,7 @@ def create_asset_variant(
             sha256,
             status,
             1 if is_active else 0,
+            source_asset_ids_json,
         ),
     ).fetchone()
     variant = _row_to_variant(row)
@@ -624,16 +641,19 @@ def _resolve_cloud_model_and_tier(
     conn: sqlite3.Connection,
     req: CloudEstimateRequest,
 ) -> tuple[str, Literal["micro_320", "grid_640", "vlm_1024", "loupe_2560"], CloudOutputResolution]:
-    if req.operation_type == "cloud_cleanup_nano":
+    if req.operation_type in ("cloud_cleanup_nano", "cloud_synthesize_best"):
         default_model = (
             get_setting(conn, "cloud_model_cleanup")
             or get_setting(conn, "cloud_model_image")
             or "gemini-nano-banana-3"
         )
         model_id = (req.model_id or default_model).strip()
-        resolution: CloudOutputResolution = req.output_resolution or (
-            "2K" if req.proxy_tier == "loupe_2560" else "1K"
-        )
+        if req.operation_type == "cloud_synthesize_best":
+            resolution: CloudOutputResolution = req.output_resolution or "2K"
+        else:
+            resolution = req.output_resolution or (
+                "2K" if req.proxy_tier == "loupe_2560" else "1K"
+            )
         if req.proxy_tier is not None:
             tier = req.proxy_tier
         else:
@@ -701,6 +721,15 @@ def estimate_cloud_operation(
     if not unique_ids:
         raise ValueError("asset_ids must contain at least one asset ID")
 
+    if req.operation_type == "cloud_synthesize_best":
+        if not (2 <= len(unique_ids) <= 6):
+            raise CloudGuardrailError(
+                "CLOUD_SYNTHESIS_FRAME_LIMIT",
+                "Best Take synthesis requires between 2 and 6 source photos.",
+            )
+        if req.base_asset_id is not None and int(req.base_asset_id) not in unique_ids:
+            raise ValueError("base_asset_id must be one of asset_ids")
+
     model_id, tier, resolution = _resolve_cloud_model_and_tier(conn, req)
     max_edge, mb_per_img, img_tokens_per_img = _PROXY_TIER_SPECS[tier]
     if max_edge > MAX_CLOUD_PROXY_LONG_EDGE:
@@ -713,6 +742,8 @@ def estimate_cloud_operation(
 
     if req.operation_type == "cloud_cleanup_nano":
         est_output_tokens = 250
+    elif req.operation_type == "cloud_synthesize_best":
+        est_output_tokens = 300
     elif req.operation_type == "cloud_book_curate":
         est_output_tokens = 1800
     elif req.operation_type == "cloud_burst_score":
@@ -734,6 +765,15 @@ def estimate_cloud_operation(
         pricing_note = (
             f"{model_id} @ {resolution} (${img_table[resolution]:.4f}/image + "
             f"${in_rate:.2f}/1M in, ${out_rate:.2f}/1M out)"
+        )
+    elif req.operation_type == "cloud_synthesize_best":
+        img_table = _IMAGE_GEN_PRICING_PER_IMAGE.get(
+            model_id, _IMAGE_GEN_PRICING_PER_IMAGE["gemini-nano-banana-3"]
+        )
+        image_cost = img_table[resolution]
+        pricing_note = (
+            f"{model_id} @ {resolution} (${img_table[resolution]:.4f}/synthesized photo + "
+            f"{asset_count} EXIF-stripped input frames @ ${in_rate:.2f}/1M in)"
         )
     else:
         pricing_note = f"{model_id} (${in_rate:.2f}/1M input, ${out_rate:.2f}/1M output)"
@@ -879,12 +919,24 @@ def create_cloud_approval_and_job(
     if req.book_id is not None:
         payload["book_id"] = req.book_id
         payload["pseudonymize_people"] = bool(req.pseudonymize_people)
+    if req.operation_type == "cloud_synthesize_best":
+        base_id = int(req.base_asset_id) if req.base_asset_id is not None else est.asset_ids[0]
+        payload["base_asset_id"] = base_id
+        payload["output_resolution"] = req.output_resolution or "2K"
+    elif req.output_resolution is not None:
+        payload["output_resolution"] = req.output_resolution
     if req.instruction:
         payload["instruction"] = req.instruction
     if req.proposal_id is not None:
         payload["proposal_id"] = req.proposal_id
-    if req.output_resolution is not None:
-        payload["output_resolution"] = req.output_resolution
+
+    job_asset_id: int | None
+    if req.operation_type == "cloud_synthesize_best":
+        job_asset_id = int(payload["base_asset_id"])
+    elif est.asset_count == 1:
+        job_asset_id = est.asset_ids[0]
+    else:
+        job_asset_id = None
 
     job_id, _ = enqueue_job(
         conn,
@@ -892,7 +944,7 @@ def create_cloud_approval_and_job(
         job_type=req.operation_type,
         dedupe_key=f"{req.operation_type}:approval_{approval_id}",
         priority=50,
-        asset_id=est.asset_ids[0] if est.asset_count == 1 else None,
+        asset_id=job_asset_id,
         approval_id=approval_id,
         payload=payload,
         max_attempts=2,

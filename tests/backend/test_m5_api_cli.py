@@ -297,7 +297,7 @@ def test_ops_backup_verify_dead_letter_settings_transfer_and_cli(
             assert ver.status_code == 200
             assert ver.json()["ok"] is True
             assert ver.json()["integrity_status"] == "ok"
-            assert ver.json()["schema_version"] == 5
+            assert ver.json()["schema_version"] >= 5
 
             # 4. Non-secret settings export/import (never leaks stored Gemini key!)
             secret_val = "AIzaNeverExportedSecretKey9999"

@@ -780,7 +780,12 @@ function MirrormereShell() {
           <OnThisDayView onOpenLoupeWithAssets={handleOpenLoupeWithAssets} />
         )}
 
-        {activeView === 'duplicates' && <DuplicatesView />}
+        {activeView === 'duplicates' && (
+          <DuplicatesView
+            onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+            onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+          />
+        )}
       </main>
 
       {/* Fullscreen Loupe Overlay */}

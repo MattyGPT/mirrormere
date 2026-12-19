@@ -249,53 +249,106 @@ describe('Milestone 2 Views & Components', () => {
     });
   });
 
-  it('DuplicatesView shows non-destructive banner and resolves pairs with hide_secondary and keep_both', async () => {
-    vi.spyOn(apiClient, 'getDuplicates').mockResolvedValue({
+  it('DuplicatesView shows non-destructive banner and resolves multi-photo groups with Keep This One and Keep All', async () => {
+    vi.spyOn(apiClient, 'getDuplicateGroups').mockResolvedValue({
       total_count: 2,
       items: [
         {
-          pair_id: 55,
-          pair_type: 'exact_duplicate',
-          distance: 0,
-          status: 'active',
-          primary_asset: { ...BASE_ASSET, id: 301, width: 6000, height: 4000, file_size: 5_000_000 },
-          secondary_asset: { ...BASE_ASSET, id: 302, width: 3000, height: 2000, file_size: 2_100_000 },
+          group_key: 'exact-55',
+          group_type: 'exact',
+          min_distance: 0,
+          recommended_best_id: 301,
+          pair_ids: [55],
+          existing_synthesized_variants: [],
+          members: [
+            {
+              ...BASE_ASSET,
+              id: 301,
+              filename: 'IMG_301.JPG',
+              width: 6000,
+              height: 4000,
+              file_size: 5_000_000,
+              face_count: 1,
+              is_recommended: true,
+              recommended_reason: 'Highest resolution & sharpest',
+            },
+            {
+              ...BASE_ASSET,
+              id: 302,
+              filename: 'IMG_302.JPG',
+              width: 3000,
+              height: 2000,
+              file_size: 2_100_000,
+              face_count: 1,
+              is_recommended: false,
+              recommended_reason: null,
+            },
+          ],
         },
         {
-          pair_id: 56,
-          pair_type: 'near_duplicate',
-          distance: 4,
-          status: 'active',
-          primary_asset: { ...BASE_ASSET, id: 303 },
-          secondary_asset: { ...BASE_ASSET, id: 304 },
+          group_key: 'near-56',
+          group_type: 'near',
+          min_distance: 4,
+          recommended_best_id: 303,
+          pair_ids: [56],
+          existing_synthesized_variants: [],
+          members: [
+            {
+              ...BASE_ASSET,
+              id: 303,
+              filename: 'IMG_303.JPG',
+              face_count: 0,
+              is_recommended: true,
+              recommended_reason: 'Sharpest frame',
+            },
+            {
+              ...BASE_ASSET,
+              id: 304,
+              filename: 'IMG_304.JPG',
+              face_count: 0,
+              is_recommended: false,
+              recommended_reason: null,
+            },
+          ],
         },
       ],
     });
+    const pickSpy = vi.spyOn(apiClient, 'pickBestInDuplicateGroup').mockResolvedValue({
+      best_asset_id: 301,
+      hidden_asset_ids: [302],
+      resolved_pair_count: 1,
+    });
     const resolveSpy = vi.spyOn(apiClient, 'resolveDuplicate').mockResolvedValue({
-      pair_id: 55,
+      pair_id: 56,
       status: 'resolved',
     });
 
     render(<DuplicatesView />);
 
     expect(
-      screen.getByText(/original files in your photo folders are never deleted/i),
+      screen.getByText(/Originals on disk are never deleted or modified/i),
     ).toBeInTheDocument();
 
-    const pair55 = await screen.findByTestId('duplicate-pair-55');
-    expect(within(pair55).getByText('Higher resolution')).toBeInTheDocument();
+    const group55 = await screen.findByTestId('duplicate-group-exact-55');
+    expect(within(group55).getByText('Recommended Best')).toBeInTheDocument();
 
-    fireEvent.click(within(pair55).getByRole('button', { name: /Hide Duplicate in Catalog/i }));
+    const member301 = within(group55).getByTestId('duplicate-member-301');
+    fireEvent.click(within(member301).getByRole('button', { name: /Keep This One/i }));
     await waitFor(() => {
-      expect(resolveSpy).toHaveBeenCalledWith(55, 'hide_secondary');
-      expect(screen.queryByTestId('duplicate-pair-55')).not.toBeInTheDocument();
+      expect(pickSpy).toHaveBeenCalledWith({
+        asset_ids: [301, 302],
+        best_asset_id: 301,
+        hide_others: true,
+        mark_pick: true,
+      });
+      expect(screen.queryByTestId('duplicate-group-exact-55')).not.toBeInTheDocument();
     });
 
-    const pair56 = screen.getByTestId('duplicate-pair-56');
-    fireEvent.click(within(pair56).getByRole('button', { name: /Keep Both/i }));
+    const group56 = screen.getByTestId('duplicate-group-near-56');
+    fireEvent.click(within(group56).getByRole('button', { name: /Keep All/i }));
     await waitFor(() => {
       expect(resolveSpy).toHaveBeenCalledWith(56, 'keep_both');
-      expect(screen.queryByTestId('duplicate-pair-56')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('duplicate-group-near-56')).not.toBeInTheDocument();
     });
   });
 

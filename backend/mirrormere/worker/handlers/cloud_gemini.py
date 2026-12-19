@@ -82,6 +82,15 @@ class CloudTransport(Protocol):
         output_resolution: str,
     ) -> CloudImageResponse: ...
 
+    def generate_image_synthesis(
+        self,
+        *,
+        model_id: str,
+        instruction: str,
+        images: list[tuple[bytes, str]],
+        output_resolution: str = "2K",
+    ) -> CloudImageResponse: ...
+
     def list_models(self) -> list[dict[str, Any]]: ...
 
     def test_key(self) -> tuple[bool, str]: ...
@@ -178,6 +187,80 @@ class GoogleGenAITransport:
             raise RuntimeError(f"Model {model_id} returned no image output")
 
         # Normalize to lossless PNG
+        with Image.open(io.BytesIO(raw_img_bytes)) as im:
+            out_buf = io.BytesIO()
+            im.save(out_buf, format="PNG")
+            png_bytes = out_buf.getvalue()
+            w, h = im.size
+
+        usage = getattr(resp, "usage_metadata", None)
+        in_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
+        out_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+        return CloudImageResponse(
+            png_bytes=png_bytes,
+            width=int(w),
+            height=int(h),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            image_tokens=0,
+            http_status=200,
+        )
+
+    def generate_image_synthesis(
+        self,
+        *,
+        model_id: str,
+        instruction: str,
+        images: list[tuple[bytes, str]],
+        output_resolution: str = "2K",
+    ) -> CloudImageResponse:
+        from google.genai import types
+
+        if not images:
+            raise ValueError("generate_image_synthesis requires at least one image")
+
+        client = self._client()
+        frame_count = len(images)
+        prompt = (
+            f"You are a restrained editorial photo retoucher performing multi-frame Best Take synthesis "
+            f"across {frame_count} nearly identical photographs captured moments apart. "
+            "Treat Image 1 as the base framing, lighting, color balance, and composition. "
+            "Use the subsequent donor images only to replace closed eyes, awkward expressions, "
+            "minor motion blur, or distracted gazes with sharper, natural expressions of the exact same people. "
+            "Preserve authentic facial likeness, natural skin texture, clothing, background geometry, and realistic photographic grain. "
+            "Never invent new people, objects, or over-smoothed AI artifacts. "
+            f"Target output resolution: {output_resolution}. "
+            f"Guidance: {instruction}"
+        )
+        contents: list[Any] = [prompt]
+        for img_bytes, mime in images:
+            contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
+
+        config = types.GenerateContentConfig(
+            response_modalities=["IMAGE"],
+        )
+        resp = client.models.generate_content(
+            model=model_id,
+            contents=contents,
+            config=config,
+        )
+
+        raw_img_bytes: bytes | None = None
+        candidates = getattr(resp, "candidates", None) or []
+        for cand in candidates:
+            content = getattr(cand, "content", None)
+            parts = getattr(content, "parts", None) or []
+            for part in parts:
+                inline = getattr(part, "inline_data", None)
+                if inline is not None and getattr(inline, "data", None):
+                    raw_img_bytes = bytes(inline.data)
+                    break
+            if raw_img_bytes is not None:
+                break
+
+        if not raw_img_bytes:
+            raise RuntimeError(f"Model {model_id} returned no synthesized image output")
+
         with Image.open(io.BytesIO(raw_img_bytes)) as im:
             out_buf = io.BytesIO()
             im.save(out_buf, format="PNG")
@@ -889,6 +972,94 @@ def execute_cloud_job(
                 "operation_type": job_type,
                 "asset_id": target_asset_id,
                 "variant_id": variant.id,
+                "variant_url": f"/media/variant/{variant.id}",
+                "variant_path": str(target_path),
+                "usage_ledger_id": ledger_id,
+            }
+
+        if job_type == "cloud_synthesize_best":
+            if not (2 <= len(proxy_blobs) <= 6):
+                raise CloudGuardrailError(
+                    "CLOUD_SYNTHESIS_FRAME_LIMIT",
+                    "Best Take synthesis requires between 2 and 6 approved source photos.",
+                )
+            raw_base = payload.get("base_asset_id")
+            base_asset_id = int(raw_base) if raw_base is not None else proxy_blobs[0][0]
+            if base_asset_id not in {b[0] for b in proxy_blobs}:
+                base_asset_id = proxy_blobs[0][0]
+
+            # Base frame first, followed by donor frames in approved order
+            ordered_blobs = [b for b in proxy_blobs if b[0] == base_asset_id] + [
+                b for b in proxy_blobs if b[0] != base_asset_id
+            ]
+            ordered_asset_ids = [b[0] for b in ordered_blobs]
+            instruction = str(
+                payload.get("instruction")
+                or "Combine the sharpest details, open eyes, and best natural expressions from all frames onto the base framing."
+            ).strip()
+            output_resolution = str(
+                payload.get("output_resolution")
+                or ("2K" if proxy_tier == "loupe_2560" else "1K")
+            )
+
+            img_resp = active_transport.generate_image_synthesis(
+                model_id=model_id,
+                instruction=instruction,
+                images=[(b[1], b[4]) for b in ordered_blobs],
+                output_resolution=output_resolution,
+            )
+            latency_ms = int((time.monotonic() - t0) * 1000)
+
+            rel_path, target_path, w_out, h_out, byte_size, digest = _write_variant_png_atomic(
+                config, img_resp.png_bytes
+            )
+
+            with db.write_tx() as wconn:
+                ledger_id = record_ai_usage(
+                    wconn,
+                    approval_id=approval_id,
+                    asset_id=base_asset_id,
+                    job_id=job_id,
+                    provider="gemini",
+                    model_id=model_id,
+                    operation_type=job_type,
+                    proxy_width=ordered_blobs[0][2],
+                    proxy_height=ordered_blobs[0][3],
+                    proxy_bytes=total_proxy_bytes,
+                    input_tokens=img_resp.input_tokens,
+                    output_tokens=img_resp.output_tokens,
+                    image_tokens=img_resp.image_tokens,
+                    estimated_cost_usd=est_cost,
+                    latency_ms=latency_ms,
+                    http_status=img_resp.http_status,
+                    status="succeeded",
+                )
+                variant = create_asset_variant(
+                    wconn,
+                    asset_id=base_asset_id,
+                    variant_type="best_take_synthesis",
+                    rel_path=rel_path,
+                    width=w_out,
+                    height=h_out,
+                    byte_size=byte_size,
+                    sha256=digest,
+                    fmt="png",
+                    approval_id=approval_id,
+                    usage_ledger_id=ledger_id,
+                    model_id=model_id,
+                    prompt_text=instruction,
+                    source_asset_ids=ordered_asset_ids,
+                    status="accepted",
+                    is_active=True,
+                )
+                mark_approval_consumed(wconn, approval_id)
+
+            return {
+                "operation_type": job_type,
+                "base_asset_id": base_asset_id,
+                "source_asset_ids": ordered_asset_ids,
+                "variant_id": variant.id,
+                "variant_url": f"/media/variant/{variant.id}",
                 "variant_path": str(target_path),
                 "usage_ledger_id": ledger_id,
             }
