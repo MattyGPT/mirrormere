@@ -1,9 +1,9 @@
-import { createRef } from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { createRef, useState } from 'react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { AssetDetail, AssetSummary } from '../../api/types';
 import { LoupeView } from '../LoupeView';
-import { TimelineView } from '../TimelineView';
+import { computeTimelineColumns, TimelineView } from '../TimelineView';
 
 const SAMPLE_ASSETS: AssetSummary[] = [
   {
@@ -211,5 +211,128 @@ describe('TimelineView & LoupeView', () => {
     fireEvent.click(screen.getByRole('button', { name: /Re-tag with Local AI/i }));
     expect(onRetagVlm).toHaveBeenCalledWith(101);
     expect(await screen.findByText('Queued')).toBeInTheDocument();
+  });
+
+  it('measures scroller width synchronously and keeps column count stable without ResizeObserver oscillation', () => {
+    let observedEl: HTMLElement | null = null;
+    const observerCallbacks: ResizeObserverCallback[] = [];
+    const observeSpy = vi.fn();
+
+    class MockResizeObserver {
+      private cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element) {
+        if ((target as HTMLElement).dataset?.testid === 'timeline-grid-scroller') {
+          observedEl = target as HTMLElement;
+          observerCallbacks.push(this.cb);
+          observeSpy(target);
+        }
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+
+    const emitResize = (contentWidth: number) => {
+      const entry = {
+        target: observedEl!,
+        contentRect: { width: contentWidth, height: 1500 } as DOMRectReadOnly,
+      } as unknown as ResizeObserverEntry;
+      for (const cb of observerCallbacks) {
+        cb([entry], {} as ResizeObserver);
+      }
+    };
+
+    const originalRO = globalThis.ResizeObserver;
+    const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+    let mockedClientWidth = 1359; // Exact breakpoint width on 1485px window (padding-box = 1359, contentRect = 1335)
+
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+      configurable: true,
+      get() {
+        if ((this as HTMLElement).dataset?.testid === 'timeline-grid-scroller') {
+          return mockedClientWidth;
+        }
+        return 0;
+      },
+    });
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+
+    try {
+      const columnChanges: number[] = [];
+
+      function Harness() {
+        const [columns, setColumns] = useState(5);
+        return (
+          <TimelineView
+            assets={SAMPLE_ASSETS}
+            totalCount={SAMPLE_ASSETS.length}
+            loading={false}
+            loadingMore={false}
+            hasMore={false}
+            selectedIndex={0}
+            columns={columns}
+            onColumnsChange={(next) => {
+              columnChanges.push(next);
+              setColumns(next);
+            }}
+            onSelectIndex={vi.fn()}
+            onOpenAsset={vi.fn()}
+            onLoadMore={vi.fn()}
+            filters={{ quickFilter: 'all', q: '', libraryId: null, year: null, month: null }}
+            onFiltersChange={vi.fn()}
+            buckets={[{ year: 2024, month: 11, count: 2 }]}
+            libraries={[{ id: 1, name: 'Personal', root_path: '/data/photos' }]}
+            offlineMode={false}
+            pipelineStatus={null}
+            searchInputRef={createRef<HTMLInputElement>()}
+            onOpenSettings={vi.fn()}
+            onOpenPipeline={vi.fn()}
+            onOpenHelp={vi.fn()}
+          />
+        );
+      }
+
+      render(<Harness />);
+
+      // Synchronous pre-paint measurement jumps directly to 7 columns on a 1359px scroller
+      expect(computeTimelineColumns(1359)).toBe(7);
+      expect(columnChanges).toEqual([7]);
+      const initialObserveCalls = observeSpy.mock.calls.length;
+      expect(initialObserveCalls).toBeGreaterThanOrEqual(1);
+
+      const scroller = screen.getByTestId('timeline-grid-scroller');
+      expect(scroller.style.scrollbarGutter).toBe('stable');
+
+      // Simulate ResizeObserver firing contentRect.width = 1335 (excluding px-3 24px padding)
+      // plus subpixel jitter; must NOT oscillate 7 -> 6 -> 7 or re-attach ResizeObserver
+      act(() => {
+        for (const contentWidth of [1335, 1334.6, 1335.4, 1335]) {
+          emitResize(contentWidth);
+        }
+      });
+
+      expect(columnChanges).toEqual([7]);
+      expect(observeSpy).toHaveBeenCalledTimes(initialObserveCalls);
+
+      // Genuine resize to 1920px fullscreen (scroller clientWidth = 1794, contentRect = 1770) -> 8 cols, stable
+      mockedClientWidth = 1794;
+      act(() => {
+        emitResize(1770);
+        emitResize(1770);
+      });
+
+      expect(computeTimelineColumns(1794)).toBe(8);
+      expect(columnChanges).toEqual([7, 8]);
+      expect(observeSpy).toHaveBeenCalledTimes(initialObserveCalls);
+    } finally {
+      globalThis.ResizeObserver = originalRO;
+      if (originalClientWidth) {
+        Object.defineProperty(HTMLElement.prototype, 'clientWidth', originalClientWidth);
+      } else {
+        delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+      }
+    }
   });
 });

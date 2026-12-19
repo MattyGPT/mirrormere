@@ -449,9 +449,15 @@ function MirrormereShell() {
       (payload) => {
         const updatedId = payload?.id ?? payload?.asset_id;
         if (!updatedId) return;
-        setAssets((prev) =>
-          prev.map((a) => (a.id === updatedId ? { ...a, ...payload, id: a.id } : a)),
-        );
+        setAssets((prev) => {
+          let changed = false;
+          const next = prev.map((a) => {
+            if (a.id !== updatedId) return a;
+            changed = true;
+            return { ...a, ...payload, id: a.id };
+          });
+          return changed ? next : prev;
+        });
         setLoupeDetail((prev) => {
           if (prev && prev.id === updatedId) {
             void apiClient.getAsset(updatedId).then(setLoupeDetail).catch(() => {});
@@ -778,7 +784,7 @@ function MirrormereShell() {
               setLoupeSourceAssets(null);
               setLoupeIndex(idx);
             }}
-            onLoadMore={() => void handleLoadMore()}
+            onLoadMore={handleLoadMore}
             filters={filters}
             onFiltersChange={setFilters}
             buckets={buckets}

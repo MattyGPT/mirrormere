@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Activity,
@@ -80,6 +80,55 @@ interface TimelineViewProps {
 }
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const HORIZONTAL_PADDING_PX = 24; // px-3 (12px left + 12px right)
+const WIDTH_JITTER_THRESHOLD_PX = 2;
+
+let lastMeasuredContainerWidth = 1280;
+
+export function computeTimelineColumns(clientWidth: number): number {
+  const safeWidth = Math.max(320, Math.round(clientWidth));
+  const targetTilePx = safeWidth >= 2200 ? 250 : safeWidth >= 1400 ? 220 : 190;
+  return Math.max(2, Math.min(12, Math.floor((safeWidth - HORIZONTAL_PADDING_PX) / targetTilePx)));
+}
+
+function readScrollerWidth(el: HTMLElement, entry?: ResizeObserverEntry): number {
+  if (el.clientWidth > 0) {
+    return Math.round(el.clientWidth);
+  }
+  if (entry && entry.contentRect.width > 0) {
+    // ResizeObserver contentRect excludes px-3 horizontal padding; normalize to clientWidth box
+    return Math.round(entry.contentRect.width + HORIZONTAL_PADDING_PX);
+  }
+  return 0;
+}
+
+const observeTimelineElementRect = (
+  instance: { scrollElement: HTMLElement | null },
+  cb: (rect: { width: number; height: number }) => void,
+) => {
+  const el = instance.scrollElement;
+  if (!el) return;
+  let lastW = -1;
+  let lastH = -1;
+  const emit = () => {
+    const rect = el.getBoundingClientRect();
+    const hasBox = rect.width > 0 || rect.height > 0;
+    const width = hasBox ? Math.round(rect.width) : 1200;
+    const height = hasBox ? Math.round(rect.height) : 800;
+    if (width !== lastW || height !== lastH) {
+      lastW = width;
+      lastH = height;
+      cb({ width, height });
+    }
+  };
+  emit();
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(emit);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }
+  return undefined;
+};
 
 function formatDuration(sec?: number | null): string {
   if (sec === undefined || sec === null || !Number.isFinite(sec)) return 'VIDEO';
@@ -139,7 +188,13 @@ export function TimelineView({
   onFindSimilar,
 }: TimelineViewProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const [containerWidth, setContainerWidth] = useState<number>(1280);
+  const [containerWidth, setContainerWidth] = useState<number>(() => lastMeasuredContainerWidth);
+  const containerWidthRef = useRef<number>(containerWidth);
+  const columnsRef = useRef<number>(columns);
+  const onColumnsChangeRef = useRef(onColumnsChange);
+  columnsRef.current = columns;
+  onColumnsChangeRef.current = onColumnsChange;
+
   const [hoveredYear, setHoveredYear] = useState<number | null>(null);
   const [collectionMenuOpen, setCollectionMenuOpen] = useState(false);
   const [videoScrub, setVideoScrub] = useState<{
@@ -149,73 +204,75 @@ export function TimelineView({
     pct: number;
   } | null>(null);
 
-  // Responsive column sizing for 6K@2x HiDPI down to compact laptops
-  useEffect(() => {
+  const hasScrollContainer = loading || (libraries.length > 0 && assets.length > 0);
+
+  // Responsive column sizing for 6K@2x HiDPI down to compact laptops.
+  // Measure synchronously before paint and always use a consistent width box
+  // (clientWidth / padding-box) so ResizeObserver never oscillates across column breakpoints.
+  useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
 
-    const updateWidth = (width: number) => {
-      if (width <= 0) return;
-      setContainerWidth(width);
-      const targetTilePx = width >= 2200 ? 250 : width >= 1400 ? 220 : 190;
-      const nextCols = Math.max(2, Math.min(12, Math.floor((width - 24) / targetTilePx)));
-      if (nextCols !== columns) {
-        onColumnsChange(nextCols);
+    const applyWidth = (measured: number, force = false) => {
+      if (measured <= 0) return;
+      const prev = containerWidthRef.current;
+      if (!force && Math.abs(measured - prev) <= WIDTH_JITTER_THRESHOLD_PX) {
+        return;
+      }
+      containerWidthRef.current = measured;
+      lastMeasuredContainerWidth = measured;
+      setContainerWidth(measured);
+      const nextCols = computeTimelineColumns(measured);
+      if (nextCols !== columnsRef.current) {
+        columnsRef.current = nextCols;
+        onColumnsChangeRef.current(nextCols);
       }
     };
 
-    updateWidth(el.clientWidth || 1280);
+    const initialWidth = readScrollerWidth(el);
+    if (initialWidth > 0) {
+      applyWidth(initialWidth, true);
+    }
 
     if (typeof ResizeObserver !== 'undefined') {
       const ro = new ResizeObserver((entries) => {
         const entry = entries[0];
-        if (entry) {
-          updateWidth(entry.contentRect.width);
+        const measured = readScrollerWidth(el, entry);
+        if (measured > 0) {
+          applyWidth(measured);
         }
       });
       ro.observe(el);
       return () => ro.disconnect();
     }
     return undefined;
-  }, [columns, onColumnsChange]);
+  }, [hasScrollContainer]);
 
   const rowCount = Math.ceil(assets.length / Math.max(1, columns));
   const gap = 8;
   const tileSize = Math.max(
     140,
-    Math.floor((Math.max(containerWidth, 640) - 24 - gap * (columns - 1)) / Math.max(1, columns)),
+    Math.floor(
+      (Math.max(containerWidth, 640) - HORIZONTAL_PADDING_PX - gap * (columns - 1)) /
+        Math.max(1, columns),
+    ),
   );
   const rowHeight = tileSize + gap;
 
+  const getScrollElement = useCallback(() => scrollRef.current, []);
+  const estimateSize = useCallback(() => rowHeight, [rowHeight]);
+
   const virtualizer = useVirtualizer({
     count: rowCount,
-    getScrollElement: () => scrollRef.current,
-    estimateSize: () => rowHeight,
+    getScrollElement,
+    estimateSize,
     overscan: 4,
     initialRect: { width: 1200, height: 800 },
-    observeElementRect: (instance, cb) => {
-      const el = instance.scrollElement;
-      if (!el) return;
-      const emit = () => {
-        const rect = el.getBoundingClientRect();
-        if (rect.width > 0 || rect.height > 0) {
-          cb({ width: rect.width, height: rect.height });
-        } else {
-          cb({ width: 1200, height: 800 });
-        }
-      };
-      emit();
-      if (typeof ResizeObserver !== 'undefined') {
-        const ro = new ResizeObserver(emit);
-        ro.observe(el);
-        return () => ro.disconnect();
-      }
-      return undefined;
-    },
+    observeElementRect: observeTimelineElementRect,
   });
 
-  // Trigger measurement refresh when tileSize changes
-  useEffect(() => {
+  // Trigger measurement refresh synchronously before paint when tileSize changes
+  useLayoutEffect(() => {
     virtualizer.measure();
   }, [rowHeight, virtualizer]);
 
@@ -230,8 +287,11 @@ export function TimelineView({
     }
   }, [virtualRows, rowCount, hasMore, loadingMore, loading, onLoadMore]);
 
-  // Keep keyboard-selected row scrolled into view
+  // Keep keyboard-selected row scrolled into view only when selection actually changes
+  const prevSelectedIndexRef = useRef<number>(selectedIndex);
   useEffect(() => {
+    if (prevSelectedIndexRef.current === selectedIndex) return;
+    prevSelectedIndexRef.current = selectedIndex;
     if (assets.length === 0 || selectedIndex < 0) return;
     const targetRow = Math.floor(selectedIndex / Math.max(1, columns));
     if (targetRow >= 0 && targetRow < rowCount) {
@@ -729,6 +789,7 @@ export function TimelineView({
           /* Virtualized Photo Grid */
           <div
             ref={scrollRef}
+            style={{ scrollbarGutter: 'stable' }}
             className="flex-1 overflow-y-auto overflow-x-hidden px-3 py-3 focus:outline-none"
             data-testid="timeline-grid-scroller"
           >
@@ -827,7 +888,7 @@ export function TimelineView({
                               }
                             }}
                             style={{ backgroundColor: placeholderBg(asset.blurhash_or_color) }}
-                            className={`group relative overflow-hidden mm-radius cursor-pointer select-none border transition-all ${
+                            className={`group relative overflow-hidden mm-radius cursor-pointer select-none border transition-[border-color,opacity] duration-150 ${
                               isSelected
                                 ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)] z-10'
                                 : 'border-[var(--mm-border)]/60 hover:border-[var(--mm-fg-muted)]/70'
