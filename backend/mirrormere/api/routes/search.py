@@ -80,6 +80,10 @@ async def _embed_visual_query_if_needed(
         has_visual_rows = conn.execute(
             "SELECT 1 FROM vec_image_embeddings LIMIT 1"
         ).fetchone()
+        if has_visual_rows is None:
+            has_visual_rows = conn.execute(
+                "SELECT 1 FROM vec_video_keyframes LIMIT 1"
+            ).fetchone()
     if has_visual_rows is None:
         return None
 

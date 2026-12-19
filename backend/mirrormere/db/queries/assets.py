@@ -96,6 +96,18 @@ def _first_color(dominant_colors_json: str | None) -> str | None:
     return colors[0] if colors else None
 
 
+def _parse_json_dict(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    return None
+
+
 def row_to_summary(row: sqlite3.Row) -> AssetSummary:
     """Hydrate an AssetSummary DTO from a standard joined asset row."""
     asset_id = int(row["id"])
@@ -112,6 +124,12 @@ def row_to_summary(row: sqlite3.Row) -> AssetSummary:
     raw_aesthetic = row["aesthetic_score"] if "aesthetic_score" in keys else None
     is_clutter = bool(row["is_clutter_candidate"]) if "is_clutter_candidate" in keys else False
     has_blinking = bool(row["has_blinking_face"]) if "has_blinking_face" in keys else False
+    raw_sprite_rel = row["video_sprite_rel_path"] if "video_sprite_rel_path" in keys else None
+    video_sprite_url = f"/media/video-sprite/{asset_id}" if raw_sprite_rel else None
+    raw_sprite_meta = row["video_sprite_meta_json"] if "video_sprite_meta_json" in keys else None
+    video_sprite_meta = _parse_json_dict(raw_sprite_meta)
+    raw_matched_ts = row["matched_timestamp_sec"] if "matched_timestamp_sec" in keys else None
+    matched_timestamp_sec = float(raw_matched_ts) if raw_matched_ts is not None else None
     return AssetSummary(
         id=asset_id,
         library_id=int(row["library_id"]),
@@ -147,6 +165,9 @@ def row_to_summary(row: sqlite3.Row) -> AssetSummary:
         aesthetic_score=float(raw_aesthetic) if raw_aesthetic is not None else None,
         is_clutter_candidate=is_clutter,
         has_blinking_face=has_blinking,
+        video_sprite_url=video_sprite_url,
+        video_sprite_meta=video_sprite_meta,
+        matched_timestamp_sec=matched_timestamp_sec,
     )
 
 
@@ -348,6 +369,8 @@ def list_assets(
             a.file_size,
             a.aesthetic_score,
             a.is_clutter_candidate,
+            a.video_sprite_rel_path,
+            a.video_sprite_meta_json,
             l.city_name,
             l.admin1_name,
             l.country_name,
@@ -459,6 +482,8 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
             a.file_size,
             a.aesthetic_score,
             a.is_clutter_candidate,
+            a.video_sprite_rel_path,
+            a.video_sprite_meta_json,
             a.user_caption,
             a.status,
             l.city_name,
@@ -621,11 +646,22 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
         list_edit_proposals,
     )
     from mirrormere.db.queries.faces import list_asset_faces
+    from mirrormere.db.queries.masks import list_asset_masks
+    from mirrormere.db.queries.video_intel import get_video_intelligence
 
     asset_faces = list_asset_faces(conn, asset_id)
     active_edit_stack = get_active_edit_stack(conn, asset_id)
     variants = list_asset_variants(conn, asset_id)
     edit_proposals = list_edit_proposals(conn, asset_id)
+    available_masks = list_asset_masks(conn, asset_id)
+
+    video_sprite_url = f"/media/video-sprite/{asset_id}" if row["video_sprite_rel_path"] else None
+    video_sprite_meta = _parse_json_dict(row["video_sprite_meta_json"])
+    video_intelligence = (
+        get_video_intelligence(conn, asset_id)
+        if row["media_type"] == "video" or video_sprite_url is not None
+        else None
+    )
 
     ocr_row = conn.execute(
         "SELECT full_text, blocks_json FROM asset_ocr WHERE asset_id = ?",
@@ -684,6 +720,8 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
         ),
         is_clutter_candidate=bool(row["is_clutter_candidate"]),
         has_blinking_face=has_blinking_face,
+        video_sprite_url=video_sprite_url,
+        video_sprite_meta=video_sprite_meta,
         loupe_url=f"/media/proxy/{asset_id}/loupe_2560",
         original_url=f"/media/original/{asset_id}",
         live_video_url=live_video_url,
@@ -700,6 +738,8 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
         status=str(row["status"]),
         ocr_full_text=ocr_full_text,
         ocr_blocks=ocr_blocks,
+        video_intelligence=video_intelligence,
+        available_masks=available_masks,
     )
 
 
@@ -825,6 +865,19 @@ def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> bool:
             ocr_parts.append(vlm_ocr)
     ocr_text = "\n".join(ocr_parts)
 
+    transcript_rows = conn.execute(
+        """
+        SELECT text
+        FROM video_transcripts
+        WHERE asset_id = ?
+        ORDER BY start_sec ASC, id ASC
+        """,
+        (asset_id,),
+    ).fetchall()
+    transcript_text = " ".join(
+        str(r["text"]).strip() for r in transcript_rows if r["text"] and str(r["text"]).strip()
+    )
+
     composed = "\n".join(
         (
             title_caption,
@@ -835,6 +888,7 @@ def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> bool:
             camera_text,
             path_text,
             ocr_text,
+            transcript_text,
         )
     )
     doc_sha256 = hashlib.sha256(composed.encode("utf-8")).hexdigest()
@@ -851,9 +905,9 @@ def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> bool:
         INSERT INTO asset_search_docs (
             asset_id, title_caption, vlm_description, tags_text,
             people_names, location_text, camera_text, path_text, ocr_text,
-            doc_sha256, updated_at
+            transcript_text, doc_sha256, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
         ON CONFLICT(asset_id) DO UPDATE SET
             title_caption = excluded.title_caption,
             vlm_description = excluded.vlm_description,
@@ -863,6 +917,7 @@ def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> bool:
             camera_text = excluded.camera_text,
             path_text = excluded.path_text,
             ocr_text = excluded.ocr_text,
+            transcript_text = excluded.transcript_text,
             doc_sha256 = excluded.doc_sha256,
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         """,
@@ -876,6 +931,7 @@ def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> bool:
             camera_text,
             path_text,
             ocr_text,
+            transcript_text,
             doc_sha256,
         ),
     )

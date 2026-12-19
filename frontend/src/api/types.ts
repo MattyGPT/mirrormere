@@ -71,6 +71,9 @@ export interface AssetSummary {
   aesthetic_score?: number | null;
   is_clutter_candidate?: boolean;
   has_blinking_face?: boolean;
+  video_sprite_url?: string | null;
+  video_sprite_meta?: VideoSpriteMeta | null;
+  matched_timestamp_sec?: number | null;
 }
 
 export interface AssetListResponse {
@@ -172,6 +175,8 @@ export interface AssetDetail extends AssetSummary {
   edit_proposals?: EditProposalOut[];
   ocr_full_text?: string | null;
   ocr_blocks?: OcrBlockOut[];
+  video_intelligence?: VideoIntelligenceOut | null;
+  available_masks?: AssetMaskOut[];
 }
 
 export interface AssetPatchRequest {
@@ -188,6 +193,7 @@ export type LaneName =
   | 'face_cpu'
   | 'visual_embed_cpu'
   | 'ocr_cpu'
+  | 'audio_cpu'
   | 'vlm_local'
   | 'cloud_optin';
 
@@ -665,6 +671,9 @@ export interface ParametricRecipe {
   tint: number;
   vibrance: number;
   saturation: number;
+  lut_id?: string | null;
+  lut_strength?: number;
+  masks?: LocalMaskAdjustment[];
 }
 
 export const DEFAULT_PARAMETRIC_RECIPE: ParametricRecipe = {
@@ -687,6 +696,9 @@ export const DEFAULT_PARAMETRIC_RECIPE: ParametricRecipe = {
   tint: 0,
   vibrance: 0,
   saturation: 0,
+  lut_id: null,
+  lut_strength: 1,
+  masks: [],
 };
 
 export interface EditStackOut {
@@ -767,7 +779,8 @@ export type CloudOperationType =
   | 'cloud_edit_propose'
   | 'cloud_cleanup_nano'
   | 'cloud_book_curate'
-  | 'cloud_synthesize_best';
+  | 'cloud_synthesize_best'
+  | 'cloud_ask';
 
 export type CloudOutputResolution = '1K' | '2K' | '4K';
 
@@ -940,6 +953,7 @@ export interface PhotoBookCreateRequest {
   bleed_mm?: number;
   min_print_dpi?: number;
   source_collection_id?: number | null;
+  asset_ids?: number[];
 }
 
 export interface PhotoBookUpdateRequest {
@@ -972,9 +986,17 @@ export interface SlotAssignRequest {
   caption?: string | null;
 }
 
+export type BookVendorProfile =
+  | 'standard'
+  | 'blurb'
+  | 'saal_digital'
+  | 'whitewall'
+  | 'artifact_uprising';
+
 export interface BookExportRequest {
   format: 'pdf' | 'spread_jpegs';
   output_path?: string | null;
+  vendor_profile?: BookVendorProfile;
 }
 
 export interface BookExportResult {
@@ -985,6 +1007,8 @@ export interface BookExportResult {
   page_count: number;
   byte_size: number;
   dpi_warning_count: number;
+  vendor_profile?: BookVendorProfile | string;
+  preflight_notes?: string[];
 }
 
 export interface SystemHealthOut {
@@ -1156,4 +1180,125 @@ export interface AssetOcrResponse {
   blocks: OcrBlockOut[];
   model_version: string;
   updated_at: string;
+}
+
+// ============================================================================
+// Sprint 2B: Video Intelligence, Film LUTs, AI Masking & Ask Mirrormere
+// ============================================================================
+
+export interface VideoSpriteMeta {
+  cols: number;
+  rows: number;
+  frame_count: number;
+  frame_width: number;
+  frame_height: number;
+  duration_sec: number;
+}
+
+export interface VideoKeyframeOut {
+  id: number;
+  asset_id: number;
+  timestamp_sec: number;
+  thumb_url: string;
+}
+
+export interface VideoTranscriptSegmentOut {
+  id: number;
+  asset_id: number;
+  start_sec: number;
+  end_sec: number;
+  text: string;
+  language: string | null;
+}
+
+export interface VideoIntelligenceOut {
+  asset_id: number;
+  sprite_url: string | null;
+  sprite_meta: VideoSpriteMeta | null;
+  keyframes: VideoKeyframeOut[];
+  transcript_segments: VideoTranscriptSegmentOut[];
+}
+
+export interface VideoAnalyzeResponse {
+  keyframes_count: number;
+  sprite_url: string | null;
+}
+
+export interface VideoTranscribeResponse {
+  segments_count: number;
+  transcript_segments: VideoTranscriptSegmentOut[];
+}
+
+export interface LutInfoOut {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  is_builtin: boolean;
+  preview_swatches: string[];
+}
+
+export interface LutListResponse {
+  items: LutInfoOut[];
+}
+
+export type MaskType =
+  | 'subject'
+  | 'background'
+  | 'sky'
+  | 'depth_foreground'
+  | 'depth_background';
+
+export interface AssetMaskOut {
+  asset_id: number;
+  mask_type: MaskType | string;
+  mask_url: string;
+  width: number;
+  height: number;
+  engine: string;
+  created_at: string;
+}
+
+export interface LocalMaskAdjustment {
+  mask_type: MaskType | string;
+  mask_url?: string | null;
+  feather?: number;
+  invert: boolean;
+  exposure_ev: number;
+  contrast: number;
+  temp_shift: number;
+  vibrance: number;
+  saturation?: number;
+}
+
+export interface AskHistoryMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface AskProposedCollection {
+  name: string;
+  smart_query: SmartQueryAst;
+}
+
+export interface AskProposedBook {
+  title: string;
+  subtitle?: string | null;
+  asset_ids: number[];
+}
+
+export interface AskRequest {
+  question: string;
+  history?: AskHistoryMessage[];
+  provider?: 'local' | 'cloud';
+  approval_id?: number | null;
+}
+
+export interface AskResponse {
+  answer: string;
+  provider_used: string;
+  cited_assets: AssetSummary[];
+  proposed_collection?: AskProposedCollection | null;
+  proposed_book?: AskProposedBook | null;
+  tool_calls_summary: string[];
 }

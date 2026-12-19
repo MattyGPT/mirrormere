@@ -20,6 +20,7 @@ import type {
   AssetSummary,
   AssetVariantOut,
   BookExportResult,
+  BookVendorProfile,
   CollectionOut,
   PhotoBookDetailOut,
   PhotoBookSlotOut,
@@ -28,7 +29,11 @@ import type {
   SpreadTemplate,
 } from '../api/types';
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
-import { formatCollectionKind, formatSpreadTemplate } from '../utils/labels';
+import {
+  formatBookVendorProfile,
+  formatCollectionKind,
+  formatSpreadTemplate,
+} from '../utils/labels';
 
 interface PhotoBookViewProps {
   onOpenCloudApproval: (launch: CloudApprovalLaunch) => void;
@@ -47,6 +52,14 @@ const SPREAD_TEMPLATES: Array<{ id: SpreadTemplate; label: string; slotCount: nu
   { id: '1up_full_bleed', label: '1-Photo Full Bleed', slotCount: 1 },
   { id: '2up_asymmetric', label: '2-Photo Asymmetric', slotCount: 2 },
   { id: '4up_grid', label: '4-Photo Grid', slotCount: 4 },
+];
+
+const VENDOR_PROFILES: Array<{ id: BookVendorProfile; label: string }> = [
+  { id: 'standard', label: 'Standard PDF' },
+  { id: 'blurb', label: 'Blurb — PDF to Book' },
+  { id: 'saal_digital', label: 'Saal Digital — sRGB' },
+  { id: 'whitewall', label: 'WhiteWall — Gallery Print' },
+  { id: 'artifact_uprising', label: 'Artifact Uprising — 300 DPI Pages' },
 ];
 
 function slotCountForTemplate(template: SpreadTemplate): number {
@@ -81,7 +94,8 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
   const [pickerVariants, setPickerVariants] = useState<Record<number, AssetVariantOut[]>>({});
   const [loadingPicker, setLoadingPicker] = useState(false);
 
-  // Export Result
+  // Export Result & Print Lab Preset
+  const [vendorProfile, setVendorProfile] = useState<BookVendorProfile>('standard');
   const [exporting, setExporting] = useState(false);
   const [exportResult, setExportResult] = useState<BookExportResult | null>(null);
   const [busy, setBusy] = useState(false);
@@ -288,7 +302,11 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
     if (!activeBook) return;
     setExporting(true);
     try {
-      const res = await apiClient.exportBook(activeBook.id, { format: 'pdf' });
+      const payload =
+        vendorProfile === 'standard'
+          ? { format: 'pdf' as const }
+          : { format: 'pdf' as const, vendor_profile: vendorProfile };
+      const res = await apiClient.exportBook(activeBook.id, payload);
       setExportResult(res);
     } finally {
       setExporting(false);
@@ -381,6 +399,21 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
               <span>Curate Draft with Gemini</span>
             </button>
 
+            <select
+              aria-label="Print Lab Preset"
+              data-testid="book-vendor-profile-select"
+              value={vendorProfile}
+              onChange={(e) => setVendorProfile(e.target.value as BookVendorProfile)}
+              title="Choose a Print Lab Preset"
+              className="h-7 px-2 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] mm-radius max-w-[205px]"
+            >
+              {VENDOR_PROFILES.map((vp) => (
+                <option key={vp.id} value={vp.id}>
+                  {vp.label}
+                </option>
+              ))}
+            </select>
+
             <button
               type="button"
               disabled={exporting}
@@ -397,20 +430,42 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
         {exportResult && (
           <div
             data-testid="book-export-result"
-            className="shrink-0 px-4 py-2 border-b border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-xs text-[var(--mm-success)] flex items-center justify-between gap-3"
+            className="shrink-0 px-4 py-2 border-b border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-xs text-[var(--mm-success)] space-y-1.5"
           >
-            <span className="font-mono-tabular truncate">
-              Exported {exportResult.page_count} page(s) ({(exportResult.byte_size / 1024).toFixed(1)}{' '}
-              KB) → {exportResult.output_path}
-            </span>
-            <a
-              href={`/api/books/${encodeURIComponent(String(exportResult.book_id))}/exports/${encodeURIComponent(exportResult.download_filename)}`}
-              download={exportResult.download_filename}
-              className="inline-flex items-center gap-1 px-2.5 py-1 bg-[var(--mm-success)] text-[#11121a] font-medium mm-radius shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Download PDF</span>
-            </a>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-mono-tabular truncate">
+                  Exported {exportResult.page_count} page(s) (
+                  {(exportResult.byte_size / 1024).toFixed(1)} KB) → {exportResult.output_path}
+                </span>
+                {exportResult.vendor_profile && (
+                  <span
+                    data-testid="book-export-vendor-badge"
+                    className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-success)]/50 bg-[var(--mm-bg)]/70 text-[var(--mm-success)] shrink-0"
+                  >
+                    {formatBookVendorProfile(exportResult.vendor_profile)}
+                  </span>
+                )}
+              </div>
+              <a
+                href={`/api/books/${encodeURIComponent(String(exportResult.book_id))}/exports/${encodeURIComponent(exportResult.download_filename)}`}
+                download={exportResult.download_filename}
+                className="inline-flex items-center gap-1 px-2.5 py-1 bg-[var(--mm-success)] text-[#11121a] font-medium mm-radius shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download PDF</span>
+              </a>
+            </div>
+            {exportResult.preflight_notes && exportResult.preflight_notes.length > 0 && (
+              <ul
+                data-testid="book-preflight-notes"
+                className="text-[11px] text-[var(--mm-fg)]/90 space-y-0.5 pl-4 list-disc border-t border-[var(--mm-success)]/25 pt-1.5"
+              >
+                {exportResult.preflight_notes.map((note, idx) => (
+                  <li key={`${idx}-${note}`}>{note}</li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
 

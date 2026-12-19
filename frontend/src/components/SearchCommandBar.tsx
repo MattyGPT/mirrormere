@@ -124,6 +124,7 @@ interface SearchCommandBarProps {
   onClose: () => void;
   onApplySearch: (next: ActiveHybridSearch, preview?: SearchResponse | null) => void;
   onSavedSmartCollection?: () => void;
+  onOpenAsk?: (initialPrompt?: string) => void;
 }
 
 const MODES: Array<{ id: SearchMode; label: string; title: string }> = [
@@ -139,6 +140,7 @@ export function SearchCommandBar({
   onClose,
   onApplySearch,
   onSavedSmartCollection,
+  onOpenAsk,
 }: SearchCommandBarProps) {
   const [draft, setDraft] = useState<ActiveHybridSearch>(initialSearch);
   const [facets, setFacets] = useState<SearchFacetsResponse | null>(null);
@@ -723,6 +725,21 @@ export function SearchCommandBar({
           </div>
 
           <div className="flex items-center gap-2">
+            {onOpenAsk && (
+              <button
+                type="button"
+                onClick={() => {
+                  const query = draft.q.trim();
+                  onClose();
+                  onOpenAsk(query || undefined);
+                }}
+                title="Open Ask Mirrormere conversational assistant (a)"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border border-[var(--mm-accent)]/50 hover:border-[var(--mm-accent)] bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] mm-radius"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Ask</span>
+              </button>
+            )}
             {hasActiveHybridCriteria(draft) && (
               <button
                 type="button"

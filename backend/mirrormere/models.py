@@ -15,6 +15,7 @@ LaneName = Literal[
     "visual_embed_cpu",
     "face_cpu",
     "ocr_cpu",
+    "audio_cpu",
     "vlm_local",
     "cloud_optin",
 ]
@@ -143,6 +144,9 @@ class AssetSummary(BaseModel):
     aesthetic_score: float | None = None
     is_clutter_candidate: bool = False
     has_blinking_face: bool = False
+    video_sprite_url: str | None = None
+    video_sprite_meta: dict[str, Any] | None = None
+    matched_timestamp_sec: float | None = None
 
 
 class AssetListResponse(BaseModel):
@@ -241,6 +245,66 @@ def _clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, float(val)))
 
 
+MaskType = Literal["subject", "background", "sky", "depth_foreground", "depth_background"]
+
+
+class LocalMaskAdjustment(BaseModel):
+    mask_type: MaskType
+    feather: float = Field(default=4.0, ge=0.0, le=100.0)
+    invert: bool = False
+    exposure_ev: float = Field(default=0.0, ge=-4.0, le=4.0)
+    contrast: float = Field(default=0.0, ge=-100.0, le=100.0)
+    temp_shift: float = Field(default=0.0, ge=-100.0, le=100.0)
+    vibrance: float = Field(default=0.0, ge=-100.0, le=100.0)
+
+
+class LutInfoOut(BaseModel):
+    id: str
+    name: str
+    description: str
+    category: str
+    is_builtin: bool = True
+    preview_swatches: list[str] = Field(default_factory=list)
+
+
+class LutListResponse(BaseModel):
+    items: list[LutInfoOut] = Field(default_factory=list)
+
+
+class AssetMaskOut(BaseModel):
+    asset_id: int
+    mask_type: MaskType
+    mask_url: str
+    width: int
+    height: int
+    engine: str
+    created_at: str
+
+
+class VideoKeyframeOut(BaseModel):
+    id: int
+    asset_id: int
+    timestamp_sec: float
+    thumb_url: str
+
+
+class VideoTranscriptSegmentOut(BaseModel):
+    id: int
+    asset_id: int
+    start_sec: float
+    end_sec: float
+    text: str
+    language: str | None = None
+
+
+class VideoIntelligenceOut(BaseModel):
+    asset_id: int
+    sprite_url: str | None = None
+    sprite_meta: dict[str, Any] | None = None
+    keyframes: list[VideoKeyframeOut] = Field(default_factory=list)
+    transcript_segments: list[VideoTranscriptSegmentOut] = Field(default_factory=list)
+
+
 class ParametricRecipe(BaseModel):
     """Engine-neutral non-destructive Track 1 parametric edit recipe."""
 
@@ -265,6 +329,9 @@ class ParametricRecipe(BaseModel):
     vibrance: float = Field(default=0.0, ge=-100.0, le=100.0)
     saturation: float = Field(default=0.0, ge=-100.0, le=100.0)
     clarity: float = Field(default=0.0, ge=-100.0, le=100.0)
+    lut_id: str | None = None
+    lut_strength: float = Field(default=0.5, ge=0.0, le=1.0)
+    masks: list[LocalMaskAdjustment] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_crop_bounds(self) -> ParametricRecipe:
@@ -368,6 +435,8 @@ class AssetDetail(AssetSummary):
     status: str = "active"
     ocr_full_text: str | None = None
     ocr_blocks: list[dict[str, Any]] = Field(default_factory=list)
+    video_intelligence: VideoIntelligenceOut | None = None
+    available_masks: list[AssetMaskOut] = Field(default_factory=list)
 
 
 class AssetUpdateRequest(BaseModel):
@@ -790,6 +859,7 @@ CloudOperationType = Literal[
     "cloud_cleanup_nano",
     "cloud_book_curate",
     "cloud_synthesize_best",
+    "cloud_ask",
 ]
 CloudOutputResolution = Literal["1K", "2K", "4K"]
 XmpExportMode = Literal["export_bundle", "sidecar_tree", "in_place"]
@@ -1004,6 +1074,7 @@ class PhotoBookCreateRequest(BaseModel):
     bleed_mm: float = Field(default=3.0, ge=0.0, le=25.0)
     min_print_dpi: int = Field(default=240, ge=72, le=600)
     source_collection_id: int | None = None
+    asset_ids: list[int] | None = None
     narrative_arc_summary: str | None = None
 
 
@@ -1042,9 +1113,19 @@ class SlotAssignRequest(BaseModel):
     caption: str | None = Field(default=None, max_length=1000)
 
 
+BookVendorProfile = Literal[
+    "standard",
+    "blurb",
+    "saal_digital",
+    "whitewall",
+    "artifact_uprising",
+]
+
+
 class BookExportRequest(BaseModel):
     format: Literal["pdf", "spread_jpegs"] = "pdf"
     output_path: str | None = None
+    vendor_profile: BookVendorProfile = "standard"
 
 
 class BookExportResult(BaseModel):
@@ -1055,6 +1136,8 @@ class BookExportResult(BaseModel):
     page_count: int
     byte_size: int
     dpi_warning_count: int = 0
+    vendor_profile: BookVendorProfile = "standard"
+    preflight_notes: list[str] = Field(default_factory=list)
 
 
 class BackupResultOut(BaseModel):
@@ -1165,6 +1248,43 @@ class AssetOcrResponse(BaseModel):
     blocks: list[dict[str, Any]] = Field(default_factory=list)
     model_version: str
     updated_at: str
+
+
+# ============================================================================
+# Sprint 2B DTOs: "Ask Mirrormere" Conversational Curation
+# ============================================================================
+
+
+class AskMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    history: list[AskMessage] = Field(default_factory=list)
+    provider: Literal["local", "cloud"] = "local"
+    approval_id: int | None = None
+
+
+class AskProposedCollection(BaseModel):
+    name: str
+    smart_query: SmartQueryAst
+
+
+class AskProposedBook(BaseModel):
+    title: str
+    subtitle: str | None = None
+    asset_ids: list[int] = Field(default_factory=list)
+
+
+class AskResponse(BaseModel):
+    answer: str
+    provider_used: str
+    cited_assets: list[AssetSummary] = Field(default_factory=list)
+    proposed_collection: AskProposedCollection | None = None
+    proposed_book: AskProposedBook | None = None
+    tool_calls_summary: list[str] = Field(default_factory=list)
 
 
 # ============================================================================

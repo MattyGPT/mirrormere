@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from mirrormere.worker.handlers.ask_agent import run_ask_agent
 from mirrormere.worker.handlers.book_exporter import (
     export_photo_book,
     extract_spread_palette,
@@ -40,6 +41,17 @@ from mirrormere.worker.handlers.faces import (
     run_face_clustering,
 )
 from mirrormere.worker.handlers.geonames import resolve_asset_location
+from mirrormere.worker.handlers.luts import (
+    ParsedCubeLut,
+    apply_lut_to_rgb,
+    list_available_luts,
+    parse_cube_lut,
+    save_custom_lut,
+)
+from mirrormere.worker.handlers.masking import (
+    apply_local_masks_to_rgb,
+    generate_asset_mask,
+)
 from mirrormere.worker.handlers.metadata import ExifToolPool, extract_metadata
 from mirrormere.worker.handlers.proxies import (
     PROXY_TIERS,
@@ -57,6 +69,10 @@ from mirrormere.worker.handlers.scanner import (
     reconcile_library,
 )
 from mirrormere.worker.handlers.trips import detect_trips
+from mirrormere.worker.handlers.video_intel import (
+    process_video_keyframes,
+    process_video_transcribe,
+)
 from mirrormere.worker.handlers.vlm_local import (
     VlmTransientError,
     probe_llama_server,
@@ -82,8 +98,11 @@ __all__ = [
     "LibraryWatcher",
     "ONNXFaceEngine",
     "PROXY_TIERS",
+    "ParsedCubeLut",
     "ScanSummary",
     "VlmTransientError",
+    "apply_local_masks_to_rgb",
+    "apply_lut_to_rgb",
     "apply_text_replacements",
     "build_cpu_session_options",
     "build_pseudonym_maps",
@@ -101,20 +120,27 @@ __all__ = [
     "export_xmp_assets",
     "extract_metadata",
     "extract_spread_palette",
+    "generate_asset_mask",
     "generate_proxies_for_asset",
     "hamming_distance_64",
     "ingest_single_path",
+    "list_available_luts",
     "list_gemini_models",
     "load_stripped_proxy_bytes",
+    "parse_cube_lut",
     "probe_llama_server",
     "process_face_detect",
     "process_text_embed",
+    "process_video_keyframes",
+    "process_video_transcribe",
     "process_vlm_tag",
     "recompute_duplicates_and_bursts",
     "reconcile_library",
     "render_xmp_xml",
     "resolve_asset_location",
+    "run_ask_agent",
     "run_face_clustering",
+    "save_custom_lut",
     "test_gemini_api_key",
     "write_shadow_xmp",
 ]

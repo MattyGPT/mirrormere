@@ -20,6 +20,7 @@ const GROUPS: ShortcutGroup[] = [
       { keys: ['Enter'], desc: 'Open selected photo full-screen' },
       { keys: ['/'], desc: 'Focus quick search bar' },
       { keys: ['Ctrl+K'], desc: 'Open Search & Filters bar' },
+      { keys: ['a'], desc: 'Open Ask Mirrormere assistant' },
     ],
   },
   {

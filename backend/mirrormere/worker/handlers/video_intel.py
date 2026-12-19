@@ -1,0 +1,629 @@
+"""Video Intelligence worker: ffmpeg scene keyframes, hover-scrub WebP sprites, 512-d CPU CLIP & CPU Whisper."""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import wave
+from collections.abc import Callable, Iterable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+from mirrormere.config import BootstrapConfig
+from mirrormere.db.connection import Database
+from mirrormere.db.queries.jobs import enqueue_job
+from mirrormere.db.queries.settings import get_setting
+from mirrormere.db.queries.video_intel import (
+    replace_video_transcript,
+    upsert_video_keyframes,
+)
+from mirrormere.models import VideoTranscriptSegmentOut
+from mirrormere.worker.handlers.visual_embed import (
+    DEFAULT_VISUAL_IMAGE_MODEL,
+    _get_cpu_image_embedder,
+    _normalize_visual_vec,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_WHISPER_MODEL = "large-v3-turbo"
+KEYFRAME_MAX_EDGE = 320
+SPRITE_FRAME_WIDTH = 160
+SPRITE_MAX_DIM = 16000
+SCENE_CHANGE_THRESHOLD = 0.28
+
+_PTS_TIME_RE = re.compile(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)")
+
+_WHISPER_LOCK = threading.Lock()
+_WHISPER_MODELS: dict[str, Any] = {}
+
+
+def _get_cpu_whisper_model(model_name: str = DEFAULT_WHISPER_MODEL) -> Any:
+    """Lazily initialize faster-whisper strictly on CPU int8 (0 MiB VRAM)."""
+    clean_name = (model_name or DEFAULT_WHISPER_MODEL).strip() or DEFAULT_WHISPER_MODEL
+    with _WHISPER_LOCK:
+        cached = _WHISPER_MODELS.get(clean_name)
+        if cached is not None:
+            return cached
+
+        from faster_whisper import WhisperModel
+
+        logger.info(
+            "Loading faster-whisper model %s strictly on CPU (compute_type=int8, cpu_threads=4, 0 MiB VRAM)",
+            clean_name,
+        )
+        instance = WhisperModel(
+            clean_name,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=4,
+        )
+        _WHISPER_MODELS[clean_name] = instance
+        return instance
+
+
+def _probe_video_duration_sec(src_path: Path, db_duration_ms: int | None) -> float:
+    """Return video duration in seconds from DB metadata or ffprobe fallback (read-only)."""
+    if db_duration_ms is not None and int(db_duration_ms) > 0:
+        return round(float(db_duration_ms) / 1000.0, 3)
+
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return 0.0
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(src_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            raw = proc.stdout.strip()
+            if raw and raw.lower() != "n/a":
+                val = float(raw)
+                if math.isfinite(val) and val > 0.0:
+                    return round(val, 3)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return 0.0
+
+
+def _write_pil_webp_atomic(img: Image.Image, target_path: Path, *, quality: int = 80) -> None:
+    """Atomically write an RGB Pillow image as WebP without touching originals."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = (
+        target_path.parent
+        / f".tmp.{target_path.stem}.{os.getpid()}.{threading.get_ident()}.webp"
+    )
+    try:
+        img.convert("RGB").save(tmp_path, format="WEBP", quality=quality, method=4)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        raise
+
+
+def _parse_showinfo_timestamps(stderr_text: str) -> list[float]:
+    timestamps: list[float] = []
+    for match in _PTS_TIME_RE.finditer(stderr_text):
+        try:
+            timestamps.append(round(float(match.group(1)), 3))
+        except ValueError:
+            continue
+    return timestamps
+
+
+def _extract_frames_with_ffmpeg(
+    ffmpeg: str,
+    src_path: Path,
+    tmp_dir: Path,
+    *,
+    duration_sec: float,
+    max_frames: int,
+) -> list[tuple[float, Path]]:
+    """Extract scene-change keyframes, cleanly falling back to uniform interval sampling."""
+    # Pass 1: scene-change detection (great for multi-shot videos)
+    scene_dir = tmp_dir / "scene"
+    scene_dir.mkdir(parents=True, exist_ok=True)
+    scene_pattern = str(scene_dir / "scene_%04d.jpg")
+    scene_cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-i",
+        str(src_path),
+        "-vf",
+        f"select='eq(n,0)+gt(scene,{SCENE_CHANGE_THRESHOLD})',scale='min({KEYFRAME_MAX_EDGE},iw)':-2:flags=lanczos,showinfo",
+        "-fps_mode",
+        "vfr",
+        "-frames:v",
+        str(max_frames),
+        "-q:v",
+        "3",
+        scene_pattern,
+    ]
+    proc = subprocess.run(scene_cmd, capture_output=True, text=True, timeout=120.0, check=False)
+    scene_files = sorted(scene_dir.glob("scene_*.jpg"))
+    scene_ts = _parse_showinfo_timestamps(proc.stderr)
+
+    if len(scene_files) >= 2:
+        paired: list[tuple[float, Path]] = []
+        for idx, fp in enumerate(scene_files[:max_frames]):
+            if idx < len(scene_ts):
+                ts = scene_ts[idx]
+            elif duration_sec > 0.0 and len(scene_files) > 1:
+                ts = round((duration_sec * idx) / float(len(scene_files) - 1), 3)
+            else:
+                ts = float(idx)
+            paired.append((ts, fp))
+        return paired
+
+    # Pass 2: uniform interval sampling fallback so short/static clips always produce keyframes
+    uniform_dir = tmp_dir / "uniform"
+    uniform_dir.mkdir(parents=True, exist_ok=True)
+    uniform_pattern = str(uniform_dir / "u_%04d.jpg")
+
+    if duration_sec > 0.2:
+        target_count = max(2, min(max_frames, max(4, int(round(duration_sec * 1.5)))))
+        fps_rate = max(0.05, float(target_count) / duration_sec)
+    else:
+        target_count = max(1, min(max_frames, 4))
+        fps_rate = 2.0
+
+    uniform_cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-i",
+        str(src_path),
+        "-vf",
+        f"fps={fps_rate:.4f},scale='min({KEYFRAME_MAX_EDGE},iw)':-2:flags=lanczos,showinfo",
+        "-frames:v",
+        str(max_frames),
+        "-q:v",
+        "3",
+        uniform_pattern,
+    ]
+    u_proc = subprocess.run(uniform_cmd, capture_output=True, text=True, timeout=120.0, check=False)
+    u_files = sorted(uniform_dir.glob("u_*.jpg"))
+    u_ts = _parse_showinfo_timestamps(u_proc.stderr)
+
+    if u_files:
+        paired_u: list[tuple[float, Path]] = []
+        count = len(u_files[:max_frames])
+        for idx, fp in enumerate(u_files[:max_frames]):
+            if idx < len(u_ts):
+                ts = u_ts[idx]
+            elif duration_sec > 0.0 and count > 1:
+                ts = round((duration_sec * idx) / float(count - 1), 3)
+            else:
+                ts = float(idx)
+            paired_u.append((ts, fp))
+        return paired_u
+
+    # Pass 3: ultra-short / single-frame fallback at t=0.0
+    if scene_files:
+        return [(scene_ts[0] if scene_ts else 0.0, scene_files[0])]
+
+    single_path = tmp_dir / "single_0001.jpg"
+    single_cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src_path),
+        "-frames:v",
+        "1",
+        "-vf",
+        f"scale='min({KEYFRAME_MAX_EDGE},iw)':-2:flags=lanczos",
+        "-q:v",
+        "3",
+        str(single_path),
+    ]
+    s_proc = subprocess.run(single_cmd, capture_output=True, text=True, timeout=30.0, check=False)
+    if s_proc.returncode == 0 and single_path.is_file() and single_path.stat().st_size > 0:
+        return [(0.0, single_path)]
+
+    err = (u_proc.stderr or s_proc.stderr or proc.stderr or "").strip()
+    raise RuntimeError(f"ffmpeg failed to extract keyframes from {src_path}: {err[:400]}")
+
+
+def _build_sprite_sheet(
+    frame_paths: list[Path],
+    target_path: Path,
+    *,
+    duration_sec: float,
+) -> dict[str, Any]:
+    """Stitch compact horizontal WebP hover-scrub sprite sheet and return sprite_meta."""
+    frames: list[Image.Image] = []
+    frame_w = SPRITE_FRAME_WIDTH
+    frame_h = 90
+
+    for fp in frame_paths:
+        with Image.open(fp) as im:
+            rgb = im.convert("RGB")
+            if not frames:
+                aspect = float(rgb.height) / float(max(rgb.width, 1))
+                frame_w = min(SPRITE_FRAME_WIDTH, max(64, int(rgb.width)))
+                frame_h = max(32, int(round(frame_w * aspect)))
+                # Ensure even dimensions for clean WebP encoding
+                frame_w = max(32, frame_w - (frame_w % 2))
+                frame_h = max(32, frame_h - (frame_h % 2))
+            resized = rgb.resize((frame_w, frame_h), Image.Resampling.LANCZOS)
+            frames.append(resized)
+
+    frame_count = len(frames)
+    max_cols = max(1, SPRITE_MAX_DIM // max(frame_w, 1))
+    cols = min(frame_count, max_cols)
+    rows = int(math.ceil(float(frame_count) / float(cols)))
+
+    sheet = Image.new("RGB", (cols * frame_w, rows * frame_h), color=(16, 18, 22))
+    for idx, frame in enumerate(frames):
+        col = idx % cols
+        row = idx // cols
+        sheet.paste(frame, (col * frame_w, row * frame_h))
+
+    _write_pil_webp_atomic(sheet, target_path, quality=76)
+
+    return {
+        "cols": cols,
+        "rows": rows,
+        "frame_count": frame_count,
+        "frame_width": frame_w,
+        "frame_height": frame_h,
+        "duration_sec": round(float(duration_sec), 3),
+    }
+
+
+def process_video_keyframes(
+    db: Database,
+    config: BootstrapConfig,
+    asset_id: int,
+    *,
+    image_embedder: Callable[[Path], Any] | None = None,
+    max_frames: int = 24,
+) -> dict[str, Any]:
+    """Extract scene keyframes, stitch hover-scrub WebP sprite, and embed keyframes on CPU ONNX.
+
+    Skips Live Photo `.mov` companions (`media_type != 'video'`) and opens originals strictly read-only.
+    """
+    clamped_max = max(1, min(int(max_frames), 64))
+
+    with db.read_conn() as rconn:
+        row = rconn.execute(
+            """
+            SELECT
+                a.id, a.library_id, a.rel_path, a.media_type, a.status, a.duration_ms,
+                l.root_path
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.id = ?
+            """,
+            (int(asset_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Asset {asset_id} not found")
+
+        resolved_image_model = (
+            get_setting(rconn, "visual_embed_model", DEFAULT_VISUAL_IMAGE_MODEL)
+            or DEFAULT_VISUAL_IMAGE_MODEL
+        ).strip()
+
+    if str(row["status"]) != "active" or str(row["media_type"]) != "video":
+        return {
+            "asset_id": int(asset_id),
+            "skipped": True,
+            "keyframes_count": 0,
+            "sprite_url": None,
+            "sprite_rel_path": None,
+            "sprite_meta": None,
+            "keyframes": [],
+        }
+
+    src_path = Path(str(row["root_path"])).expanduser().resolve() / str(row["rel_path"])
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Video source file for asset {asset_id} not found: {src_path}")
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found in PATH; cannot extract video keyframes")
+
+    duration_sec = _probe_video_duration_sec(src_path, row["duration_ms"])
+    shard = f"{int(asset_id) % 256:02x}"
+    kf_root = config.cache_dir / "video_keyframes"
+    sprite_root = config.cache_dir / "video_sprites"
+
+    with tempfile.TemporaryDirectory(prefix="mirrormere_vkf_") as tmp_name:
+        tmp_dir = Path(tmp_name)
+        extracted = _extract_frames_with_ffmpeg(
+            ffmpeg,
+            src_path,
+            tmp_dir,
+            duration_sec=duration_sec,
+            max_frames=clamped_max,
+        )
+
+        # If duration wasn't available from container metadata, infer from final frame timestamp
+        if duration_sec <= 0.0 and extracted:
+            duration_sec = max(0.5, float(extracted[-1][0]))
+
+        saved_kf_paths: list[Path] = []
+        saved_kf_entries: list[dict[str, Any]] = []
+        for idx, (ts_sec, raw_fp) in enumerate(extracted):
+            rel_path = f"{shard}/{int(asset_id)}_{idx}.webp"
+            target_kf = kf_root / rel_path
+            with Image.open(raw_fp) as im:
+                rgb = im.convert("RGB")
+                rgb.thumbnail((KEYFRAME_MAX_EDGE, KEYFRAME_MAX_EDGE), Image.Resampling.LANCZOS)
+                kf_w, kf_h = rgb.size
+                _write_pil_webp_atomic(rgb, target_kf, quality=78)
+            saved_kf_paths.append(target_kf)
+            saved_kf_entries.append(
+                {
+                    "timestamp_sec": round(float(ts_sec), 3),
+                    "rel_path": rel_path,
+                    "width": int(kf_w),
+                    "height": int(kf_h),
+                }
+            )
+
+        sprite_rel_path = f"{shard}/{int(asset_id)}.webp"
+        sprite_path = sprite_root / sprite_rel_path
+        sprite_meta = _build_sprite_sheet(
+            saved_kf_paths,
+            sprite_path,
+            duration_sec=duration_sec,
+        )
+
+    # Embed keyframes via injected image_embedder or CPU ONNX CLIP (0 MiB VRAM)
+    if image_embedder is not None:
+        for entry, kf_path in zip(saved_kf_entries, saved_kf_paths, strict=True):
+            _, vec_bytes = _normalize_visual_vec(image_embedder(kf_path))
+            entry["embedding"] = vec_bytes
+    else:
+        img_model = _get_cpu_image_embedder(resolved_image_model)
+        raw_vecs = list(img_model.embed(saved_kf_paths))
+        for entry, raw_vec in zip(saved_kf_entries, raw_vecs, strict=True):
+            _, vec_bytes = _normalize_visual_vec(raw_vec)
+            entry["embedding"] = vec_bytes
+
+    with db.write_tx() as wconn:
+        persisted_kfs = upsert_video_keyframes(
+            wconn,
+            int(asset_id),
+            saved_kf_entries,
+            sprite_rel_path=sprite_rel_path,
+            sprite_meta=sprite_meta,
+        )
+
+    return {
+        "asset_id": int(asset_id),
+        "skipped": False,
+        "keyframes_count": len(persisted_kfs),
+        "sprite_url": f"/media/video-sprite/{int(asset_id)}",
+        "sprite_rel_path": sprite_rel_path,
+        "sprite_meta": sprite_meta,
+        "keyframes": persisted_kfs,
+    }
+
+
+def _extract_audio_wav_readonly(ffmpeg: str, src_path: Path, wav_path: Path) -> bool:
+    """Extract 16kHz mono PCM WAV from video read-only. Returns False if video has no audio stream."""
+    cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        "-y",
+        str(wav_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180.0, check=False)
+    if proc.returncode == 0 and wav_path.is_file() and wav_path.stat().st_size > 44:
+        return True
+
+    stderr_lower = (proc.stderr or "").lower()
+    if (
+        "does not contain any stream" in stderr_lower
+        or "matches no streams" in stderr_lower
+        or "no audio" in stderr_lower
+        or (proc.returncode == 0 and (not wav_path.is_file() or wav_path.stat().st_size <= 44))
+    ):
+        return False
+
+    raise RuntimeError(f"ffmpeg audio extraction failed for {src_path}: {proc.stderr.strip()[:400]}")
+
+
+def _write_silent_wav(wav_path: Path, duration_sec: float = 0.1, sample_rate: int = 16000) -> None:
+    """Write a tiny silent 16kHz mono WAV (used only for mocked transcribers on silent test clips)."""
+    n_samples = max(160, int(round(duration_sec * sample_rate)))
+    silence = np.zeros(n_samples, dtype=np.int16)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(silence.tobytes())
+
+
+def _normalize_transcript_segments(
+    raw_output: Any,
+    default_language: str | None = None,
+) -> list[dict[str, Any]]:
+    """Normalize faster-whisper `(segments, info)` or injectable test transcriber outputs."""
+    detected_lang = default_language
+    items: Any = raw_output
+
+    if isinstance(raw_output, tuple) and len(raw_output) == 2:
+        items, info = raw_output
+        lang_attr = getattr(info, "language", None)
+        if lang_attr:
+            detected_lang = str(lang_attr).strip() or detected_lang
+        elif isinstance(info, dict) and info.get("language"):
+            detected_lang = str(info["language"]).strip() or detected_lang
+
+    if items is None:
+        return []
+
+    out: list[dict[str, Any]] = []
+    if isinstance(items, Iterable):
+        for seg in items:
+            if isinstance(seg, dict):
+                text = str(seg.get("text", "")).strip()
+                if not text:
+                    continue
+                start_sec = float(seg.get("start_sec", seg.get("start", 0.0)))
+                end_sec = float(seg.get("end_sec", seg.get("end", start_sec)))
+                lang = seg.get("language") or detected_lang
+            else:
+                text = str(getattr(seg, "text", "") or "").strip()
+                if not text:
+                    continue
+                start_sec = float(getattr(seg, "start_sec", getattr(seg, "start", 0.0)))
+                end_sec = float(getattr(seg, "end_sec", getattr(seg, "end", start_sec)))
+                lang = getattr(seg, "language", None) or detected_lang
+
+            out.append(
+                {
+                    "start_sec": round(max(0.0, start_sec), 3),
+                    "end_sec": round(max(start_sec, end_sec), 3),
+                    "text": text,
+                    "language": str(lang).strip() if lang else None,
+                }
+            )
+    return out
+
+
+def process_video_transcribe(
+    db: Database,
+    config: BootstrapConfig,
+    asset_id: int,
+    *,
+    transcriber: Callable[[Path], Any] | None = None,
+    enqueue_downstream: bool = True,
+) -> list[VideoTranscriptSegmentOut]:
+    """Transcribe a video's audio strictly on CPU (faster-whisper int8, 0 MiB VRAM) and sync FTS5.
+
+    Skips non-video assets (including Live Photo `.mov` companions). Enqueues `text_embed`
+    when `asset_search_docs.doc_sha256` changes.
+    """
+    with db.read_conn() as rconn:
+        row = rconn.execute(
+            """
+            SELECT
+                a.id, a.library_id, a.rel_path, a.media_type, a.status,
+                l.root_path
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.id = ?
+            """,
+            (int(asset_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Asset {asset_id} not found")
+
+        whisper_model = (
+            get_setting(rconn, "whisper_model", DEFAULT_WHISPER_MODEL) or DEFAULT_WHISPER_MODEL
+        ).strip()
+
+    if str(row["status"]) != "active" or str(row["media_type"]) != "video":
+        return []
+
+    src_path = Path(str(row["root_path"])).expanduser().resolve() / str(row["rel_path"])
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Video source file for asset {asset_id} not found: {src_path}")
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found in PATH; cannot extract video audio for transcription")
+
+    normalized_segments: list[dict[str, Any]] = []
+    model_version = f"faster-whisper/{whisper_model}"
+
+    with tempfile.TemporaryDirectory(prefix="mirrormere_vtr_") as tmp_name:
+        wav_path = Path(tmp_name) / "audio_16k.wav"
+        has_audio = _extract_audio_wav_readonly(ffmpeg, src_path, wav_path)
+
+        if not has_audio and transcriber is None:
+            logger.debug("Video asset %d has no audio track; recording empty transcript.", asset_id)
+            normalized_segments = []
+        else:
+            if not has_audio and transcriber is not None:
+                _write_silent_wav(wav_path)
+
+            if transcriber is not None:
+                raw_out = transcriber(wav_path)
+                model_version = str(getattr(transcriber, "model_version", model_version))
+                normalized_segments = _normalize_transcript_segments(raw_out)
+            else:
+                model = _get_cpu_whisper_model(whisper_model)
+                segments_iter, info = model.transcribe(str(wav_path), vad_filter=True)
+                normalized_segments = _normalize_transcript_segments((segments_iter, info))
+
+    with db.write_tx() as wconn:
+        prev_row = wconn.execute(
+            "SELECT doc_sha256 FROM asset_search_docs WHERE asset_id = ?",
+            (int(asset_id),),
+        ).fetchone()
+        prev_sha = str(prev_row["doc_sha256"]) if prev_row is not None else None
+
+        saved_segments = replace_video_transcript(
+            wconn,
+            int(asset_id),
+            normalized_segments,
+            model_version=model_version,
+        )
+
+        new_row = wconn.execute(
+            "SELECT doc_sha256 FROM asset_search_docs WHERE asset_id = ?",
+            (int(asset_id),),
+        ).fetchone()
+        new_sha = str(new_row["doc_sha256"]) if new_row is not None else None
+
+        if enqueue_downstream and new_sha is not None and new_sha != prev_sha:
+            enqueue_job(
+                wconn,
+                lane="ingest_fast",
+                job_type="text_embed",
+                dedupe_key=f"text_embed:{int(asset_id)}",
+                priority=80,
+                asset_id=int(asset_id),
+            )
+
+    return saved_segments

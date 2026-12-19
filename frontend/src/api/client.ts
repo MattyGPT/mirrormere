@@ -1,7 +1,10 @@
 import type {
+  AskRequest,
+  AskResponse,
   AssetDetail,
   AssetEditsResponse,
   AssetListResponse,
+  AssetMaskOut,
   AssetOcrResponse,
   AssetPatchRequest,
   AssetQueryParams,
@@ -39,8 +42,11 @@ import type {
   GeoNamesStatusResponse,
   Library,
   LocalAiProbeResponse,
+  LutInfoOut,
+  LutListResponse,
   MapClustersQueryParams,
   MapClustersResponse,
+  MaskType,
   OnThisDayResponse,
   ParametricRecipe,
   PeopleOverviewResponse,
@@ -73,6 +79,8 @@ import type {
   TripRouteResponse,
   UndoFaceActionResponse,
   VerifyHealthOut,
+  VideoAnalyzeResponse,
+  VideoTranscribeResponse,
   XmpExportRequest,
   XmpExportResult,
 } from './types';
@@ -111,7 +119,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set('Accept', 'application/json');
   }
 
-  if (init.body !== undefined && !headers.has('Content-Type')) {
+  if (
+    init.body !== undefined &&
+    !(init.body instanceof FormData) &&
+    !headers.has('Content-Type')
+  ) {
     headers.set('Content-Type', 'application/json');
   }
 
@@ -997,5 +1009,59 @@ export const apiClient = {
       `/api/assets/${encodeURIComponent(String(assetId))}/ocr`,
       { method: 'POST' },
     );
+  },
+
+  // --------------------------------------------------------------------------
+  // Sprint 2B: Video Intelligence, Film LUTs, AI Masking & Ask Mirrormere
+  // --------------------------------------------------------------------------
+
+  async analyzeVideo(assetId: number): Promise<VideoAnalyzeResponse> {
+    return request<VideoAnalyzeResponse>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/video/analyze`,
+      { method: 'POST' },
+    );
+  },
+
+  async transcribeVideo(assetId: number): Promise<VideoTranscribeResponse> {
+    return request<VideoTranscribeResponse>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/video/transcribe`,
+      { method: 'POST' },
+    );
+  },
+
+  async getLuts(): Promise<LutListResponse> {
+    return request<LutListResponse>('/api/luts');
+  },
+
+  async uploadLut(
+    payload: File | { name: string; cube_text: string },
+  ): Promise<LutInfoOut> {
+    if (typeof File !== 'undefined' && payload instanceof File) {
+      const form = new FormData();
+      form.append('file', payload);
+      form.append('name', payload.name.replace(/\.cube$/i, ''));
+      return request<LutInfoOut>('/api/luts/upload', {
+        method: 'POST',
+        body: form,
+      });
+    }
+    return request<LutInfoOut>('/api/luts/upload', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async generateAssetMask(assetId: number, maskType: MaskType): Promise<AssetMaskOut> {
+    return request<AssetMaskOut>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/masks/${encodeURIComponent(maskType)}`,
+      { method: 'POST' },
+    );
+  },
+
+  async askMirrormere(payload: AskRequest): Promise<AskResponse> {
+    return request<AskResponse>('/api/ask', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 };

@@ -416,9 +416,23 @@ def create_photo_book(
     )
     book_id = int(cur.fetchone()["id"])
 
-    # Always start with a cover spread; if source_collection_id provided, seed up to 12 photos across spreads.
+    # Always start with a cover spread; if explicit asset_ids or source_collection_id provided,
+    # seed curated photos across cover + content spreads.
     seed_asset_ids: list[int] = []
-    if req.source_collection_id is not None:
+    if req.asset_ids:
+        deduped_req_ids = list(dict.fromkeys(int(aid) for aid in req.asset_ids))
+        placeholders = ",".join("?" for _ in deduped_req_ids)
+        active_rows = conn.execute(
+            f"""
+            SELECT id FROM assets
+            WHERE id IN ({placeholders})
+              AND status = 'active'
+            """,
+            deduped_req_ids,
+        ).fetchall()
+        active_set = {int(r["id"]) for r in active_rows}
+        seed_asset_ids = [aid for aid in deduped_req_ids if aid in active_set]
+    elif req.source_collection_id is not None:
         col_page = get_collection_assets(conn, req.source_collection_id, limit=24)
         if col_page is not None:
             seed_asset_ids = [item.id for item in col_page.items]

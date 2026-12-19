@@ -14,6 +14,9 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
+from mirrormere.db.queries import masks as masks_q
+from mirrormere.db.queries import video_intel as video_intel_q
+from mirrormere.models import MaskType
 
 router = APIRouter(prefix="/media", tags=["media"])
 
@@ -246,6 +249,90 @@ def get_media_variant(request: Request, variant_id: int) -> FileResponse:
     media_type = _FORMAT_MIME.get(fmt, "image/png")
     return FileResponse(
         path=variant_path,
+        media_type=media_type,
+        headers={"Cache-Control": PROXY_CACHE_CONTROL},
+    )
+
+
+def _strip_subdir_prefix(rel_path: str, subdir_name: str) -> str:
+    prefix = f"{subdir_name}/"
+    if rel_path.startswith(prefix):
+        return rel_path[len(prefix) :]
+    return rel_path
+
+
+@router.get("/video-sprite/{asset_id}")
+@router.get("/video_sprite/{asset_id}", include_in_schema=False)
+def get_media_video_sprite(request: Request, asset_id: int) -> FileResponse:
+    """Serve cached immutable WebP hover-scrub sprite strictly from CACHE_DIR/video_sprites/."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+
+    with db.read_conn() as conn:
+        rel_path = video_intel_q.get_video_sprite_rel_path(conn, asset_id)
+    if not rel_path:
+        raise HTTPException(status_code=404, detail=f"Video sprite for asset {asset_id} not found")
+
+    rel_clean = _strip_subdir_prefix(rel_path, "video_sprites")
+    sprite_path = _resolve_safe_path(config.cache_dir / "video_sprites", rel_clean)
+    if not sprite_path.is_file():
+        raise HTTPException(status_code=404, detail="Video sprite file not found on disk")
+
+    media_type = _FORMAT_MIME.get(sprite_path.suffix.lstrip(".").lower(), "image/webp")
+    return FileResponse(
+        path=sprite_path,
+        media_type=media_type,
+        headers={"Cache-Control": PROXY_CACHE_CONTROL},
+    )
+
+
+@router.get("/video-keyframe/{keyframe_id}")
+@router.get("/video_keyframe/{keyframe_id}", include_in_schema=False)
+def get_media_video_keyframe(request: Request, keyframe_id: int) -> FileResponse:
+    """Serve cached immutable WebP keyframe thumbnail strictly from CACHE_DIR/video_keyframes/."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+
+    with db.read_conn() as conn:
+        rel_path = video_intel_q.get_video_keyframe_rel_path(conn, keyframe_id)
+    if not rel_path:
+        raise HTTPException(status_code=404, detail=f"Video keyframe {keyframe_id} not found")
+
+    rel_clean = _strip_subdir_prefix(rel_path, "video_keyframes")
+    keyframe_path = _resolve_safe_path(config.cache_dir / "video_keyframes", rel_clean)
+    if not keyframe_path.is_file():
+        raise HTTPException(status_code=404, detail="Video keyframe file not found on disk")
+
+    media_type = _FORMAT_MIME.get(keyframe_path.suffix.lstrip(".").lower(), "image/webp")
+    return FileResponse(
+        path=keyframe_path,
+        media_type=media_type,
+        headers={"Cache-Control": PROXY_CACHE_CONTROL},
+    )
+
+
+@router.get("/mask/{asset_id}/{mask_type}")
+def get_media_mask(request: Request, asset_id: int, mask_type: MaskType) -> FileResponse:
+    """Serve cached immutable 8-bit PNG alpha matte strictly from CACHE_DIR/masks/."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+
+    with db.read_conn() as conn:
+        rel_path = masks_q.get_asset_mask_rel_path(conn, asset_id, mask_type)
+    if not rel_path:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Mask {mask_type!r} for asset {asset_id} not found",
+        )
+
+    rel_clean = _strip_subdir_prefix(rel_path, "masks")
+    mask_path = _resolve_safe_path(config.cache_dir / "masks", rel_clean)
+    if not mask_path.is_file():
+        raise HTTPException(status_code=404, detail="Mask file not found on disk")
+
+    media_type = _FORMAT_MIME.get(mask_path.suffix.lstrip(".").lower(), "image/png")
+    return FileResponse(
+        path=mask_path,
         media_type=media_type,
         headers={"Cache-Control": PROXY_CACHE_CONTROL},
     )

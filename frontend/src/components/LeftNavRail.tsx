@@ -19,6 +19,7 @@ interface LeftNavRailProps {
   activeView: NavView;
   onSelectView: (view: NavView) => void;
   onOpenCommandSearch: () => void;
+  onOpenAsk?: () => void;
   onOpenPipeline: () => void;
   onOpenHelp: () => void;
   onOpenSettings: () => void;
@@ -45,6 +46,7 @@ export function LeftNavRail({
   activeView,
   onSelectView,
   onOpenCommandSearch,
+  onOpenAsk,
   onOpenPipeline,
   onOpenHelp,
   onOpenSettings,
@@ -94,8 +96,20 @@ export function LeftNavRail({
         })}
       </div>
 
-      {/* Bottom: Command Search, Pipeline, Help, Settings */}
+      {/* Bottom: Ask, Command Search, Pipeline, Help, Settings */}
       <div className="flex flex-col items-center gap-1.5 w-full px-1.5 pt-2 border-t border-[var(--mm-border)]/70">
+        {onOpenAsk && (
+          <button
+            type="button"
+            onClick={onOpenAsk}
+            aria-label="Ask Mirrormere"
+            title="Ask Mirrormere (a)"
+            data-testid="nav-ask-button"
+            className="w-9 h-8 flex items-center justify-center mm-radius border border-transparent hover:border-[var(--mm-accent)]/50 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/15 transition-colors"
+          >
+            <Sparkles className="w-4 h-4" />
+          </button>
+        )}
         <button
           type="button"
           onClick={onOpenCommandSearch}

@@ -105,8 +105,8 @@ def expand_setting_aliases(updates: dict[str, str]) -> dict[str, str]:
             "true" if expanded["theme_mode"].strip().lower() == "omarchy" else "false"
         )
 
-    # Normalize Sprint 2A boolean toggles cleanly
-    for bool_key in ("ocr_enabled", "map_online_tiles"):
+    # Normalize Sprint 2A/2B boolean toggles cleanly
+    for bool_key in ("ocr_enabled", "map_online_tiles", "audio_transcription_enabled"):
         if bool_key in expanded:
             expanded[bool_key] = (
                 "true" if expanded[bool_key].strip().lower() in ("true", "1", "yes") else "false"
@@ -132,11 +132,13 @@ def mirror_setting_aliases(raw_settings: dict[str, str]) -> dict[str, str]:
         theme_mode = mirrored.get("theme_mode", "omarchy").strip().lower()
         mirrored["omarchy_theme_sync"] = "true" if theme_mode == "omarchy" else "false"
 
-    # Sprint 2A defaults when absent from older snapshots
+    # Sprint 2A/2B defaults when absent from older snapshots
     mirrored.setdefault("ocr_enabled", "true")
     mirrored.setdefault("map_online_tiles", "false")
     mirrored.setdefault("visual_embed_model", "Qdrant/clip-ViT-B-32-vision")
     mirrored.setdefault("visual_text_model", "Qdrant/clip-ViT-B-32-text")
+    mirrored.setdefault("audio_transcription_enabled", "false")
+    mirrored.setdefault("whisper_model", "large-v3-turbo")
 
     return mirrored
 

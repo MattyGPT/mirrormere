@@ -405,6 +405,7 @@ export function SettingsView({
   const faceDetMinScore = Number(strSetting(settings, 'face_det_min_score', '0.60')) || 0.6;
   const vlmMissingGps = boolSetting(settings, 'vlm_infer_missing_gps', true);
   const ocrEnabled = boolSetting(settings, 'ocr_enabled', true);
+  const audioTranscriptionEnabled = boolSetting(settings, 'audio_transcription_enabled', false);
   const mapOnlineTiles = boolSetting(settings, 'map_online_tiles', false);
   const perfProfile = strSetting(settings, 'performance_profile', 'auto');
   const pauseOnBattery = boolSetting(settings, 'pause_on_battery', true);
@@ -1710,6 +1711,29 @@ export function SettingsView({
                           void patchSettings(
                             { ocr_enabled: String(e.target.checked) },
                             `Automatic text recognition ${e.target.checked ? 'enabled' : 'disabled'}`,
+                          )
+                        }
+                        className="w-4 h-4 accent-[var(--mm-accent)]"
+                      />
+                    </label>
+
+                    <label className="flex items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius cursor-pointer">
+                      <div>
+                        <div className="font-medium">Automatic Video Speech Transcription</div>
+                        <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                          Opt-in. Transcribes spoken audio in videos privately on your processor so
+                          you can search quotes and jump to exact timestamps. You can also
+                          transcribe any video on demand from the Inspector.
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        aria-label="Automatic Video Speech Transcription"
+                        checked={audioTranscriptionEnabled}
+                        onChange={(e) =>
+                          void patchSettings(
+                            { audio_transcription_enabled: String(e.target.checked) },
+                            `Automatic video speech transcription ${e.target.checked ? 'enabled' : 'disabled'}`,
                           )
                         }
                         className="w-4 h-4 accent-[var(--mm-accent)]"

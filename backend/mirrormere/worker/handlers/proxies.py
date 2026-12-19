@@ -503,6 +503,7 @@ def generate_proxies_for_asset(
     enqueue_face_detect: bool = True,
     enqueue_visual_embed: bool = True,
     enqueue_ocr_extract: bool = True,
+    enqueue_video_intel: bool = True,
 ) -> dict[str, Path]:
     """Generate one or more proxy tiers for an asset (thumb_gen handler)."""
     results: dict[str, Path] = {}
@@ -515,6 +516,7 @@ def generate_proxies_for_asset(
         or enqueue_face_detect
         or enqueue_visual_embed
         or enqueue_ocr_extract
+        or enqueue_video_intel
     ) and results:
         with db.read_conn() as rconn:
             row = rconn.execute(
@@ -528,11 +530,18 @@ def generate_proxies_for_asset(
             ocr_enabled = (
                 (get_setting(rconn, "ocr_enabled", "true") or "true").strip().lower() == "true"
             )
+            audio_transcription_enabled = (
+                (get_setting(rconn, "audio_transcription_enabled", "false") or "false")
+                .strip()
+                .lower()
+                == "true"
+            )
         if row is not None:
             lib_id = int(row["library_id"])
-            is_top_level_photo = (
-                str(row["media_type"]) == "photo" and row["primary_asset_id"] is None
-            )
+            media_type = str(row["media_type"])
+            is_top_level = row["primary_asset_id"] is None
+            is_top_level_photo = media_type == "photo" and is_top_level
+            is_top_level_video = media_type == "video" and is_top_level
             with db.write_tx() as wconn:
                 if enqueue_burst_group:
                     enqueue_job(
@@ -576,6 +585,24 @@ def generate_proxies_for_asset(
                         asset_id=asset_id,
                         payload={"reason": "screenshot_heuristic"},
                     )
+                if enqueue_video_intel and is_top_level_video:
+                    enqueue_job(
+                        wconn,
+                        lane="visual_embed_cpu",
+                        job_type="video_keyframes",
+                        dedupe_key=f"video_keyframes:{asset_id}",
+                        priority=140,
+                        asset_id=asset_id,
+                    )
+                    if audio_transcription_enabled:
+                        enqueue_job(
+                            wconn,
+                            lane="audio_cpu",
+                            job_type="video_transcribe",
+                            dedupe_key=f"video_transcribe:{asset_id}",
+                            priority=160,
+                            asset_id=asset_id,
+                        )
     return results
 
 

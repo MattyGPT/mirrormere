@@ -15,6 +15,7 @@ import type {
   ThemeResponse,
   TimelineBucket,
 } from './api/types';
+import { AskDrawer } from './components/AskDrawer';
 import {
   type CloudApprovalLaunch,
   CloudApprovalModal,
@@ -138,6 +139,8 @@ function MirrormereShell() {
 
   // Modals / Overlays
   const [commandSearchOpen, setCommandSearchOpen] = useState(false);
+  const [askOpen, setAskOpen] = useState(false);
+  const [askInitialPrompt, setAskInitialPrompt] = useState<string | null>(null);
   const [pipelineOpen, setPipelineOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState(0);
@@ -527,13 +530,15 @@ function MirrormereShell() {
   // Router Mode Resolution
   const routerMode: RouterMode = helpOpen
     ? 'help'
-    : commandSearchOpen || similarTargetAsset !== null
-      ? 'search'
-      : settingsOpen || cloudApprovalLaunch !== null
-        ? 'settings'
-        : loupeIndex !== null
-          ? 'loupe'
-          : 'grid';
+    : settingsOpen || cloudApprovalLaunch !== null
+      ? 'settings'
+      : askOpen
+        ? 'ask'
+        : commandSearchOpen || similarTargetAsset !== null
+          ? 'search'
+          : loupeIndex !== null
+            ? 'loupe'
+            : 'grid';
 
   useVimRouter({
     mode: routerMode,
@@ -608,6 +613,9 @@ function MirrormereShell() {
     onToggleCommandSearch: () => {
       setCommandSearchOpen((prev) => !prev);
     },
+    onToggleAsk: () => {
+      setAskOpen((prev) => !prev);
+    },
     onNavigateView: (view) => {
       setLoupeIndex(null);
       setLoupeSourceAssets(null);
@@ -665,6 +673,8 @@ function MirrormereShell() {
         setSimilarTargetAsset(null);
       } else if (cloudApprovalLaunch !== null) {
         setCloudApprovalLaunch(null);
+      } else if (askOpen) {
+        setAskOpen(false);
       } else if (commandSearchOpen) {
         setCommandSearchOpen(false);
       } else if (settingsOpen) {
@@ -728,6 +738,7 @@ function MirrormereShell() {
           setActiveView(v);
         }}
         onOpenCommandSearch={() => setCommandSearchOpen(true)}
+        onOpenAsk={() => setAskOpen(true)}
         onOpenPipeline={() => {
           setPipelineOpen(true);
           void refreshPipeline();
@@ -775,6 +786,7 @@ function MirrormereShell() {
             activeSearch={hybridSearch}
             searchMeta={searchMeta}
             onOpenCommandSearch={() => setCommandSearchOpen(true)}
+            onOpenAsk={() => setAskOpen(true)}
             onClearHybridSearch={() => {
               setHybridSearch(EMPTY_HYBRID_SEARCH);
               setSearchMeta(null);
@@ -917,6 +929,29 @@ function MirrormereShell() {
         onSavedSmartCollection={() => {
           setCollectionsRefreshSeq((s) => s + 1);
         }}
+        onOpenAsk={(prompt) => {
+          if (prompt) setAskInitialPrompt(prompt);
+          setAskOpen(true);
+        }}
+      />
+
+      {/* Ask Mirrormere Conversational Drawer (a) */}
+      <AskDrawer
+        open={askOpen}
+        onClose={() => setAskOpen(false)}
+        onOpenAsset={(list, idx) => {
+          setAskOpen(false);
+          handleOpenLoupeWithAssets(list, idx);
+        }}
+        onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+        onSavedSmartCollection={() => {
+          setCollectionsRefreshSeq((s) => s + 1);
+        }}
+        onCreatedBook={() => {
+          // PhotoBookView loads fresh books whenever visited
+        }}
+        initialPrompt={askInitialPrompt}
+        onConsumeInitialPrompt={() => setAskInitialPrompt(null)}
       />
 
       <PipelineDrawer

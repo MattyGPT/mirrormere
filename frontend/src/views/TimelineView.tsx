@@ -30,7 +30,7 @@ import {
   type ActiveHybridSearch,
   hasActiveHybridCriteria,
 } from '../components/SearchCommandBar';
-import { formatSearchMode } from '../utils/labels';
+import { formatSearchMode, formatTimestampMmSs } from '../utils/labels';
 
 export type QuickFilter = 'all' | 'picks' | 'four_plus' | 'videos' | 'unreviewed';
 
@@ -70,6 +70,7 @@ interface TimelineViewProps {
   activeSearch?: ActiveHybridSearch | null;
   searchMeta?: { mode: SearchMode; queryMs: number } | null;
   onOpenCommandSearch?: () => void;
+  onOpenAsk?: () => void;
   onClearHybridSearch?: () => void;
   manualCollections?: CollectionOut[];
   onAddSelectedToCollection?: (collectionId: number, assetId: number) => Promise<void> | void;
@@ -128,6 +129,7 @@ export function TimelineView({
   activeSearch = null,
   searchMeta = null,
   onOpenCommandSearch,
+  onOpenAsk,
   onClearHybridSearch,
   manualCollections = [],
   onAddSelectedToCollection,
@@ -137,6 +139,12 @@ export function TimelineView({
   const [containerWidth, setContainerWidth] = useState<number>(1280);
   const [hoveredYear, setHoveredYear] = useState<number | null>(null);
   const [collectionMenuOpen, setCollectionMenuOpen] = useState(false);
+  const [videoScrub, setVideoScrub] = useState<{
+    assetId: number;
+    frameIndex: number;
+    timeSec: number;
+    pct: number;
+  } | null>(null);
 
   // Responsive column sizing for 6K@2x HiDPI down to compact laptops
   useEffect(() => {
@@ -442,6 +450,19 @@ export function TimelineView({
             </button>
           )}
 
+          {onOpenAsk && (
+            <button
+              type="button"
+              onClick={onOpenAsk}
+              data-testid="topbar-ask-button"
+              title="Ask Mirrormere (a)"
+              className="inline-flex items-center gap-1 px-2 h-7 text-[11px] font-medium border border-[var(--mm-accent)]/50 hover:border-[var(--mm-accent)] bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 mm-radius transition-colors"
+            >
+              <Sparkles className="w-3 h-3" />
+              <span>Ask</span>
+            </button>
+          )}
+
           {/* Library Selector */}
           {libraries.length > 0 && (
             <select
@@ -737,6 +758,25 @@ export function TimelineView({
                         const isSelected = itemIndex === selectedIndex;
                         const isRejected = asset.flag === 'reject';
                         const thumbSrc = asset.grid_url || asset.micro_url;
+                        const spriteMeta = asset.video_sprite_meta ?? null;
+                        const canScrubVideo = Boolean(
+                          asset.media_type === 'video' &&
+                            asset.video_sprite_url &&
+                            spriteMeta &&
+                            spriteMeta.frame_count > 0,
+                        );
+                        const activeScrub =
+                          canScrubVideo && videoScrub?.assetId === asset.id ? videoScrub : null;
+                        const scrubCols = Math.max(1, spriteMeta?.cols ?? 1);
+                        const scrubRows = Math.max(1, spriteMeta?.rows ?? 1);
+                        const scrubCol = activeScrub ? activeScrub.frameIndex % scrubCols : 0;
+                        const scrubRow = activeScrub
+                          ? Math.floor(activeScrub.frameIndex / scrubCols)
+                          : 0;
+                        const scrubBgPosX =
+                          scrubCols > 1 ? (scrubCol / (scrubCols - 1)) * 100 : 0;
+                        const scrubBgPosY =
+                          scrubRows > 1 ? (scrubRow / (scrubRows - 1)) * 100 : 0;
 
                         return (
                           <div
@@ -747,6 +787,29 @@ export function TimelineView({
                             data-selected={isSelected ? 'true' : 'false'}
                             onClick={() => onSelectIndex(itemIndex)}
                             onDoubleClick={() => onOpenAsset(itemIndex)}
+                            onMouseMove={(e) => {
+                              if (!canScrubVideo || !spriteMeta) return;
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const width = rect.width > 0 ? rect.width : tileSize;
+                              const rawPct = (e.clientX - rect.left) / Math.max(1, width);
+                              const pct = Math.max(0, Math.min(0.9999, rawPct));
+                              const frameIndex = Math.min(
+                                spriteMeta.frame_count - 1,
+                                Math.floor(pct * spriteMeta.frame_count),
+                              );
+                              const duration = spriteMeta.duration_sec || asset.duration_sec || 0;
+                              setVideoScrub({
+                                assetId: asset.id,
+                                frameIndex,
+                                timeSec: pct * duration,
+                                pct,
+                              });
+                            }}
+                            onMouseLeave={() => {
+                              if (videoScrub?.assetId === asset.id) {
+                                setVideoScrub(null);
+                              }
+                            }}
                             style={{ backgroundColor: placeholderBg(asset.blurhash_or_color) }}
                             className={`group relative overflow-hidden mm-radius cursor-pointer select-none border transition-all ${
                               isSelected
@@ -768,14 +831,59 @@ export function TimelineView({
                               </div>
                             )}
 
+                            {/* Video Hover-Scrub Sprite Sheet Preview */}
+                            {activeScrub && asset.video_sprite_url && (
+                              <div
+                                data-testid={`video-sprite-scrub-${asset.id}`}
+                                data-frame-index={activeScrub.frameIndex}
+                                style={{
+                                  backgroundImage: `url(${asset.video_sprite_url})`,
+                                  backgroundSize: `${scrubCols * 100}% ${scrubRows * 100}%`,
+                                  backgroundPosition: `${scrubBgPosX.toFixed(2)}% ${scrubBgPosY.toFixed(2)}%`,
+                                  backgroundRepeat: 'no-repeat',
+                                }}
+                                className="absolute inset-0 pointer-events-none"
+                              >
+                                <div className="absolute inset-x-0 bottom-0 h-1 bg-black/50">
+                                  <div
+                                    className="h-full bg-[var(--mm-accent)]"
+                                    style={{ width: `${(activeScrub.pct * 100).toFixed(1)}%` }}
+                                  />
+                                </div>
+                              </div>
+                            )}
+
                             {/* Top-left Media Badges */}
                             <div className="absolute top-1.5 left-1.5 flex items-center gap-1 pointer-events-none">
                               {asset.media_type === 'video' && (
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold bg-black/75 text-white rounded">
+                                <span
+                                  data-testid={
+                                    activeScrub
+                                      ? `video-scrub-time-${asset.id}`
+                                      : `video-duration-${asset.id}`
+                                  }
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold rounded ${
+                                    activeScrub
+                                      ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                                      : 'bg-black/75 text-white'
+                                  }`}
+                                >
                                   <Film className="w-2.5 h-2.5" />
-                                  {formatDuration(asset.duration_sec)}
+                                  {activeScrub
+                                    ? formatTimestampMmSs(activeScrub.timeSec)
+                                    : formatDuration(asset.duration_sec)}
                                 </span>
                               )}
+                              {asset.media_type === 'video' &&
+                                asset.matched_timestamp_sec != null &&
+                                !activeScrub && (
+                                  <span
+                                    data-testid={`video-matched-ts-${asset.id}`}
+                                    className="px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold bg-[var(--mm-accent)]/90 text-[#11121a] rounded"
+                                  >
+                                    Match {formatTimestampMmSs(asset.matched_timestamp_sec)}
+                                  </span>
+                                )}
                               {asset.has_live_photo && (
                                 <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold bg-black/75 text-[var(--mm-warning)] rounded">
                                   LIVE

@@ -54,6 +54,8 @@ function operationTitle(op: CloudOperationType): string {
       return 'Curate Photo Book (Gemini)';
     case 'cloud_synthesize_best':
       return 'Synthesize Best Photo (Best Take)';
+    case 'cloud_ask':
+      return 'Ask Mirrormere (Cloud AI)';
   }
 }
 
@@ -244,8 +246,9 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
           >
             <ShieldCheck className="w-4 h-4 shrink-0" />
             <span className="font-medium">
-              Resized preview only · GPS &amp; camera info stripped · original never leaves your
-              computer
+              {launch.operationType === 'cloud_ask'
+                ? 'Question & catalog summaries only · original photos never leave your computer'
+                : 'Resized preview only · GPS & camera info stripped · original never leaves your computer'}
             </span>
           </div>
 
@@ -332,62 +335,64 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
           )}
 
           {/* Asset Preview Strip */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] text-[var(--mm-fg-muted)]">
-              <span>
-                Photos included ({launch.assets.length})
-                {isSynthesizeOp && ' · click a photo to set base framing'}
-              </span>
-              {estimate && (
-                <span className="font-mono-tabular">
-                  Resized preview (max {estimate.max_proxy_long_edge}px ·{' '}
-                  {estimate.estimated_payload_mb.toFixed(2)} MB)
+          {(launch.assets.length > 0 || launch.operationType !== 'cloud_ask') && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] text-[var(--mm-fg-muted)]">
+                <span>
+                  Photos included ({launch.assets.length})
+                  {isSynthesizeOp && ' · click a photo to set base framing'}
                 </span>
-              )}
+                {estimate && (
+                  <span className="font-mono-tabular">
+                    Resized preview (max {estimate.max_proxy_long_edge}px ·{' '}
+                    {estimate.estimated_payload_mb.toFixed(2)} MB)
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 overflow-x-auto py-0.5">
+                {launch.assets.slice(0, 8).map((a) => {
+                  const isBase =
+                    isSynthesizeOp &&
+                    a.id === (baseAssetId ?? launch.baseAssetId ?? launch.assets[0]?.id);
+                  return (
+                    <button
+                      key={a.id}
+                      type="button"
+                      disabled={!isSynthesizeOp || Boolean(approval) || submitting}
+                      onClick={() => isSynthesizeOp && setBaseAssetId(a.id)}
+                      title={
+                        isSynthesizeOp
+                          ? `${a.filename}${isBase ? ' (Base Framing)' : ' — click to use as base framing'}`
+                          : a.filename
+                      }
+                      className={`relative w-14 h-14 shrink-0 overflow-hidden mm-radius border bg-[var(--mm-bg)] ${
+                        isBase
+                          ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)]/60'
+                          : 'border-[var(--mm-border)]'
+                      } ${isSynthesizeOp ? 'cursor-pointer' : 'cursor-default'}`}
+                    >
+                      {a.micro_url || a.grid_url ? (
+                        <img
+                          src={a.micro_url || a.grid_url || ''}
+                          alt={a.filename}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center text-[9px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                          #{a.id}
+                        </div>
+                      )}
+                      {isBase && (
+                        <span className="absolute bottom-0 inset-x-0 bg-[var(--mm-accent)] text-[#11121a] text-[9px] font-semibold text-center leading-tight py-0.5">
+                          Base
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-            <div className="flex items-center gap-1.5 overflow-x-auto py-0.5">
-              {launch.assets.slice(0, 8).map((a) => {
-                const isBase =
-                  isSynthesizeOp &&
-                  a.id === (baseAssetId ?? launch.baseAssetId ?? launch.assets[0]?.id);
-                return (
-                  <button
-                    key={a.id}
-                    type="button"
-                    disabled={!isSynthesizeOp || Boolean(approval) || submitting}
-                    onClick={() => isSynthesizeOp && setBaseAssetId(a.id)}
-                    title={
-                      isSynthesizeOp
-                        ? `${a.filename}${isBase ? ' (Base Framing)' : ' — click to use as base framing'}`
-                        : a.filename
-                    }
-                    className={`relative w-14 h-14 shrink-0 overflow-hidden mm-radius border bg-[var(--mm-bg)] ${
-                      isBase
-                        ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)]/60'
-                        : 'border-[var(--mm-border)]'
-                    } ${isSynthesizeOp ? 'cursor-pointer' : 'cursor-default'}`}
-                  >
-                    {a.micro_url || a.grid_url ? (
-                      <img
-                        src={a.micro_url || a.grid_url || ''}
-                        alt={a.filename}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center text-[9px] font-mono-tabular text-[var(--mm-fg-muted)]">
-                        #{a.id}
-                      </div>
-                    )}
-                    {isBase && (
-                      <span className="absolute bottom-0 inset-x-0 bg-[var(--mm-accent)] text-[#11121a] text-[9px] font-semibold text-center leading-tight py-0.5">
-                        Base
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          )}
 
           {/* Token & Cost Breakdown */}
           {loading ? (

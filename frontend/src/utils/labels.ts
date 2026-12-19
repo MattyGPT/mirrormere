@@ -149,6 +149,8 @@ export function formatCloudOperation(op: CloudOperationType | string): string {
       return 'Curate Photo Book';
     case 'cloud_synthesize_best':
       return 'Synthesize Best Photo (Best Take)';
+    case 'cloud_ask':
+      return 'Ask Mirrormere (Cloud AI)';
     default:
       return titleCaseFallback(op);
   }
@@ -272,6 +274,8 @@ export function formatLaneLabel(lane: string): string {
       return 'Visual Search Index';
     case 'ocr_cpu':
       return 'Text Recognition (OCR)';
+    case 'audio_cpu':
+      return 'Video Speech Transcription';
     case 'vlm_local':
       return 'Local AI Tagging';
     case 'cloud_optin':
@@ -295,6 +299,10 @@ export function formatJobType(jobType: string): string {
       return 'Visual Search Index';
     case 'ocr_extract':
       return 'Text Recognition (OCR)';
+    case 'video_keyframes':
+      return 'Video Scene Indexing';
+    case 'video_transcribe':
+      return 'Speech Transcription';
     case 'ingest':
     case 'scan_file':
       return 'Photo Import';
@@ -308,6 +316,8 @@ export function formatJobType(jobType: string): string {
       return 'Cloud Book Curation';
     case 'cloud_synthesize_best':
       return 'Best Take Synthesis';
+    case 'cloud_ask':
+      return 'Ask Mirrormere (Cloud AI)';
     default:
       return titleCaseFallback(jobType);
   }
@@ -375,4 +385,50 @@ export function formatPerfProfile(profile: string): string {
     default:
       return titleCaseFallback(profile);
   }
+}
+
+export function formatBookVendorProfile(profile: string): string {
+  switch (profile.toLowerCase()) {
+    case 'standard':
+      return 'Standard PDF';
+    case 'blurb':
+      return 'Blurb — PDF to Book';
+    case 'saal_digital':
+      return 'Saal Digital — sRGB';
+    case 'whitewall':
+      return 'WhiteWall — Gallery Print';
+    case 'artifact_uprising':
+      return 'Artifact Uprising — 300 DPI Pages';
+    default:
+      return titleCaseFallback(profile);
+  }
+}
+
+export function formatMaskType(maskType: string): string {
+  switch (maskType.toLowerCase()) {
+    case 'subject':
+      return 'Subject';
+    case 'background':
+      return 'Background';
+    case 'sky':
+      return 'Sky';
+    case 'depth_foreground':
+      return 'Foreground';
+    case 'depth_background':
+      return 'Depth Background';
+    default:
+      return titleCaseFallback(maskType);
+  }
+}
+
+export function formatTimestampMmSs(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '00:00';
+  const total = Math.floor(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }

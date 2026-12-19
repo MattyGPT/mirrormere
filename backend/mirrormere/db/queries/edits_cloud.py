@@ -670,7 +670,7 @@ def _resolve_cloud_model_and_tier(
         tier = req.proxy_tier
     elif req.operation_type == "cloud_burst_score":
         tier = "grid_640"
-    elif req.operation_type == "cloud_book_curate":
+    elif req.operation_type in ("cloud_book_curate", "cloud_ask"):
         tier = "micro_320"
     else:
         tier = "vlm_1024"
@@ -718,7 +718,7 @@ def estimate_cloud_operation(
     if not raw_ids and req.operation_type == "cloud_book_curate" and req.book_id is not None:
         raw_ids = _resolve_book_asset_ids(conn, req.book_id)
     unique_ids = list(dict.fromkeys(int(aid) for aid in raw_ids))
-    if not unique_ids:
+    if not unique_ids and req.operation_type != "cloud_ask":
         raise ValueError("asset_ids must contain at least one asset ID")
 
     if req.operation_type == "cloud_synthesize_best":
@@ -737,19 +737,23 @@ def estimate_cloud_operation(
 
     asset_count = len(unique_ids)
     instruction_tokens = max(0, len((req.instruction or "").split()) * 2)
-    prompt_overhead = 350 + instruction_tokens
-    est_input_tokens = prompt_overhead + asset_count * img_tokens_per_img
-
-    if req.operation_type == "cloud_cleanup_nano":
-        est_output_tokens = 250
-    elif req.operation_type == "cloud_synthesize_best":
-        est_output_tokens = 300
-    elif req.operation_type == "cloud_book_curate":
-        est_output_tokens = 1800
-    elif req.operation_type == "cloud_burst_score":
-        est_output_tokens = 350 + asset_count * 40
+    if req.operation_type == "cloud_ask":
+        est_input_tokens = 1200 + instruction_tokens + asset_count * 120
+        est_output_tokens = 900
     else:
-        est_output_tokens = 650
+        prompt_overhead = 350 + instruction_tokens
+        est_input_tokens = prompt_overhead + asset_count * img_tokens_per_img
+
+        if req.operation_type == "cloud_cleanup_nano":
+            est_output_tokens = 250
+        elif req.operation_type == "cloud_synthesize_best":
+            est_output_tokens = 300
+        elif req.operation_type == "cloud_book_curate":
+            est_output_tokens = 1800
+        elif req.operation_type == "cloud_burst_score":
+            est_output_tokens = 350 + asset_count * 40
+        else:
+            est_output_tokens = 650
 
     in_rate, out_rate = _TEXT_MODEL_PRICING_PER_M.get(model_id, (3.00, 15.00))
     text_cost = (est_input_tokens / 1_000_000.0) * in_rate + (
@@ -775,11 +779,21 @@ def estimate_cloud_operation(
             f"{model_id} @ {resolution} (${img_table[resolution]:.4f}/synthesized photo + "
             f"{asset_count} EXIF-stripped input frames @ ${in_rate:.2f}/1M in)"
         )
+    elif req.operation_type == "cloud_ask":
+        pricing_note = (
+            f"{model_id} text+metadata only (${in_rate:.2f}/1M input, ${out_rate:.2f}/1M output)"
+        )
     else:
         pricing_note = f"{model_id} (${in_rate:.2f}/1M input, ${out_rate:.2f}/1M output)"
 
     estimated_cost_usd = round(text_cost + image_cost, 6)
-    estimated_payload_mb = round(asset_count * mb_per_img, 3)
+    if req.operation_type == "cloud_ask":
+        estimated_payload_mb = round(
+            max(0.004, 0.002 + asset_count * 0.001 + len((req.instruction or "").encode("utf-8")) / 1_000_000.0),
+            4,
+        )
+    else:
+        estimated_payload_mb = round(asset_count * mb_per_img, 3)
 
     month = _current_month_utc(now_utc)
     monthly_spent = _get_monthly_spent_usd(conn, month)
@@ -872,6 +886,8 @@ def create_cloud_approval_and_job(
         scope_type = "burst"
     elif req.operation_type == "cloud_book_curate":
         scope_type = "book"
+    elif req.operation_type == "cloud_ask":
+        scope_type = "query"
     elif est.asset_count == 1:
         scope_type = "asset"
     else:
@@ -1000,7 +1016,10 @@ def validate_cloud_approval(
         return False, "blocked_unapproved", approval
 
     requested_ids = {int(x) for x in asset_ids}
-    if not requested_ids or not requested_ids.issubset(approved_ids):
+    if approval.get("operation_type") == "cloud_ask":
+        if approved_ids and not requested_ids.issubset(approved_ids):
+            return False, "blocked_unapproved", approval
+    elif not requested_ids or not requested_ids.issubset(approved_ids):
         return False, "blocked_unapproved", approval
 
     month = _current_month_utc(now)

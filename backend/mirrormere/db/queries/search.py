@@ -18,6 +18,10 @@ from typing import Any
 import numpy as np
 
 from mirrormere.db.queries.assets import row_to_summary, sanitize_fts_query
+from mirrormere.db.queries.video_intel import (
+    find_transcript_match_timestamp,
+    search_video_keyframes,
+)
 from mirrormere.db.queries.visual_search import search_visual_embeddings
 from mirrormere.models import (
     SearchFacetsResponse,
@@ -40,6 +44,7 @@ def _build_snippet(row: sqlite3.Row, query_tokens: list[str]) -> str | None:
     candidates = (
         row["doc_vlm_description"],
         row["doc_title_caption"],
+        row["doc_transcript_text"],
         row["doc_location_text"],
         row["doc_tags_text"],
         row["doc_ocr_text"],
@@ -581,9 +586,9 @@ def _build_visual_hits_cte(
     year_min: int | None,
     year_max: int | None,
     media_type: str | None,
-) -> tuple[str, list[Any]]:
-    """Return (vis_hits_cte_body_sql, params) from vec_image_embeddings (BLAS >5k or vec0 <=5k)."""
-    hits = search_visual_embeddings(
+) -> tuple[str, list[Any], dict[int, float]]:
+    """Return (vis_hits_cte_body_sql, params, video_matched_timestamps) from vec_image_embeddings + vec_video_keyframes."""
+    photo_hits = search_visual_embeddings(
         conn,
         visual_query_vector,
         top_k=_RRF_CANDIDATE_LIMIT,
@@ -592,18 +597,43 @@ def _build_visual_hits_cte(
         library_id=library_id,
         media_type=media_type,
     )
-    if not hits:
+
+    video_matched_ts: dict[int, float] = {}
+    best_sim_by_asset: dict[int, float] = {aid: sim for aid, sim in photo_hits}
+
+    clean_media = media_type.strip() if (media_type is not None and media_type.strip()) else None
+    if clean_media is None or clean_media == "video":
+        kf_hits = search_video_keyframes(
+            conn,
+            visual_query_vector,
+            top_k=_RRF_CANDIDATE_LIMIT,
+        )
+        for aid, ts, sim in kf_hits:
+            video_matched_ts[aid] = ts
+            prev_sim = best_sim_by_asset.get(aid)
+            if prev_sim is None or sim > prev_sim:
+                best_sim_by_asset[aid] = sim
+
+    if not best_sim_by_asset:
         return (
             "vis_hits(asset_id, vis_sim, vis_rnk) AS (SELECT NULL, NULL, NULL WHERE 0)",
             [],
+            video_matched_ts,
         )
-    placeholders = ",".join("(?, ?, ?)" for _ in hits)
+
+    merged_hits = sorted(
+        best_sim_by_asset.items(),
+        key=lambda item: (-item[1], -item[0]),
+    )[:_RRF_CANDIDATE_LIMIT]
+
+    placeholders = ",".join("(?, ?, ?)" for _ in merged_hits)
     params: list[Any] = []
-    for rank, (aid, sim) in enumerate(hits, start=1):
+    for rank, (aid, sim) in enumerate(merged_hits, start=1):
         params.extend([aid, sim, rank])
     return (
         f"vis_hits(asset_id, vis_sim, vis_rnk) AS (VALUES {placeholders})",
         params,
+        video_matched_ts,
     )
 
 
@@ -626,6 +656,8 @@ _ASSET_SELECT_COLS = """
     a.file_size,
     a.aesthetic_score,
     a.is_clutter_candidate,
+    a.video_sprite_rel_path,
+    a.video_sprite_meta_json,
     l.city_name,
     l.admin1_name,
     l.country_name,
@@ -637,6 +669,7 @@ _ASSET_SELECT_COLS = """
     d.location_text AS doc_location_text,
     d.tags_text AS doc_tags_text,
     d.ocr_text AS doc_ocr_text,
+    d.transcript_text AS doc_transcript_text,
     EXISTS (
         SELECT 1 FROM face_detections fd_b
         WHERE fd_b.asset_id = a.id AND fd_b.is_blinking = 1
@@ -772,6 +805,8 @@ def hybrid_search(
         filter_joins.append("LEFT JOIN vlm_annotations v ON v.asset_id = a.id AND v.is_active = 1")
     filter_joins_sql = "\n            ".join(filter_joins)
 
+    visual_matched_ts: dict[int, float] = {}
+
     if effective_mode == "hybrid":
         assert fts_expr is not None
         extra_ctes: list[str] = []
@@ -794,7 +829,7 @@ def hybrid_search(
                 "SELECT asset_id, sem_rnk AS rnk, NULL AS kw_rnk, sem_rnk, NULL AS vis_rnk FROM vec_hits"
             )
         if has_visual_vec and visual_query_vector is not None:
-            vis_cte, vis_params = _build_visual_hits_cte(
+            vis_cte, vis_params, visual_matched_ts = _build_visual_hits_cte(
                 conn,
                 visual_query_vector,
                 library_id=library_id,
@@ -813,7 +848,7 @@ def hybrid_search(
             WITH fts_raw AS (
                 SELECT
                     rowid AS asset_id,
-                    bm25(fts_assets, 4.0, 2.5, 3.0, 5.0, 3.5, 1.5, 1.0, 1.5) AS bm25_score
+                    bm25(fts_assets, 4.0, 2.5, 3.0, 5.0, 3.5, 1.5, 1.0, 1.5, 2.0) AS bm25_score
                 FROM fts_assets
                 WHERE fts_assets MATCH ?
                 ORDER BY bm25_score ASC
@@ -877,7 +912,7 @@ def hybrid_search(
             WITH fts_raw AS (
                 SELECT
                     rowid AS asset_id,
-                    bm25(fts_assets, 4.0, 2.5, 3.0, 5.0, 3.5, 1.5, 1.0, 1.5) AS bm25_score
+                    bm25(fts_assets, 4.0, 2.5, 3.0, 5.0, 3.5, 1.5, 1.0, 1.5, 2.0) AS bm25_score
                 FROM fts_assets
                 WHERE fts_assets MATCH ?
                 ORDER BY bm25_score ASC
@@ -932,7 +967,7 @@ def hybrid_search(
                 year_max=year_max,
                 media_type=media_type,
             )
-            vis_cte, vis_params = _build_visual_hits_cte(
+            vis_cte, vis_params, visual_matched_ts = _build_visual_hits_cte(
                 conn,
                 visual_query_vector,
                 library_id=library_id,
@@ -1033,7 +1068,7 @@ def hybrid_search(
             ).fetchall()
         else:
             assert visual_query_vector is not None
-            vis_cte, vis_params = _build_visual_hits_cte(
+            vis_cte, vis_params, visual_matched_ts = _build_visual_hits_cte(
                 conn,
                 visual_query_vector,
                 library_id=library_id,
@@ -1100,17 +1135,35 @@ def hybrid_search(
     for row in page_rows:
         summary = row_to_summary(row)
         kw_rank = int(row["keyword_rank"]) if row["keyword_rank"] is not None else None
+        vis_rank = int(row["visual_rank"]) if row["visual_rank"] is not None else None
+
+        matched_ts: float | None = None
+        vis_ts = visual_matched_ts.get(summary.id)
+        tr_ts: float | None = None
+        if summary.media_type == "video" and q and q.strip() and kw_rank is not None:
+            tr_ts = find_transcript_match_timestamp(conn, summary.id, q)
+        if vis_ts is not None and tr_ts is not None:
+            matched_ts = (
+                tr_ts if (vis_rank is None or (kw_rank is not None and kw_rank <= vis_rank)) else vis_ts
+            )
+        elif tr_ts is not None:
+            matched_ts = tr_ts
+        elif vis_ts is not None:
+            matched_ts = vis_ts
+
+        summary_data = summary.model_dump()
+        if matched_ts is not None:
+            summary_data["matched_timestamp_sec"] = matched_ts
+
         items.append(
             SearchResultItem(
-                **summary.model_dump(),
+                **summary_data,
                 score=round(float(row["score"]), 6) if row["score"] is not None else 0.0,
                 keyword_rank=kw_rank,
                 semantic_rank=(
                     int(row["semantic_rank"]) if row["semantic_rank"] is not None else None
                 ),
-                visual_rank=(
-                    int(row["visual_rank"]) if row["visual_rank"] is not None else None
-                ),
+                visual_rank=vis_rank,
                 snippet=_build_snippet(row, query_tokens) if kw_rank is not None else None,
             )
         )

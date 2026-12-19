@@ -10,9 +10,11 @@ import {
   Copy,
   Crop,
   Crown,
+  Eye,
   EyeOff,
   FileCode2,
   FileText,
+  Film,
   FlipHorizontal2,
   FlipVertical2,
   FolderPlus,
@@ -20,6 +22,8 @@ import {
   Info,
   Layers,
   MapPin,
+  Mic,
+  Palette,
   Pause,
   Play,
   RefreshCw,
@@ -30,6 +34,8 @@ import {
   SlidersHorizontal,
   Sparkles,
   Star,
+  Trash2,
+  Upload,
   UserCheck,
   Wand2,
   X,
@@ -40,6 +46,7 @@ import {
   type AssetDetail,
   type AssetEditsResponse,
   type AssetFlag,
+  type AssetMaskOut,
   type AssetOcrResponse,
   type AssetSummary,
   type AssetVariantOut,
@@ -50,9 +57,13 @@ import {
   type EditProposalOut,
   type EditStackOut,
   type FaceDetectionOut,
+  type LocalMaskAdjustment,
   type LocationSource,
+  type LutInfoOut,
+  type MaskType,
   type ParametricRecipe,
   type PersonSummaryOut,
+  type VideoTranscriptSegmentOut,
 } from '../api/types';
 import { BeforeAfterSlider } from '../components/BeforeAfterSlider';
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
@@ -62,12 +73,14 @@ import { XmpExportModal } from '../components/XmpExportModal';
 import { isEditableElement } from '../keyboard/useVimRouter';
 import {
   formatCloudModelName,
+  formatMaskType,
   formatMediaType,
   formatProposalStatus,
   formatProposalTrack,
   formatQualityExposure,
   formatQualityFraming,
   formatQualitySharpness,
+  formatTimestampMmSs,
 } from '../utils/labels';
 
 interface LoupeViewProps {
@@ -119,8 +132,19 @@ const ASPECT_PRESETS: Array<{ label: string; ratio: number | null }> = [
   { label: '4:5', ratio: 4 / 5 },
 ];
 
-function buildParametricPreviewStyle(recipe: ParametricRecipe): React.CSSProperties {
-  const brightness = Math.max(
+const MASK_TYPE_OPTIONS: Array<{ id: MaskType; label: string }> = [
+  { id: 'subject', label: 'Subject' },
+  { id: 'background', label: 'Background' },
+  { id: 'sky', label: 'Sky' },
+  { id: 'depth_foreground', label: 'Foreground' },
+  { id: 'depth_background', label: 'Depth Background' },
+];
+
+function buildParametricPreviewStyle(
+  recipe: ParametricRecipe,
+  selectedLut?: LutInfoOut | null,
+): React.CSSProperties {
+  let brightness = Math.max(
     0.2,
     Math.pow(2, recipe.exposure_ev * 0.45) +
       recipe.highlights * 0.0015 +
@@ -128,10 +152,34 @@ function buildParametricPreviewStyle(recipe: ParametricRecipe): React.CSSPropert
       recipe.whites * 0.0015 +
       recipe.blacks * 0.0015,
   );
-  const contrast = Math.max(0.2, 1 + recipe.contrast / 100);
-  const saturate = Math.max(0, 1 + (recipe.saturation + recipe.vibrance * 0.6) / 100);
-  const hueDeg = recipe.tint * 0.25 + recipe.temp_shift * 0.12;
-  const sepia = recipe.temp_shift > 0 ? Math.min(0.35, recipe.temp_shift / 250) : 0;
+  let contrast = Math.max(0.2, 1 + recipe.contrast / 100);
+  let saturate = Math.max(0, 1 + (recipe.saturation + recipe.vibrance * 0.6) / 100);
+  let hueDeg = recipe.tint * 0.25 + recipe.temp_shift * 0.12;
+  let sepia = recipe.temp_shift > 0 ? Math.min(0.35, recipe.temp_shift / 250) : 0;
+  let grayscale = 0;
+
+  if (recipe.lut_id) {
+    const strength = Math.max(0, Math.min(1, recipe.lut_strength ?? 1));
+    const lutKey = `${recipe.lut_id} ${selectedLut?.name ?? ''} ${selectedLut?.category ?? ''}`.toLowerCase();
+    if (lutKey.includes('tri') || lutKey.includes('bw') || lutKey.includes('b&w') || lutKey.includes('mono')) {
+      grayscale = strength;
+      contrast *= 1 + 0.18 * strength;
+    } else if (lutKey.includes('portra') || lutKey.includes('warm')) {
+      sepia = Math.min(0.45, sepia + 0.18 * strength);
+      saturate *= 1 + 0.12 * strength;
+      brightness *= 1 + 0.04 * strength;
+    } else if (lutKey.includes('chrome') || lutKey.includes('classic')) {
+      saturate *= Math.max(0.2, 1 - 0.14 * strength);
+      contrast *= 1 + 0.14 * strength;
+    } else if (lutKey.includes('tungsten') || lutKey.includes('night')) {
+      hueDeg -= 12 * strength;
+      contrast *= 1 + 0.12 * strength;
+      saturate *= 1 + 0.08 * strength;
+    } else {
+      contrast *= 1 + 0.08 * strength;
+      saturate *= 1 + 0.08 * strength;
+    }
+  }
 
   const transforms: string[] = [];
   if (recipe.rotation_90 !== 0 || recipe.straighten_deg !== 0) {
@@ -141,8 +189,19 @@ function buildParametricPreviewStyle(recipe: ParametricRecipe): React.CSSPropert
     transforms.push(`scale(${recipe.flip_h ? -1 : 1}, ${recipe.flip_v ? -1 : 1})`);
   }
 
+  const filterParts = [
+    `brightness(${brightness.toFixed(3)})`,
+    `contrast(${contrast.toFixed(3)})`,
+    `saturate(${saturate.toFixed(3)})`,
+    `sepia(${sepia.toFixed(3)})`,
+    `hue-rotate(${hueDeg.toFixed(1)}deg)`,
+  ];
+  if (grayscale > 0) {
+    filterParts.push(`grayscale(${grayscale.toFixed(3)})`);
+  }
+
   return {
-    filter: `brightness(${brightness.toFixed(3)}) contrast(${contrast.toFixed(3)}) saturate(${saturate.toFixed(3)}) sepia(${sepia.toFixed(3)}) hue-rotate(${hueDeg.toFixed(1)}deg)`,
+    filter: filterParts.join(' '),
     transform: transforms.length > 0 ? transforms.join(' ') : undefined,
     transition: 'filter 80ms linear, transform 120ms ease-out',
   };
@@ -294,6 +353,26 @@ export function LoupeView({
   const [ocrError, setOcrError] = useState<string | null>(null);
   const [copiedOcr, setCopiedOcr] = useState(false);
 
+  // Sprint 2B: Film Looks (LUTs), Local AI Selective Masks & Video Intelligence
+  const [luts, setLuts] = useState<LutInfoOut[]>([]);
+  const [uploadingLut, setUploadingLut] = useState(false);
+  const [lutError, setLutError] = useState<string | null>(null);
+  const lutFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [generatedMasks, setGeneratedMasks] = useState<Record<string, AssetMaskOut>>({});
+  const [generatingMaskType, setGeneratingMaskType] = useState<MaskType | null>(null);
+  const [maskError, setMaskError] = useState<string | null>(null);
+  const [overlayMaskType, setOverlayMaskType] = useState<string | null>(null);
+
+  const [transcriptOverride, setTranscriptOverride] = useState<VideoTranscriptSegmentOut[] | null>(
+    null,
+  );
+  const [transcribingVideo, setTranscribingVideo] = useState(false);
+  const [analyzingVideo, setAnalyzingVideo] = useState(false);
+  const [videoNotice, setVideoNotice] = useState<string | null>(null);
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [activeTranscriptSec, setActiveTranscriptSec] = useState<number | null>(null);
+
   const activeBurst = externalBurstDetail ?? fetchedBurst;
   const activeBurstFrame: BurstFrameItem | null =
     activeBurst && activeBurstFrameId !== null
@@ -377,7 +456,7 @@ export function LoupeView({
     }
   }, [burstPickSignal]);
 
-  // Sync draft caption, OCR state & reset live state on asset change
+  // Sync draft caption, OCR state, video transcript & masks on asset change
   useEffect(() => {
     setPlayingLive(false);
     setRetagQueued(false);
@@ -386,7 +465,18 @@ export function LoupeView({
     setOcrOverride(null);
     setOcrError(null);
     setCopiedOcr(false);
-  }, [summary.id, detail?.user_caption]);
+    setTranscriptOverride(null);
+    setVideoNotice(null);
+    setVideoError(null);
+    setActiveTranscriptSec(null);
+    setMaskError(null);
+    setOverlayMaskType(null);
+    const initialMasks: Record<string, AssetMaskOut> = {};
+    for (const m of detail?.available_masks ?? []) {
+      initialMasks[m.mask_type] = m;
+    }
+    setGeneratedMasks(initialMasks);
+  }, [summary.id, detail?.user_caption, detail?.available_masks]);
 
   // Auto-open Faces Close-Up strip when viewing a Burst
   useEffect(() => {
@@ -540,6 +630,14 @@ export function LoupeView({
       .catch(() => {
         // ignore if edits endpoint unavailable in isolated tests
       });
+    apiClient
+      .getLuts()
+      .then((res) => {
+        if (!cancelled) setLuts(res.items ?? []);
+      })
+      .catch(() => {
+        // ignore if LUTs endpoint unavailable in isolated tests
+      });
     return () => {
       cancelled = true;
     };
@@ -552,7 +650,111 @@ export function LoupeView({
   const activeVariant: AssetVariantOut | null =
     variants.find((v) => v.id === selectedVariantId) ?? variants[0] ?? null;
 
-  const previewStyle = useMemo(() => buildParametricPreviewStyle(recipeDraft), [recipeDraft]);
+  const selectedLut = useMemo(
+    () => luts.find((l) => l.id === recipeDraft.lut_id) ?? null,
+    [luts, recipeDraft.lut_id],
+  );
+  const previewStyle = useMemo(
+    () => buildParametricPreviewStyle(recipeDraft, selectedLut),
+    [recipeDraft, selectedLut],
+  );
+
+  const activeMasks: LocalMaskAdjustment[] = recipeDraft.masks ?? [];
+
+  const handleUploadLutFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploadingLut(true);
+    setLutError(null);
+    try {
+      const uploaded = await apiClient.uploadLut(file);
+      setLuts((prev) => {
+        const exists = prev.some((l) => l.id === uploaded.id);
+        return exists ? prev.map((l) => (l.id === uploaded.id ? uploaded : l)) : [...prev, uploaded];
+      });
+      setRecipeDraft((r) => ({
+        ...r,
+        lut_id: uploaded.id,
+        lut_strength: r.lut_strength ?? 1,
+      }));
+      setEditNotice(`Imported look "${uploaded.name}"`);
+    } catch (err) {
+      setLutError(`Could not import .cube look: ${String(err)}`);
+    } finally {
+      setUploadingLut(false);
+    }
+  };
+
+  const handleGenerateMask = async (maskType: MaskType) => {
+    setGeneratingMaskType(maskType);
+    setMaskError(null);
+    try {
+      const maskOut = await apiClient.generateAssetMask(summary.id, maskType);
+      setGeneratedMasks((prev) => ({ ...prev, [maskType]: maskOut }));
+      setRecipeDraft((r) => {
+        const existing = r.masks ?? [];
+        const hasMask = existing.some((m) => m.mask_type === maskType);
+        if (hasMask) {
+          return {
+            ...r,
+            masks: existing.map((m) =>
+              m.mask_type === maskType ? { ...m, mask_url: maskOut.mask_url } : m,
+            ),
+          };
+        }
+        return {
+          ...r,
+          masks: [
+            ...existing,
+            {
+              mask_type: maskType,
+              mask_url: maskOut.mask_url,
+              feather: 4,
+              invert: false,
+              exposure_ev: 0,
+              contrast: 0,
+              temp_shift: 0,
+              vibrance: 0,
+            },
+          ],
+        };
+      });
+      setOverlayMaskType(maskType);
+    } catch (err) {
+      setMaskError(`Could not create ${formatMaskType(maskType)} mask: ${String(err)}`);
+    } finally {
+      setGeneratingMaskType(null);
+    }
+  };
+
+  const updateMaskAdjustment = (
+    maskType: string,
+    patch: Partial<LocalMaskAdjustment>,
+  ) => {
+    setRecipeDraft((r) => ({
+      ...r,
+      masks: (r.masks ?? []).map((m) => (m.mask_type === maskType ? { ...m, ...patch } : m)),
+    }));
+  };
+
+  const removeMaskAdjustment = (maskType: string) => {
+    setRecipeDraft((r) => ({
+      ...r,
+      masks: (r.masks ?? []).filter((m) => m.mask_type !== maskType),
+    }));
+    if (overlayMaskType === maskType) {
+      setOverlayMaskType(null);
+    }
+  };
+
+  const activeRubyMaskUrl = useMemo(() => {
+    if (!showEditPanel || !overlayMaskType) return null;
+    const fromGen = generatedMasks[overlayMaskType]?.mask_url;
+    if (fromGen) return fromGen;
+    const fromRecipe = activeMasks.find((m) => m.mask_type === overlayMaskType)?.mask_url;
+    return fromRecipe ?? `/media/mask/${summary.id}/${overlayMaskType}`;
+  }, [showEditPanel, overlayMaskType, generatedMasks, activeMasks, summary.id]);
 
   const handleSaveEdit = async () => {
     setSavingEdit(true);
@@ -735,6 +937,62 @@ export function LoupeView({
     ? activeBurstFrame.grid_url || activeBurstFrame.micro_url
     : detail?.loupe_url || detail?.original_url || summary.grid_url || summary.micro_url;
   const videoSrc = detail?.original_url || detail?.loupe_url || '';
+
+  const matchedTimestampSec =
+    summary.matched_timestamp_sec ?? detail?.matched_timestamp_sec ?? null;
+  const videoKeyframes = detail?.video_intelligence?.keyframes ?? [];
+  const videoTranscriptSegments =
+    transcriptOverride ?? detail?.video_intelligence?.transcript_segments ?? [];
+
+  const seekVideoTo = (sec: number) => {
+    const target = Math.max(0, sec);
+    setActiveTranscriptSec(target);
+    if (videoRef.current) {
+      videoRef.current.currentTime = target;
+    }
+  };
+
+  // Auto-seek video when opened with matched_timestamp_sec (e.g. from search or Ask Mirrormere)
+  useEffect(() => {
+    if (!isVideo || matchedTimestampSec === null || matchedTimestampSec < 0) return;
+    setActiveTranscriptSec(matchedTimestampSec);
+    if (videoRef.current) {
+      videoRef.current.currentTime = matchedTimestampSec;
+    }
+  }, [isVideo, summary.id, videoSrc, matchedTimestampSec]);
+
+  const handleTranscribeVideo = async () => {
+    setTranscribingVideo(true);
+    setVideoError(null);
+    setVideoNotice(null);
+    try {
+      const res = await apiClient.transcribeVideo(asset.id);
+      setTranscriptOverride(res.transcript_segments ?? []);
+      setVideoNotice(
+        res.segments_count > 0
+          ? `Transcribed ${res.segments_count} spoken segment${res.segments_count === 1 ? '' : 's'}`
+          : 'No speech detected in this video',
+      );
+    } catch (err) {
+      setVideoError(`Could not transcribe audio: ${String(err)}`);
+    } finally {
+      setTranscribingVideo(false);
+    }
+  };
+
+  const handleAnalyzeVideo = async () => {
+    setAnalyzingVideo(true);
+    setVideoError(null);
+    setVideoNotice(null);
+    try {
+      const res = await apiClient.analyzeVideo(asset.id);
+      setVideoNotice(`Indexed ${res.keyframes_count} key moment${res.keyframes_count === 1 ? '' : 's'}`);
+    } catch (err) {
+      setVideoError(`Could not index video scenes: ${String(err)}`);
+    } finally {
+      setAnalyzingVideo(false);
+    }
+  };
 
   const locationParts = detail?.location
     ? [
@@ -1039,6 +1297,12 @@ export function LoupeView({
                   src={videoSrc}
                   controls
                   playsInline
+                  data-testid="loupe-video-player"
+                  onLoadedMetadata={(e) => {
+                    if (matchedTimestampSec !== null && matchedTimestampSec >= 0) {
+                      e.currentTarget.currentTime = matchedTimestampSec;
+                    }
+                  }}
                   className="max-w-full max-h-full object-contain mm-radius shadow-2xl"
                 />
               ) : playingLive && liveVideoUrl ? (
@@ -1082,6 +1346,24 @@ export function LoupeView({
                     style={previewStyle}
                     className="max-w-full max-h-[calc(100vh-110px)] object-contain select-none block"
                   />
+
+                  {/* Translucent Ruby Overlay for Active Selective Mask */}
+                  {activeRubyMaskUrl && (
+                    <div
+                      data-testid="loupe-mask-ruby-overlay"
+                      data-mask-type={overlayMaskType ?? ''}
+                      style={{
+                        backgroundColor: 'rgba(225, 29, 72, 0.38)',
+                        maskImage: `url(${activeRubyMaskUrl})`,
+                        WebkitMaskImage: `url(${activeRubyMaskUrl})`,
+                        maskSize: '100% 100%',
+                        WebkitMaskSize: '100% 100%',
+                        maskRepeat: 'no-repeat',
+                        WebkitMaskRepeat: 'no-repeat',
+                      }}
+                      className="absolute inset-0 pointer-events-none transition-opacity"
+                    />
+                  )}
 
                   {/* Visual Crop Frame Indicator when cropped in Edit mode */}
                   {showEditPanel &&
@@ -1569,6 +1851,321 @@ export function LoupeView({
               </div>
             </section>
 
+            {/* Film Looks (LUTs) */}
+            <section
+              data-testid="loupe-film-looks"
+              className="space-y-2.5 pt-3 border-t border-[var(--mm-border)]"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                  <Palette className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                  <span>Film Looks</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={uploadingLut}
+                  onClick={() => lutFileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+                >
+                  <Upload className="w-3 h-3 text-[var(--mm-accent)]" />
+                  <span>{uploadingLut ? 'Importing…' : 'Import .cube Look'}</span>
+                </button>
+                <input
+                  ref={lutFileInputRef}
+                  type="file"
+                  accept=".cube"
+                  aria-label="Import .cube Look file"
+                  onChange={(e) => void handleUploadLutFile(e)}
+                  className="hidden"
+                />
+              </div>
+
+              {lutError && (
+                <div className="text-[11px] text-[var(--mm-danger)]">{lutError}</div>
+              )}
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  data-testid="lut-card-none"
+                  aria-pressed={!recipeDraft.lut_id}
+                  onClick={() => setRecipeDraft((r) => ({ ...r, lut_id: null }))}
+                  className={`p-2 text-left border mm-radius transition-colors space-y-1.5 ${
+                    !recipeDraft.lut_id
+                      ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                      : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                  }`}
+                >
+                  <div className="h-2.5 w-full rounded-sm border border-[var(--mm-border)] bg-gradient-to-r from-[#24283b] via-[#565f89] to-[#c0caf5]" />
+                  <div className="text-[11px] font-medium truncate">None</div>
+                </button>
+
+                {luts.map((lut) => {
+                  const active = recipeDraft.lut_id === lut.id;
+                  const swatches =
+                    lut.preview_swatches && lut.preview_swatches.length > 0
+                      ? lut.preview_swatches
+                      : ['#3b4261', '#7aa2f7', '#e0af68'];
+                  return (
+                    <button
+                      key={lut.id}
+                      type="button"
+                      data-testid={`lut-card-${lut.id}`}
+                      aria-pressed={active}
+                      title={lut.description || lut.name}
+                      onClick={() =>
+                        setRecipeDraft((r) => ({
+                          ...r,
+                          lut_id: lut.id,
+                          lut_strength: r.lut_strength ?? 1,
+                        }))
+                      }
+                      className={`p-2 text-left border mm-radius transition-colors space-y-1.5 ${
+                        active
+                          ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-fg)] ring-1 ring-[var(--mm-accent)]/50'
+                          : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-fg-muted)]'
+                      }`}
+                    >
+                      <div className="flex h-2.5 w-full overflow-hidden rounded-sm border border-white/10">
+                        {swatches.map((hex, i) => (
+                          <span
+                            key={`${lut.id}-${hex}-${i}`}
+                            className="flex-1 h-full"
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </div>
+                      <div className="text-[11px] font-medium truncate text-[var(--mm-fg)]">
+                        {lut.name}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {recipeDraft.lut_id && (
+                <label className="block space-y-0.5 pt-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-[var(--mm-fg-muted)]">Look Strength</span>
+                    <span className="font-mono-tabular">
+                      {Math.round((recipeDraft.lut_strength ?? 1) * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={Math.round((recipeDraft.lut_strength ?? 1) * 100)}
+                    onChange={(e) =>
+                      setRecipeDraft((r) => ({
+                        ...r,
+                        lut_strength: Number(e.target.value) / 100,
+                      }))
+                    }
+                    aria-label="Look Strength"
+                    className="w-full accent-[var(--mm-accent)]"
+                  />
+                </label>
+              )}
+            </section>
+
+            {/* Selective Masks (Local AI) */}
+            <section
+              data-testid="loupe-selective-masks"
+              className="space-y-2.5 pt-3 border-t border-[var(--mm-border)]"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                  <span>Selective Masks (Local AI)</span>
+                </div>
+                {generatingMaskType && (
+                  <span className="text-[10px] font-mono-tabular text-[var(--mm-accent)]">
+                    Masking…
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-1">
+                {MASK_TYPE_OPTIONS.map((opt) => {
+                  const hasActive = activeMasks.some((m) => m.mask_type === opt.id);
+                  const isBusy = generatingMaskType === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={generatingMaskType !== null}
+                      data-testid={`mask-create-${opt.id}`}
+                      onClick={() => void handleGenerateMask(opt.id)}
+                      className={`px-2 py-1 text-[11px] border mm-radius transition-colors disabled:opacity-50 ${
+                        hasActive
+                          ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/18 text-[var(--mm-accent)] font-medium'
+                          : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg)] hover:border-[var(--mm-accent)]'
+                      }`}
+                    >
+                      {isBusy ? `${opt.label}…` : opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {maskError && (
+                <div className="text-[11px] text-[var(--mm-danger)]">{maskError}</div>
+              )}
+
+              {activeMasks.length > 0 && (
+                <div className="space-y-2.5">
+                  {activeMasks.map((mask) => {
+                    const label = formatMaskType(mask.mask_type);
+                    const overlayOn = overlayMaskType === mask.mask_type;
+                    return (
+                      <div
+                        key={mask.mask_type}
+                        data-testid={`active-mask-${mask.mask_type}`}
+                        className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-[11px] font-semibold text-[var(--mm-fg)]">
+                            {label} Mask
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              aria-pressed={overlayOn}
+                              onClick={() =>
+                                setOverlayMaskType(overlayOn ? null : mask.mask_type)
+                              }
+                              title="Toggle translucent ruby mask overlay"
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] border rounded transition-colors ${
+                                overlayOn
+                                  ? 'border-rose-500/70 bg-rose-500/20 text-rose-300'
+                                  : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                              }`}
+                            >
+                              <Eye className="w-3 h-3" />
+                              <span>Overlay</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={mask.invert}
+                              aria-label={`Invert ${label} mask`}
+                              onClick={() =>
+                                updateMaskAdjustment(mask.mask_type, { invert: !mask.invert })
+                              }
+                              className={`px-1.5 py-0.5 text-[10px] border rounded transition-colors ${
+                                mask.invert
+                                  ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
+                                  : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                              }`}
+                            >
+                              Invert
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${label} mask`}
+                              onClick={() => removeMaskAdjustment(mask.mask_type)}
+                              className="p-0.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)]"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <label className="block space-y-0.5">
+                            <div className="flex justify-between text-[10px]">
+                              <span className="text-[var(--mm-fg-muted)]">Exposure</span>
+                              <span className="font-mono-tabular">
+                                {mask.exposure_ev.toFixed(1)} EV
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-2}
+                              max={2}
+                              step={0.1}
+                              value={mask.exposure_ev}
+                              onChange={(e) =>
+                                updateMaskAdjustment(mask.mask_type, {
+                                  exposure_ev: Number(e.target.value),
+                                })
+                              }
+                              aria-label={`${label} Exposure`}
+                              className="w-full accent-[var(--mm-accent)]"
+                            />
+                          </label>
+
+                          <label className="block space-y-0.5">
+                            <div className="flex justify-between text-[10px]">
+                              <span className="text-[var(--mm-fg-muted)]">Contrast</span>
+                              <span className="font-mono-tabular">{mask.contrast}</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-100}
+                              max={100}
+                              step={1}
+                              value={mask.contrast}
+                              onChange={(e) =>
+                                updateMaskAdjustment(mask.mask_type, {
+                                  contrast: Number(e.target.value),
+                                })
+                              }
+                              aria-label={`${label} Contrast`}
+                              className="w-full accent-[var(--mm-accent)]"
+                            />
+                          </label>
+
+                          <label className="block space-y-0.5">
+                            <div className="flex justify-between text-[10px]">
+                              <span className="text-[var(--mm-fg-muted)]">Warmth</span>
+                              <span className="font-mono-tabular">{mask.temp_shift}</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-100}
+                              max={100}
+                              step={1}
+                              value={mask.temp_shift}
+                              onChange={(e) =>
+                                updateMaskAdjustment(mask.mask_type, {
+                                  temp_shift: Number(e.target.value),
+                                })
+                              }
+                              aria-label={`${label} Warmth`}
+                              className="w-full accent-[var(--mm-accent)]"
+                            />
+                          </label>
+
+                          <label className="block space-y-0.5">
+                            <div className="flex justify-between text-[10px]">
+                              <span className="text-[var(--mm-fg-muted)]">Vibrance</span>
+                              <span className="font-mono-tabular">{mask.vibrance}</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-100}
+                              max={100}
+                              step={1}
+                              value={mask.vibrance}
+                              onChange={(e) =>
+                                updateMaskAdjustment(mask.mask_type, {
+                                  vibrance: Number(e.target.value),
+                                })
+                              }
+                              aria-label={`${label} Vibrance`}
+                              className="w-full accent-[var(--mm-accent)]"
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
             {/* Light & Color Sliders */}
             <section className="space-y-2 pt-3 border-t border-[var(--mm-border)]">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
@@ -2014,6 +2611,119 @@ export function LoupeView({
                     </p>
                   )}
                 </section>
+
+                {/* Spoken Transcript & Key Moments (Video Intelligence) */}
+                {isVideo && (
+                  <section
+                    data-testid="loupe-video-intelligence"
+                    className="space-y-2.5 pt-3 border-t border-[var(--mm-border)]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                        <Mic className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                        <span>Spoken Transcript &amp; Key Moments</span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={transcribingVideo}
+                        onClick={() => void handleTranscribeVideo()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 mm-radius disabled:opacity-50"
+                      >
+                        <Mic className="w-3 h-3" />
+                        <span>
+                          {transcribingVideo ? 'Transcribing…' : 'Transcribe Audio (Local)'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={analyzingVideo}
+                        onClick={() => void handleAnalyzeVideo()}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+                      >
+                        <Film className="w-3 h-3 text-[var(--mm-accent)]" />
+                        <span>{analyzingVideo ? 'Indexing…' : 'Index Scenes'}</span>
+                      </button>
+                    </div>
+
+                    {videoNotice && (
+                      <div className="text-[11px] text-[var(--mm-success)]">{videoNotice}</div>
+                    )}
+                    {videoError && (
+                      <div className="text-[11px] text-[var(--mm-danger)]">{videoError}</div>
+                    )}
+
+                    {/* Key Moments Strip */}
+                    {videoKeyframes.length > 0 && (
+                      <div className="space-y-1.5" data-testid="loupe-video-keyframes">
+                        <div className="text-[10px] uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                          Key Moments ({videoKeyframes.length})
+                        </div>
+                        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                          {videoKeyframes.map((kf) => (
+                            <button
+                              key={kf.id}
+                              type="button"
+                              data-testid={`video-keyframe-${kf.id}`}
+                              onClick={() => seekVideoTo(kf.timestamp_sec)}
+                              className="relative w-16 h-11 shrink-0 overflow-hidden mm-radius border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)]"
+                            >
+                              <img
+                                src={kf.thumb_url}
+                                alt={`Moment at ${formatTimestampMmSs(kf.timestamp_sec)}`}
+                                className="w-full h-full object-cover"
+                              />
+                              <span className="absolute bottom-0 inset-x-0 bg-black/75 text-[9px] font-mono-tabular text-white text-center leading-tight py-0.5">
+                                {formatTimestampMmSs(kf.timestamp_sec)}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Clickable Timestamped Transcript */}
+                    {videoTranscriptSegments.length > 0 ? (
+                      <div
+                        data-testid="loupe-video-transcript"
+                        className="space-y-1 max-h-60 overflow-y-auto pr-0.5"
+                      >
+                        {videoTranscriptSegments.map((seg) => {
+                          const isCurrent =
+                            activeTranscriptSec !== null &&
+                            Math.abs(activeTranscriptSec - seg.start_sec) < 0.5;
+                          return (
+                            <button
+                              key={seg.id}
+                              type="button"
+                              data-testid={`transcript-segment-${seg.id}`}
+                              onClick={() => seekVideoTo(seg.start_sec)}
+                              className={`w-full text-left px-2.5 py-1.5 border mm-radius transition-colors flex items-start gap-2 ${
+                                isCurrent
+                                  ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-fg)]'
+                                  : 'border-[var(--mm-border)]/70 bg-[var(--mm-bg)]/70 hover:border-[var(--mm-accent)] text-[var(--mm-fg)]/90'
+                              }`}
+                            >
+                              <span className="font-mono-tabular text-[10px] font-semibold text-[var(--mm-accent)] shrink-0 mt-0.5">
+                                {formatTimestampMmSs(seg.start_sec)}
+                              </span>
+                              <span className="text-[11px] leading-snug">
+                                &ldquo;{seg.text}&rdquo;
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[var(--mm-fg-muted)]">
+                        No spoken transcript yet. Click &ldquo;Transcribe Audio (Local)&rdquo; to
+                        transcribe speech privately on this computer.
+                      </p>
+                    )}
+                  </section>
+                )}
 
                 {/* Detected Text (OCR) Section */}
                 {!isVideo && (

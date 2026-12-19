@@ -31,6 +31,10 @@ from mirrormere.worker.handlers.scanner import (
     ingest_single_path,
     reconcile_library,
 )
+from mirrormere.worker.handlers.video_intel import (
+    process_video_keyframes,
+    process_video_transcribe,
+)
 from mirrormere.worker.handlers.visual_embed import process_visual_embed
 from mirrormere.worker.handlers.vlm_local import VlmTransientError, process_vlm_tag
 from mirrormere.worker.handlers.xmp_exporter import export_xmp_assets, write_shadow_xmp
@@ -46,6 +50,7 @@ LEASE_TTL_MS_BY_LANE: dict[str, int] = {
     "visual_embed_cpu": 60_000,
     "face_cpu": 60_000,
     "ocr_cpu": 60_000,
+    "audio_cpu": 150_000,
     "vlm_local": 150_000,
     "cloud_optin": 150_000,
 }
@@ -64,6 +69,7 @@ class JobExecutionContext:
     visual_image_embedder: Callable[[Path], Any] | None = None
     visual_text_embedder: Callable[[str], Any] | None = None
     ocr_engine: Callable[[Any], Any] | None = None
+    video_transcriber: Callable[[Path], Any] | None = None
     face_engine: FaceEngine | None = None
     cloud_transport: CloudTransport | None = None
 
@@ -249,6 +255,31 @@ def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
         )
         return
 
+    if job_type == "video_keyframes":
+        if asset_id is None:
+            raise ValueError("video_keyframes job missing asset_id")
+        max_frames = int(payload.get("max_frames", 24))
+        process_video_keyframes(
+            ctx.db,
+            ctx.config,
+            asset_id,
+            image_embedder=ctx.visual_image_embedder,
+            max_frames=max_frames,
+        )
+        return
+
+    if job_type == "video_transcribe":
+        if asset_id is None:
+            raise ValueError("video_transcribe job missing asset_id")
+        process_video_transcribe(
+            ctx.db,
+            ctx.config,
+            asset_id,
+            transcriber=ctx.video_transcriber,
+            enqueue_downstream=bool(payload.get("enqueue_downstream", True)),
+        )
+        return
+
     if job_type == "xmp_export":
         if payload.get("asset_ids"):
             req = XmpExportRequest.model_validate(payload)
@@ -257,6 +288,10 @@ def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
             write_shadow_xmp(ctx.db, ctx.config, asset_id)
         else:
             raise ValueError("xmp_export job requires asset_id or payload.asset_ids")
+        return
+
+    if job_type == "cloud_ask":
+        # Executed synchronously via POST /api/ask which validates and consumes the approval
         return
 
     if job_type in (
@@ -406,6 +441,7 @@ def run_worker_once(
     visual_image_embedder: Callable[[Path], Any] | None = None,
     visual_text_embedder: Callable[[str], Any] | None = None,
     ocr_engine: Callable[[Any], Any] | None = None,
+    video_transcriber: Callable[[Path], Any] | None = None,
     face_engine: FaceEngine | None = None,
     cloud_transport: CloudTransport | None = None,
     retry_delay_ms: int = 5_000,
@@ -436,6 +472,7 @@ def run_worker_once(
         visual_image_embedder=visual_image_embedder,
         visual_text_embedder=visual_text_embedder,
         ocr_engine=ocr_engine,
+        video_transcriber=video_transcriber,
         face_engine=face_engine,
         cloud_transport=cloud_transport,
     )

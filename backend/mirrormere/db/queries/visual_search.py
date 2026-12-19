@@ -430,6 +430,8 @@ _SIMILAR_ASSET_SELECT = """
     a.file_size,
     a.aesthetic_score,
     a.is_clutter_candidate,
+    a.video_sprite_rel_path,
+    a.video_sprite_meta_json,
     l.city_name,
     l.admin1_name,
     l.country_name,

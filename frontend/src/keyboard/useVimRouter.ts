@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { AssetFlag } from '../api/types';
 
-export type RouterMode = 'grid' | 'loupe' | 'settings' | 'help' | 'search';
+export type RouterMode = 'grid' | 'loupe' | 'settings' | 'help' | 'search' | 'ask';
 export type NavView =
   | 'timeline'
   | 'people'
@@ -26,6 +26,7 @@ export interface VimRouterCallbacks {
   onFlag?: (flag: AssetFlag) => void;
   onFocusSearch?: () => void;
   onToggleCommandSearch?: () => void;
+  onToggleAsk?: () => void;
   onNavigateView?: (view: NavView) => void;
   onTogglePipeline?: () => void;
   onToggleSettings?: () => void;
@@ -92,11 +93,11 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         return;
       }
 
-      // Escape inside search modal closes it cleanly even when input is focused
+      // Escape inside search or ask drawer closes it cleanly even when input is focused
       if (inEditable) {
         if (event.key === 'Escape') {
           clearPrefix();
-          if (cb.mode === 'search') {
+          if (cb.mode === 'search' || cb.mode === 'ask') {
             event.preventDefault();
             cb.onEscape?.();
             return;
@@ -149,8 +150,8 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         return;
       }
 
-      // Settings or Search modal active: disable bare keys so modal interactions remain clean
-      if (cb.mode === 'settings' || cb.mode === 'search') {
+      // Settings, Search, or Ask drawer active: disable bare keys so modal interactions remain clean
+      if (cb.mode === 'settings' || cb.mode === 'search' || cb.mode === 'ask') {
         return;
       }
 
@@ -229,6 +230,12 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
       if (key === ',') {
         event.preventDefault();
         cb.onToggleSettings?.();
+        return;
+      }
+
+      if (key === 'a') {
+        event.preventDefault();
+        cb.onToggleAsk?.();
         return;
       }
 
