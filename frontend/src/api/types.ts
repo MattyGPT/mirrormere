@@ -27,6 +27,8 @@ export interface Library {
   is_available?: boolean;
   is_read_only?: boolean;
   allow_in_place_xmp?: boolean;
+  is_inbox?: boolean;
+  settle_seconds?: number;
   asset_count?: number;
   last_scan_at?: string | null;
   created_at?: string;
@@ -535,6 +537,9 @@ export type FaceAssignmentState =
   | 'ignored_non_face'
   | string;
 
+export type EntityType = 'person' | 'pet';
+export type EntityTypeFilter = 'all' | 'person' | 'pet';
+
 export interface FaceDetectionOut {
   id: number;
   asset_id: number;
@@ -554,6 +559,7 @@ export interface FaceDetectionOut {
   cluster_id: number | null;
   crop_url: string | null;
   is_exemplar: boolean;
+  entity_type?: EntityType;
   ear_min?: number | null;
   eye_sharpness?: number | null;
   smile_score?: number | null;
@@ -582,6 +588,7 @@ export interface PersonSummaryOut {
   cover_face_id: number | null;
   cover_crop_url: string | null;
   is_favorite: boolean;
+  entity_type?: EntityType;
   created_at: string;
 }
 
@@ -598,6 +605,7 @@ export interface FaceClusterOut {
   suggested_person_id: number | null;
   suggested_person_name: string | null;
   suggestion_confidence: number | null;
+  entity_type?: EntityType;
 }
 
 export interface PeopleStats {
@@ -738,6 +746,8 @@ export interface AssetVariantOut {
   prompt_text?: string | null;
   proposal_id?: number | null;
   source_asset_ids?: number[];
+  reference_face_ids?: number[];
+  is_ai_generated?: boolean;
   width?: number | null;
   height?: number | null;
   byte_size?: number | null;
@@ -784,6 +794,16 @@ export type CloudOperationType =
 
 export type CloudOutputResolution = '1K' | '2K' | '4K';
 
+export interface LikenessReferenceOut {
+  face_id: number;
+  person_id: number;
+  person_name: string;
+  crop_url: string;
+  captured_year: number | null;
+  eye_sharpness: number | null;
+  reason: string;
+}
+
 export interface CloudEstimateRequest {
   operation_type: CloudOperationType;
   asset_ids: number[];
@@ -796,6 +816,8 @@ export interface CloudEstimateRequest {
   instruction?: string;
   proposal_id?: number;
   output_resolution?: CloudOutputResolution;
+  attach_likeness_refs?: boolean;
+  reference_face_ids?: number[];
 }
 
 export interface CloudEstimateResponse {
@@ -817,6 +839,7 @@ export interface CloudEstimateResponse {
   api_key_configured: boolean;
   exif_stripped: boolean;
   pricing_note: string;
+  likeness_references?: LikenessReferenceOut[];
 }
 
 export interface CloudApproveRequest extends CloudEstimateRequest {
@@ -1301,4 +1324,64 @@ export interface AskResponse {
   proposed_collection?: AskProposedCollection | null;
   proposed_book?: AskProposedBook | null;
   tool_calls_summary: string[];
+}
+
+// ============================================================================
+// Sprint 2C: Likeness Refs, Darkroom Briefing, Personal Taste, Pets & Web Gallery
+// ============================================================================
+
+export interface DarkroomBriefingResponse {
+  recent_burst_keepers: AssetSummary[];
+  archival_rescue_candidates: AssetSummary[];
+  on_this_day_count: number;
+  on_this_day_preview: AssetSummary[];
+  pending_duplicate_groups: number;
+  unnamed_clusters: number;
+  total_assets: number;
+}
+
+export interface TasteProfileResponse {
+  edit_count: number;
+  ready: boolean;
+  min_edits_recommended: number;
+  median_recipe: ParametricRecipe | null;
+  style_summary: string;
+  top_luts: Array<{ lut_id: string; count: number }>;
+}
+
+export interface TastePredictRequest {
+  locked_sliders?: string[];
+  current_recipe?: ParametricRecipe;
+}
+
+export interface TastePredictResponse {
+  asset_id: number;
+  recipe: ParametricRecipe;
+  confidence: number;
+  reference_asset_ids: number[];
+  explanation: string;
+}
+
+export interface PetDetectResponse {
+  detected_count: number;
+  faces: FaceDetectionOut[];
+}
+
+export interface StaticGalleryExportRequest {
+  title?: string;
+  subtitle?: string;
+  output_dir?: string;
+  password?: string;
+  max_long_edge?: number;
+  include_captions?: boolean;
+  include_dates?: boolean;
+}
+
+export interface StaticGalleryExportResponse {
+  collection_id: number;
+  output_dir: string;
+  index_html_path: string;
+  asset_count: number;
+  encrypted: boolean;
+  total_bytes: number;
 }

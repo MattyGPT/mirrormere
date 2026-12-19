@@ -25,6 +25,7 @@ from mirrormere.worker.handlers.faces import FaceEngine, process_face_detect, ru
 from mirrormere.worker.handlers.geonames import resolve_asset_location
 from mirrormere.worker.handlers.metadata import ExifToolPool, extract_metadata
 from mirrormere.worker.handlers.ocr import process_asset_ocr
+from mirrormere.worker.handlers.pets import PetEngine, process_pet_detect
 from mirrormere.worker.handlers.proxies import generate_proxies_for_asset
 from mirrormere.worker.handlers.scanner import (
     compute_sha256,
@@ -71,6 +72,7 @@ class JobExecutionContext:
     ocr_engine: Callable[[Any], Any] | None = None
     video_transcriber: Callable[[Path], Any] | None = None
     face_engine: FaceEngine | None = None
+    pet_engine: PetEngine | None = None
     cloud_transport: CloudTransport | None = None
 
 
@@ -218,6 +220,19 @@ def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
             ctx.config,
             asset_id,
             face_engine=ctx.face_engine,
+            enqueue_downstream=bool(payload.get("enqueue_downstream", True)),
+        )
+        return
+
+    if job_type == "pet_detect":
+        if asset_id is None:
+            raise ValueError("pet_detect job missing asset_id")
+        process_pet_detect(
+            ctx.db,
+            ctx.config,
+            asset_id,
+            pet_engine=ctx.pet_engine,
+            image_embedder=ctx.visual_image_embedder,
             enqueue_downstream=bool(payload.get("enqueue_downstream", True)),
         )
         return
@@ -443,6 +458,7 @@ def run_worker_once(
     ocr_engine: Callable[[Any], Any] | None = None,
     video_transcriber: Callable[[Path], Any] | None = None,
     face_engine: FaceEngine | None = None,
+    pet_engine: PetEngine | None = None,
     cloud_transport: CloudTransport | None = None,
     retry_delay_ms: int = 5_000,
     circuit_threshold: int = 3,
@@ -474,6 +490,7 @@ def run_worker_once(
         ocr_engine=ocr_engine,
         video_transcriber=video_transcriber,
         face_engine=face_engine,
+        pet_engine=pet_engine,
         cloud_transport=cloud_transport,
     )
 

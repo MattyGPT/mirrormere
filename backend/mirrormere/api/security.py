@@ -109,18 +109,27 @@ def _host_is_allowed(
     return not (allowed_ports is not None and port is not None and port not in allowed_ports)
 
 
-async def _send_json_error(send: Send, status_code: int, detail: str) -> None:
+async def _send_json_error(
+    send: Send,
+    status_code: int,
+    detail: str,
+    *,
+    extra_headers: list[tuple[bytes, bytes]] | None = None,
+) -> None:
     body = json.dumps({"detail": detail}).encode("utf-8")
+    resp_headers: list[tuple[bytes, bytes]] = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode("ascii")),
+        (b"cache-control", b"no-store"),
+        (b"x-content-type-options", b"nosniff"),
+    ]
+    if extra_headers:
+        resp_headers.extend(extra_headers)
     await send(
         {
             "type": "http.response.start",
             "status": status_code,
-            "headers": [
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(body)).encode("ascii")),
-                (b"cache-control", b"no-store"),
-                (b"x-content-type-options", b"nosniff"),
-            ],
+            "headers": resp_headers,
         }
     )
     await send({"type": "http.response.body", "body": body})
@@ -176,12 +185,28 @@ class LocalhostSecurityMiddleware:
             await _send_json_error(send, 403, "Forbidden Host header")
             return
 
-        # 2. Optional remote bearer authentication
-        if self.bearer_token is not None and (path.startswith("/api/") or path.startswith("/media/")):
+        # 2. Optional remote/Tailscale bearer authentication on /api/* and /media/*
+        #    (allows / SPA shell, /manifest.webmanifest, /icon.svg, and /assets/* to load)
+        if self.bearer_token is not None and (
+            path == "/api"
+            or path.startswith("/api/")
+            or path == "/media"
+            or path.startswith("/media/")
+        ):
             auth_raw = headers.get(b"authorization", b"").decode("latin-1").strip()
-            expected_auth = f"Bearer {self.bearer_token}"
-            if not hmac.compare_digest(auth_raw, expected_auth):
-                await _send_json_error(send, 401, "Missing or invalid bearer token")
+            parts = auth_raw.split(None, 1)
+            token_ok = (
+                len(parts) == 2
+                and parts[0].lower() == "bearer"
+                and hmac.compare_digest(parts[1].strip(), self.bearer_token)
+            )
+            if not token_ok:
+                await _send_json_error(
+                    send,
+                    401,
+                    "Missing or invalid bearer token",
+                    extra_headers=[(b"www-authenticate", b'Bearer realm="Mirrormere"')],
+                )
                 return
 
         # 3. Mutating request checks: Sec-Fetch-Site, Origin, and CSRF token

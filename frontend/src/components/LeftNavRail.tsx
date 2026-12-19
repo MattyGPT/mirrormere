@@ -42,6 +42,8 @@ const NAV_ITEMS: Array<{
   { id: 'duplicates', label: 'Duplicates', shortcut: 'g d', icon: Copy },
 ];
 
+const MOBILE_NAV_IDS: NavView[] = ['timeline', 'people', 'collections', 'trips', 'on_this_day'];
+
 export function LeftNavRail({
   activeView,
   onSelectView,
@@ -52,12 +54,15 @@ export function LeftNavRail({
   onOpenSettings,
   pipelineActiveCount = 0,
 }: LeftNavRailProps) {
+  const mobileItems = NAV_ITEMS.filter((item) => MOBILE_NAV_IDS.includes(item.id));
+
   return (
-    <aside
-      aria-label="Primary navigation"
-      data-testid="left-nav-rail"
-      className="w-14 shrink-0 h-full border-r border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/85 flex flex-col items-center justify-between py-2.5 select-none"
-    >
+    <>
+      <aside
+        aria-label="Primary navigation"
+        data-testid="left-nav-rail"
+        className="hidden md:flex w-14 shrink-0 h-full border-r border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/85 flex-col items-center justify-between py-2.5 select-none"
+      >
       {/* Top: Brand + Primary Views */}
       <div className="flex flex-col items-center gap-1.5 w-full px-1.5">
         <button
@@ -150,6 +155,60 @@ export function LeftNavRail({
           <Settings className="w-4 h-4" />
         </button>
       </div>
-    </aside>
+      </aside>
+
+      {/* Responsive Compact Mobile Bottom Navigation Bar (< 768px) */}
+      <nav
+        aria-label="Mobile navigation"
+        data-testid="mobile-nav-bar"
+        className="flex md:hidden fixed bottom-0 inset-x-0 z-20 h-14 px-1.5 border-t border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/95 backdrop-blur-xs items-center justify-around gap-0.5 select-none"
+      >
+        {mobileItems.map((item) => {
+          const Icon = item.icon;
+          const active = activeView === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => onSelectView(item.id)}
+              aria-current={active ? 'page' : undefined}
+              data-testid={`mobile-nav-${item.id}`}
+              className={`flex-1 min-w-0 py-1.5 flex flex-col items-center justify-center gap-0.5 mm-radius transition-colors ${
+                active
+                  ? 'text-[var(--mm-accent)] bg-[var(--mm-accent)]/15'
+                  : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" />
+              <span className="text-[10px] font-medium leading-none truncate max-w-full px-0.5">
+                {item.id === 'on_this_day' ? 'Memory' : item.label}
+              </span>
+            </button>
+          );
+        })}
+
+        <button
+          type="button"
+          onClick={onOpenCommandSearch}
+          aria-label="Mobile Search"
+          data-testid="mobile-nav-search"
+          className="flex-1 min-w-0 py-1.5 flex flex-col items-center justify-center gap-0.5 mm-radius text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] transition-colors"
+        >
+          <Search className="w-4 h-4 shrink-0" />
+          <span className="text-[10px] font-medium leading-none">Search</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          aria-label="Mobile Settings"
+          data-testid="mobile-nav-settings"
+          className="flex-1 min-w-0 py-1.5 flex flex-col items-center justify-center gap-0.5 mm-radius text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] transition-colors"
+        >
+          <Settings className="w-4 h-4 shrink-0" />
+          <span className="text-[10px] font-medium leading-none">Settings</span>
+        </button>
+      </nav>
+    </>
   );
 }

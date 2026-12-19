@@ -59,6 +59,8 @@ def create_library_endpoint(request: Request, payload: LibraryCreate) -> Library
         name=payload.name.strip(),
         root_path=str(resolved),
         include_videos=payload.include_videos,
+        is_inbox=payload.is_inbox,
+        settle_seconds=payload.settle_seconds,
     )
 
     db: Database = request.app.state.db
@@ -99,17 +101,13 @@ def update_library_endpoint(
     library_id: int,
     payload: LibraryUpdate,
 ) -> LibraryOut:
-    """Update per-library opt-in flags (e.g., allow_in_place_xmp)."""
+    """Update per-library metadata and opt-in flags (allow_in_place_xmp, is_inbox, settle_seconds)."""
     db: Database = request.app.state.db
-    with db.write_tx() as conn:
-        if payload.allow_in_place_xmp is not None:
-            updated = libs_q.set_library_allow_in_place_xmp(
-                conn,
-                library_id,
-                payload.allow_in_place_xmp,
-            )
-        else:
-            updated = libs_q.get_library(conn, library_id)
+    try:
+        with db.write_tx() as conn:
+            updated = libs_q.update_library(conn, library_id, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Library {library_id} not found")
     return updated

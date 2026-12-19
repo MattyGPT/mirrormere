@@ -406,6 +406,8 @@ export function SettingsView({
   const vlmMissingGps = boolSetting(settings, 'vlm_infer_missing_gps', true);
   const ocrEnabled = boolSetting(settings, 'ocr_enabled', true);
   const audioTranscriptionEnabled = boolSetting(settings, 'audio_transcription_enabled', false);
+  const petReidEnabled = boolSetting(settings, 'pet_reid_enabled', true);
+  const likenessRefsDefault = boolSetting(settings, 'likeness_refs_default', true);
   const mapOnlineTiles = boolSetting(settings, 'map_online_tiles', false);
   const perfProfile = strSetting(settings, 'performance_profile', 'auto');
   const pauseOnBattery = boolSetting(settings, 'pause_on_battery', true);
@@ -583,6 +585,11 @@ export function SettingsView({
                                   <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)]">
                                     Read-Only
                                   </span>
+                                  {lib.is_inbox && (
+                                    <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)]">
+                                      Drop-In
+                                    </span>
+                                  )}
                                   {lib.asset_count !== undefined && (
                                     <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
                                       {lib.asset_count.toLocaleString()} photos &amp; videos
@@ -630,6 +637,45 @@ export function SettingsView({
                                     tags, crops &amp; edits for Lightroom, Darktable, or DxO)
                                     directly alongside your photos—original image files are still
                                     never modified.
+                                  </p>
+                                </div>
+                                <div className="pt-1 space-y-0.5">
+                                  <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--mm-fg)] cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      aria-label={`Mobile / Syncthing Drop-In Folder for ${lib.name}`}
+                                      data-testid={`library-inbox-checkbox-${lib.id}`}
+                                      checked={Boolean(lib.is_inbox)}
+                                      onChange={async (e) => {
+                                        const isInbox = e.target.checked;
+                                        setSavingKey(`lib-inbox-${lib.id}`);
+                                        try {
+                                          await apiClient.updateLibrary(lib.id, {
+                                            is_inbox: isInbox,
+                                          });
+                                          await onLibrariesChanged();
+                                          showNotice(
+                                            'ok',
+                                            isInbox
+                                              ? `Enabled Mobile / Syncthing Drop-In mode for "${lib.name}"`
+                                              : `Disabled Drop-In mode for "${lib.name}"`,
+                                          );
+                                        } catch (err) {
+                                          showNotice(
+                                            'err',
+                                            `Could not update folder: ${String(err)}`,
+                                          );
+                                        } finally {
+                                          setSavingKey(null);
+                                        }
+                                      }}
+                                      className="accent-[var(--mm-accent)]"
+                                    />
+                                    <span>Mobile / Syncthing Drop-In Folder</span>
+                                  </label>
+                                  <p className="text-[10px] leading-snug text-[var(--mm-fg-muted)] pl-5">
+                                    Waits for synced files to finish writing and skips temporary
+                                    sync files.
                                   </p>
                                 </div>
                               </div>
@@ -1088,6 +1134,29 @@ export function SettingsView({
                           )
                         }
                         className="w-4 h-4 accent-[var(--mm-warning)]"
+                      />
+                    </label>
+
+                    {/* Likeness References Default */}
+                    <label className="flex items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius cursor-pointer">
+                      <div>
+                        <div className="font-medium">Attach Likeness References by Default</div>
+                        <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                          Automatically selects sharp local face crops in the approval dialog when
+                          using Nano Banana 3 so restored and cleaned faces stay authentic.
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        aria-label="Attach Likeness References by Default"
+                        checked={likenessRefsDefault}
+                        onChange={(e) =>
+                          void patchSettings(
+                            { likeness_refs_default: String(e.target.checked) },
+                            `Attach likeness references by default ${e.target.checked ? 'enabled' : 'disabled'}`,
+                          )
+                        }
+                        className="w-4 h-4 accent-[var(--mm-accent)]"
                       />
                     </label>
 
@@ -1670,6 +1739,28 @@ export function SettingsView({
                         )}
                       </div>
                     </div>
+
+                    <label className="flex items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius cursor-pointer">
+                      <div>
+                        <div className="font-medium">Pet Recognition (Local)</div>
+                        <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                          Finds and groups dogs, cats, and other pets privately on your computer so
+                          you can browse them under People &amp; Pets.
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        aria-label="Pet Recognition (Local)"
+                        checked={petReidEnabled}
+                        onChange={(e) =>
+                          void patchSettings(
+                            { pet_reid_enabled: String(e.target.checked) },
+                            `Pet recognition ${e.target.checked ? 'enabled' : 'disabled'}`,
+                          )
+                        }
+                        className="w-4 h-4 accent-[var(--mm-accent)]"
+                      />
+                    </label>
 
                     <label className="flex items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius cursor-pointer">
                       <div>

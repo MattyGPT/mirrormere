@@ -1,0 +1,17 @@
+{
+  "name": "Mirrormere",
+  "short_name": "Mirrormere",
+  "description": "Private, local-first photo library and darkroom",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1a1b26",
+  "theme_color": "#1a1b26",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

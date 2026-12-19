@@ -21,6 +21,7 @@ import {
   Images,
   Info,
   Layers,
+  Lock,
   MapPin,
   Mic,
   Palette,
@@ -35,6 +36,7 @@ import {
   Sparkles,
   Star,
   Trash2,
+  Unlock,
   Upload,
   UserCheck,
   Wand2,
@@ -63,6 +65,7 @@ import {
   type MaskType,
   type ParametricRecipe,
   type PersonSummaryOut,
+  type TasteProfileResponse,
   type VideoTranscriptSegmentOut,
 } from '../api/types';
 import { BeforeAfterSlider } from '../components/BeforeAfterSlider';
@@ -139,6 +142,15 @@ const MASK_TYPE_OPTIONS: Array<{ id: MaskType; label: string }> = [
   { id: 'depth_foreground', label: 'Foreground' },
   { id: 'depth_background', label: 'Depth Background' },
 ];
+
+const LOCKABLE_SLIDER_KEYS = new Set<string>([
+  'exposure_ev',
+  'contrast',
+  'temp_shift',
+  'vibrance',
+  'highlights',
+  'shadows',
+]);
 
 function buildParametricPreviewStyle(
   recipe: ParametricRecipe,
@@ -372,6 +384,15 @@ export function LoupeView({
   const [videoNotice, setVideoNotice] = useState<string | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [activeTranscriptSec, setActiveTranscriptSec] = useState<number | null>(null);
+
+  // Sprint 2C: Personal Taste ("Apply My Style") + Per-Slider Locks + Touch Swipe
+  const [tasteProfile, setTasteProfile] = useState<TasteProfileResponse | null>(null);
+  const [lockedSliders, setLockedSliders] = useState<string[]>([]);
+  const [applyingStyle, setApplyingStyle] = useState(false);
+  const [tasteExplanation, setTasteExplanation] = useState<string | null>(null);
+  const [tasteConfidence, setTasteConfidence] = useState<number | null>(null);
+  const [tasteError, setTasteError] = useState<string | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const activeBurst = externalBurstDetail ?? fetchedBurst;
   const activeBurstFrame: BurstFrameItem | null =
@@ -607,6 +628,9 @@ export function LoupeView({
     setEditNotice(null);
     setCleanupPrompt('');
     setEditsData(null);
+    setTasteExplanation(null);
+    setTasteConfidence(null);
+    setTasteError(null);
     setRecipeDraft(detail?.active_edit_stack?.recipe ?? DEFAULT_PARAMETRIC_RECIPE);
     const firstVariant = detail?.variants?.[0];
     setSelectedVariantId(firstVariant ? firstVariant.id : null);
@@ -637,6 +661,14 @@ export function LoupeView({
       })
       .catch(() => {
         // ignore if LUTs endpoint unavailable in isolated tests
+      });
+    apiClient
+      .getTasteProfile()
+      .then((res) => {
+        if (!cancelled) setTasteProfile(res);
+      })
+      .catch(() => {
+        // ignore if taste endpoint unavailable in isolated tests
       });
     return () => {
       cancelled = true;
@@ -755,6 +787,73 @@ export function LoupeView({
     const fromRecipe = activeMasks.find((m) => m.mask_type === overlayMaskType)?.mask_url;
     return fromRecipe ?? `/media/mask/${summary.id}/${overlayMaskType}`;
   }, [showEditPanel, overlayMaskType, generatedMasks, activeMasks, summary.id]);
+
+  const toggleSliderLock = (sliderKey: string) => {
+    setLockedSliders((prev) =>
+      prev.includes(sliderKey) ? prev.filter((k) => k !== sliderKey) : [...prev, sliderKey],
+    );
+  };
+
+  const handleApplyMyStyle = async () => {
+    setApplyingStyle(true);
+    setTasteError(null);
+    try {
+      const res = await apiClient.predictTasteEdit(summary.id, {
+        locked_sliders: lockedSliders,
+        current_recipe: recipeDraft,
+      });
+      setRecipeDraft((prev) => {
+        const merged: ParametricRecipe = {
+          ...DEFAULT_PARAMETRIC_RECIPE,
+          ...prev,
+          ...res.recipe,
+        };
+        for (const key of lockedSliders) {
+          if (key in prev) {
+            (merged as unknown as Record<string, unknown>)[key] = (
+              prev as unknown as Record<string, unknown>
+            )[key];
+          }
+        }
+        return merged;
+      });
+      setTasteExplanation(res.explanation);
+      setTasteConfidence(res.confidence);
+    } catch (err) {
+      setTasteError(`Could not apply your style: ${String(err)}`);
+    } finally {
+      setApplyingStyle(false);
+    }
+  };
+
+  const handleStageTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'VIDEO')) {
+      touchStartRef.current = null;
+      return;
+    }
+    const touch = e.touches[0];
+    if (touch) {
+      touchStartRef.current = { x: touch.clientX, y: touch.clientY };
+    }
+  };
+
+  const handleStageTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    if (!start) return;
+    const touch = e.changedTouches[0];
+    if (!touch) return;
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    if (Math.abs(dx) >= 50 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      if (dx < 0 && hasNext) {
+        onNext();
+      } else if (dx > 0 && hasPrev) {
+        onPrev();
+      }
+    }
+  };
 
   const handleSaveEdit = async () => {
     setSavingEdit(true);
@@ -1276,7 +1375,12 @@ export function LoupeView({
       <div className="flex-1 flex min-h-0">
         {/* Media Stage + Optional Burst Filmstrip */}
         <div className="flex-1 flex flex-col min-w-0 bg-[#0d0e14]">
-          <div className="flex-1 relative flex items-center justify-center overflow-hidden select-none">
+          <div
+            data-testid="loupe-stage"
+            onTouchStart={handleStageTouchStart}
+            onTouchEnd={handleStageTouchEnd}
+            className="flex-1 relative flex items-center justify-center overflow-hidden select-none"
+          >
             {/* Prev Button */}
             <button
               type="button"
@@ -2166,10 +2270,86 @@ export function LoupeView({
               )}
             </section>
 
+            {/* Personal Taste — Apply My Style (Local) */}
+            <section
+              data-testid="loupe-apply-my-style"
+              className="p-2.5 border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/8 mm-radius space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-accent)]">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>My Darkroom Style</span>
+                </div>
+                {tasteProfile && (
+                  <span className="font-mono-tabular text-[10px] px-1.5 py-0.5 rounded border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)]">
+                    {tasteProfile.ready
+                      ? `${tasteProfile.edit_count} edits`
+                      : `${tasteProfile.edit_count}/${tasteProfile.min_edits_recommended} edits`}
+                  </span>
+                )}
+              </div>
+
+              <p
+                data-testid="taste-profile-summary"
+                className="text-[11px] text-[var(--mm-fg-muted)] leading-snug"
+              >
+                {tasteProfile?.style_summary ||
+                  'Learns your personal editing style locally from your saved edits.'}
+              </p>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="apply-my-style-btn"
+                  disabled={applyingStyle}
+                  onClick={() => void handleApplyMyStyle()}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
+                >
+                  <Wand2 className="w-3.5 h-3.5" />
+                  <span>{applyingStyle ? 'Applying Style…' : 'Apply My Style'}</span>
+                </button>
+                {lockedSliders.length > 0 && (
+                  <span
+                    data-testid="locked-sliders-count"
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-mono-tabular border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)] rounded shrink-0"
+                  >
+                    <Lock className="w-2.5 h-2.5" />
+                    <span>{lockedSliders.length} locked</span>
+                  </span>
+                )}
+              </div>
+
+              {tasteExplanation && (
+                <div
+                  data-testid="taste-explanation"
+                  className="p-2 border border-[var(--mm-success)]/40 bg-[var(--mm-bg)]/80 text-[11px] text-[var(--mm-fg)] rounded space-y-0.5"
+                >
+                  <div className="flex items-center justify-between gap-1 text-[10px] text-[var(--mm-success)] font-medium">
+                    <span>Applied Your Style</span>
+                    {tasteConfidence !== null && (
+                      <span className="font-mono-tabular">
+                        {Math.round(tasteConfidence * 100)}% match
+                      </span>
+                    )}
+                  </div>
+                  <p className="leading-snug text-[var(--mm-fg)]">{tasteExplanation}</p>
+                </div>
+              )}
+
+              {tasteError && (
+                <div className="text-[11px] text-[var(--mm-danger)]">{tasteError}</div>
+              )}
+            </section>
+
             {/* Light & Color Sliders */}
             <section className="space-y-2 pt-3 border-t border-[var(--mm-border)]">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
-                Light &amp; Color
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                  Light &amp; Color
+                </div>
+                <span className="text-[10px] text-[var(--mm-fg-muted)]">
+                  Lock sliders to keep values
+                </span>
               </div>
 
               {(
@@ -2185,31 +2365,66 @@ export function LoupeView({
                   { key: 'vibrance', label: 'Vibrance', min: -100, max: 100, step: 1, unit: '' },
                   { key: 'saturation', label: 'Saturation', min: -100, max: 100, step: 1, unit: '' },
                 ] as const
-              ).map((s) => (
-                <label key={s.key} className="block space-y-0.5">
-                  <div className="flex justify-between text-[11px]">
-                    <span className="text-[var(--mm-fg-muted)]">{s.label}</span>
-                    <span className="font-mono-tabular">
-                      {s.step < 1
-                        ? Number(recipeDraft[s.key]).toFixed(1)
-                        : recipeDraft[s.key]}
-                      {s.unit}
-                    </span>
+              ).map((s) => {
+                const lockable = LOCKABLE_SLIDER_KEYS.has(s.key);
+                const isLocked = lockedSliders.includes(s.key);
+                const inputId = `loupe-slider-${s.key}`;
+                return (
+                  <div key={s.key} className="space-y-0.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <div className="flex items-center gap-1.5">
+                        <label htmlFor={inputId} className="text-[var(--mm-fg-muted)]">
+                          {s.label}
+                        </label>
+                        {lockable && (
+                          <button
+                            type="button"
+                            data-testid={`lock-slider-${s.key}`}
+                            aria-label={`Lock ${s.label}`}
+                            aria-pressed={isLocked}
+                            onClick={() => toggleSliderLock(s.key)}
+                            title={
+                              isLocked
+                                ? `Unlock ${s.label} (Apply My Style will adjust it)`
+                                : `Lock ${s.label} (keep this value when applying your style)`
+                            }
+                            className={`p-0.5 rounded transition-colors ${
+                              isLocked
+                                ? 'text-[var(--mm-warning)] bg-[var(--mm-warning)]/15'
+                                : 'text-[var(--mm-fg-muted)]/60 hover:text-[var(--mm-fg)]'
+                            }`}
+                          >
+                            {isLocked ? (
+                              <Lock className="w-3 h-3" />
+                            ) : (
+                              <Unlock className="w-3 h-3" />
+                            )}
+                          </button>
+                        )}
+                      </div>
+                      <span className="font-mono-tabular">
+                        {s.step < 1
+                          ? Number(recipeDraft[s.key]).toFixed(1)
+                          : recipeDraft[s.key]}
+                        {s.unit}
+                      </span>
+                    </div>
+                    <input
+                      id={inputId}
+                      type="range"
+                      min={s.min}
+                      max={s.max}
+                      step={s.step}
+                      value={recipeDraft[s.key]}
+                      onChange={(e) =>
+                        setRecipeDraft((r) => ({ ...r, [s.key]: Number(e.target.value) }))
+                      }
+                      aria-label={s.label}
+                      className="w-full accent-[var(--mm-accent)]"
+                    />
                   </div>
-                  <input
-                    type="range"
-                    min={s.min}
-                    max={s.max}
-                    step={s.step}
-                    value={recipeDraft[s.key]}
-                    onChange={(e) =>
-                      setRecipeDraft((r) => ({ ...r, [s.key]: Number(e.target.value) }))
-                    }
-                    aria-label={s.label}
-                    className="w-full accent-[var(--mm-accent)]"
-                  />
-                </label>
-              ))}
+                );
+              })}
             </section>
 
             {/* Opt-In Cloud AI Edit & Nano Banana 3 Cleanup */}

@@ -46,6 +46,7 @@ FaceAssignmentState = Literal[
     "user_rejected",
     "ignored_non_face",
 ]
+EntityType = Literal["person", "pet"]
 
 
 class SecretStatus(BaseModel):
@@ -89,6 +90,8 @@ class LibraryOut(BaseModel):
     is_read_only: bool = True
     allow_in_place_xmp: bool = False
     include_videos: bool = True
+    is_inbox: bool = False
+    settle_seconds: int = 5
     last_scan_at: str | None = None
     asset_count: int = 0
     created_at: str
@@ -98,12 +101,16 @@ class LibraryCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     root_path: str = Field(min_length=1)
     include_videos: bool = True
+    is_inbox: bool = False
+    settle_seconds: int = Field(default=5, ge=0, le=3600)
 
 
 class LibraryUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     allow_in_place_xmp: bool | None = None
     include_videos: bool | None = None
+    is_inbox: bool | None = None
+    settle_seconds: int | None = Field(default=None, ge=0, le=3600)
 
 
 class BootstrapResponse(BaseModel):
@@ -239,6 +246,7 @@ class FaceDetectionOut(BaseModel):
     eye_sharpness: float | None = None
     smile_score: float | None = None
     is_blinking: bool = False
+    entity_type: EntityType = "person"
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -406,6 +414,8 @@ class AssetVariantOut(BaseModel):
     model_id: str | None = None
     prompt_text: str | None = None
     source_asset_ids: list[int] = Field(default_factory=list)
+    reference_face_ids: list[int] = Field(default_factory=list)
+    is_ai_generated: bool = True
     rel_path: str
     variant_url: str
     format: Literal["png", "webp", "jpeg", "tiff"] = "png"
@@ -759,6 +769,7 @@ class PersonPrototypeOut(BaseModel):
 class PersonSummaryOut(BaseModel):
     id: int
     name: str
+    entity_type: EntityType = "person"
     face_count: int = 0
     asset_count: int = 0
     suggestion_count: int = 0
@@ -776,6 +787,7 @@ class PersonDetailOut(PersonSummaryOut):
 
 class FaceClusterOut(BaseModel):
     id: int
+    entity_type: EntityType = "person"
     face_count: int
     sample_faces: list[FaceDetectionOut] = Field(default_factory=list)
     suggested_person_id: int | None = None
@@ -800,6 +812,7 @@ class PeopleOverviewResponse(BaseModel):
 
 class PersonCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
+    entity_type: EntityType = "person"
 
 
 class PersonUpdateRequest(BaseModel):
@@ -811,11 +824,13 @@ class PersonUpdateRequest(BaseModel):
 class ClusterNameRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     person_id: int | None = None
+    entity_type: EntityType = "person"
 
 
 class FaceAssignRequest(BaseModel):
     person_id: int | None = None
     new_person_name: str | None = Field(default=None, min_length=1, max_length=120)
+    entity_type: EntityType = "person"
 
 
 class FaceRejectRequest(BaseModel):
@@ -911,6 +926,16 @@ class XmpExportResult(BaseModel):
     skipped_foreign: list[str] = Field(default_factory=list)
 
 
+class LikenessReferenceOut(BaseModel):
+    face_id: int
+    person_id: int
+    person_name: str
+    crop_url: str
+    captured_year: int | None = None
+    eye_sharpness: float | None = None
+    reason: str = ""
+
+
 class CloudEstimateRequest(BaseModel):
     operation_type: CloudOperationType
     asset_ids: list[int] = Field(default_factory=list)
@@ -923,6 +948,8 @@ class CloudEstimateRequest(BaseModel):
     instruction: str | None = Field(default=None, max_length=1000)
     proposal_id: int | None = None
     output_resolution: CloudOutputResolution | None = None
+    attach_likeness_refs: bool = True
+    reference_face_ids: list[int] | None = None
 
 
 class CloudEstimateResponse(BaseModel):
@@ -944,6 +971,7 @@ class CloudEstimateResponse(BaseModel):
     api_key_configured: bool
     exif_stripped: bool = True
     pricing_note: str
+    likeness_references: list[LikenessReferenceOut] = Field(default_factory=list)
 
 
 class CloudApproveRequest(CloudEstimateRequest):
@@ -1285,6 +1313,62 @@ class AskResponse(BaseModel):
     proposed_collection: AskProposedCollection | None = None
     proposed_book: AskProposedBook | None = None
     tool_calls_summary: list[str] = Field(default_factory=list)
+
+
+# ============================================================================
+# Sprint 2C DTOs: Darkroom Briefing, Personal Taste Profile & Static Galleries
+# ============================================================================
+
+
+class DarkroomBriefingResponse(BaseModel):
+    recent_burst_keepers: list[AssetSummary] = Field(default_factory=list)
+    archival_rescue_candidates: list[AssetSummary] = Field(default_factory=list)
+    on_this_day_count: int = 0
+    on_this_day_preview: list[AssetSummary] = Field(default_factory=list)
+    pending_duplicate_groups: int = 0
+    unnamed_clusters: int = 0
+    total_assets: int = 0
+
+
+class TasteProfileResponse(BaseModel):
+    edit_count: int = 0
+    ready: bool = False
+    min_edits_recommended: int = 3
+    median_recipe: ParametricRecipe | None = None
+    style_summary: str = ""
+    top_luts: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class TastePredictRequest(BaseModel):
+    locked_sliders: list[str] = Field(default_factory=list)
+    current_recipe: ParametricRecipe | None = None
+
+
+class TastePredictResponse(BaseModel):
+    asset_id: int
+    recipe: ParametricRecipe
+    confidence: float = Field(ge=0.0, le=1.0)
+    reference_asset_ids: list[int] = Field(default_factory=list)
+    explanation: str = ""
+
+
+class StaticGalleryExportRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+    subtitle: str | None = Field(default=None, max_length=400)
+    output_dir: str | None = None
+    password: str | None = Field(default=None, max_length=200)
+    max_long_edge: int = Field(default=1920, ge=320, le=4096)
+    include_captions: bool = True
+    include_dates: bool = True
+
+
+class StaticGalleryExportResult(BaseModel):
+    collection_id: int
+    output_dir: str
+    index_html_path: str
+    asset_count: int
+    encrypted: bool = False
+    total_bytes: int = 0
 
 
 # ============================================================================

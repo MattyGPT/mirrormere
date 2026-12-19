@@ -20,6 +20,7 @@ import {
   type CloudApprovalLaunch,
   CloudApprovalModal,
 } from './components/CloudApprovalModal';
+import { DarkroomBriefingPanel } from './components/DarkroomBriefingPanel';
 import { LeftNavRail } from './components/LeftNavRail';
 import {
   type ActiveHybridSearch,
@@ -93,6 +94,7 @@ function MirrormereShell() {
   const [collectionsRefreshSeq, setCollectionsRefreshSeq] = useState(0);
   const [offlineMode, setOfflineMode] = useState(false);
   const [mapOnlineTiles, setMapOnlineTiles] = useState(false);
+  const [likenessRefsDefault, setLikenessRefsDefault] = useState(true);
   const [assets, setAssets] = useState<AssetSummary[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -141,6 +143,7 @@ function MirrormereShell() {
   const [commandSearchOpen, setCommandSearchOpen] = useState(false);
   const [askOpen, setAskOpen] = useState(false);
   const [askInitialPrompt, setAskInitialPrompt] = useState<string | null>(null);
+  const [briefingOpen, setBriefingOpen] = useState(false);
   const [pipelineOpen, setPipelineOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState(0);
@@ -363,6 +366,10 @@ function MirrormereShell() {
               if (!cancelled) {
                 const raw = s.settings?.map_online_tiles;
                 setMapOnlineTiles(raw === 'true' || raw === '1');
+                const rawLikeness = s.settings?.likeness_refs_default;
+                if (rawLikeness !== undefined) {
+                  setLikenessRefsDefault(rawLikeness === 'true' || rawLikeness === '1');
+                }
               }
             })
             .catch(() => {});
@@ -530,7 +537,7 @@ function MirrormereShell() {
   // Router Mode Resolution
   const routerMode: RouterMode = helpOpen
     ? 'help'
-    : settingsOpen || cloudApprovalLaunch !== null
+    : settingsOpen || cloudApprovalLaunch !== null || briefingOpen
       ? 'settings'
       : askOpen
         ? 'ask'
@@ -616,6 +623,9 @@ function MirrormereShell() {
     onToggleAsk: () => {
       setAskOpen((prev) => !prev);
     },
+    onToggleBriefing: () => {
+      setBriefingOpen((prev) => !prev);
+    },
     onNavigateView: (view) => {
       setLoupeIndex(null);
       setLoupeSourceAssets(null);
@@ -673,6 +683,8 @@ function MirrormereShell() {
         setSimilarTargetAsset(null);
       } else if (cloudApprovalLaunch !== null) {
         setCloudApprovalLaunch(null);
+      } else if (briefingOpen) {
+        setBriefingOpen(false);
       } else if (askOpen) {
         setAskOpen(false);
       } else if (commandSearchOpen) {
@@ -749,7 +761,7 @@ function MirrormereShell() {
       />
 
       {/* Primary Content Area */}
-      <main className="flex-1 min-w-0 h-full overflow-hidden">
+      <main className="flex-1 min-w-0 h-full overflow-hidden pb-14 md:pb-0">
         {activeView === 'timeline' && (
           <TimelineView
             assets={assets}
@@ -787,6 +799,7 @@ function MirrormereShell() {
             searchMeta={searchMeta}
             onOpenCommandSearch={() => setCommandSearchOpen(true)}
             onOpenAsk={() => setAskOpen(true)}
+            onOpenBriefing={() => setBriefingOpen(true)}
             onClearHybridSearch={() => {
               setHybridSearch(EMPTY_HYBRID_SEARCH);
               setSearchMeta(null);
@@ -996,14 +1009,32 @@ function MirrormereShell() {
               updated.map_online_tiles === 'true' || updated.map_online_tiles === '1',
             );
           }
+          if (updated.likeness_refs_default !== undefined) {
+            setLikenessRefsDefault(
+              updated.likeness_refs_default === 'true' || updated.likeness_refs_default === '1',
+            );
+          }
           void refreshPipeline();
         }}
       />
 
       <ShortcutOverlay open={helpOpen} onClose={() => setHelpOpen(false)} />
 
+      <DarkroomBriefingPanel
+        open={briefingOpen}
+        onClose={() => setBriefingOpen(false)}
+        onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+        onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+        onNavigateView={(view) => {
+          setLoupeIndex(null);
+          setLoupeSourceAssets(null);
+          setActiveView(view);
+        }}
+      />
+
       <CloudApprovalModal
         launch={cloudApprovalLaunch}
+        defaultAttachLikenessRefs={likenessRefsDefault}
         onClose={() => setCloudApprovalLaunch(null)}
         onApproved={() => {
           void refreshPipeline();

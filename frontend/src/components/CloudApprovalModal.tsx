@@ -5,6 +5,7 @@ import {
   Cloud,
   DollarSign,
   KeyRound,
+  ScanFace,
   ShieldCheck,
   Sparkles,
   WifiOff,
@@ -17,6 +18,7 @@ import type {
   CloudEstimateResponse,
   CloudOperationType,
   CloudOutputResolution,
+  LikenessReferenceOut,
 } from '../api/types';
 import { formatCloudModelName, formatCloudStatus } from '../utils/labels';
 
@@ -27,6 +29,7 @@ export interface CloudApprovalLaunch {
   burstGroupId?: number;
   bookId?: number;
   pseudonymizePeople?: boolean;
+  attachLikenessRefs?: boolean;
   instruction?: string;
   proposalId?: number;
   syncExecute?: boolean;
@@ -35,6 +38,7 @@ export interface CloudApprovalLaunch {
 
 interface CloudApprovalModalProps {
   launch: CloudApprovalLaunch | null;
+  defaultAttachLikenessRefs?: boolean;
   onClose: () => void;
   onApproved?: (approval: CloudApprovalOut) => void;
 }
@@ -59,7 +63,12 @@ function operationTitle(op: CloudOperationType): string {
   }
 }
 
-export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprovalModalProps) {
+export function CloudApprovalModal({
+  launch,
+  defaultAttachLikenessRefs = true,
+  onClose,
+  onApproved,
+}: CloudApprovalModalProps) {
   const isSynthesizeOp = launch?.operationType === 'cloud_synthesize_best';
   const isImageOp =
     launch?.operationType === 'cloud_cleanup_nano' ||
@@ -76,6 +85,11 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
   const [pseudonymizePeople, setPseudonymizePeople] = useState<boolean>(
     launch?.pseudonymizePeople ?? true,
   );
+  const [attachLikenessRefs, setAttachLikenessRefs] = useState<boolean>(
+    launch?.attachLikenessRefs ?? defaultAttachLikenessRefs,
+  );
+  const [discoveredRefs, setDiscoveredRefs] = useState<LikenessReferenceOut[]>([]);
+  const [selectedRefFaceIds, setSelectedRefFaceIds] = useState<number[]>([]);
   const [estimate, setEstimate] = useState<CloudEstimateResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -92,9 +106,12 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
     setBaseAssetId(launch.baseAssetId ?? launch.assets[0]?.id ?? null);
     setGuidancePrompt(launch.instruction ?? '');
     setPseudonymizePeople(launch.pseudonymizePeople ?? true);
+    setAttachLikenessRefs(launch.attachLikenessRefs ?? defaultAttachLikenessRefs);
+    setDiscoveredRefs([]);
+    setSelectedRefFaceIds([]);
     setApproval(null);
     setError(null);
-  }, [launch]);
+  }, [launch, defaultAttachLikenessRefs]);
 
   useEffect(() => {
     if (!launch) return;
@@ -115,13 +132,21 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
         burst_group_id: launch.burstGroupId,
         book_id: launch.bookId,
         pseudonymize_people: isBookOp ? pseudonymizePeople : undefined,
+        attach_likeness_refs: isImageOp ? attachLikenessRefs : undefined,
         model_id: modelId,
         instruction: launch.instruction,
         proposal_id: launch.proposalId,
         output_resolution: isImageOp ? resolution : undefined,
       })
       .then((res) => {
-        if (!cancelled) setEstimate(res);
+        if (cancelled) return;
+        setEstimate(res);
+        if (isImageOp && res.likeness_references && res.likeness_references.length > 0) {
+          setDiscoveredRefs(res.likeness_references);
+          setSelectedRefFaceIds((prev) =>
+            prev.length > 0 ? prev : res.likeness_references!.map((r) => r.face_id),
+          );
+        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -136,7 +161,16 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
     return () => {
       cancelled = true;
     };
-  }, [launch, modelId, resolution, isImageOp, isBookOp, pseudonymizePeople, baseAssetId]);
+  }, [
+    launch,
+    modelId,
+    resolution,
+    isImageOp,
+    isBookOp,
+    pseudonymizePeople,
+    attachLikenessRefs,
+    baseAssetId,
+  ]);
 
   if (!launch) return null;
 
@@ -163,6 +197,12 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
       const effectiveBaseId = isSynthesizeOp
         ? (baseAssetId ?? launch.baseAssetId ?? launch.assets[0]?.id)
         : undefined;
+      const effectiveAttachLikeness =
+        isImageOp && discoveredRefs.length > 0
+          ? attachLikenessRefs && selectedRefFaceIds.length > 0
+          : isImageOp
+            ? attachLikenessRefs
+            : undefined;
       const res = await apiClient.approveCloud({
         operation_type: launch.operationType,
         asset_ids: launch.assets.map((a) => a.id),
@@ -170,6 +210,12 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
         burst_group_id: launch.burstGroupId,
         book_id: launch.bookId,
         pseudonymize_people: isBookOp ? pseudonymizePeople : undefined,
+        attach_likeness_refs: effectiveAttachLikeness,
+        reference_face_ids: isImageOp
+          ? effectiveAttachLikeness
+            ? selectedRefFaceIds
+            : []
+          : undefined,
         model_id: modelId,
         proxy_tier: estimate.proxy_tier,
         instruction: effectiveInstruction,
@@ -209,7 +255,7 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius overflow-hidden text-xs"
+        className="w-full max-w-xl max-h-[90vh] flex flex-col border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius overflow-hidden text-xs"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -238,7 +284,7 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
         </div>
 
         {/* Body */}
-        <div className="p-4 space-y-4">
+        <div className="p-4 space-y-4 overflow-y-auto">
           {/* Privacy Guarantee Badge */}
           <div
             data-testid="cloud-privacy-badge"
@@ -391,6 +437,107 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {/* Likeness Reference Picker for Nano Banana 3 */}
+          {isImageOp && discoveredRefs.length > 0 && (
+            <div
+              data-testid="cloud-likeness-references"
+              className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/65 mm-radius space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-[var(--mm-fg)]">
+                  <ScanFace className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                  <span>Likeness References (Keep Faces Authentic)</span>
+                </div>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--mm-fg)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    aria-label="Attach local face references"
+                    checked={attachLikenessRefs}
+                    disabled={Boolean(approval) || submitting}
+                    onChange={(e) => setAttachLikenessRefs(e.target.checked)}
+                    className="accent-[var(--mm-accent)]"
+                  />
+                  <span>Attach local face references</span>
+                </label>
+              </div>
+
+              <div
+                className={`grid grid-cols-1 sm:grid-cols-2 gap-2 transition-opacity ${
+                  attachLikenessRefs ? 'opacity-100' : 'opacity-45'
+                }`}
+              >
+                {discoveredRefs.map((ref) => {
+                  const checked = attachLikenessRefs && selectedRefFaceIds.includes(ref.face_id);
+                  return (
+                    <label
+                      key={ref.face_id}
+                      data-testid={`likeness-ref-card-${ref.face_id}`}
+                      className={`flex items-center gap-2.5 p-2 border mm-radius transition-colors ${
+                        checked
+                          ? 'border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/10'
+                          : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60'
+                      } ${!attachLikenessRefs || approval || submitting ? 'cursor-not-allowed' : 'cursor-pointer'}`}
+                    >
+                      <input
+                        type="checkbox"
+                        aria-label={`Include likeness reference for ${ref.person_name}`}
+                        data-testid={`likeness-ref-checkbox-${ref.face_id}`}
+                        checked={checked}
+                        disabled={!attachLikenessRefs || Boolean(approval) || submitting}
+                        onChange={(e) => {
+                          const isOn = e.target.checked;
+                          setSelectedRefFaceIds((prev) =>
+                            isOn
+                              ? prev.includes(ref.face_id)
+                                ? prev
+                                : [...prev, ref.face_id]
+                              : prev.filter((id) => id !== ref.face_id),
+                          );
+                        }}
+                        className="accent-[var(--mm-accent)] shrink-0"
+                      />
+                      <div className="w-10 h-10 rounded-full overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg)] shrink-0">
+                        {ref.crop_url ? (
+                          <img
+                            src={ref.crop_url}
+                            alt={ref.person_name}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center text-[9px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                            #{ref.face_id}
+                          </div>
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-medium text-[var(--mm-fg)] truncate">
+                            {ref.person_name}
+                          </span>
+                          {ref.captured_year && (
+                            <span className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)] shrink-0">
+                              {ref.captured_year}
+                            </span>
+                          )}
+                        </div>
+                        {ref.reason && (
+                          <div className="text-[10px] text-[var(--mm-fg-muted)] truncate">
+                            {ref.reason}
+                          </div>
+                        )}
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+
+              <p className="text-[10px] text-[var(--mm-fg-muted)] leading-snug">
+                Selected local face crops help Nano Banana 3 preserve exact likeness — never stored
+                or trained on.
+              </p>
             </div>
           )}
 

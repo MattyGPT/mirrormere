@@ -27,6 +27,7 @@ export interface VimRouterCallbacks {
   onFocusSearch?: () => void;
   onToggleCommandSearch?: () => void;
   onToggleAsk?: () => void;
+  onToggleBriefing?: () => void;
   onNavigateView?: (view: NavView) => void;
   onTogglePipeline?: () => void;
   onToggleSettings?: () => void;
@@ -168,6 +169,11 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         if (key === 'p') {
           event.preventDefault();
           cb.onTogglePipeline?.();
+          return;
+        }
+        if (key === 'h') {
+          event.preventDefault();
+          cb.onToggleBriefing?.();
           return;
         }
         if (key === 't') {

@@ -6,6 +6,7 @@ import {
   EyeOff,
   GitMerge,
   Image as ImageIcon,
+  PawPrint,
   Pencil,
   Pin,
   RefreshCw,
@@ -20,6 +21,8 @@ import {
 import { apiClient } from '../api/client';
 import type {
   AssetSummary,
+  EntityType,
+  EntityTypeFilter,
   FaceClusterOut,
   PeopleOverviewResponse,
   PersonDetailOut,
@@ -43,6 +46,7 @@ export function PeopleView({
   onPeopleChanged,
 }: PeopleViewProps) {
   const [overview, setOverview] = useState<PeopleOverviewResponse | null>(null);
+  const [entityFilter, setEntityFilter] = useState<EntityTypeFilter>('all');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -53,6 +57,7 @@ export function PeopleView({
 
   // Cluster naming drafts keyed by cluster.id
   const [clusterNameDrafts, setClusterNameDrafts] = useState<Record<number, string>>({});
+  const [clusterEntityDrafts, setClusterEntityDrafts] = useState<Record<number, EntityType>>({});
   const [clusterAssignDrafts, setClusterAssignDrafts] = useState<Record<number, string>>({});
 
   // Person Detail sub-view
@@ -80,15 +85,17 @@ export function PeopleView({
   const loadOverview = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiClient.getPeople();
+      const res = await apiClient.getPeople(entityFilter);
       setOverview(res);
-      onPeopleChanged?.(res.people ?? []);
+      if (entityFilter === 'all') {
+        onPeopleChanged?.(res.people ?? []);
+      }
     } catch {
       setOverview(null);
     } finally {
       setLoading(false);
     }
-  }, [onPeopleChanged]);
+  }, [entityFilter, onPeopleChanged]);
 
   const loadPersonDetail = useCallback(async (personId: number) => {
     setLoadingDetail(true);
@@ -197,11 +204,17 @@ export function PeopleView({
   const handleNameCluster = async (cluster: FaceClusterOut) => {
     const name = (clusterNameDrafts[cluster.id] ?? '').trim();
     if (!name) return;
+    const explicitType = clusterEntityDrafts[cluster.id];
+    const effectiveType = explicitType ?? cluster.entity_type;
+    const payload =
+      effectiveType && (effectiveType === 'pet' || explicitType !== undefined)
+        ? { name, entity_type: effectiveType }
+        : { name };
     setBusy(`cluster-${cluster.id}`);
     try {
-      const res = await apiClient.nameCluster(cluster.id, { name });
+      const res = await apiClient.nameCluster(cluster.id, payload);
       setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
-      showToast(`Named face group as "${res.person.name}"`);
+      showToast(`Named group as "${res.person.name}"`);
       await loadOverview();
     } finally {
       setBusy(null);
@@ -419,6 +432,12 @@ export function PeopleView({
                 <h1 className="text-sm font-semibold truncate">
                   {personDetail?.name ?? 'Loading…'}
                 </h1>
+                {personDetail?.entity_type === 'pet' && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] shrink-0">
+                    <PawPrint className="w-2.5 h-2.5" />
+                    <span>Pet</span>
+                  </span>
+                )}
                 {personDetail && (
                   <button
                     type="button"
@@ -757,11 +776,48 @@ export function PeopleView({
       data-testid="people-view"
     >
       {/* Top Bar */}
-      <header className="shrink-0 h-11 px-4 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/70 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
+      <header className="shrink-0 min-h-11 px-4 py-1.5 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/70 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0 flex-wrap">
           <div className="flex items-center gap-1.5">
             <Users className="w-4 h-4 text-[var(--mm-accent)]" />
-            <h1 className="text-sm font-semibold">People</h1>
+            <h1 className="text-sm font-semibold">People &amp; Pets</h1>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Filter people and pets"
+            className="flex items-center gap-1 p-0.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius"
+          >
+            {(
+              [
+                { id: 'all', label: 'All' },
+                { id: 'person', label: 'People' },
+                { id: 'pet', label: 'Pets' },
+              ] as const
+            ).map((tab) => {
+              const active = entityFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  data-testid={`people-filter-${tab.id}`}
+                  aria-pressed={active}
+                  onClick={() => {
+                    setSelectedPersonIds([]);
+                    setMergeTargetId(null);
+                    setEntityFilter(tab.id);
+                  }}
+                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                    active
+                      ? 'bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
+                      : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                  }`}
+                >
+                  {tab.id === 'pet' && <PawPrint className="w-3 h-3" />}
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
           </div>
 
           {overview?.stats && (
@@ -880,7 +936,11 @@ export function PeopleView({
             <section className="space-y-3">
               <div className="flex items-center justify-between">
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
-                  Named People ({people.length})
+                  {entityFilter === 'pet'
+                    ? `Named Pets (${people.length})`
+                    : entityFilter === 'person'
+                      ? `Named People (${people.length})`
+                      : `Named People & Pets (${people.length})`}
                 </h2>
                 <span className="text-[11px] text-[var(--mm-fg-muted)]">
                   Select 2+ portraits to merge
@@ -930,7 +990,7 @@ export function PeopleView({
                           }}
                           className="flex flex-col items-center text-center w-full cursor-pointer"
                         >
-                          <div className="w-28 h-28 sm:w-32 sm:h-32 rounded-full overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg)] mb-2.5">
+                          <div className="relative w-28 h-28 sm:w-32 sm:h-32 rounded-full overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg)] mb-2.5">
                             {person.cover_crop_url ? (
                               <img
                                 src={person.cover_crop_url}
@@ -939,12 +999,26 @@ export function PeopleView({
                               />
                             ) : (
                               <div className="w-full h-full flex items-center justify-center text-[var(--mm-fg-muted)]">
-                                <Users className="w-8 h-8 opacity-40" />
+                                {person.entity_type === 'pet' ? (
+                                  <PawPrint className="w-8 h-8 opacity-40" />
+                                ) : (
+                                  <Users className="w-8 h-8 opacity-40" />
+                                )}
                               </div>
                             )}
                           </div>
-                          <div className="text-xs font-semibold truncate max-w-full">
-                            {person.name}
+                          <div className="flex items-center justify-center gap-1 max-w-full">
+                            <span className="text-xs font-semibold truncate">{person.name}</span>
+                            {person.entity_type === 'pet' && (
+                              <span
+                                data-testid={`pet-badge-person-${person.id}`}
+                                title="Pet"
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[9px] font-medium rounded-full border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] shrink-0"
+                              >
+                                <PawPrint className="w-2.5 h-2.5" />
+                                <span>Pet</span>
+                              </span>
+                            )}
                           </div>
                           <div className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
                             {person.asset_count.toLocaleString()} photos
@@ -978,8 +1052,17 @@ export function PeopleView({
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 text-xs">
                           <span className="font-semibold">Group #{cluster.id}</span>
+                          {cluster.entity_type === 'pet' && (
+                            <span
+                              data-testid={`pet-badge-cluster-${cluster.id}`}
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]"
+                            >
+                              <PawPrint className="w-2.5 h-2.5" />
+                              <span>Pet</span>
+                            </span>
+                          )}
                           <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
-                            {cluster.face_count} faces
+                            {cluster.face_count} {cluster.entity_type === 'pet' ? 'photos' : 'faces'}
                           </span>
                           {cluster.suggested_person_name && (
                             <span className="px-1.5 py-0.5 text-[10px] rounded border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)]">
@@ -1027,8 +1110,23 @@ export function PeopleView({
                             e.preventDefault();
                             void handleNameCluster(cluster);
                           }}
-                          className="flex items-center gap-1.5 flex-1 min-w-[180px]"
+                          className="flex items-center gap-1.5 flex-1 min-w-[220px]"
                         >
+                          <select
+                            aria-label={`Type for cluster ${cluster.id}`}
+                            data-testid={`cluster-entity-type-${cluster.id}`}
+                            value={clusterEntityDrafts[cluster.id] ?? cluster.entity_type ?? 'person'}
+                            onChange={(e) =>
+                              setClusterEntityDrafts((prev) => ({
+                                ...prev,
+                                [cluster.id]: e.target.value as EntityType,
+                              }))
+                            }
+                            className="h-7 px-1.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[11px]"
+                          >
+                            <option value="person">Person</option>
+                            <option value="pet">Pet</option>
+                          </select>
                           <input
                             type="text"
                             value={clusterNameDrafts[cluster.id] ?? ''}
@@ -1038,7 +1136,11 @@ export function PeopleView({
                                 [cluster.id]: e.target.value,
                               }))
                             }
-                            placeholder="Name as new person…"
+                            placeholder={
+                              (clusterEntityDrafts[cluster.id] ?? cluster.entity_type) === 'pet'
+                                ? 'Name as pet…'
+                                : 'Name as new person…'
+                            }
                             aria-label={`Name cluster ${cluster.id}`}
                             className="flex-1 h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
                           />

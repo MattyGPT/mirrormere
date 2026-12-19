@@ -92,6 +92,10 @@ async def approve_cloud_endpoint(request: Request, body: CloudApproveRequest) ->
                     payload_dict.setdefault("base_asset_id", body.base_asset_id)
                 if body.operation_type == "cloud_book_curate":
                     payload_dict.setdefault("pseudonymize_people", body.pseudonymize_people)
+                if body.operation_type in ("cloud_cleanup_nano", "cloud_synthesize_best"):
+                    payload_dict.setdefault("attach_likeness_refs", bool(body.attach_likeness_refs))
+                    if body.reference_face_ids is not None:
+                        payload_dict.setdefault("reference_face_ids", list(body.reference_face_ids))
     except CloudGuardrailError as exc:
         _raise_for_guardrail(exc)
     except ValueError as exc:

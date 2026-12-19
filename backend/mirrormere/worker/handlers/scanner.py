@@ -216,9 +216,17 @@ def is_ignored_dir_name(name: str) -> bool:
     return name.startswith(".") or name.lower() in IGNORED_DIR_NAMES
 
 
+def is_sync_temp_filename(name: str) -> bool:
+    """Return True for Syncthing and partial sync/download temp filenames."""
+    low = name.lower()
+    if low.startswith(".syncthing.") or low.startswith("~syncthing~"):
+        return True
+    return low.endswith((".syncthing.tmp", ".tmp", ".part", ".crdownload"))
+
+
 def is_ignored_file_name(name: str) -> bool:
-    """Return True for hidden dotfiles and known OS thumbnail/clutter filenames."""
-    return name.startswith(".") or name.lower() in IGNORED_FILE_NAMES
+    """Return True for hidden dotfiles, sync temp files, and known OS thumbnail/clutter filenames."""
+    return name.startswith(".") or name.lower() in IGNORED_FILE_NAMES or is_sync_temp_filename(name)
 
 
 def _matches_ignore_globs(rel_posix: str, ignore_globs: list[str]) -> bool:
@@ -272,12 +280,19 @@ def scan_directory_tree(
     *,
     include_videos: bool = True,
     ignore_globs: list[str] | None = None,
+    settle_seconds: float = 0.0,
+    now_epoch: float | None = None,
 ) -> tuple[list[DiscoveredFile], int]:
     """Iteratively walk root_path with os.scandir(), returning (media_files, dir_count)."""
     resolved_root = root_path.expanduser().resolve()
     globs = ignore_globs or []
     discovered: list[DiscoveredFile] = []
     dir_count = 0
+    settle_s = max(0.0, float(settle_seconds))
+    settle_cutoff_ns: int | None = None
+    if settle_s > 0.0:
+        ref_now = time.time() if now_epoch is None else float(now_epoch)
+        settle_cutoff_ns = int((ref_now - settle_s) * 1_000_000_000)
 
     # Iterative stack avoids recursion limits on deep folder trees
     stack: list[tuple[Path, str]] = [(resolved_root, "")]
@@ -335,6 +350,14 @@ def scan_directory_tree(
                 st = entry.stat(follow_symlinks=False)
             except OSError as exc:
                 logger.warning("Cannot stat file %s: %s", entry.path, exc)
+                continue
+
+            if settle_cutoff_ns is not None and int(st.st_mtime_ns) > settle_cutoff_ns:
+                logger.debug(
+                    "Skipping recently modified inbox file %s (still settling within %.1fs)",
+                    entry.path,
+                    settle_s,
+                )
                 continue
 
             discovered.append(
@@ -607,7 +630,8 @@ def reconcile_library(
     with db.write_tx() as wconn:
         lib_row = wconn.execute(
             """
-            SELECT id, root_path, include_videos, ignore_globs_json, is_available
+            SELECT id, root_path, include_videos, ignore_globs_json, is_available,
+                   is_inbox, settle_seconds
             FROM libraries
             WHERE id = ?
             """,
@@ -629,6 +653,12 @@ def reconcile_library(
     root_path = Path(str(lib_row["root_path"])).expanduser()
     include_videos = bool(lib_row["include_videos"])
     ignore_globs = _parse_ignore_globs(lib_row["ignore_globs_json"])
+    is_inbox = bool(lib_row["is_inbox"])
+    inbox_settle_seconds = (
+        max(0, int(lib_row["settle_seconds"]))
+        if is_inbox and lib_row["settle_seconds"] is not None
+        else 0
+    )
 
     # Check if root mount/directory is available before walking
     if not root_path.is_dir() or not os.access(root_path, os.R_OK | os.X_OK):
@@ -673,6 +703,7 @@ def reconcile_library(
         root_path,
         include_videos=include_videos,
         ignore_globs=ignore_globs,
+        settle_seconds=float(inbox_settle_seconds),
     )
     disk_by_rel: dict[str, DiscoveredFile] = {f.rel_path: f for f in discovered_files}
 
@@ -1039,7 +1070,11 @@ def ingest_single_path(
     """Ingest or update a single file inside a library (used by watchdog ingest_asset jobs)."""
     with db.read_conn() as rconn:
         lib = rconn.execute(
-            "SELECT id, root_path, include_videos, ignore_globs_json FROM libraries WHERE id = ?",
+            """
+            SELECT id, root_path, include_videos, ignore_globs_json, is_inbox, settle_seconds
+            FROM libraries
+            WHERE id = ?
+            """,
             (library_id,),
         ).fetchone()
     if lib is None:
@@ -1083,6 +1118,16 @@ def ingest_single_path(
         st = target.stat()
     except OSError:
         return None
+
+    if bool(lib["is_inbox"]):
+        settle_s = max(0, int(lib["settle_seconds"] or 0))
+        if settle_s > 0 and st.st_mtime > (time.time() - settle_s):
+            logger.debug(
+                "Skipping inbox file %s (mtime within %ds settle window)",
+                target,
+                settle_s,
+            )
+            return None
 
     item = DiscoveredFile(
         rel_path=rel_path,

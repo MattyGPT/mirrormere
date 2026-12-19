@@ -19,7 +19,9 @@ from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries.assets import sync_asset_search_doc
 from mirrormere.db.queries.jobs import enqueue_job
+from mirrormere.db.queries.settings import get_setting
 from mirrormere.models import LlamaModelInfo, LlamaProbeResponse, VlmPhotoAnalysis
+from mirrormere.worker.handlers.pets import is_pet_tag_list
 from mirrormere.worker.handlers.proxies import ensure_proxy
 
 logger = logging.getLogger(__name__)
@@ -751,6 +753,19 @@ def process_vlm_tag(
                 job_type="text_embed",
                 dedupe_key=f"text_embed:{asset_id}",
                 priority=80,
+                asset_id=asset_id,
+            )
+
+        pet_reid_enabled = (
+            (get_setting(wconn, "pet_reid_enabled", "true") or "true").strip().lower() == "true"
+        )
+        if pet_reid_enabled and is_pet_tag_list([*analysis.tags, *analysis.subjects]):
+            enqueue_job(
+                wconn,
+                lane="face_cpu",
+                job_type="pet_detect",
+                dedupe_key=f"pet_detect:{asset_id}",
+                priority=120,
                 asset_id=asset_id,
             )
 

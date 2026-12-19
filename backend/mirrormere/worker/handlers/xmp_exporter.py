@@ -19,6 +19,7 @@ from mirrormere.db.queries.edits_cloud import (
     get_active_edit_stack,
     update_edit_stack_shadow_xmp,
 )
+from mirrormere.db.queries.settings import get_setting
 from mirrormere.models import (
     AssetDetail,
     ParametricRecipe,
@@ -29,6 +30,10 @@ from mirrormere.models import (
 logger = logging.getLogger(__name__)
 
 MIRRORMERE_CREATOR_TOOL = "Mirrormere"
+IPTC_EXT_NS = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
+IPTC_TRAINED_ALGORITHMIC_MEDIA = (
+    "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
+)
 
 
 def _fmt_signed_int(val: float) -> str:
@@ -96,10 +101,11 @@ def render_xmp_xml(
     recipe: ParametricRecipe | None,
     *,
     include_crs: bool = True,
+    include_ai_provenance: bool = True,
 ) -> str:
     """Render standards-compliant Adobe/Darktable/DxO RDF/XML XMP sidecar content.
 
-    Emits standard xmp:, dc:, lr:, photoshop:, mwg-rs:Regions, and crs:* tags.
+    Emits standard xmp:, dc:, lr:, photoshop:, mwg-rs:Regions, crs:*, and optional iptcExt:DigitalSourceType tags.
     Never emits fragile binary darktable:history blobs.
     """
     attrs: list[tuple[str, str]] = [
@@ -115,6 +121,14 @@ def render_xmp_xml(
         ("xmp:CreatorTool", MIRRORMERE_CREATOR_TOOL),
         ("xmp:Rating", str(int(asset_detail.rating))),
     ]
+
+    has_active_ai_variant = any(
+        v.is_active and v.is_ai_generated and v.status != "deleted"
+        for v in asset_detail.variants
+    )
+    if include_ai_provenance and has_active_ai_variant:
+        attrs.append(("xmlns:iptcExt", IPTC_EXT_NS))
+        attrs.append(("iptcExt:DigitalSourceType", IPTC_TRAINED_ALGORITHMIC_MEDIA))
 
     if asset_detail.flag == "pick":
         attrs.append(("xmp:Label", "Green"))
@@ -290,11 +304,15 @@ def write_shadow_xmp(db: Database, config: BootstrapConfig, asset_id: int) -> Pa
         assert row is not None
         dir_path = str(row["dir_path"]).strip("/")
         stem = str(row["stem"])
+        xmp_ai_provenance = (
+            (get_setting(rconn, "xmp_ai_provenance", "true") or "true").strip().lower() == "true"
+        )
 
     xml_str = render_xmp_xml(
         detail,
         active_stack.recipe if active_stack is not None else None,
         include_crs=True,
+        include_ai_provenance=xmp_ai_provenance,
     )
     rel_parts = [str(detail.library_id)]
     if dir_path:
@@ -335,6 +353,9 @@ def export_xmp_assets(
     records: list[dict[str, object]] = []
 
     with db.read_conn() as rconn:
+        xmp_ai_provenance = (
+            (get_setting(rconn, "xmp_ai_provenance", "true") or "true").strip().lower() == "true"
+        )
         for aid in unique_ids:
             detail = get_asset_detail(rconn, aid)
             if detail is None:
@@ -412,6 +433,7 @@ def export_xmp_assets(
             detail,
             active_stack.recipe if active_stack is not None else None,
             include_crs=True,
+            include_ai_provenance=xmp_ai_provenance,
         )
 
         if req.mode == "in_place":

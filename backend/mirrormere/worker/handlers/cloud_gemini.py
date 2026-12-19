@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -32,9 +33,15 @@ from mirrormere.db.queries.edits_cloud import (
     record_ai_usage,
     validate_cloud_approval,
 )
+from mirrormere.db.queries.faces import (
+    resolve_likeness_references_by_face_ids,
+    select_likeness_references,
+)
 from mirrormere.models import ParametricRecipe, clamp_ai_parametric_recipe
 from mirrormere.secrets import GEMINI_API_KEY_NAME, get_secret
+from mirrormere.worker.handlers.faces import ensure_face_crop
 from mirrormere.worker.handlers.proxies import ensure_proxy
+from mirrormere.worker.handlers.taste_profile import compute_taste_profile
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +87,7 @@ class CloudTransport(Protocol):
         image_bytes: bytes,
         mime_type: str,
         output_resolution: str,
+        reference_images: list[tuple[bytes, str]] | None = None,
     ) -> CloudImageResponse: ...
 
     def generate_image_synthesis(
@@ -89,6 +97,7 @@ class CloudTransport(Protocol):
         instruction: str,
         images: list[tuple[bytes, str]],
         output_resolution: str = "2K",
+        reference_images: list[tuple[bytes, str]] | None = None,
     ) -> CloudImageResponse: ...
 
     def list_models(self) -> list[dict[str, Any]]: ...
@@ -152,15 +161,28 @@ class GoogleGenAITransport:
         image_bytes: bytes,
         mime_type: str,
         output_resolution: str,
+        reference_images: list[tuple[bytes, str]] | None = None,
     ) -> CloudImageResponse:
         from google.genai import types
 
         client = self._client()
-        contents: list[Any] = [
+        ref_list = list(reference_images or [])
+        prompt_text = (
             f"Perform targeted photorealistic cleanup preserving all natural details. "
-            f"Target output resolution: {output_resolution}. Instruction: {instruction}",
+            f"Target output resolution: {output_resolution}. Instruction: {instruction}"
+        )
+        if ref_list:
+            prompt_text += (
+                f" Identity-lock: {len(ref_list)} verified likeness reference crop(s) follow the target frame. "
+                "Strictly preserve exact facial identity, eye shape, skin tone, and authentic likeness; "
+                "never hallucinate or alter facial features."
+            )
+        contents: list[Any] = [
+            prompt_text,
             types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
         ]
+        for ref_bytes, ref_mime in ref_list:
+            contents.append(types.Part.from_bytes(data=ref_bytes, mime_type=ref_mime))
         config = types.GenerateContentConfig(
             response_modalities=["IMAGE"],
         )
@@ -213,6 +235,7 @@ class GoogleGenAITransport:
         instruction: str,
         images: list[tuple[bytes, str]],
         output_resolution: str = "2K",
+        reference_images: list[tuple[bytes, str]] | None = None,
     ) -> CloudImageResponse:
         from google.genai import types
 
@@ -221,6 +244,7 @@ class GoogleGenAITransport:
 
         client = self._client()
         frame_count = len(images)
+        ref_list = list(reference_images or [])
         prompt = (
             f"You are a restrained editorial photo retoucher performing multi-frame Best Take synthesis "
             f"across {frame_count} nearly identical photographs captured moments apart. "
@@ -232,9 +256,17 @@ class GoogleGenAITransport:
             f"Target output resolution: {output_resolution}. "
             f"Guidance: {instruction}"
         )
+        if ref_list:
+            prompt += (
+                f" Identity-lock: after the {frame_count} burst frames, {len(ref_list)} verified likeness "
+                "reference portrait crop(s) are attached to ground exact facial structure, eye shape, and identity. "
+                "Use those reference crops strictly to keep every subject's likeness 100% authentic."
+            )
         contents: list[Any] = [prompt]
         for img_bytes, mime in images:
             contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
+        for ref_bytes, ref_mime in ref_list:
+            contents.append(types.Part.from_bytes(data=ref_bytes, mime_type=ref_mime))
 
         config = types.GenerateContentConfig(
             response_modalities=["IMAGE"],
@@ -394,6 +426,84 @@ def load_stripped_proxy_bytes(
     # strip=True guarantees 0 EXIF, 0 GPS, 0 IPTC, 0 XMP, and 0 ICC metadata bytes
     jpeg_bytes: bytes = img.write_to_buffer(".jpg", Q=88, strip=True)
     return jpeg_bytes, int(img.width), int(img.height), "image/jpeg"
+
+
+def load_stripped_face_crop_bytes(
+    db: Database,
+    config: BootstrapConfig,
+    face_id: int,
+) -> tuple[bytes, str]:
+    """Load local 160x160 face crop and strip ALL metadata via pyvips(..., strip=True)."""
+    crop_path = ensure_face_crop(db, config, face_id)
+    img = pyvips.Image.thumbnail(
+        str(crop_path),
+        160,
+        size=pyvips.enums.Size.DOWN,
+        linear=False,
+    )
+    if img.interpretation != "srgb":
+        with contextlib.suppress(Exception):
+            img = img.colourspace("srgb")
+    if img.bands == 4:
+        img = img.flatten(background=[0, 0, 0])
+    # strip=True guarantees 0 EXIF, 0 GPS, 0 IPTC, 0 XMP, and 0 ICC metadata bytes
+    jpeg_bytes: bytes = img.write_to_buffer(".jpg", Q=88, strip=True)
+    return jpeg_bytes, "image/jpeg"
+
+
+def _transport_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if callable `fn` accepts keyword argument `kwarg` or `**kwargs`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg:
+            return True
+    return False
+
+
+def _resolve_and_load_likeness_references(
+    db: Database,
+    config: BootstrapConfig,
+    asset_ids: list[int],
+    payload: dict[str, Any],
+) -> tuple[list[int], list[tuple[bytes, str]], str]:
+    """Resolve likeness reference crops, load strictly EXIF-stripped 160x160 bytes & identity-lock prompt."""
+    if not bool(payload.get("attach_likeness_refs", True)):
+        return [], [], ""
+
+    raw_ref_ids = payload.get("reference_face_ids")
+    with db.read_conn() as rconn:
+        if raw_ref_ids is not None:
+            explicit_ids = [int(x) for x in raw_ref_ids]
+            refs = resolve_likeness_references_by_face_ids(rconn, explicit_ids)
+        else:
+            refs = select_likeness_references(rconn, asset_ids)
+
+    if not refs:
+        return [], [], ""
+
+    loaded_ids: list[int] = []
+    ref_images: list[tuple[bytes, str]] = []
+    for ref in refs:
+        try:
+            crop_bytes, crop_mime = load_stripped_face_crop_bytes(db, config, ref.face_id)
+        except Exception as exc:
+            logger.warning("Skipping likeness reference face_id=%d: %s", ref.face_id, exc)
+            continue
+        loaded_ids.append(ref.face_id)
+        ref_images.append((crop_bytes, crop_mime))
+
+    if not loaded_ids:
+        return [], [], ""
+
+    guidance = (
+        f"Identity-lock guidance: {len(loaded_ids)} verified likeness reference face crop(s) "
+        "are attached alongside the target photo(s). Preserve exact facial geometry, eyes, skin tone, "
+        "and authentic identity of every pictured subject without altering or hallucinating likeness."
+    )
+    return loaded_ids, ref_images, guidance
 
 
 def _write_variant_png_atomic(
@@ -834,6 +944,13 @@ def execute_cloud_job(
             if user_hint:
                 prompt += f" User note: {user_hint}"
 
+            taste_profile = compute_taste_profile(db)
+            if taste_profile.ready and taste_profile.style_summary:
+                prompt += (
+                    f" User's established personal taste profile ({taste_profile.edit_count} accepted edits): "
+                    f"{taste_profile.style_summary}. Respect this restrained personal aesthetic."
+                )
+
             resp = active_transport.generate_json(
                 model_id,
                 prompt,
@@ -915,13 +1032,32 @@ def execute_cloud_job(
             output_resolution = str(payload.get("output_resolution") or ("2K" if proxy_tier == "loupe_2560" else "1K"))
             proposal_id = int(payload["proposal_id"]) if payload.get("proposal_id") is not None else None
 
-            img_resp = active_transport.generate_image_cleanup(
-                model_id,
-                instruction,
-                proxy_blobs[0][1],
-                proxy_blobs[0][4],
-                output_resolution,
+            ref_face_ids, ref_images, identity_guidance = _resolve_and_load_likeness_references(
+                db, config, [target_asset_id], payload
             )
+            effective_instruction = (
+                f"{instruction} {identity_guidance}".strip() if identity_guidance else instruction
+            )
+            ref_bytes_total = sum(len(b[0]) for b in ref_images)
+
+            cleanup_fn = active_transport.generate_image_cleanup
+            if _transport_accepts_kwarg(cleanup_fn, "reference_images"):
+                img_resp = cleanup_fn(
+                    model_id,
+                    effective_instruction,
+                    proxy_blobs[0][1],
+                    proxy_blobs[0][4],
+                    output_resolution,
+                    reference_images=ref_images or None,
+                )
+            else:
+                img_resp = cleanup_fn(
+                    model_id,
+                    effective_instruction,
+                    proxy_blobs[0][1],
+                    proxy_blobs[0][4],
+                    output_resolution,
+                )
             latency_ms = int((time.monotonic() - t0) * 1000)
 
             rel_path, target_path, w_out, h_out, byte_size, digest = _write_variant_png_atomic(
@@ -939,7 +1075,7 @@ def execute_cloud_job(
                     operation_type=job_type,
                     proxy_width=first_w,
                     proxy_height=first_h,
-                    proxy_bytes=total_proxy_bytes,
+                    proxy_bytes=total_proxy_bytes + ref_bytes_total,
                     input_tokens=img_resp.input_tokens,
                     output_tokens=img_resp.output_tokens,
                     image_tokens=img_resp.image_tokens,
@@ -963,6 +1099,8 @@ def execute_cloud_job(
                     usage_ledger_id=ledger_id,
                     model_id=model_id,
                     prompt_text=instruction,
+                    reference_face_ids=ref_face_ids or None,
+                    is_ai_generated=True,
                     status="accepted",
                     is_active=True,
                 )
@@ -974,6 +1112,7 @@ def execute_cloud_job(
                 "variant_id": variant.id,
                 "variant_url": f"/media/variant/{variant.id}",
                 "variant_path": str(target_path),
+                "reference_face_ids": ref_face_ids,
                 "usage_ledger_id": ledger_id,
             }
 
@@ -1002,12 +1141,30 @@ def execute_cloud_job(
                 or ("2K" if proxy_tier == "loupe_2560" else "1K")
             )
 
-            img_resp = active_transport.generate_image_synthesis(
-                model_id=model_id,
-                instruction=instruction,
-                images=[(b[1], b[4]) for b in ordered_blobs],
-                output_resolution=output_resolution,
+            ref_face_ids, ref_images, identity_guidance = _resolve_and_load_likeness_references(
+                db, config, ordered_asset_ids, payload
             )
+            effective_instruction = (
+                f"{instruction} {identity_guidance}".strip() if identity_guidance else instruction
+            )
+            ref_bytes_total = sum(len(b[0]) for b in ref_images)
+
+            synth_fn = active_transport.generate_image_synthesis
+            if _transport_accepts_kwarg(synth_fn, "reference_images"):
+                img_resp = synth_fn(
+                    model_id=model_id,
+                    instruction=effective_instruction,
+                    images=[(b[1], b[4]) for b in ordered_blobs],
+                    output_resolution=output_resolution,
+                    reference_images=ref_images or None,
+                )
+            else:
+                img_resp = synth_fn(
+                    model_id=model_id,
+                    instruction=effective_instruction,
+                    images=[(b[1], b[4]) for b in ordered_blobs],
+                    output_resolution=output_resolution,
+                )
             latency_ms = int((time.monotonic() - t0) * 1000)
 
             rel_path, target_path, w_out, h_out, byte_size, digest = _write_variant_png_atomic(
@@ -1025,7 +1182,7 @@ def execute_cloud_job(
                     operation_type=job_type,
                     proxy_width=ordered_blobs[0][2],
                     proxy_height=ordered_blobs[0][3],
-                    proxy_bytes=total_proxy_bytes,
+                    proxy_bytes=total_proxy_bytes + ref_bytes_total,
                     input_tokens=img_resp.input_tokens,
                     output_tokens=img_resp.output_tokens,
                     image_tokens=img_resp.image_tokens,
@@ -1049,6 +1206,8 @@ def execute_cloud_job(
                     model_id=model_id,
                     prompt_text=instruction,
                     source_asset_ids=ordered_asset_ids,
+                    reference_face_ids=ref_face_ids or None,
+                    is_ai_generated=True,
                     status="accepted",
                     is_active=True,
                 )
@@ -1058,6 +1217,7 @@ def execute_cloud_job(
                 "operation_type": job_type,
                 "base_asset_id": base_asset_id,
                 "source_asset_ids": ordered_asset_ids,
+                "reference_face_ids": ref_face_ids,
                 "variant_id": variant.id,
                 "variant_url": f"/media/variant/{variant.id}",
                 "variant_path": str(target_path),

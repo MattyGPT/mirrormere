@@ -15,6 +15,7 @@ import {
   Settings,
   Sparkles,
   Star,
+  Sunrise,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -71,6 +72,7 @@ interface TimelineViewProps {
   searchMeta?: { mode: SearchMode; queryMs: number } | null;
   onOpenCommandSearch?: () => void;
   onOpenAsk?: () => void;
+  onOpenBriefing?: () => void;
   onClearHybridSearch?: () => void;
   manualCollections?: CollectionOut[];
   onAddSelectedToCollection?: (collectionId: number, assetId: number) => Promise<void> | void;
@@ -130,6 +132,7 @@ export function TimelineView({
   searchMeta = null,
   onOpenCommandSearch,
   onOpenAsk,
+  onOpenBriefing,
   onClearHybridSearch,
   manualCollections = [],
   onAddSelectedToCollection,
@@ -447,6 +450,19 @@ export function TimelineView({
               className="px-2 h-7 text-[11px] font-mono-tabular border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] mm-radius"
             >
               Ctrl+K
+            </button>
+          )}
+
+          {onOpenBriefing && (
+            <button
+              type="button"
+              onClick={onOpenBriefing}
+              data-testid="topbar-briefing-button"
+              title="Darkroom Briefing — 100% local (g h)"
+              className="inline-flex items-center gap-1 px-2 h-7 text-[11px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] hover:text-[var(--mm-accent)] mm-radius transition-colors"
+            >
+              <Sunrise className="w-3.5 h-3.5 text-[var(--mm-warning)]" />
+              <span>Briefing</span>
             </button>
           )}
 

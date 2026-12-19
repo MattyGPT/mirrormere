@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   FolderKanban,
+  Globe,
   Plus,
   Sparkles,
   Trash2,
@@ -16,6 +17,7 @@ import type {
   SmartRuleField,
   SmartRuleOp,
 } from '../api/types';
+import { StaticGalleryModal } from '../components/StaticGalleryModal';
 import {
   formatCollectionKind,
   formatFlagLabel,
@@ -117,6 +119,7 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
   const [selectedCollection, setSelectedCollection] = useState<CollectionOut | null>(null);
   const [detailAssets, setDetailAssets] = useState<AssetSummary[]>([]);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [galleryModalOpen, setGalleryModalOpen] = useState(false);
 
   // New Collection Modal State
   const [createOpen, setCreateOpen] = useState(false);
@@ -243,14 +246,25 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void handleDeleteCollection(selectedCollection.id)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/12 mm-radius"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>Delete</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="collection-export-gallery-btn"
+              onClick={() => setGalleryModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>Export Web Gallery</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleDeleteCollection(selectedCollection.id)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/12 mm-radius"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Delete</span>
+            </button>
+          </div>
         </header>
 
         <div className="flex-1 overflow-y-auto p-4">
@@ -299,6 +313,12 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
             </div>
           )}
         </div>
+
+        <StaticGalleryModal
+          open={galleryModalOpen}
+          collection={selectedCollection}
+          onClose={() => setGalleryModalOpen(false)}
+        />
       </div>
     );
   }

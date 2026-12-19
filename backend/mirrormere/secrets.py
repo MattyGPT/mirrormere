@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import secrets as _stdlib_secrets
 import stat
 import tempfile
 from pathlib import Path
@@ -17,6 +18,7 @@ from mirrormere.models import SecretStatus
 
 KEYRING_SERVICE = APP_SLUG
 GEMINI_API_KEY_NAME = "gemini_api_key"
+TAILSCALE_AUTH_TOKEN_NAME = "tailscale_bearer_token"
 
 
 def mask_secret_hint(value: str | None) -> str | None:
@@ -158,3 +160,29 @@ def get_secret_status(
     if not val:
         return SecretStatus(configured=False, hint=None)
     return SecretStatus(configured=True, hint=mask_secret_hint(val))
+
+
+def ensure_or_rotate_bearer_token(
+    *,
+    rotate: bool = False,
+    data_dir: Path | None = None,
+    use_keyring: bool = True,
+) -> str:
+    """Return existing Tailscale bearer token or generate & persist a fresh URL-safe 256-bit token."""
+    if not rotate:
+        existing = get_secret(
+            TAILSCALE_AUTH_TOKEN_NAME,
+            data_dir=data_dir,
+            use_keyring=use_keyring,
+        )
+        if existing:
+            return existing
+
+    token = _stdlib_secrets.token_urlsafe(32)
+    set_secret(
+        TAILSCALE_AUTH_TOKEN_NAME,
+        token,
+        data_dir=data_dir,
+        use_keyring=use_keyring,
+    )
+    return token

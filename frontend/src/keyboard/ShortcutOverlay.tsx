@@ -48,6 +48,7 @@ const GROUPS: ShortcutGroup[] = [
       { keys: ['g b'], desc: 'Go to Photo Books' },
       { keys: ['g o'], desc: 'Go to On This Day memories' },
       { keys: ['g d'], desc: 'Go to Duplicates review' },
+      { keys: ['g h'], desc: 'Open Darkroom Briefing (local)' },
       { keys: ['g p'], desc: 'Toggle Background Tasks drawer' },
     ],
   },

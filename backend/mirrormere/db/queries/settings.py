@@ -117,7 +117,7 @@ def export_non_secret_settings(conn: sqlite3.Connection) -> SettingsExportPayloa
     """Export all non-secret app_settings as portable JSON (explicitly excluding API keys/secrets)."""
     all_settings = get_all_settings(conn)
     exported: dict[str, str] = {}
-    excluded: list[str] = ["gemini_api_key"]
+    excluded: list[str] = ["gemini_api_key", "tailscale_bearer_token"]
     for key, val in all_settings.items():
         if key in RESERVED_KEYS:
             continue

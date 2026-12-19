@@ -87,8 +87,8 @@ def expand_setting_aliases(updates: dict[str, str]) -> dict[str, str]:
         key = str(raw_key).strip()
         if not key:
             continue
-        # Never allow secrets to be stored in plain app_settings
-        if "api_key" in key.lower() or "secret" in key.lower():
+        # Never allow secrets or auth tokens to be stored in plain app_settings
+        if "api_key" in key.lower() or "secret" in key.lower() or "bearer_token" in key.lower():
             continue
         val = str(raw_val)
         expanded[key] = val
@@ -105,8 +105,15 @@ def expand_setting_aliases(updates: dict[str, str]) -> dict[str, str]:
             "true" if expanded["theme_mode"].strip().lower() == "omarchy" else "false"
         )
 
-    # Normalize Sprint 2A/2B boolean toggles cleanly
-    for bool_key in ("ocr_enabled", "map_online_tiles", "audio_transcription_enabled"):
+    # Normalize Sprint 2A/2B/2C boolean toggles cleanly
+    for bool_key in (
+        "ocr_enabled",
+        "map_online_tiles",
+        "audio_transcription_enabled",
+        "pet_reid_enabled",
+        "likeness_refs_default",
+        "xmp_ai_provenance",
+    ):
         if bool_key in expanded:
             expanded[bool_key] = (
                 "true" if expanded[bool_key].strip().lower() in ("true", "1", "yes") else "false"
@@ -120,7 +127,9 @@ def mirror_setting_aliases(raw_settings: dict[str, str]) -> dict[str, str]:
     mirrored = {
         k: v
         for k, v in raw_settings.items()
-        if "api_key" not in k.lower() and "secret" not in k.lower()
+        if "api_key" not in k.lower()
+        and "secret" not in k.lower()
+        and "bearer_token" not in k.lower()
     }
     for fe_key, db_key in SETTING_KEY_ALIASES:
         if fe_key not in mirrored and db_key in mirrored:
@@ -132,13 +141,16 @@ def mirror_setting_aliases(raw_settings: dict[str, str]) -> dict[str, str]:
         theme_mode = mirrored.get("theme_mode", "omarchy").strip().lower()
         mirrored["omarchy_theme_sync"] = "true" if theme_mode == "omarchy" else "false"
 
-    # Sprint 2A/2B defaults when absent from older snapshots
+    # Sprint 2A/2B/2C defaults when absent from older snapshots
     mirrored.setdefault("ocr_enabled", "true")
     mirrored.setdefault("map_online_tiles", "false")
     mirrored.setdefault("visual_embed_model", "Qdrant/clip-ViT-B-32-vision")
     mirrored.setdefault("visual_text_model", "Qdrant/clip-ViT-B-32-text")
     mirrored.setdefault("audio_transcription_enabled", "false")
     mirrored.setdefault("whisper_model", "large-v3-turbo")
+    mirrored.setdefault("pet_reid_enabled", "true")
+    mirrored.setdefault("likeness_refs_default", "true")
+    mirrored.setdefault("xmp_ai_provenance", "true")
 
     return mirrored
 

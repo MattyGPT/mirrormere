@@ -5,10 +5,11 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from mirrormere.models import LibraryCreate, LibraryOut
+from mirrormere.models import LibraryCreate, LibraryOut, LibraryUpdate
 
 
 def _row_to_library(row: sqlite3.Row) -> LibraryOut:
+    keys = set(row.keys())
     return LibraryOut(
         id=int(row["id"]),
         name=str(row["name"]),
@@ -17,6 +18,12 @@ def _row_to_library(row: sqlite3.Row) -> LibraryOut:
         is_read_only=bool(row["is_read_only"]),
         allow_in_place_xmp=bool(row["allow_in_place_xmp"]),
         include_videos=bool(row["include_videos"]),
+        is_inbox=bool(row["is_inbox"]) if "is_inbox" in keys else False,
+        settle_seconds=(
+            int(row["settle_seconds"])
+            if "settle_seconds" in keys and row["settle_seconds"] is not None
+            else 5
+        ),
         last_scan_at=row["last_scan_at"],
         asset_count=int(row["asset_count"]),
         created_at=str(row["created_at"]),
@@ -35,6 +42,8 @@ def list_libraries(conn: sqlite3.Connection) -> list[LibraryOut]:
             lib.is_read_only,
             lib.allow_in_place_xmp,
             lib.include_videos,
+            lib.is_inbox,
+            lib.settle_seconds,
             lib.last_scan_at,
             lib.created_at,
             (
@@ -62,6 +71,8 @@ def get_library(conn: sqlite3.Connection, library_id: int) -> LibraryOut | None:
             lib.is_read_only,
             lib.allow_in_place_xmp,
             lib.include_videos,
+            lib.is_inbox,
+            lib.settle_seconds,
             lib.last_scan_at,
             lib.created_at,
             (
@@ -83,16 +94,68 @@ def create_library(conn: sqlite3.Connection, data: LibraryCreate) -> LibraryOut:
     normalized_root = str(Path(data.root_path).expanduser().resolve())
     cur = conn.execute(
         """
-        INSERT INTO libraries (name, root_path, include_videos)
-        VALUES (?, ?, ?)
+        INSERT INTO libraries (name, root_path, include_videos, is_inbox, settle_seconds)
+        VALUES (?, ?, ?, ?, ?)
         RETURNING id
         """,
-        (data.name.strip(), normalized_root, 1 if data.include_videos else 0),
+        (
+            data.name.strip(),
+            normalized_root,
+            1 if data.include_videos else 0,
+            1 if data.is_inbox else 0,
+            max(0, int(data.settle_seconds)),
+        ),
     )
     lib_id = int(cur.fetchone()["id"])
     created = get_library(conn, lib_id)
     assert created is not None
     return created
+
+
+def update_library(
+    conn: sqlite3.Connection,
+    library_id: int,
+    data: LibraryUpdate,
+) -> LibraryOut | None:
+    """Update mutable metadata and Syncthing inbox settings on a configured library."""
+    existing = get_library(conn, library_id)
+    if existing is None:
+        return None
+
+    updates: list[str] = []
+    params: list[object] = []
+
+    if data.name is not None:
+        cleaned = data.name.strip()
+        if not cleaned:
+            raise ValueError("Library name must not be empty")
+        updates.append("name = ?")
+        params.append(cleaned)
+    if data.allow_in_place_xmp is not None:
+        updates.append("allow_in_place_xmp = ?")
+        params.append(1 if data.allow_in_place_xmp else 0)
+    if data.include_videos is not None:
+        updates.append("include_videos = ?")
+        params.append(1 if data.include_videos else 0)
+    if data.is_inbox is not None:
+        updates.append("is_inbox = ?")
+        params.append(1 if data.is_inbox else 0)
+    if data.settle_seconds is not None:
+        updates.append("settle_seconds = ?")
+        params.append(max(0, int(data.settle_seconds)))
+
+    if not updates:
+        return existing
+
+    updates.append("updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
+    params.append(library_id)
+    conn.execute(f"UPDATE libraries SET {', '.join(updates)} WHERE id = ?", params)
+    return get_library(conn, library_id)
+
+
+def list_inbox_libraries(conn: sqlite3.Connection) -> list[LibraryOut]:
+    """Return all available libraries marked as Syncthing drop-in inboxes."""
+    return [lib for lib in list_libraries(conn) if lib.is_inbox and lib.is_available]
 
 
 def delete_library(conn: sqlite3.Connection, library_id: int) -> bool:

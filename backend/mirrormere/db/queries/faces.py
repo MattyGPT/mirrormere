@@ -18,8 +18,10 @@ from mirrormere.db.queries.assets import (
 )
 from mirrormere.models import (
     AssetListResponse,
+    EntityType,
     FaceClusterOut,
     FaceDetectionOut,
+    LikenessReferenceOut,
     PeopleOverviewResponse,
     PeopleStatsOut,
     PersonDetailOut,
@@ -36,6 +38,14 @@ DEFAULT_SUGGEST_MAX_DIST = 0.48  # cosine sim >= 0.52
 DEFAULT_MIN_MARGIN = 0.06
 DEFAULT_MAX_EXEMPLARS = 5
 _MIN_PROTOTYPE_DIVERSITY_DIST = 0.12
+_VALID_ENTITY_TYPES = frozenset({"person", "pet"})
+
+
+def _validate_entity_type(entity_type: str) -> EntityType:
+    cleaned = str(entity_type).strip().lower()
+    if cleaned not in _VALID_ENTITY_TYPES:
+        raise ValueError(f"Unsupported entity_type: {entity_type!r} (expected 'person' or 'pet')")
+    return cleaned  # type: ignore[return-value]
 
 
 class UndoExecutionResult(UndoResponse):
@@ -133,10 +143,12 @@ def upsert_face_detection(
     eye_sharpness: float | None = None,
     smile_score: float | None = None,
     is_blinking: bool = False,
+    entity_type: EntityType = "person",
     model_id: str = "insightface/buffalo_l",
     model_config_id: int | None = None,
 ) -> int:
     """Insert a face detection + L2-normalized 512-d vector into face_detections and vec_face_embeddings."""
+    valid_entity_type = _validate_entity_type(entity_type)
     _, norm_bytes = _normalize_embedding_bytes(embedding_f32)
     mc_id = (
         model_config_id
@@ -155,9 +167,9 @@ def upsert_face_detection(
             det_score, quality_score, cluster_eligible,
             face_pixel_size, yaw_deg, pitch_deg, roll_deg,
             face_crop_rel_path, embedding_f32,
-            ear_min, eye_sharpness, smile_score, is_blinking
+            ear_min, eye_sharpness, smile_score, is_blinking, entity_type
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING id
         """,
         (
@@ -181,6 +193,7 @@ def upsert_face_detection(
             float(eye_sharpness) if eye_sharpness is not None else None,
             float(smile_score) if smile_score is not None else None,
             1 if is_blinking else 0,
+            valid_entity_type,
         ),
     )
     face_id = int(cur.fetchone()["id"])
@@ -235,6 +248,11 @@ def _row_to_face_out(row: sqlite3.Row) -> FaceDetectionOut:
     eye_sharpness = row["eye_sharpness"] if "eye_sharpness" in keys else None
     smile_score = row["smile_score"] if "smile_score" in keys else None
     is_blinking = bool(row["is_blinking"]) if "is_blinking" in keys else False
+    entity_type: EntityType = (
+        row["entity_type"]
+        if "entity_type" in keys and row["entity_type"] in _VALID_ENTITY_TYPES
+        else "person"
+    )
     return FaceDetectionOut(
         id=fid,
         asset_id=int(row["asset_id"]),
@@ -266,6 +284,7 @@ def _row_to_face_out(row: sqlite3.Row) -> FaceDetectionOut:
         eye_sharpness=float(eye_sharpness) if eye_sharpness is not None else None,
         smile_score=float(smile_score) if smile_score is not None else None,
         is_blinking=is_blinking,
+        entity_type=entity_type,
     )
 
 
@@ -291,7 +310,8 @@ _FACE_SELECT_SQL = """
         fd.ear_min,
         fd.eye_sharpness,
         fd.smile_score,
-        fd.is_blinking
+        fd.is_blinking,
+        fd.entity_type
     FROM face_detections fd
     LEFT JOIN people p ON p.id = fd.person_id
     LEFT JOIN people sp ON sp.id = fd.suggested_person_id
@@ -303,15 +323,32 @@ def get_face_detection(conn: sqlite3.Connection, face_id: int) -> FaceDetectionO
     return _row_to_face_out(row) if row is not None else None
 
 
-def list_asset_faces(conn: sqlite3.Connection, asset_id: int) -> list[FaceDetectionOut]:
-    rows = conn.execute(
-        f"""
-        {_FACE_SELECT_SQL}
-        WHERE fd.asset_id = ?
-        ORDER BY fd.bbox_x ASC, fd.id ASC
-        """,
-        (asset_id,),
-    ).fetchall()
+def list_asset_faces(
+    conn: sqlite3.Connection,
+    asset_id: int,
+    *,
+    entity_type: EntityType | None = None,
+) -> list[FaceDetectionOut]:
+    if entity_type is not None:
+        et = _validate_entity_type(entity_type)
+        rows = conn.execute(
+            f"""
+            {_FACE_SELECT_SQL}
+            WHERE fd.asset_id = ?
+              AND fd.entity_type = ?
+            ORDER BY fd.bbox_x ASC, fd.id ASC
+            """,
+            (asset_id, et),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"""
+            {_FACE_SELECT_SQL}
+            WHERE fd.asset_id = ?
+            ORDER BY fd.bbox_x ASC, fd.id ASC
+            """,
+            (asset_id,),
+        ).fetchall()
     return [_row_to_face_out(r) for r in rows]
 
 
@@ -321,6 +358,7 @@ def _get_person_summary_row(conn: sqlite3.Connection, person_id: int) -> PersonS
         SELECT
             p.id,
             p.display_name,
+            p.entity_type,
             p.cover_face_id,
             p.is_favorite,
             p.created_at,
@@ -349,9 +387,15 @@ def _get_person_summary_row(conn: sqlite3.Connection, person_id: int) -> PersonS
     if row is None:
         return None
     cover_id = int(row["cover_face_id"]) if row["cover_face_id"] is not None else None
+    et: EntityType = (
+        row["entity_type"]
+        if row["entity_type"] in _VALID_ENTITY_TYPES
+        else "person"
+    )
     return PersonSummaryOut(
         id=int(row["id"]),
         name=str(row["display_name"]),
+        entity_type=et,
         face_count=int(row["face_count"]),
         asset_count=int(row["asset_count"]),
         suggestion_count=int(row["suggestion_count"]),
@@ -605,7 +649,7 @@ def match_face_to_people(
     """Match a face detection against multi-prototype person centroids respecting negative constraints."""
     face = conn.execute(
         """
-        SELECT id, asset_id, embedding_f32, assignment_state, cluster_eligible, person_id
+        SELECT id, asset_id, embedding_f32, assignment_state, cluster_eligible, person_id, entity_type
         FROM face_detections
         WHERE id = ?
         """,
@@ -614,6 +658,11 @@ def match_face_to_people(
     if face is None:
         raise ValueError(f"Face {face_id} not found")
 
+    face_entity_type: EntityType = (
+        face["entity_type"]
+        if face["entity_type"] in _VALID_ENTITY_TYPES
+        else "person"
+    )
     state = str(face["assignment_state"])
     if state in ("user_confirmed", "ignored_non_face") or not bool(face["cluster_eligible"]):
         return {
@@ -624,9 +673,21 @@ def match_face_to_people(
             "changed_asset_ids": [],
         }
 
-    # Check if any person prototypes exist before querying vec_person_centroids
-    proto_count = int(conn.execute("SELECT COUNT(*) FROM person_prototypes").fetchone()[0])
-    if proto_count == 0:
+    # Check if any prototypes exist for this entity_type before querying
+    typed_proto_count = int(
+        conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM person_prototypes pp
+            JOIN people p ON p.id = pp.person_id
+            WHERE p.entity_type = ?
+              AND p.merged_into_person_id IS NULL
+              AND p.is_hidden = 0
+            """,
+            (face_entity_type,),
+        ).fetchone()[0]
+    )
+    if typed_proto_count == 0:
         return {
             "face_id": face_id,
             "state": state,
@@ -635,39 +696,72 @@ def match_face_to_people(
             "changed_asset_ids": [],
         }
 
-    k_probe = min(max(proto_count, 1), 30)
-    rows = conn.execute(
-        """
-        WITH centroid_hits AS MATERIALIZED (
-            SELECT prototype_id, person_id, distance
-            FROM vec_person_centroids
-            WHERE embedding MATCH ?
-              AND k = ?
-            ORDER BY distance ASC
-        )
-        SELECT
-            ch.person_id,
-            MIN(ch.distance) AS best_dist
-        FROM centroid_hits ch
-        JOIN people p ON p.id = ch.person_id
-        WHERE p.merged_into_person_id IS NULL
-          AND p.is_hidden = 0
-          AND NOT EXISTS (
-              SELECT 1 FROM person_negative_constraints neg
-              WHERE neg.face_id = ? AND neg.rejected_person_id = ch.person_id
-          )
-        GROUP BY ch.person_id
-        ORDER BY best_dist ASC
-        LIMIT 2
-        """,
-        (face["embedding_f32"], k_probe, face_id),
-    ).fetchall()
+    total_proto_count = int(conn.execute("SELECT COUNT(*) FROM person_prototypes").fetchone()[0])
+    if total_proto_count <= 64:
+        k_probe = max(total_proto_count, 1)
+        rows = conn.execute(
+            """
+            WITH centroid_hits AS MATERIALIZED (
+                SELECT prototype_id, person_id, distance
+                FROM vec_person_centroids
+                WHERE embedding MATCH ?
+                  AND k = ?
+                ORDER BY distance ASC
+            )
+            SELECT
+                ch.person_id,
+                MIN(ch.distance) AS best_dist
+            FROM centroid_hits ch
+            JOIN people p ON p.id = ch.person_id
+            WHERE p.entity_type = ?
+              AND p.merged_into_person_id IS NULL
+              AND p.is_hidden = 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM person_negative_constraints neg
+                  WHERE neg.face_id = ? AND neg.rejected_person_id = ch.person_id
+              )
+            GROUP BY ch.person_id
+            ORDER BY best_dist ASC
+            LIMIT 2
+            """,
+            (face["embedding_f32"], k_probe, face_entity_type, face_id),
+        ).fetchall()
+        ranked_hits: list[tuple[int, float]] = [
+            (int(r["person_id"]), float(r["best_dist"])) for r in rows
+        ]
+    else:
+        # Exact cosine scan filtered strictly by entity_type (prevents cross-entity truncation)
+        q_vec, _ = _normalize_embedding_bytes(face["embedding_f32"])
+        proto_rows = conn.execute(
+            """
+            SELECT pp.person_id, pp.embedding_f32
+            FROM person_prototypes pp
+            JOIN people p ON p.id = pp.person_id
+            WHERE p.entity_type = ?
+              AND p.merged_into_person_id IS NULL
+              AND p.is_hidden = 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM person_negative_constraints neg
+                  WHERE neg.face_id = ? AND neg.rejected_person_id = pp.person_id
+              )
+            """,
+            (face_entity_type, face_id),
+        ).fetchall()
+        best_by_person: dict[int, float] = {}
+        for pr in proto_rows:
+            p_vec, _ = _normalize_embedding_bytes(pr["embedding_f32"])
+            dist = float(max(0.0, 1.0 - float(np.dot(q_vec, p_vec))))
+            pid = int(pr["person_id"])
+            prev = best_by_person.get(pid)
+            if prev is None or dist < prev:
+                best_by_person[pid] = dist
+        ranked_hits = sorted(best_by_person.items(), key=lambda kv: (kv[1], kv[0]))[:2]
 
     asset_id = int(face["asset_id"])
     old_person_id = int(face["person_id"]) if face["person_id"] is not None else None
     changed_asset_ids: list[int] = []
 
-    if not rows:
+    if not ranked_hits:
         conn.execute(
             """
             UPDATE face_detections
@@ -694,9 +788,8 @@ def match_face_to_people(
             "changed_asset_ids": changed_asset_ids,
         }
 
-    best_person = int(rows[0]["person_id"])
-    best_dist = float(rows[0]["best_dist"])
-    second_dist = float(rows[1]["best_dist"]) if len(rows) > 1 else 2.0
+    best_person, best_dist = ranked_hits[0]
+    second_dist = ranked_hits[1][1] if len(ranked_hits) > 1 else 2.0
     margin = second_dist - best_dist
     confidence = round(max(0.0, min(1.0, 1.0 - best_dist)), 4)
 
@@ -799,7 +892,8 @@ def _snapshot_faces(conn: sqlite3.Connection, face_ids: list[int]) -> list[dict[
     rows = conn.execute(
         f"""
         SELECT id, asset_id, cluster_id, person_id, assignment_state,
-               assignment_confidence, suggested_person_id, suggestion_confidence, is_exemplar
+               assignment_confidence, suggested_person_id, suggestion_confidence, is_exemplar,
+               entity_type
         FROM face_detections
         WHERE id IN ({ph})
         ORDER BY id ASC
@@ -817,7 +911,7 @@ def _snapshot_people(conn: sqlite3.Connection, person_ids: list[int]) -> list[di
     rows = conn.execute(
         f"""
         SELECT id, display_name, sort_name, cover_face_id, is_hidden,
-               is_favorite, merged_into_person_id
+               is_favorite, merged_into_person_id, entity_type
         FROM people
         WHERE id IN ({ph})
         ORDER BY id ASC
@@ -834,7 +928,8 @@ def _snapshot_clusters(conn: sqlite3.Connection, cluster_ids: list[int]) -> list
     ph = ",".join("?" for _ in uniq)
     rows = conn.execute(
         f"""
-        SELECT id, person_id, status, face_count, suggested_person_id, suggestion_confidence
+        SELECT id, person_id, status, face_count, suggested_person_id, suggestion_confidence,
+               entity_type
         FROM face_clusters
         WHERE id IN ({ph})
         ORDER BY id ASC
@@ -889,23 +984,34 @@ def _sync_assets_search_docs(conn: sqlite3.Connection, asset_ids: set[int]) -> l
     return changed
 
 
-def _create_person_row(conn: sqlite3.Connection, name: str) -> int:
+def _create_person_row(
+    conn: sqlite3.Connection,
+    name: str,
+    *,
+    entity_type: EntityType = "person",
+) -> int:
     cleaned = name.strip()
     if not cleaned:
         raise ValueError("Person name must not be empty")
+    valid_et = _validate_entity_type(entity_type)
     cur = conn.execute(
         """
-        INSERT INTO people (display_name, sort_name)
-        VALUES (?, ?)
+        INSERT INTO people (display_name, sort_name, entity_type)
+        VALUES (?, ?, ?)
         RETURNING id
         """,
-        (cleaned, cleaned.lower()),
+        (cleaned, cleaned.lower(), valid_et),
     )
     return int(cur.fetchone()["id"])
 
 
-def create_person(conn: sqlite3.Connection, name: str) -> PersonSummaryOut:
-    pid = _create_person_row(conn, name)
+def create_person(
+    conn: sqlite3.Connection,
+    name: str,
+    *,
+    entity_type: EntityType = "person",
+) -> PersonSummaryOut:
+    pid = _create_person_row(conn, name, entity_type=entity_type)
     summary = _get_person_summary_row(conn, pid)
     assert summary is not None
     return summary
@@ -916,40 +1022,84 @@ def create_person(conn: sqlite3.Connection, name: str) -> PersonSummaryOut:
 # ============================================================================
 
 
-def list_people_overview(conn: sqlite3.Connection) -> PeopleOverviewResponse:
-    """Return active named people, unreviewed clusters, latest undo batch, and aggregate stats."""
-    person_rows = conn.execute(
-        """
-        SELECT id FROM people
-        WHERE is_hidden = 0 AND merged_into_person_id IS NULL
-        ORDER BY is_favorite DESC, (confirmed_face_count + auto_face_count) DESC, sort_name ASC, id ASC
-        """
-    ).fetchall()
+def list_people_overview(
+    conn: sqlite3.Connection,
+    *,
+    entity_type: EntityType | None = None,
+) -> PeopleOverviewResponse:
+    """Return active named people/pets, unreviewed clusters, latest undo batch, and aggregate stats."""
+    et_filter = _validate_entity_type(entity_type) if entity_type is not None else None
+
+    if et_filter is not None:
+        person_rows = conn.execute(
+            """
+            SELECT id FROM people
+            WHERE is_hidden = 0
+              AND merged_into_person_id IS NULL
+              AND entity_type = ?
+            ORDER BY is_favorite DESC, (confirmed_face_count + auto_face_count) DESC, sort_name ASC, id ASC
+            """,
+            (et_filter,),
+        ).fetchall()
+    else:
+        person_rows = conn.execute(
+            """
+            SELECT id FROM people
+            WHERE is_hidden = 0 AND merged_into_person_id IS NULL
+            ORDER BY is_favorite DESC, (confirmed_face_count + auto_face_count) DESC, sort_name ASC, id ASC
+            """
+        ).fetchall()
     people: list[PersonSummaryOut] = []
     for r in person_rows:
         summary = _get_person_summary_row(conn, int(r["id"]))
         if summary is not None:
             people.append(summary)
 
-    cluster_rows = conn.execute(
-        """
-        SELECT
-            fc.id,
-            fc.face_count,
-            fc.suggested_person_id,
-            sp.display_name AS suggested_person_name,
-            fc.suggestion_confidence
-        FROM face_clusters fc
-        LEFT JOIN people sp ON sp.id = fc.suggested_person_id
-        WHERE fc.status = 'unreviewed'
-          AND fc.person_id IS NULL
-        ORDER BY fc.face_count DESC, fc.id ASC
-        """
-    ).fetchall()
+    if et_filter is not None:
+        cluster_rows = conn.execute(
+            """
+            SELECT
+                fc.id,
+                fc.entity_type,
+                fc.face_count,
+                fc.suggested_person_id,
+                sp.display_name AS suggested_person_name,
+                fc.suggestion_confidence
+            FROM face_clusters fc
+            LEFT JOIN people sp ON sp.id = fc.suggested_person_id
+            WHERE fc.status = 'unreviewed'
+              AND fc.person_id IS NULL
+              AND fc.entity_type = ?
+            ORDER BY fc.face_count DESC, fc.id ASC
+            """,
+            (et_filter,),
+        ).fetchall()
+    else:
+        cluster_rows = conn.execute(
+            """
+            SELECT
+                fc.id,
+                fc.entity_type,
+                fc.face_count,
+                fc.suggested_person_id,
+                sp.display_name AS suggested_person_name,
+                fc.suggestion_confidence
+            FROM face_clusters fc
+            LEFT JOIN people sp ON sp.id = fc.suggested_person_id
+            WHERE fc.status = 'unreviewed'
+              AND fc.person_id IS NULL
+            ORDER BY fc.face_count DESC, fc.id ASC
+            """
+        ).fetchall()
 
     clusters: list[FaceClusterOut] = []
     for cr in cluster_rows:
         cid = int(cr["id"])
+        cluster_et: EntityType = (
+            cr["entity_type"]
+            if cr["entity_type"] in _VALID_ENTITY_TYPES
+            else "person"
+        )
         sample_rows = conn.execute(
             f"""
             {_FACE_SELECT_SQL}
@@ -975,6 +1125,7 @@ def list_people_overview(conn: sqlite3.Connection) -> PeopleOverviewResponse:
         clusters.append(
             FaceClusterOut(
                 id=cid,
+                entity_type=cluster_et,
                 face_count=live_count,
                 sample_faces=[_row_to_face_out(sr) for sr in sample_rows],
                 suggested_person_id=(
@@ -1005,16 +1156,30 @@ def list_people_overview(conn: sqlite3.Connection) -> PeopleOverviewResponse:
     ).fetchone()
     latest_undo = str(undo_row["batch_uuid"]) if undo_row is not None else None
 
-    counts = conn.execute(
-        """
-        SELECT
-            COUNT(*) AS total_faces,
-            COALESCE(SUM(CASE WHEN assignment_state IN ('auto_assigned', 'user_confirmed') THEN 1 ELSE 0 END), 0) AS assigned_faces,
-            COALESCE(SUM(CASE WHEN assignment_state = 'auto_suggested' THEN 1 ELSE 0 END), 0) AS suggested_faces
-        FROM face_detections
-        WHERE assignment_state != 'ignored_non_face'
-        """
-    ).fetchone()
+    if et_filter is not None:
+        counts = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_faces,
+                COALESCE(SUM(CASE WHEN assignment_state IN ('auto_assigned', 'user_confirmed') THEN 1 ELSE 0 END), 0) AS assigned_faces,
+                COALESCE(SUM(CASE WHEN assignment_state = 'auto_suggested' THEN 1 ELSE 0 END), 0) AS suggested_faces
+            FROM face_detections
+            WHERE assignment_state != 'ignored_non_face'
+              AND entity_type = ?
+            """,
+            (et_filter,),
+        ).fetchone()
+    else:
+        counts = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_faces,
+                COALESCE(SUM(CASE WHEN assignment_state IN ('auto_assigned', 'user_confirmed') THEN 1 ELSE 0 END), 0) AS assigned_faces,
+                COALESCE(SUM(CASE WHEN assignment_state = 'auto_suggested' THEN 1 ELSE 0 END), 0) AS suggested_faces
+            FROM face_detections
+            WHERE assignment_state != 'ignored_non_face'
+            """
+        ).fetchone()
 
     stats = PeopleStatsOut(
         total_faces=int(counts["total_faces"]),
@@ -1207,13 +1372,24 @@ def name_cluster(
     *,
     name: str | None = None,
     person_id: int | None = None,
+    entity_type: EntityType | None = None,
 ) -> dict[str, Any]:
-    """Name an unnamed cluster as a new person or merge it into an existing person."""
-    cluster = conn.execute("SELECT id FROM face_clusters WHERE id = ?", (cluster_id,)).fetchone()
+    """Name an unnamed cluster as a new person/pet or merge it into an existing person/pet."""
+    cluster = conn.execute(
+        "SELECT id, entity_type FROM face_clusters WHERE id = ?",
+        (cluster_id,),
+    ).fetchone()
     if cluster is None:
         raise ValueError(f"Face cluster {cluster_id} not found")
     if person_id is None and (not name or not name.strip()):
         raise ValueError("Either name or person_id must be provided")
+
+    cluster_et: EntityType = (
+        cluster["entity_type"]
+        if cluster["entity_type"] in _VALID_ENTITY_TYPES
+        else "person"
+    )
+    effective_et = _validate_entity_type(entity_type) if entity_type is not None else cluster_et
 
     face_rows = conn.execute(
         """
@@ -1230,14 +1406,22 @@ def name_cluster(
     created_person_ids: list[int] = []
     people_to_snap = set(old_person_ids)
     if person_id is not None:
-        existing = conn.execute("SELECT id FROM people WHERE id = ?", (person_id,)).fetchone()
+        existing = conn.execute(
+            "SELECT id, entity_type FROM people WHERE id = ?",
+            (person_id,),
+        ).fetchone()
         if existing is None:
             raise ValueError(f"Person {person_id} not found")
+        existing_et = str(existing["entity_type"])
+        if existing_et != effective_et:
+            raise ValueError(
+                f"Entity type mismatch: cluster is {effective_et!r} but target {person_id} is {existing_et!r}"
+            )
         target_person_id = int(person_id)
         people_to_snap.add(target_person_id)
     else:
         assert name is not None
-        target_person_id = _create_person_row(conn, name)
+        target_person_id = _create_person_row(conn, name, entity_type=effective_et)
         created_person_ids.append(target_person_id)
 
     snapshot = {
@@ -1254,6 +1438,7 @@ def name_cluster(
             """
             UPDATE face_detections
             SET person_id = ?,
+                entity_type = ?,
                 assignment_state = 'user_confirmed',
                 assignment_confidence = 1.0,
                 suggested_person_id = NULL,
@@ -1261,7 +1446,7 @@ def name_cluster(
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             WHERE id = ?
             """,
-            (target_person_id, fid),
+            (target_person_id, effective_et, fid),
         )
         _sync_vec_face_row(conn, fid)
 
@@ -1269,11 +1454,12 @@ def name_cluster(
         """
         UPDATE face_clusters
         SET person_id = ?,
+            entity_type = ?,
             status = 'named',
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ?
         """,
-        (target_person_id, cluster_id),
+        (target_person_id, effective_et, cluster_id),
     )
 
     for pid in sorted(old_person_ids | {target_person_id}):
@@ -1369,10 +1555,11 @@ def assign_face(
     *,
     person_id: int | None = None,
     new_person_name: str | None = None,
+    entity_type: EntityType | None = None,
 ) -> dict[str, Any]:
-    """Assign a single face to an existing person or create a new person."""
+    """Assign a single face/pet crop to an existing person/pet or create a new one."""
     face = conn.execute(
-        "SELECT id, asset_id, person_id, cluster_id FROM face_detections WHERE id = ?",
+        "SELECT id, asset_id, person_id, cluster_id, entity_type FROM face_detections WHERE id = ?",
         (face_id,),
     ).fetchone()
     if face is None:
@@ -1380,18 +1567,34 @@ def assign_face(
     if person_id is None and (not new_person_name or not new_person_name.strip()):
         raise ValueError("Either person_id or new_person_name must be provided")
 
+    face_et: EntityType = (
+        face["entity_type"]
+        if face["entity_type"] in _VALID_ENTITY_TYPES
+        else "person"
+    )
+    effective_et = _validate_entity_type(entity_type) if entity_type is not None else face_et
+
     old_pid = int(face["person_id"]) if face["person_id"] is not None else None
     created_person_ids: list[int] = []
     people_to_snap = {old_pid} if old_pid is not None else set()
 
     if person_id is not None:
-        if conn.execute("SELECT 1 FROM people WHERE id = ?", (person_id,)).fetchone() is None:
+        existing = conn.execute(
+            "SELECT id, entity_type FROM people WHERE id = ?",
+            (person_id,),
+        ).fetchone()
+        if existing is None:
             raise ValueError(f"Person {person_id} not found")
+        existing_et = str(existing["entity_type"])
+        if existing_et != effective_et:
+            raise ValueError(
+                f"Entity type mismatch: face is {effective_et!r} but target {person_id} is {existing_et!r}"
+            )
         target_pid = int(person_id)
         people_to_snap.add(target_pid)
     else:
         assert new_person_name is not None
-        target_pid = _create_person_row(conn, new_person_name)
+        target_pid = _create_person_row(conn, new_person_name, entity_type=effective_et)
         created_person_ids.append(target_pid)
 
     # If user explicitly assigns to a previously rejected person, remove that negative constraint
@@ -1425,6 +1628,7 @@ def assign_face(
         """
         UPDATE face_detections
         SET person_id = ?,
+            entity_type = ?,
             assignment_state = 'user_confirmed',
             assignment_confidence = 1.0,
             suggested_person_id = NULL,
@@ -1432,7 +1636,7 @@ def assign_face(
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ?
         """,
-        (target_pid, face_id),
+        (target_pid, effective_et, face_id),
     )
     _sync_vec_face_row(conn, face_id)
 
@@ -1736,15 +1940,33 @@ def merge_people(
     source_person_ids: list[int],
     target_person_id: int,
 ) -> dict[str, Any]:
-    """Merge one or more source people into target_person_id in a single undoable batch."""
+    """Merge one or more source people/pets into target_person_id in a single undoable batch."""
     sources = [int(pid) for pid in dict.fromkeys(source_person_ids) if int(pid) != int(target_person_id)]
     if not sources:
         raise ValueError("source_person_ids must contain at least one person distinct from target_person_id")
-    if conn.execute("SELECT 1 FROM people WHERE id = ?", (target_person_id,)).fetchone() is None:
+    target_row = conn.execute(
+        "SELECT id, entity_type FROM people WHERE id = ?",
+        (target_person_id,),
+    ).fetchone()
+    if target_row is None:
         raise ValueError(f"Target person {target_person_id} not found")
+    target_et = str(target_row["entity_type"])
+
+    ph_src = ",".join("?" for _ in sources)
+    src_rows = conn.execute(
+        f"SELECT id, entity_type FROM people WHERE id IN ({ph_src})",
+        sources,
+    ).fetchall()
+    if len(src_rows) != len(sources):
+        raise ValueError("One or more source_person_ids do not exist")
+    for sr in src_rows:
+        if str(sr["entity_type"]) != target_et:
+            raise ValueError(
+                f"Cannot merge entity_type={sr['entity_type']!r} (id={sr['id']}) "
+                f"into entity_type={target_et!r} (id={target_person_id})"
+            )
 
     all_pids = [int(target_person_id), *sources]
-    ph_src = ",".join("?" for _ in sources)
     affected_faces = conn.execute(
         f"""
         SELECT id, asset_id FROM face_detections
@@ -1855,9 +2077,18 @@ def split_person_faces(
     new_person_name: str | None = None,
     add_negative_constraint: bool = True,
 ) -> dict[str, Any]:
-    """Split selected faces off person_id into a new person (or unassigned) with optional negative constraint."""
-    if conn.execute("SELECT 1 FROM people WHERE id = ?", (person_id,)).fetchone() is None:
+    """Split selected faces off person_id into a new person/pet (or unassigned) with optional negative constraint."""
+    source_person = conn.execute(
+        "SELECT id, entity_type FROM people WHERE id = ?",
+        (person_id,),
+    ).fetchone()
+    if source_person is None:
         raise ValueError(f"Person {person_id} not found")
+    source_et: EntityType = (
+        source_person["entity_type"]
+        if source_person["entity_type"] in _VALID_ENTITY_TYPES
+        else "person"
+    )
     uniq_fids = sorted({int(f) for f in face_ids})
     if not uniq_fids:
         raise ValueError("face_ids must not be empty")
@@ -1874,7 +2105,7 @@ def split_person_faces(
     created_person_ids: list[int] = []
     new_pid: int | None = None
     if new_person_name and new_person_name.strip():
-        new_pid = _create_person_row(conn, new_person_name)
+        new_pid = _create_person_row(conn, new_person_name, entity_type=source_et)
         created_person_ids.append(new_pid)
 
     added_neg: list[list[int]] = []
@@ -2178,6 +2409,7 @@ def undo_last_face_action(
                 is_hidden = ?,
                 is_favorite = ?,
                 merged_into_person_id = ?,
+                entity_type = ?,
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             WHERE id = ?
             """,
@@ -2188,6 +2420,7 @@ def undo_last_face_action(
                 int(p["is_hidden"]),
                 int(p.get("is_favorite", 0)),
                 p["merged_into_person_id"],
+                p.get("entity_type", "person"),
                 pid,
             ),
         )
@@ -2207,6 +2440,7 @@ def undo_last_face_action(
                 face_count = ?,
                 suggested_person_id = ?,
                 suggestion_confidence = ?,
+                entity_type = ?,
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             WHERE id = ?
             """,
@@ -2216,6 +2450,7 @@ def undo_last_face_action(
                 int(cl["face_count"]),
                 cl.get("suggested_person_id"),
                 cl.get("suggestion_confidence"),
+                cl.get("entity_type", "person"),
                 int(cl["id"]),
             ),
         )
@@ -2242,6 +2477,7 @@ def undo_last_face_action(
                 suggested_person_id = ?,
                 suggestion_confidence = ?,
                 is_exemplar = ?,
+                entity_type = ?,
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             WHERE id = ?
             """,
@@ -2253,6 +2489,7 @@ def undo_last_face_action(
                 f.get("suggested_person_id"),
                 f.get("suggestion_confidence"),
                 int(f["is_exemplar"]),
+                f.get("entity_type", "person"),
                 fid,
             ),
         )
@@ -2323,3 +2560,266 @@ def undo_last_face_action(
         affected_people=len(affected_people) + len(created_pids),
         changed_asset_ids=changed_asset_ids,
     )
+
+
+# ============================================================================
+# Sprint 2C (T3.1): Likeness-Grounded Nano Banana 3 Reference Crop Selection
+# ============================================================================
+
+
+def _format_likeness_reason(
+    *,
+    is_exemplar: bool,
+    assignment_state: str,
+    captured_year: int | None,
+    target_year: int | None,
+    eye_sharpness: float | None,
+    quality_score: float,
+) -> str:
+    parts: list[str] = []
+    if is_exemplar:
+        parts.append("Pinned exemplar")
+    elif assignment_state == "user_confirmed":
+        parts.append("Confirmed likeness")
+    else:
+        parts.append("Assigned likeness")
+
+    if captured_year is not None and target_year is not None:
+        diff = abs(captured_year - target_year)
+        if diff == 0:
+            parts.append(f"same year ({captured_year})")
+        else:
+            parts.append(f"age-matched (Δ{diff}y, {captured_year})")
+    elif captured_year is not None:
+        parts.append(f"year {captured_year}")
+
+    if eye_sharpness is not None:
+        parts.append(f"sharp open eyes ({eye_sharpness:.1f})")
+    else:
+        parts.append(f"open eyes (quality {quality_score:.2f})")
+    return ", ".join(parts)
+
+
+def select_likeness_references(
+    conn: sqlite3.Connection,
+    asset_ids: list[int],
+    *,
+    max_per_person: int = 3,
+    max_total: int = 5,
+) -> list[LikenessReferenceOut]:
+    """Select sharpest non-blinking age-matched face crops for confirmed/assigned people in asset_ids."""
+    if not asset_ids or max_per_person <= 0 or max_total <= 0:
+        return []
+
+    unique_asset_ids = list(dict.fromkeys(int(aid) for aid in asset_ids))
+    asset_id_set = set(unique_asset_ids)
+    ph = ",".join("?" for _ in unique_asset_ids)
+
+    # 1. Discover confirmed/auto-assigned people/pets appearing in the target asset(s)
+    subject_rows = conn.execute(
+        f"""
+        SELECT
+            fd.person_id,
+            p.display_name AS person_name,
+            a.captured_year,
+            fd.assignment_state
+        FROM face_detections fd
+        JOIN people p ON p.id = fd.person_id
+        JOIN assets a ON a.id = fd.asset_id
+        WHERE fd.asset_id IN ({ph})
+          AND fd.person_id IS NOT NULL
+          AND fd.assignment_state IN ('user_confirmed', 'auto_assigned')
+          AND p.merged_into_person_id IS NULL
+          AND p.is_hidden = 0
+        ORDER BY fd.person_id ASC, fd.id ASC
+        """,
+        unique_asset_ids,
+    ).fetchall()
+
+    if not subject_rows:
+        return []
+
+    # Aggregate target years & appearance weight per person
+    person_years: dict[int, list[int]] = {}
+    person_names: dict[int, str] = {}
+    person_confirmed_hits: dict[int, int] = {}
+    for sr in subject_rows:
+        pid = int(sr["person_id"])
+        person_names[pid] = str(sr["person_name"])
+        if sr["captured_year"] is not None:
+            person_years.setdefault(pid, []).append(int(sr["captured_year"]))
+        else:
+            person_years.setdefault(pid, [])
+        if sr["assignment_state"] == "user_confirmed":
+            person_confirmed_hits[pid] = person_confirmed_hits.get(pid, 0) + 1
+
+    ordered_person_ids = sorted(
+        person_names.keys(),
+        key=lambda pid: (
+            -len(person_years[pid]),
+            -person_confirmed_hits.get(pid, 0),
+            pid,
+        ),
+    )
+
+    # 2. For each person, rank non-blinking age-matched sharp face crops
+    per_person_refs: list[list[LikenessReferenceOut]] = []
+    for pid in ordered_person_ids:
+        years = sorted(person_years.get(pid, []))
+        target_year = years[len(years) // 2] if years else None
+
+        cand_rows = conn.execute(
+            """
+            SELECT
+                fd.id AS face_id,
+                fd.asset_id,
+                fd.person_id,
+                p.display_name AS person_name,
+                fd.assignment_state,
+                fd.is_exemplar,
+                fd.quality_score,
+                fd.eye_sharpness,
+                fd.ear_min,
+                fd.is_blinking,
+                a.captured_year
+            FROM face_detections fd
+            JOIN people p ON p.id = fd.person_id
+            JOIN assets a ON a.id = fd.asset_id
+            WHERE fd.person_id = ?
+              AND fd.assignment_state IN ('user_confirmed', 'auto_assigned')
+              AND a.status = 'active'
+              AND COALESCE(fd.is_blinking, 0) = 0
+              AND (fd.ear_min IS NULL OR fd.ear_min >= 0.20)
+            """,
+            (pid,),
+        ).fetchall()
+
+        if not cand_rows:
+            continue
+
+        external = [r for r in cand_rows if int(r["asset_id"]) not in asset_id_set]
+        pool = external if external else list(cand_rows)
+
+        def _rank_key(
+            r: sqlite3.Row,
+            *,
+            _target_year: int | None = target_year,
+        ) -> tuple[int, float, int, int, int, float, int]:
+            cand_year = int(r["captured_year"]) if r["captured_year"] is not None else None
+            if _target_year is not None and cand_year is not None:
+                year_diff = abs(cand_year - _target_year)
+            else:
+                year_diff = 5
+            era_bucket = year_diff // 3
+            eye_sharp = r["eye_sharpness"]
+            quality = float(r["quality_score"])
+            sharp_metric = float(eye_sharp) if eye_sharp is not None else quality * 100.0
+            confirmed_rank = 0 if str(r["assignment_state"]) == "user_confirmed" else 1
+            exemplar_rank = 0 if bool(r["is_exemplar"]) else 1
+            return (
+                era_bucket,
+                -sharp_metric,
+                year_diff,
+                confirmed_rank,
+                exemplar_rank,
+                -quality,
+                int(r["face_id"]),
+            )
+
+        ranked = sorted(pool, key=_rank_key)
+        chosen: list[LikenessReferenceOut] = []
+        seen_assets: set[int] = set()
+        for r in ranked:
+            aid = int(r["asset_id"])
+            if aid in seen_assets:
+                continue
+            seen_assets.add(aid)
+            fid = int(r["face_id"])
+            cand_year = int(r["captured_year"]) if r["captured_year"] is not None else None
+            eye_sharp = float(r["eye_sharpness"]) if r["eye_sharpness"] is not None else None
+            chosen.append(
+                LikenessReferenceOut(
+                    face_id=fid,
+                    person_id=pid,
+                    person_name=str(r["person_name"]),
+                    crop_url=f"/media/face/{fid}",
+                    captured_year=cand_year,
+                    eye_sharpness=eye_sharp,
+                    reason=_format_likeness_reason(
+                        is_exemplar=bool(r["is_exemplar"]),
+                        assignment_state=str(r["assignment_state"]),
+                        captured_year=cand_year,
+                        target_year=target_year,
+                        eye_sharpness=eye_sharp,
+                        quality_score=float(r["quality_score"]),
+                    ),
+                )
+            )
+            if len(chosen) >= max_per_person:
+                break
+
+        if chosen:
+            per_person_refs.append(chosen)
+
+    # 3. Round-robin across detected people so every subject in a group shot gets coverage
+    result: list[LikenessReferenceOut] = []
+    round_idx = 0
+    while len(result) < max_total:
+        progressed = False
+        for bucket in per_person_refs:
+            if round_idx < len(bucket):
+                result.append(bucket[round_idx])
+                progressed = True
+                if len(result) >= max_total:
+                    break
+        if not progressed:
+            break
+        round_idx += 1
+
+    return result
+
+
+def resolve_likeness_references_by_face_ids(
+    conn: sqlite3.Connection,
+    face_ids: list[int],
+) -> list[LikenessReferenceOut]:
+    """Hydrate explicit user-selected reference_face_ids into LikenessReferenceOut items."""
+    if not face_ids:
+        return []
+    unique_fids = list(dict.fromkeys(int(fid) for fid in face_ids))
+    ph = ",".join("?" for _ in unique_fids)
+    rows = conn.execute(
+        f"""
+        SELECT
+            fd.id AS face_id,
+            fd.person_id,
+            COALESCE(p.display_name, 'Unassigned') AS person_name,
+            fd.eye_sharpness,
+            a.captured_year
+        FROM face_detections fd
+        LEFT JOIN people p ON p.id = fd.person_id
+        JOIN assets a ON a.id = fd.asset_id
+        WHERE fd.id IN ({ph})
+        """,
+        unique_fids,
+    ).fetchall()
+    by_id = {int(r["face_id"]): r for r in rows}
+    resolved: list[LikenessReferenceOut] = []
+    for fid in unique_fids:
+        r = by_id.get(fid)
+        if r is None:
+            continue
+        resolved.append(
+            LikenessReferenceOut(
+                face_id=fid,
+                person_id=int(r["person_id"]) if r["person_id"] is not None else 0,
+                person_name=str(r["person_name"]),
+                crop_url=f"/media/face/{fid}",
+                captured_year=int(r["captured_year"]) if r["captured_year"] is not None else None,
+                eye_sharpness=(
+                    float(r["eye_sharpness"]) if r["eye_sharpness"] is not None else None
+                ),
+                reason="User-selected likeness reference",
+            )
+        )
+    return resolved

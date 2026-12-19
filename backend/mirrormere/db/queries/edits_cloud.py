@@ -8,6 +8,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
+from mirrormere.db.queries.faces import (
+    resolve_likeness_references_by_face_ids,
+    select_likeness_references,
+)
 from mirrormere.db.queries.jobs import enqueue_job
 from mirrormere.db.queries.settings import get_setting, is_offline_mode
 from mirrormere.models import (
@@ -23,6 +27,7 @@ from mirrormere.models import (
     CloudSpendSummaryResponse,
     EditProposalOut,
     EditStackOut,
+    LikenessReferenceOut,
     ParametricRecipe,
 )
 from mirrormere.secrets import GEMINI_API_KEY_NAME, get_secret_status
@@ -148,6 +153,19 @@ def _row_to_variant(row: sqlite3.Row) -> AssetVariantOut:
                 source_asset_ids = [int(x) for x in parsed_src]
         except (ValueError, TypeError, json.JSONDecodeError):
             source_asset_ids = []
+    reference_face_ids: list[int] = []
+    if "reference_face_ids_json" in keys and row["reference_face_ids_json"]:
+        try:
+            parsed_refs = json.loads(str(row["reference_face_ids_json"]))
+            if isinstance(parsed_refs, list):
+                reference_face_ids = [int(x) for x in parsed_refs]
+        except (ValueError, TypeError, json.JSONDecodeError):
+            reference_face_ids = []
+    is_ai_generated = (
+        bool(row["is_ai_generated"])
+        if "is_ai_generated" in keys and row["is_ai_generated"] is not None
+        else (row["variant_type"] != "rendered_export")
+    )
     return AssetVariantOut(
         id=vid,
         asset_id=int(row["asset_id"]),
@@ -158,6 +176,8 @@ def _row_to_variant(row: sqlite3.Row) -> AssetVariantOut:
         model_id=row["model_id"],
         prompt_text=prompt_text,
         source_asset_ids=source_asset_ids,
+        reference_face_ids=reference_face_ids,
+        is_ai_generated=is_ai_generated,
         rel_path=str(row["rel_path"]),
         variant_url=f"/media/variant/{vid}",
         format=row["format"],
@@ -494,6 +514,8 @@ def create_asset_variant(
     prompt_text: str | None = None,
     mask_json: str | None = None,
     source_asset_ids: list[int] | None = None,
+    reference_face_ids: list[int] | None = None,
+    is_ai_generated: bool = True,
     status: Literal["proposed", "accepted", "rejected", "deleted"] = "accepted",
     is_active: bool = True,
 ) -> AssetVariantOut:
@@ -503,15 +525,20 @@ def create_asset_variant(
         if source_asset_ids
         else None
     )
+    reference_face_ids_json = (
+        json.dumps([int(x) for x in reference_face_ids], separators=(",", ":"))
+        if reference_face_ids
+        else None
+    )
     row = conn.execute(
         """
         INSERT INTO asset_variants (
             asset_id, variant_type, proposal_id, approval_id, usage_ledger_id,
             model_id, instruction_prompt, prompt_text, mask_json,
             rel_path, format, width, height, byte_size, sha256, status, is_active,
-            source_asset_ids_json
+            source_asset_ids_json, reference_face_ids_json, is_ai_generated
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING *
         """,
         (
@@ -533,6 +560,8 @@ def create_asset_variant(
             status,
             1 if is_active else 0,
             source_asset_ids_json,
+            reference_face_ids_json,
+            1 if is_ai_generated else 0,
         ),
     ).fetchone()
     variant = _row_to_variant(row)
@@ -736,13 +765,25 @@ def estimate_cloud_operation(
         max_edge = MAX_CLOUD_PROXY_LONG_EDGE
 
     asset_count = len(unique_ids)
+    likeness_references: list[LikenessReferenceOut] = []
+    if req.operation_type in ("cloud_cleanup_nano", "cloud_synthesize_best") and req.attach_likeness_refs:
+        if req.reference_face_ids is not None:
+            likeness_references = resolve_likeness_references_by_face_ids(
+                conn, req.reference_face_ids
+            )
+        else:
+            likeness_references = select_likeness_references(conn, unique_ids)
+
+    ref_crop_count = len(likeness_references)
     instruction_tokens = max(0, len((req.instruction or "").split()) * 2)
     if req.operation_type == "cloud_ask":
         est_input_tokens = 1200 + instruction_tokens + asset_count * 120
         est_output_tokens = 900
     else:
         prompt_overhead = 350 + instruction_tokens
-        est_input_tokens = prompt_overhead + asset_count * img_tokens_per_img
+        est_input_tokens = (
+            prompt_overhead + asset_count * img_tokens_per_img + ref_crop_count * 258
+        )
 
         if req.operation_type == "cloud_cleanup_nano":
             est_output_tokens = 250
@@ -793,7 +834,7 @@ def estimate_cloud_operation(
             4,
         )
     else:
-        estimated_payload_mb = round(asset_count * mb_per_img, 3)
+        estimated_payload_mb = round(asset_count * mb_per_img + ref_crop_count * 0.015, 3)
 
     month = _current_month_utc(now_utc)
     monthly_spent = _get_monthly_spent_usd(conn, month)
@@ -823,6 +864,7 @@ def estimate_cloud_operation(
         api_key_configured=key_status.configured,
         exif_stripped=True,
         pricing_note=pricing_note,
+        likeness_references=likeness_references,
     )
 
 
@@ -945,6 +987,9 @@ def create_cloud_approval_and_job(
         payload["instruction"] = req.instruction
     if req.proposal_id is not None:
         payload["proposal_id"] = req.proposal_id
+    if req.operation_type in ("cloud_cleanup_nano", "cloud_synthesize_best"):
+        payload["attach_likeness_refs"] = bool(req.attach_likeness_refs)
+        payload["reference_face_ids"] = [ref.face_id for ref in est.likeness_references]
 
     job_asset_id: int | None
     if req.operation_type == "cloud_synthesize_best":

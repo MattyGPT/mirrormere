@@ -26,6 +26,7 @@ import type {
   CollectionOut,
   CollectionUpdateRequest,
   ConfirmAllSuggestionsResponse,
+  DarkroomBriefingResponse,
   DeadLetterListResponse,
   DuplicateFilterType,
   DuplicateGroupListResponse,
@@ -36,6 +37,8 @@ import type {
   DuplicateResolveResponse,
   EditProposalOut,
   EditStackOut,
+  EntityType,
+  EntityTypeFilter,
   FaceDetectionOut,
   FaceMutationResponse,
   GeminiKeyTestResponse,
@@ -54,6 +57,7 @@ import type {
   PersonMergeResponse,
   PersonSplitResponse,
   PersonSummaryOut,
+  PetDetectResponse,
   PhotoBookCreateRequest,
   PhotoBookDetailOut,
   PhotoBookListResponse,
@@ -73,6 +77,11 @@ import type {
   SlotAssignRequest,
   SpreadCreateRequest,
   SpreadUpdateRequest,
+  StaticGalleryExportRequest,
+  StaticGalleryExportResponse,
+  TastePredictRequest,
+  TastePredictResponse,
+  TasteProfileResponse,
   ThemeResponse,
   TimelineBucketsResponse,
   TripDetectResponse,
@@ -553,8 +562,9 @@ export const apiClient = {
   // Milestone 3: Deterministic People & Face Management
   // --------------------------------------------------------------------------
 
-  async getPeople(): Promise<PeopleOverviewResponse> {
-    return request<PeopleOverviewResponse>('/api/people');
+  async getPeople(entityType?: EntityTypeFilter): Promise<PeopleOverviewResponse> {
+    const qs = buildQuery({ entity_type: entityType });
+    return request<PeopleOverviewResponse>(`/api/people${qs}`);
   },
 
   async getPerson(personId: number): Promise<PersonDetailOut> {
@@ -640,7 +650,7 @@ export const apiClient = {
 
   async nameCluster(
     clusterId: number,
-    payload: { name?: string; person_id?: number },
+    payload: { name?: string; person_id?: number; entity_type?: EntityType },
   ): Promise<ClusterNameResponse> {
     return request<ClusterNameResponse>(
       `/api/people/clusters/${encodeURIComponent(String(clusterId))}/name`,
@@ -799,7 +809,7 @@ export const apiClient = {
 
   async updateLibrary(
     id: number,
-    patch: { allow_in_place_xmp?: boolean },
+    patch: { allow_in_place_xmp?: boolean; is_inbox?: boolean; settle_seconds?: number },
   ): Promise<Library> {
     return request<Library>(`/api/libraries/${encodeURIComponent(String(id))}`, {
       method: 'PATCH',
@@ -1063,5 +1073,50 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  // --------------------------------------------------------------------------
+  // Sprint 2C: Darkroom Briefing, Personal Taste, Pets & Static Web Gallery
+  // --------------------------------------------------------------------------
+
+  async getDarkroomBriefing(): Promise<DarkroomBriefingResponse> {
+    return request<DarkroomBriefingResponse>('/api/briefing');
+  },
+
+  async getTasteProfile(): Promise<TasteProfileResponse> {
+    return request<TasteProfileResponse>('/api/taste/profile');
+  },
+
+  async predictTasteEdit(
+    assetId: number,
+    payload: TastePredictRequest = {},
+  ): Promise<TastePredictResponse> {
+    return request<TastePredictResponse>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/taste/predict`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  async detectAssetPets(assetId: number): Promise<PetDetectResponse> {
+    return request<PetDetectResponse>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/pets/detect`,
+      { method: 'POST' },
+    );
+  },
+
+  async exportStaticGallery(
+    collectionId: number,
+    payload: StaticGalleryExportRequest = {},
+  ): Promise<StaticGalleryExportResponse> {
+    return request<StaticGalleryExportResponse>(
+      `/api/collections/${encodeURIComponent(String(collectionId))}/export-gallery`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
   },
 };

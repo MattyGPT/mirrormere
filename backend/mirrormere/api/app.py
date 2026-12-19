@@ -23,6 +23,7 @@ from mirrormere.api.routes import (
     collections_memories,
     creative_ask,
     edits_xmp,
+    frontier,
     fs,
     libraries,
     map_ocr,
@@ -78,6 +79,7 @@ def create_app(
     ocr_engine: Any | None = None,
     video_transcriber: Any | None = None,
     mask_engine: Any | None = None,
+    pet_engine: Any | None = None,
     cloud_transport: Any | None = None,
     native_folder_picker: Callable[..., Any] | None = None,
 ) -> FastAPI:
@@ -134,6 +136,7 @@ def create_app(
     app.state.ocr_engine = ocr_engine
     app.state.video_transcriber = video_transcriber
     app.state.mask_engine = mask_engine
+    app.state.pet_engine = pet_engine
     app.state.cloud_transport = cloud_transport
     app.state.native_folder_picker = native_folder_picker
     app.state.llama_status_cache = {}
@@ -180,6 +183,7 @@ def create_app(
     app.include_router(edits_xmp.router)
     app.include_router(cloud.router)
     app.include_router(creative_ask.router)
+    app.include_router(frontier.router)
     app.include_router(books.router)
     app.include_router(ops.router)
     app.include_router(media.router)
@@ -212,6 +216,8 @@ def create_app(
             if normalized:
                 candidate = (static_root_resolved / normalized).resolve()
                 if candidate.is_relative_to(static_root_resolved) and candidate.is_file():
+                    if candidate.suffix == ".webmanifest":
+                        return FileResponse(candidate, media_type="application/manifest+json")
                     return FileResponse(candidate)
 
             return FileResponse(index_html)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
@@ -65,11 +65,15 @@ def _emit_assets_updated(hub: EventHub, asset_ids: list[int]) -> None:
 
 
 @router.get("/api/people", response_model=PeopleOverviewResponse)
-def list_people_overview_endpoint(request: Request) -> PeopleOverviewResponse:
-    """List named people, unnamed clusters, latest undo batch, and aggregate face stats."""
+def list_people_overview_endpoint(
+    request: Request,
+    entity_type: Annotated[Literal["all", "person", "pet"], Query()] = "all",
+) -> PeopleOverviewResponse:
+    """List named people/pets, unnamed clusters, latest undo batch, and aggregate face stats."""
     db: Database = request.app.state.db
+    resolved_entity_type = None if entity_type == "all" else entity_type
     with db.read_conn() as conn:
-        return faces_q.list_people_overview(conn)
+        return faces_q.list_people_overview(conn, entity_type=resolved_entity_type)
 
 
 @router.post("/api/people/merge")
@@ -165,6 +169,7 @@ def name_cluster_endpoint(
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
     changed: list[int] = []
+    explicit_entity_type = body.entity_type if "entity_type" in body.model_fields_set else None
     try:
         with db.write_tx() as conn:
             result = faces_q.name_cluster(
@@ -172,6 +177,7 @@ def name_cluster_endpoint(
                 cluster_id,
                 name=body.name,
                 person_id=body.person_id,
+                entity_type=explicit_entity_type,
             )
             changed = _enqueue_text_embeds(conn, result.get("changed_asset_ids", []))
     except ValueError as exc:
@@ -360,6 +366,7 @@ def assign_face_endpoint(
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
     changed: list[int] = []
+    explicit_entity_type = body.entity_type if "entity_type" in body.model_fields_set else None
     try:
         with db.write_tx() as conn:
             result = faces_q.assign_face(
@@ -367,6 +374,7 @@ def assign_face_endpoint(
                 face_id,
                 person_id=body.person_id,
                 new_person_name=body.new_person_name,
+                entity_type=explicit_entity_type,
             )
             changed = _enqueue_text_embeds(conn, result.get("changed_asset_ids", []))
     except ValueError as exc:

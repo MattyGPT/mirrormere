@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import ipaddress
 import json
 import os
 import platform
@@ -37,8 +38,14 @@ from mirrormere.db.queries import jobs as jobs_q
 from mirrormere.db.queries import libraries as libs_q
 from mirrormere.db.queries import search as search_q
 from mirrormere.db.queries import settings as settings_q
-from mirrormere.models import BookExportRequest, LibraryCreate, XmpExportRequest
+from mirrormere.models import (
+    BookExportRequest,
+    LibraryCreate,
+    StaticGalleryExportRequest,
+    XmpExportRequest,
+)
 from mirrormere.ops.backup import create_online_backup, verify_catalog_health
+from mirrormere.secrets import ensure_or_rotate_bearer_token, mask_secret_hint
 
 app = typer.Typer(
     name="mirrormere",
@@ -264,6 +271,58 @@ def _load_build_geonames_module():
     return module
 
 
+def _should_use_keyring() -> bool:
+    """Use OS keyring in normal CLI usage; stay isolated in data_dir under pytest or explicit opt-out."""
+    if os.environ.get("MIRRORMERE_DISABLE_KEYRING", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    return not os.environ.get("PYTEST_CURRENT_TEST")
+
+
+def _detect_tailscale_ipv4() -> str:
+    """Detect this host's primary Tailscale IPv4 address via `tailscale ip -4`."""
+    try:
+        proc = subprocess.run(
+            ["tailscale", "ip", "-4"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "Tailscale CLI ('tailscale') was not found on PATH. "
+            "Install and connect Tailscale, or pass --host with --allow-remote."
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            "Timed out querying Tailscale (`tailscale ip -4`). Verify tailscaled is running."
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(f"Failed to invoke `tailscale ip -4`: {exc}") from exc
+
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout or "").strip()
+        detail = f": {err_msg}" if err_msg else ""
+        raise RuntimeError(
+            f"Tailscale is not running or not connected (`tailscale ip -4` exited {proc.returncode}{detail}). "
+            "Run `tailscale up` first."
+        )
+
+    candidates = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not candidates:
+        raise RuntimeError(
+            "Tailscale returned no IPv4 address (`tailscale ip -4` was empty). "
+            "Run `tailscale up` first."
+        )
+
+    first_ip = candidates[0]
+    try:
+        ipaddress.IPv4Address(first_ip)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid IPv4 returned by `tailscale ip -4`: {first_ip!r}") from exc
+    return first_ip
+
+
 @app.command()
 def serve(
     host: str | None = typer.Option(None, "--host", help="Bind host (defaults to 127.0.0.1)."),
@@ -272,6 +331,11 @@ def serve(
         False,
         "--allow-remote",
         help="Explicit opt-in to bind a non-loopback address (requires bearer token).",
+    ),
+    bind_tailscale: bool = typer.Option(
+        False,
+        "--bind-tailscale",
+        help="Auto-detect Tailscale IPv4, enable bearer token auth, and bind for mobile companion access.",
     ),
     bearer_token: str | None = typer.Option(
         None,
@@ -282,22 +346,51 @@ def serve(
 ) -> None:
     """Run the Mirrormere FastAPI server (strictly loopback by default)."""
     config = load_bootstrap_config()
-    bind_host = host if host is not None else config.bind_host
     bind_port = port if port is not None else config.port
+    effective_allow_remote = allow_remote
+    effective_bearer_token = bearer_token
+
+    if bind_tailscale:
+        if host is not None:
+            bind_host = host
+        else:
+            try:
+                bind_host = _detect_tailscale_ipv4()
+            except RuntimeError as exc:
+                typer.secho(f"Tailscale error: {exc}", fg=typer.colors.RED, err=True)
+                raise typer.Exit(code=1) from exc
+        effective_allow_remote = True
+        if not effective_bearer_token:
+            config.ensure_directories()
+            effective_bearer_token = ensure_or_rotate_bearer_token(
+                rotate=False,
+                data_dir=config.data_dir,
+                use_keyring=_should_use_keyring(),
+            )
+        typer.echo(
+            f"Tailscale companion mode enabled on http://{bind_host}:{bind_port} "
+            f"(bearer token {mask_secret_hint(effective_bearer_token)}; run `mirrormere token` to view/rotate)"
+        )
+    else:
+        bind_host = host if host is not None else config.bind_host
 
     try:
-        validate_bind_host(bind_host, allow_remote=allow_remote, bearer_token=bearer_token)
+        validate_bind_host(
+            bind_host,
+            allow_remote=effective_allow_remote,
+            bearer_token=effective_bearer_token,
+        )
     except ValueError as exc:
         typer.secho(f"Security error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2) from exc
 
-    extra_hosts = (bind_host,) if allow_remote else ()
+    extra_hosts = (bind_host,) if effective_allow_remote else ()
     fastapi_app = create_app(
         config=config,
         allowed_ports=(bind_port, 5173),
         extra_allowed_hosts=extra_hosts,
         allow_test_hosts=False,
-        bearer_token=bearer_token if allow_remote else None,
+        bearer_token=effective_bearer_token if effective_allow_remote else None,
     )
     uvicorn.run(fastapi_app, host=bind_host, port=bind_port, log_level="info")
 
@@ -979,6 +1072,111 @@ def export_book(
             f"Exported photo book #{result.book_id} ({result.format}): {result.output_path} "
             f"(pages={result.page_count}, bytes={result.byte_size:,}, "
             f"dpi_warnings={result.dpi_warning_count})"
+        )
+    finally:
+        db.close()
+
+
+@app.command()
+def token(
+    rotate: Annotated[
+        bool,
+        typer.Option("--rotate", help="Generate and store a fresh Tailscale companion bearer token."),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Display or rotate the Tailscale mobile companion bearer token."""
+    config = load_bootstrap_config()
+    config.ensure_directories()
+    token_val = ensure_or_rotate_bearer_token(
+        rotate=rotate,
+        data_dir=config.data_dir,
+        use_keyring=_should_use_keyring(),
+    )
+    payload = {
+        "token": token_val,
+        "rotated": rotate,
+        "hint": mask_secret_hint(token_val),
+        "header": f"Authorization: Bearer {token_val}",
+    }
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+
+    action = "Rotated" if rotate else "Active"
+    typer.echo(f"{action} Tailscale companion bearer token:")
+    typer.echo(f"  Token:  {token_val}")
+    typer.echo(f"  Header: Authorization: Bearer {token_val}")
+
+
+@app.command(name="export-gallery")
+def export_gallery(
+    collection_id: Annotated[
+        int,
+        typer.Argument(help="Collection ID to export as a self-contained static web gallery."),
+    ],
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", help="Destination directory for the exported static gallery."),
+    ] = None,
+    password: Annotated[
+        str | None,
+        typer.Option(
+            "--password",
+            help="Optional password to encrypt the gallery with PBKDF2-SHA256 + AES-256-GCM.",
+        ),
+    ] = None,
+    max_edge: Annotated[
+        int,
+        typer.Option("--max-edge", help="Maximum long edge in pixels for display WebP images."),
+    ] = 1920,
+    title: Annotated[
+        str | None,
+        typer.Option("--title", help="Optional gallery title override."),
+    ] = None,
+    subtitle: Annotated[
+        str | None,
+        typer.Option("--subtitle", help="Optional gallery subtitle."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Export a collection as a self-contained static web gallery (optionally encrypted)."""
+    try:
+        from mirrormere.worker.handlers.gallery_exporter import export_static_web_gallery
+    except ImportError as exc:
+        typer.secho(f"Static gallery exporter unavailable: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        req = StaticGalleryExportRequest(
+            title=title,
+            subtitle=subtitle,
+            output_dir=str(output.expanduser().resolve()) if output is not None else None,
+            password=password,
+            max_long_edge=max_edge,
+        )
+        try:
+            result = export_static_web_gallery(db, config, collection_id, req)
+        except (KeyError, ValueError) as exc:
+            typer.secho(f"Export failed: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1) from exc
+
+        if as_json:
+            typer.echo(result.model_dump_json(indent=2))
+            return
+
+        enc_label = "encrypted (AES-256-GCM)" if result.encrypted else "unencrypted"
+        typer.echo(
+            f"Exported static web gallery for collection #{result.collection_id} ({enc_label}): "
+            f"{result.index_html_path} (assets={result.asset_count}, bytes={result.total_bytes:,})"
         )
     finally:
         db.close()

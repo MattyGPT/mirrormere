@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, Calendar, Compass, MapPin, RefreshCw } from 'lucide-react';
+import { ArrowLeft, Calendar, Compass, Globe, MapPin, RefreshCw } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type { AssetSummary, CollectionOut, TripRoutePoint } from '../api/types';
+import { StaticGalleryModal } from '../components/StaticGalleryModal';
 import { TripRouteMap } from '../components/TripRouteMap';
 
 interface TripsViewProps {
@@ -37,6 +38,7 @@ export function TripsView({ onOpenLoupeWithAssets }: TripsViewProps) {
   const [tripAssets, setTripAssets] = useState<AssetSummary[]>([]);
   const [tripRoutePoints, setTripRoutePoints] = useState<TripRoutePoint[]>([]);
   const [loadingTripAssets, setLoadingTripAssets] = useState(false);
+  const [galleryModalOpen, setGalleryModalOpen] = useState(false);
 
   const loadTrips = async () => {
     setLoading(true);
@@ -107,9 +109,20 @@ export function TripsView({ onOpenLoupeWithAssets }: TripsViewProps) {
               {formatDateSpan(selectedTrip.trip_start_utc, selectedTrip.trip_end_utc)}
             </span>
           </div>
-          <span className="font-mono-tabular text-xs text-[var(--mm-fg-muted)]">
-            {tripAssets.length} photos
-          </span>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span className="font-mono-tabular text-xs text-[var(--mm-fg-muted)]">
+              {tripAssets.length} photos
+            </span>
+            <button
+              type="button"
+              data-testid="trip-export-gallery-btn"
+              onClick={() => setGalleryModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>Export Web Gallery</span>
+            </button>
+          </div>
         </header>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
@@ -153,6 +166,12 @@ export function TripsView({ onOpenLoupeWithAssets }: TripsViewProps) {
             </div>
           )}
         </div>
+
+        <StaticGalleryModal
+          open={galleryModalOpen}
+          collection={selectedTrip}
+          onClose={() => setGalleryModalOpen(false)}
+        />
       </div>
     );
   }
