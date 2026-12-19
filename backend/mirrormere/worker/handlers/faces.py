@@ -55,6 +55,7 @@ DEFAULT_DET_MIN_SCORE = 0.60
 FACE_CLUSTER_PRIORITY = 60
 FACE_CLUSTER_INITIAL_THRESHOLD = 20
 FACE_CLUSTER_INCREMENTAL_THRESHOLD = 250
+FACE_CLUSTER_WATERMARK_KEY = "face_cluster_last_max_face_id"
 _PROTOTYPE_MATCH_BATCH_SIZE = 250
 
 # Canonical 112x112 ArcFace 5-point reference landmarks (left eye, right eye, nose, left mouth, right mouth)
@@ -1191,6 +1192,24 @@ def process_face_detect(
     }
 
 
+def _record_face_cluster_watermark(conn: sqlite3.Connection, max_face_id: int) -> None:
+    """Persist the highest face_detections.id processed by run_face_clustering."""
+    safe_id = max(0, int(max_face_id))
+    conn.execute(
+        """
+        INSERT INTO app_settings (key, value_json, updated_at)
+        VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value_json = CAST(
+                MAX(CAST(app_settings.value_json AS INTEGER), CAST(excluded.value_json AS INTEGER))
+                AS TEXT
+            ),
+            updated_at = excluded.updated_at
+        """,
+        (FACE_CLUSTER_WATERMARK_KEY, str(safe_id)),
+    )
+
+
 def maybe_enqueue_face_cluster(
     conn: sqlite3.Connection,
     *,
@@ -1200,30 +1219,93 @@ def maybe_enqueue_face_cluster(
 ) -> tuple[int, bool] | None:
     """Progressively enqueue `face_cluster:global` at priority 60 ahead of `face_detect` (150).
 
-    Throttles clustering during large scans while guaranteeing fast initial groups and
-    end-of-scan / single-photo tail clustering:
-      (i)   no face_clusters exist yet and >= 20 eligible unassigned faces exist, OR
-      (ii)  >= 250 eligible unassigned faces currently have cluster_id IS NULL, OR
-      (iii) <= 1 face_detect jobs remain queued.
+    Tracks only *new* eligible unassigned faces detected since the last clustering pass
+    (via `face_cluster_last_max_face_id` watermark, falling back to `MAX(completed_at)`
+    of succeeded `face_cluster` jobs on upgraded DBs) so leftover singletons
+    (`cluster_id IS NULL`) never cause a re-clustering thrash loop:
+      (i)   no prior cluster run & no face_clusters exist yet and >= 20 eligible unassigned faces, OR
+      (ii)  >= 250 new eligible unassigned faces since the last cluster pass, OR
+      (iii) <= 1 face_detect jobs remain queued AND >= 1 new eligible unassigned face exists.
     """
-    unclustered_cnt = int(
-        conn.execute(
-            """
-            SELECT COUNT(*) FROM (
-                SELECT 1
-                FROM face_detections
-                WHERE cluster_eligible = 1
-                  AND assignment_state = 'unassigned'
-                  AND cluster_id IS NULL
-                LIMIT ?
-            )
-            """,
-            (incremental_threshold,),
-        ).fetchone()[0]
-    )
+    raw_watermark = get_setting(conn, FACE_CLUSTER_WATERMARK_KEY)
+    last_max_face_id: int | None = None
+    if raw_watermark is not None:
+        with contextlib.suppress(ValueError):
+            last_max_face_id = int(raw_watermark)
 
-    should_enqueue = unclustered_cnt >= incremental_threshold
-    if not should_enqueue and unclustered_cnt >= initial_threshold:
+    has_prior_cluster_run = False
+    if last_max_face_id is not None:
+        has_prior_cluster_run = True
+        new_unclustered_cnt = int(
+            conn.execute(
+                """
+                SELECT COUNT(*) FROM (
+                    SELECT 1
+                    FROM face_detections
+                    WHERE id > ?
+                      AND cluster_eligible = 1
+                      AND assignment_state = 'unassigned'
+                      AND cluster_id IS NULL
+                    LIMIT ?
+                )
+                """,
+                (last_max_face_id, incremental_threshold),
+            ).fetchone()[0]
+        )
+    else:
+        last_done_row = conn.execute(
+            """
+            SELECT MAX(completed_at) AS last_done
+            FROM jobs
+            WHERE job_type = 'face_cluster'
+              AND status = 'succeeded'
+            """
+        ).fetchone()
+        last_done = (
+            str(last_done_row["last_done"])
+            if last_done_row is not None and last_done_row["last_done"] is not None
+            else None
+        )
+        if last_done is not None:
+            has_prior_cluster_run = True
+            new_unclustered_cnt = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM (
+                        SELECT 1
+                        FROM face_detections
+                        WHERE created_at > ?
+                          AND cluster_eligible = 1
+                          AND assignment_state = 'unassigned'
+                          AND cluster_id IS NULL
+                        LIMIT ?
+                    )
+                    """,
+                    (last_done, incremental_threshold),
+                ).fetchone()[0]
+            )
+        else:
+            new_unclustered_cnt = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM (
+                        SELECT 1
+                        FROM face_detections
+                        WHERE cluster_eligible = 1
+                          AND assignment_state = 'unassigned'
+                          AND cluster_id IS NULL
+                        LIMIT ?
+                    )
+                    """,
+                    (incremental_threshold,),
+                ).fetchone()[0]
+            )
+
+    if new_unclustered_cnt <= 0:
+        return None
+
+    should_enqueue = new_unclustered_cnt >= incremental_threshold
+    if not should_enqueue and not has_prior_cluster_run and new_unclustered_cnt >= initial_threshold:
         has_clusters = (
             conn.execute("SELECT 1 FROM face_clusters LIMIT 1").fetchone() is not None
         )
@@ -1466,6 +1548,7 @@ def run_face_clustering(
                 )
 
     total_n = len(all_face_rows)
+    max_processed_face_id = max((int(r["id"]) for r in all_face_rows), default=0)
     if total_n < min_cluster_size:
         with db.write_tx() as wconn:
             wconn.execute(
@@ -1477,6 +1560,7 @@ def run_face_clustering(
                 """
             )
             wconn.execute("DELETE FROM face_clusters WHERE status = 'unreviewed'")
+            _record_face_cluster_watermark(wconn, max_processed_face_id)
         return {
             "matched_to_people": matched_to_people,
             "clusters_created": 0,
@@ -1656,6 +1740,8 @@ def run_face_clustering(
             )
             clusters_created += 1
             clustered_faces += len(active_fids)
+
+        _record_face_cluster_watermark(wconn, max_processed_face_id)
 
     return {
         "matched_to_people": matched_to_people,

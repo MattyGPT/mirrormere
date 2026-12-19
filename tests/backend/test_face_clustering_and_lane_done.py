@@ -525,3 +525,137 @@ def test_per_lane_succeeded_count_and_sse_fingerprint(tmp_path: Path) -> None:
             assert api_lanes["vlm_local"]["succeeded"] == 0
     finally:
         db.close()
+
+
+def test_leftover_singletons_do_not_retrigger_face_cluster_thrash_loop(tmp_path: Path) -> None:
+    """Regression test: >=250 permanent singleton faces (cluster_id IS NULL) must not thrash."""
+    db, _cfg = _make_env(tmp_path)
+    try:
+        with db.write_tx() as wconn:
+            lib = libs_q.create_library(
+                wconn,
+                LibraryCreate(name="Main", root_path=str(tmp_path / "photos")),
+            )
+            # Create 260 distinct singleton faces (random 512-d unit vectors -> zero clusters >= 2)
+            # plus 2 matching faces that form 1 real cluster
+            base_pair = _unit_vec(777)
+            for idx in range(2):
+                aid = _insert_asset(wconn, lib.id, f"pair_{idx}.jpg")
+                _insert_face(wconn, aid, _unit_vec(800 + idx, noise_scale=0.02, base=base_pair))
+
+            for idx in range(260):
+                aid = _insert_asset(wconn, lib.id, f"singleton_{idx:03d}.jpg")
+                _insert_face(wconn, aid, _unit_vec(5000 + idx))
+
+            # Queue backlog of face_detect jobs (simulating active bulk scan)
+            backlog_assets = []
+            for idx in range(5):
+                aid = _insert_asset(wconn, lib.id, f"queue_{idx}.jpg")
+                backlog_assets.append(aid)
+                jobs_q.enqueue_job(
+                    wconn,
+                    lane="face_cpu",
+                    job_type="face_detect",
+                    dedupe_key=f"face_detect:{aid}",
+                    priority=150,
+                    asset_id=aid,
+                )
+
+        # Run clustering: 2 faces cluster into 1 group, 260 singletons remain cluster_id IS NULL
+        summary = run_face_clustering(db, sim_threshold=0.58, min_cluster_size=2, seed=42)
+        assert summary["clusters_created"] == 1
+        assert summary["unclustered_faces"] == 260
+
+        with db.write_tx() as wconn:
+            leftover_null = int(
+                wconn.execute(
+                    """
+                    SELECT COUNT(*) FROM face_detections
+                    WHERE cluster_eligible = 1
+                      AND assignment_state = 'unassigned'
+                      AND cluster_id IS NULL
+                    """
+                ).fetchone()[0]
+            )
+            assert leftover_null == 260
+
+            # Even with 260 leftover singletons, 0 new faces -> must NOT enqueue
+            assert maybe_enqueue_face_cluster(wconn) is None
+
+            # Even if face_detect queue drains to 0, 0 new faces -> must NOT enqueue
+            wconn.execute("DELETE FROM jobs WHERE job_type = 'face_detect'")
+            assert maybe_enqueue_face_cluster(wconn) is None
+
+            # Re-queue backlog of face_detect jobs and add 249 NEW faces -> still throttled!
+            for aid in backlog_assets:
+                jobs_q.enqueue_job(
+                    wconn,
+                    lane="face_cpu",
+                    job_type="face_detect",
+                    dedupe_key=f"face_detect:{aid}",
+                    priority=150,
+                    asset_id=aid,
+                )
+            for idx in range(249):
+                aid = _insert_asset(wconn, lib.id, f"new_face_{idx:03d}.jpg")
+                _insert_face(wconn, aid, _unit_vec(9000 + idx))
+            assert maybe_enqueue_face_cluster(wconn) is None
+
+            # 250th NEW face -> triggers face_cluster:global at priority=60
+            aid250 = _insert_asset(wconn, lib.id, "new_face_249.jpg")
+            _insert_face(wconn, aid250, _unit_vec(9249))
+            enq = maybe_enqueue_face_cluster(wconn)
+            assert enq is not None
+            jid, created = enq
+            assert created is True
+            row = wconn.execute("SELECT priority FROM jobs WHERE id = ?", (jid,)).fetchone()
+            assert int(row["priority"]) == 60
+
+            # Reset jobs, run clustering to advance watermark, then verify tail triggers only with >=1 new face
+            wconn.execute("DELETE FROM jobs")
+
+        run_face_clustering(db, sim_threshold=0.58, min_cluster_size=2, seed=42)
+
+        with db.write_tx() as wconn:
+            # 0 queued face_detect & 0 new faces -> no re-trigger
+            assert maybe_enqueue_face_cluster(wconn) is None
+            # Add 1 new face with 0 queued face_detect (end-of-scan tail) -> triggers at priority=60
+            tail_aid = _insert_asset(wconn, lib.id, "tail_new.jpg")
+            _insert_face(wconn, tail_aid, _unit_vec(99999))
+            enq_tail = maybe_enqueue_face_cluster(wconn)
+            assert enq_tail is not None
+            jid_tail, created_tail = enq_tail
+            assert created_tail is True
+            row_tail = wconn.execute(
+                "SELECT priority FROM jobs WHERE id = ?", (jid_tail,)
+            ).fetchone()
+            assert int(row_tail["priority"]) == 60
+
+            # Upgraded-DB fallback check: delete watermark setting, leave a succeeded face_cluster job
+            # whose completed_at is newer than all existing faces -> old singletons do NOT re-trigger
+            wconn.execute("DELETE FROM jobs")
+            wconn.execute(
+                "DELETE FROM app_settings WHERE key = ?",
+                (faces_handler.FACE_CLUSTER_WATERMARK_KEY,),
+            )
+            wconn.execute(
+                """
+                UPDATE face_detections
+                SET created_at = '2025-01-01T00:00:00.000Z'
+                """
+            )
+            wconn.execute(
+                """
+                INSERT INTO jobs (
+                    lane, job_type, priority, dedupe_key, payload_json,
+                    status, completed_at
+                )
+                VALUES (
+                    'face_cpu', 'face_cluster', 60, 'face_cluster:legacy', '{}',
+                    'succeeded', '2025-01-02T00:00:00.000Z'
+                )
+                """
+            )
+            assert maybe_enqueue_face_cluster(wconn) is None
+    finally:
+        db.close()
