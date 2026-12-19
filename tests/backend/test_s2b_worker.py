@@ -352,6 +352,165 @@ def test_video_keyframes_sprites_embeddings_and_live_photo_skip(tmp_path: Path) 
         os.chmod(video_path, stat.S_IRUSR | stat.S_IWUSR)
 
 
+def test_video_keyframes_scene_detect_timeout_falls_back_to_fast_seek(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When scene-detect times out (e.g., large 4K60 MOV), cleanly fall back to fast -ss seeks and succeed."""
+    from mirrormere.worker.handlers import video_intel as vi
+
+    db, cfg = _make_env(tmp_path)
+    lib_root = tmp_path / "media_lib"
+    lib_id = _create_library(db, lib_root)
+
+    video_path = lib_root / "2025" / "long_event.mp4"
+    _make_synthetic_video(video_path)
+    video_id = _insert_asset(
+        db,
+        lib_id,
+        "2025/long_event.mp4",
+        media_type="video",
+        mime_type="video/mp4",
+        width=320,
+        height=180,
+        duration_ms=3000,
+    )
+
+    real_run = subprocess.run
+    seen_cmds: list[list[str]] = []
+
+    def _wrapped_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        # Simulate ffmpeg timing out on Pass 1 scene detection
+        if any("gt(scene," in part for part in cmd):
+            raise subprocess.TimeoutExpired(
+                cmd=cmd,
+                timeout=float(kwargs.get("timeout", 45.0)),
+                stderr=b"frame=42000 fps=280 time=00:11:40.00",
+            )
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(vi.subprocess, "run", _wrapped_run)
+
+    res = process_video_keyframes(db, cfg, video_id, image_embedder=lambda _p: _basis_vec(3), max_frames=6)
+    assert res["skipped"] is False
+    assert res["keyframes_count"] >= 2
+    assert (cfg.cache_dir / "video_sprites" / res["sprite_rel_path"]).is_file()
+
+    # Verify scene-detect was attempted first, then fast input-side -ss seeks succeeded
+    assert any(any("gt(scene," in arg for arg in cmd) for cmd in seen_cmds)
+    seek_cmds = [cmd for cmd in seen_cmds if "-ss" in cmd]
+    assert len(seek_cmds) >= 2
+    # Input-side seek: -ss must appear BEFORE -i for fast keyframe seeking
+    for cmd in seek_cmds:
+        assert cmd.index("-ss") < cmd.index("-i")
+        assert "-map" in cmd and "0:v:0" in cmd
+        assert any("format=yuv420p" in arg for arg in cmd)
+
+
+def test_video_keyframes_long_video_direct_fast_seek_and_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Long videos bypass sequential scene-detect via direct fast-seek; audio-only skips cleanly; corrupt fails concisely."""
+    from mirrormere.worker.handlers import video_intel as vi
+
+    db, cfg = _make_env(tmp_path)
+    lib_root = tmp_path / "media_lib"
+    lib_id = _create_library(db, lib_root)
+
+    video_path = lib_root / "2025" / "long_talk.mp4"
+    _make_synthetic_video(video_path)
+    long_id = _insert_asset(
+        db,
+        lib_id,
+        "2025/long_talk.mp4",
+        media_type="video",
+        mime_type="video/mp4",
+        width=320,
+        height=180,
+        duration_ms=3000,
+    )
+
+    # Lower threshold so our 3s synthetic clip exercises the long-video direct fast-seek path
+    monkeypatch.setattr(vi, "KEYFRAME_SCENE_DETECT_MAX_DURATION_SEC", 2.0)
+    monkeypatch.setattr(vi, "FULL_SCENE_DETECT_MAX_DURATION_SEC", 1.0)
+
+    real_run = subprocess.run
+    seen_cmds: list[list[str]] = []
+
+    def _spy_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(vi.subprocess, "run", _spy_run)
+
+    res = process_video_keyframes(db, cfg, long_id, image_embedder=lambda _p: _basis_vec(7), max_frames=5)
+    assert res["skipped"] is False
+    assert res["keyframes_count"] == 5
+    # Scene-detect must be completely skipped for long videos
+    assert not any(any("gt(scene," in arg for arg in cmd) for cmd in seen_cmds)
+    assert sum(1 for cmd in seen_cmds if "-ss" in cmd and cmd.index("-ss") < cmd.index("-i")) == 5
+
+    # Audio-only MP4 container (no video stream) should skip cleanly rather than dead-lettering
+    monkeypatch.undo()
+    audio_only = lib_root / "2025" / "voice_memo.mp4"
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1.0:sample_rate=16000",
+            "-c:a",
+            "aac",
+            "-y",
+            str(audio_only),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+        check=False,
+    )
+    assert proc.returncode == 0
+    audio_id = _insert_asset(
+        db,
+        lib_id,
+        "2025/voice_memo.mp4",
+        media_type="video",
+        mime_type="video/mp4",
+        width=0,
+        height=0,
+        duration_ms=1000,
+    )
+    skip_res = process_video_keyframes(db, cfg, audio_id, image_embedder=lambda _p: _basis_vec(2))
+    assert skip_res["skipped"] is True
+    assert skip_res["keyframes_count"] == 0
+
+    # Corrupt file should raise a concise RuntimeError with stderr tail (not a raw ffmpeg argv dump)
+    corrupt_path = lib_root / "2025" / "broken.mov"
+    corrupt_path.write_bytes(b"not a valid quicktime container at all")
+    corrupt_id = _insert_asset(
+        db,
+        lib_id,
+        "2025/broken.mov",
+        media_type="video",
+        mime_type="video/quicktime",
+        width=1920,
+        height=1080,
+        duration_ms=10000,
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        process_video_keyframes(db, cfg, corrupt_id, image_embedder=lambda _p: _basis_vec(2))
+    err_msg = str(exc_info.value)
+    assert "broken.mov" in err_msg
+    assert "['" not in err_msg
+
+
 def test_video_transcribe_fts5_search_and_queue_wiring(tmp_path: Path) -> None:
     """Mocked CPU Whisper transcribes audio, syncs FTS5 with matched_timestamp_sec, enqueues text_embed, and wires audio_cpu."""
     db, cfg = _make_env(tmp_path)

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import wave
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -41,8 +42,19 @@ KEYFRAME_MAX_EDGE = 320
 SPRITE_FRAME_WIDTH = 160
 SPRITE_MAX_DIM = 16000
 SCENE_CHANGE_THRESHOLD = 0.28
+FULL_SCENE_DETECT_MAX_DURATION_SEC = 45.0
+KEYFRAME_SCENE_DETECT_MAX_DURATION_SEC = 180.0
+SCENE_DETECT_TIMEOUT_SEC = 45.0
+SEEK_FRAME_TIMEOUT_SEC = 15.0
+FAST_SEEK_TOTAL_BUDGET_SEC = 90.0
+UNIFORM_FALLBACK_TIMEOUT_SEC = 45.0
+SINGLE_FRAME_TIMEOUT_SEC = 20.0
 
 _PTS_TIME_RE = re.compile(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)")
+
+
+class _NoVideoStreamError(RuntimeError):
+    """Raised internally when a container has no decodable video stream."""
 
 _WHISPER_LOCK = threading.Lock()
 _WHISPER_MODELS: dict[str, Any] = {}
@@ -135,6 +147,125 @@ def _parse_showinfo_timestamps(stderr_text: str) -> list[float]:
     return timestamps
 
 
+def _summarize_ffmpeg_stderr(stderr_raw: str | bytes | None, *, max_chars: int = 360) -> str:
+    """Return a concise diagnostic tail of ffmpeg stderr (never verbose input metadata headers)."""
+    if stderr_raw is None:
+        return ""
+    text = (
+        stderr_raw.decode("utf-8", errors="replace")
+        if isinstance(stderr_raw, bytes)
+        else str(stderr_raw)
+    )
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    tail = " | ".join(lines[-5:])
+    if len(tail) > max_chars:
+        return f"...{tail[-(max_chars - 3):]}"
+    return tail
+
+
+def _is_no_video_stream_error(stderr_text: str) -> bool:
+    lower = (stderr_text or "").lower()
+    return (
+        "matches no streams" in lower
+        or "does not contain any stream" in lower
+        or "invalid stream specifier" in lower
+        or "no video" in lower
+    )
+
+
+def _run_ffmpeg(cmd: list[str], *, timeout: float) -> tuple[int | None, str, bool]:
+    """Run an ffmpeg command with timeout protection; returns (returncode, stderr, timed_out)."""
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return proc.returncode, proc.stderr or "", False
+    except subprocess.TimeoutExpired as exc:
+        return None, _summarize_ffmpeg_stderr(exc.stderr), True
+
+
+def _extract_frames_fast_seek(
+    ffmpeg: str,
+    src_path: Path,
+    seek_dir: Path,
+    *,
+    duration_sec: float,
+    target_count: int,
+) -> tuple[list[tuple[float, Path]], str, bool]:
+    """Extract evenly spaced keyframes via fast input-side `-ss` seeks (O(target_count), 50x faster on 4K60)."""
+    seek_dir.mkdir(parents=True, exist_ok=True)
+    count = max(1, int(target_count))
+    safe_end = max(0.0, duration_sec - 0.05)
+    started = time.monotonic()
+
+    extracted: list[tuple[float, Path]] = []
+    last_err = ""
+    timed_out_count = 0
+
+    for idx in range(count):
+        if extracted and (time.monotonic() - started) >= FAST_SEEK_TOTAL_BUDGET_SEC:
+            logger.info(
+                "Fast-seek keyframe budget (%.0fs) reached after %d/%d frames for %s",
+                FAST_SEEK_TOTAL_BUDGET_SEC,
+                len(extracted),
+                count,
+                src_path.name,
+            )
+            break
+
+        if count == 1 or safe_end <= 0.0:
+            ts = 0.0
+        else:
+            ts = min(safe_end, round((duration_sec * (idx + 0.5)) / float(count), 3))
+
+        out_path = seek_dir / f"seek_{idx:04d}.jpg"
+        seek_cmd = [
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{ts:.3f}",
+            "-i",
+            str(src_path),
+            "-map",
+            "0:v:0",
+            "-an",
+            "-sn",
+            "-dn",
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+            "-vf",
+            f"scale='min({KEYFRAME_MAX_EDGE},iw)':-2:flags=lanczos,format=yuv420p",
+            "-strict",
+            "unofficial",
+            "-q:v",
+            "3",
+            str(out_path),
+        ]
+        rc, stderr, timed_out = _run_ffmpeg(seek_cmd, timeout=SEEK_FRAME_TIMEOUT_SEC)
+        if rc == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+            extracted.append((ts, out_path))
+            continue
+
+        if timed_out:
+            timed_out_count += 1
+            last_err = f"fast-seek at {ts:.1f}s timed out after {SEEK_FRAME_TIMEOUT_SEC:.0f}s"
+            if timed_out_count >= 3 and not extracted:
+                break
+            continue
+
+        if stderr:
+            last_err = _summarize_ffmpeg_stderr(stderr)
+            if not extracted and _is_no_video_stream_error(stderr):
+                return [], last_err, True
+
+    return extracted, last_err, False
+
+
 def _extract_frames_with_ffmpeg(
     ffmpeg: str,
     src_path: Path,
@@ -143,46 +274,114 @@ def _extract_frames_with_ffmpeg(
     duration_sec: float,
     max_frames: int,
 ) -> list[tuple[float, Path]]:
-    """Extract scene-change keyframes, cleanly falling back to uniform interval sampling."""
-    # Pass 1: scene-change detection (great for multi-shot videos)
-    scene_dir = tmp_dir / "scene"
-    scene_dir.mkdir(parents=True, exist_ok=True)
-    scene_pattern = str(scene_dir / "scene_%04d.jpg")
-    scene_cmd = [
-        ffmpeg,
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "info",
-        "-i",
-        str(src_path),
-        "-vf",
-        f"select='eq(n,0)+gt(scene,{SCENE_CHANGE_THRESHOLD})',scale='min({KEYFRAME_MAX_EDGE},iw)':-2:flags=lanczos,showinfo",
-        "-fps_mode",
-        "vfr",
-        "-frames:v",
-        str(max_frames),
-        "-q:v",
-        "3",
-        scene_pattern,
-    ]
-    proc = subprocess.run(scene_cmd, capture_output=True, text=True, timeout=120.0, check=False)
-    scene_files = sorted(scene_dir.glob("scene_*.jpg"))
-    scene_ts = _parse_showinfo_timestamps(proc.stderr)
+    """Extract keyframes quickly and resiliently across short clips and long 4K60/HDR videos.
 
-    if len(scene_files) >= 2:
-        paired: list[tuple[float, Path]] = []
-        for idx, fp in enumerate(scene_files[:max_frames]):
-            if idx < len(scene_ts):
-                ts = scene_ts[idx]
-            elif duration_sec > 0.0 and len(scene_files) > 1:
-                ts = round((duration_sec * idx) / float(len(scene_files) - 1), 3)
-            else:
-                ts = float(idx)
-            paired.append((ts, fp))
-        return paired
+    - Short clips (<= 45s): full-frame scene-change detection with timeout protection.
+    - Medium clips (45s–180s): keyframe-only (`-skip_frame nokey`) scene-change detection.
+    - Long videos (> 180s) or any scene-detect timeout/sparse result: fast input-side `-ss`
+      uniform keyframe seeks (O(max_frames), resilient to corrupt tails and 10-bit HDR/DV).
+    - Final fallbacks: sequential uniform sampling (when duration is unknown) and single-frame t=0.
+    """
+    notes: list[str] = []
+    last_err = ""
+    scene_files: list[Path] = []
+    scene_ts: list[float] = []
 
-    # Pass 2: uniform interval sampling fallback so short/static clips always produce keyframes
+    # Pass 1: Scene-change detection for short/medium clips only
+    if duration_sec <= KEYFRAME_SCENE_DETECT_MAX_DURATION_SEC:
+        use_keyframe_only = duration_sec > FULL_SCENE_DETECT_MAX_DURATION_SEC
+        scene_dir = tmp_dir / "scene"
+        scene_dir.mkdir(parents=True, exist_ok=True)
+        scene_pattern = str(scene_dir / "scene_%04d.jpg")
+        scene_cmd = [
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "info",
+        ]
+        if use_keyframe_only:
+            scene_cmd.extend(["-skip_frame", "nokey"])
+        scene_cmd.extend(
+            [
+                "-i",
+                str(src_path),
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-dn",
+                "-vf",
+                (
+                    f"select='eq(n,0)+gt(scene,{SCENE_CHANGE_THRESHOLD})',"
+                    f"scale='min({KEYFRAME_MAX_EDGE},iw)':-2:flags=lanczos,"
+                    "format=yuv420p,showinfo"
+                ),
+                "-strict",
+                "unofficial",
+                "-fps_mode",
+                "vfr",
+                "-frames:v",
+                str(max_frames),
+                "-q:v",
+                "3",
+                scene_pattern,
+            ]
+        )
+        rc, scene_stderr, timed_out = _run_ffmpeg(scene_cmd, timeout=SCENE_DETECT_TIMEOUT_SEC)
+        scene_files = sorted(scene_dir.glob("scene_*.jpg"))
+        scene_ts = _parse_showinfo_timestamps(scene_stderr)
+
+        if not scene_files and _is_no_video_stream_error(scene_stderr):
+            raise _NoVideoStreamError(
+                f"No decodable video stream in {src_path.name}: {_summarize_ffmpeg_stderr(scene_stderr)}"
+            )
+
+        if timed_out:
+            notes.append(f"scene-detect timed out after {SCENE_DETECT_TIMEOUT_SEC:.0f}s")
+            logger.warning(
+                "ffmpeg scene-detect timed out after %.0fs for %s; falling back to fast-seek keyframes",
+                SCENE_DETECT_TIMEOUT_SEC,
+                src_path.name,
+            )
+        else:
+            min_scene_frames = min(4, max_frames) if use_keyframe_only else 2
+            if len(scene_files) >= min_scene_frames:
+                paired: list[tuple[float, Path]] = []
+                for idx, fp in enumerate(scene_files[:max_frames]):
+                    if idx < len(scene_ts):
+                        ts = scene_ts[idx]
+                    elif duration_sec > 0.0 and len(scene_files) > 1:
+                        ts = round((duration_sec * idx) / float(len(scene_files) - 1), 3)
+                    else:
+                        ts = float(idx)
+                    paired.append((ts, fp))
+                return paired
+            if rc not in (0, None) and scene_stderr:
+                last_err = _summarize_ffmpeg_stderr(scene_stderr)
+
+    # Pass 2: Fast input-side `-ss` uniform keyframe seeks (primary for long videos, fast fallback otherwise)
+    if duration_sec > 0.2:
+        if duration_sec > FULL_SCENE_DETECT_MAX_DURATION_SEC:
+            target_count = max_frames
+        else:
+            target_count = max(2, min(max_frames, max(4, int(round(duration_sec * 1.5)))))
+
+        seek_frames, seek_err, no_video_stream = _extract_frames_fast_seek(
+            ffmpeg,
+            src_path,
+            tmp_dir / "seek",
+            duration_sec=duration_sec,
+            target_count=target_count,
+        )
+        if no_video_stream:
+            raise _NoVideoStreamError(f"No decodable video stream in {src_path.name}: {seek_err}")
+        if seek_frames:
+            return seek_frames
+        if seek_err:
+            last_err = seek_err
+
+    # Pass 3: Sequential uniform interval fallback (used when duration is unknown or container is non-seekable)
     uniform_dir = tmp_dir / "uniform"
     uniform_dir.mkdir(parents=True, exist_ok=True)
     uniform_pattern = str(uniform_dir / "u_%04d.jpg")
@@ -191,7 +390,6 @@ def _extract_frames_with_ffmpeg(
         target_count = max(2, min(max_frames, max(4, int(round(duration_sec * 1.5)))))
         fps_rate = max(0.05, float(target_count) / duration_sec)
     else:
-        target_count = max(1, min(max_frames, 4))
         fps_rate = 2.0
 
     uniform_cmd = [
@@ -200,19 +398,41 @@ def _extract_frames_with_ffmpeg(
         "-hide_banner",
         "-loglevel",
         "info",
-        "-i",
-        str(src_path),
-        "-vf",
-        f"fps={fps_rate:.4f},scale='min({KEYFRAME_MAX_EDGE},iw)':-2:flags=lanczos,showinfo",
-        "-frames:v",
-        str(max_frames),
-        "-q:v",
-        "3",
-        uniform_pattern,
     ]
-    u_proc = subprocess.run(uniform_cmd, capture_output=True, text=True, timeout=120.0, check=False)
+    if duration_sec > FULL_SCENE_DETECT_MAX_DURATION_SEC:
+        uniform_cmd.extend(["-skip_frame", "nokey"])
+    uniform_cmd.extend(
+        [
+            "-i",
+            str(src_path),
+            "-map",
+            "0:v:0",
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+            (
+                f"fps={fps_rate:.4f},"
+                f"scale='min({KEYFRAME_MAX_EDGE},iw)':-2:flags=lanczos,"
+                "format=yuv420p,showinfo"
+            ),
+            "-strict",
+            "unofficial",
+            "-frames:v",
+            str(max_frames),
+            "-q:v",
+            "3",
+            uniform_pattern,
+        ]
+    )
+    u_rc, u_stderr, u_timed_out = _run_ffmpeg(uniform_cmd, timeout=UNIFORM_FALLBACK_TIMEOUT_SEC)
     u_files = sorted(uniform_dir.glob("u_*.jpg"))
-    u_ts = _parse_showinfo_timestamps(u_proc.stderr)
+    u_ts = _parse_showinfo_timestamps(u_stderr)
+
+    if not u_files and _is_no_video_stream_error(u_stderr):
+        raise _NoVideoStreamError(
+            f"No decodable video stream in {src_path.name}: {_summarize_ffmpeg_stderr(u_stderr)}"
+        )
 
     if u_files:
         paired_u: list[tuple[float, Path]] = []
@@ -227,7 +447,12 @@ def _extract_frames_with_ffmpeg(
             paired_u.append((ts, fp))
         return paired_u
 
-    # Pass 3: ultra-short / single-frame fallback at t=0.0
+    if u_timed_out:
+        notes.append(f"uniform-fallback timed out after {UNIFORM_FALLBACK_TIMEOUT_SEC:.0f}s")
+    elif u_rc not in (0, None) and u_stderr:
+        last_err = _summarize_ffmpeg_stderr(u_stderr)
+
+    # Pass 4: ultra-short / single-frame fallback at t=0.0
     if scene_files:
         return [(scene_ts[0] if scene_ts else 0.0, scene_files[0])]
 
@@ -240,20 +465,42 @@ def _extract_frames_with_ffmpeg(
         "error",
         "-i",
         str(src_path),
+        "-map",
+        "0:v:0",
+        "-an",
+        "-sn",
+        "-dn",
         "-frames:v",
         "1",
+        "-update",
+        "1",
         "-vf",
-        f"scale='min({KEYFRAME_MAX_EDGE},iw)':-2:flags=lanczos",
+        f"scale='min({KEYFRAME_MAX_EDGE},iw)':-2:flags=lanczos,format=yuv420p",
+        "-strict",
+        "unofficial",
         "-q:v",
         "3",
         str(single_path),
     ]
-    s_proc = subprocess.run(single_cmd, capture_output=True, text=True, timeout=30.0, check=False)
-    if s_proc.returncode == 0 and single_path.is_file() and single_path.stat().st_size > 0:
+    s_rc, s_stderr, s_timed_out = _run_ffmpeg(single_cmd, timeout=SINGLE_FRAME_TIMEOUT_SEC)
+    if s_rc == 0 and single_path.is_file() and single_path.stat().st_size > 0:
         return [(0.0, single_path)]
 
-    err = (u_proc.stderr or s_proc.stderr or proc.stderr or "").strip()
-    raise RuntimeError(f"ffmpeg failed to extract keyframes from {src_path}: {err[:400]}")
+    if _is_no_video_stream_error(s_stderr):
+        raise _NoVideoStreamError(
+            f"No decodable video stream in {src_path.name}: {_summarize_ffmpeg_stderr(s_stderr)}"
+        )
+
+    if s_timed_out:
+        notes.append(f"single-frame timed out after {SINGLE_FRAME_TIMEOUT_SEC:.0f}s")
+    elif s_stderr:
+        last_err = _summarize_ffmpeg_stderr(s_stderr)
+
+    detail_parts = [*notes]
+    if last_err:
+        detail_parts.append(last_err)
+    detail = "; ".join(detail_parts) if detail_parts else f"ffmpeg exited with code {s_rc}"
+    raise RuntimeError(f"ffmpeg failed to extract keyframes from {src_path.name}: {detail[:400]}")
 
 
 def _build_sprite_sheet(
@@ -363,13 +610,25 @@ def process_video_keyframes(
 
     with tempfile.TemporaryDirectory(prefix="mirrormere_vkf_") as tmp_name:
         tmp_dir = Path(tmp_name)
-        extracted = _extract_frames_with_ffmpeg(
-            ffmpeg,
-            src_path,
-            tmp_dir,
-            duration_sec=duration_sec,
-            max_frames=clamped_max,
-        )
+        try:
+            extracted = _extract_frames_with_ffmpeg(
+                ffmpeg,
+                src_path,
+                tmp_dir,
+                duration_sec=duration_sec,
+                max_frames=clamped_max,
+            )
+        except _NoVideoStreamError as exc:
+            logger.info("Skipping video_keyframes for asset %d: %s", asset_id, exc)
+            return {
+                "asset_id": int(asset_id),
+                "skipped": True,
+                "keyframes_count": 0,
+                "sprite_url": None,
+                "sprite_rel_path": None,
+                "sprite_meta": None,
+                "keyframes": [],
+            }
 
         # If duration wasn't available from container metadata, infer from final frame timestamp
         if duration_sec <= 0.0 and extracted:
@@ -455,20 +714,26 @@ def _extract_audio_wav_readonly(ffmpeg: str, src_path: Path, wav_path: Path) -> 
         "-y",
         str(wav_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180.0, check=False)
-    if proc.returncode == 0 and wav_path.is_file() and wav_path.stat().st_size > 44:
+    rc, stderr, timed_out = _run_ffmpeg(cmd, timeout=180.0)
+    if timed_out:
+        detail = f": {stderr}" if stderr else ""
+        raise RuntimeError(
+            f"ffmpeg audio extraction timed out after 180s for {src_path.name}{detail}"
+        )
+    if rc == 0 and wav_path.is_file() and wav_path.stat().st_size > 44:
         return True
 
-    stderr_lower = (proc.stderr or "").lower()
+    stderr_lower = stderr.lower()
     if (
         "does not contain any stream" in stderr_lower
         or "matches no streams" in stderr_lower
         or "no audio" in stderr_lower
-        or (proc.returncode == 0 and (not wav_path.is_file() or wav_path.stat().st_size <= 44))
+        or (rc == 0 and (not wav_path.is_file() or wav_path.stat().st_size <= 44))
     ):
         return False
 
-    raise RuntimeError(f"ffmpeg audio extraction failed for {src_path}: {proc.stderr.strip()[:400]}")
+    summary = _summarize_ffmpeg_stderr(stderr) or f"exit code {rc}"
+    raise RuntimeError(f"ffmpeg audio extraction failed for {src_path.name}: {summary}")
 
 
 def _write_silent_wav(wav_path: Path, duration_sec: float = 0.1, sample_rate: int = 16000) -> None:

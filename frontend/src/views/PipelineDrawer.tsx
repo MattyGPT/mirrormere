@@ -131,6 +131,7 @@ export function PipelineDrawer({
   const [deadLetterOpen, setDeadLetterOpen] = useState(false);
   const [deadLetterJobs, setDeadLetterJobs] = useState<DeadLetterJobOut[]>([]);
   const [loadingDeadLetter, setLoadingDeadLetter] = useState(false);
+  const [expandedErrorIds, setExpandedErrorIds] = useState<Record<number, boolean>>({});
 
   const deadLetterCount = status?.counts.dead_letter ?? 0;
 
@@ -545,11 +546,39 @@ export function PipelineDrawer({
                           {formatErrorCode(job.error_code)} ({job.attempts} attempts)
                         </span>
                       </div>
-                      {job.last_error && (
-                        <p className="text-[11px] text-[var(--mm-fg-muted)] line-clamp-2">
-                          {job.last_error}
-                        </p>
-                      )}
+                      {job.last_error && (() => {
+                        const expanded = Boolean(expandedErrorIds[job.id]);
+                        return (
+                          <button
+                            type="button"
+                            data-testid={`dead-letter-error-${job.id}`}
+                            aria-expanded={expanded}
+                            title={expanded ? 'Click to collapse error details' : 'Click to expand full error details'}
+                            onClick={() =>
+                              setExpandedErrorIds((prev) => ({
+                                ...prev,
+                                [job.id]: !prev[job.id],
+                              }))
+                            }
+                            className="w-full text-left text-[11px] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] transition-colors cursor-pointer"
+                          >
+                            <span
+                              className={
+                                expanded
+                                  ? 'block whitespace-pre-wrap break-all font-mono-tabular'
+                                  : 'line-clamp-2 break-words'
+                              }
+                            >
+                              {job.last_error}
+                            </span>
+                            {job.last_error.length > 90 && (
+                              <span className="inline-block mt-0.5 text-[10px] text-[var(--mm-accent)]">
+                                {expanded ? 'Show less' : 'Show full error'}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })()}
                       <div className="flex items-center justify-end gap-1.5">
                         <button
                           type="button"

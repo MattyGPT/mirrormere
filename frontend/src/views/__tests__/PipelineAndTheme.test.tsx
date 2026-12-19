@@ -500,4 +500,50 @@ describe('PipelineDrawer & ThemeProvider', () => {
     expect(screen.getByTestId('topbar-pipeline-count')).toHaveTextContent('91,449');
     expect(pipelineStatusSpy).toHaveBeenCalledTimes(httpCallsBeforeSse);
   });
+
+  it('expands and collapses long dead-letter error messages when clicked', async () => {
+    const longError =
+      'ffmpeg failed to extract keyframes from sample_4k60_clip.mov: scene-detect timed out after 45s; fallback exited with Invalid data found when processing input';
+    vi.spyOn(apiClient, 'getDeadLetterJobs').mockResolvedValueOnce({
+      items: [
+        {
+          id: 777,
+          lane: 'visual_embed_cpu',
+          job_type: 'video_keyframes',
+          asset_id: 99,
+          attempts: 5,
+          error_code: 'HANDLER_ERROR',
+          last_error: longError,
+          updated_at: '2026-04-01T12:05:00Z',
+        },
+      ],
+    });
+
+    render(
+      <PipelineDrawer
+        open
+        status={{
+          ...SAMPLE_PIPELINE,
+          counts: { ...SAMPLE_PIPELINE.counts, dead_letter: 1 },
+        }}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+      />,
+    );
+
+    const errorBtn = await screen.findByTestId('dead-letter-error-777');
+    expect(errorBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(within(errorBtn).getByText('Show full error')).toBeInTheDocument();
+
+    fireEvent.click(errorBtn);
+    expect(errorBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(within(errorBtn).getByText('Show less')).toBeInTheDocument();
+
+    fireEvent.click(errorBtn);
+    expect(errorBtn).toHaveAttribute('aria-expanded', 'false');
+  });
 });
