@@ -153,10 +153,10 @@ describe('Milestone 4 Parametric Edits, XMP Export & Opt-In Cloud UI', () => {
     const { rerender } = render(<CloudApprovalModal launch={launch} onClose={vi.fn()} />);
 
     expect(await screen.findByTestId('cloud-privacy-badge')).toHaveTextContent(
-      /EXIF & GPS stripped/i,
+      /Resized preview only · GPS & camera info stripped/i,
     );
     expect(await screen.findByTestId('cloud-blocked-warning')).toHaveTextContent(
-      /Global Offline Mode is ON/i,
+      /Offline Mode is ON/i,
     );
     expect(screen.getByRole('button', { name: /Approve & Send to Cloud/i })).toBeDisabled();
 
@@ -168,7 +168,7 @@ describe('Milestone 4 Parametric Edits, XMP Export & Opt-In Cloud UI', () => {
       />,
     );
     expect(await screen.findByTestId('cloud-blocked-warning')).toHaveTextContent(
-      /No Gemini API key configured/i,
+      /No Gemini API key saved/i,
     );
     expect(screen.getByRole('button', { name: /Approve & Send to Cloud/i })).toBeDisabled();
 
@@ -251,7 +251,7 @@ describe('Milestone 4 Parametric Edits, XMP Export & Opt-In Cloud UI', () => {
     fireEvent.keyDown(window, { key: 'e' });
     expect(await screen.findByTestId('loupe-edit-panel')).toBeInTheDocument();
     expect(await screen.findByText('Remove Power Line')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Run Nano Banana 3 Cleanup/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Run AI Distraction Cleanup/i })).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText('Exposure'), { target: { value: '0.7' } });
     fireEvent.change(screen.getByLabelText('Straighten'), { target: { value: '2.5' } });
@@ -272,9 +272,9 @@ describe('Milestone 4 Parametric Edits, XMP Export & Opt-In Cloud UI', () => {
     });
 
     // Open XMP Export Modal — must default to export_bundle
-    fireEvent.click(screen.getByRole('button', { name: /Export XMP/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Export \.xmp/i }));
     const modal = await screen.findByTestId('xmp-export-modal');
-    expect(modal).toHaveTextContent(/~\/photos stays 100% untouched/i);
+    expect(modal).toHaveTextContent(/Your photo folders stay 100% untouched/i);
     expect((screen.getByLabelText('XMP Export Mode') as HTMLSelectElement).value).toBe(
       'export_bundle',
     );
@@ -291,7 +291,7 @@ describe('Milestone 4 Parametric Edits, XMP Export & Opt-In Cloud UI', () => {
       );
     });
     expect(await screen.findByTestId('xmp-export-success')).toHaveTextContent(
-      /Exported 1 XMP sidecar/i,
+      /Exported 1 \.xmp sidecar file/i,
     );
   });
 
@@ -392,8 +392,8 @@ describe('Milestone 4 Parametric Edits, XMP Export & Opt-In Cloud UI', () => {
     await waitFor(() => {
       expect(ledgerSpy).toHaveBeenCalledWith(50);
       expect(ledgerCard).toHaveTextContent('$0.0657 / $25.00');
-      expect(ledgerCard).toHaveTextContent('cloud_cleanup_nano');
-      expect(ledgerCard).toHaveTextContent('blocked_offline');
+      expect(ledgerCard).toHaveTextContent('Remove Distraction');
+      expect(ledgerCard).toHaveTextContent('Blocked (Offline Mode)');
     });
   });
 });

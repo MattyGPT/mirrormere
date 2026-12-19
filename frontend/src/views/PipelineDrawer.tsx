@@ -24,6 +24,7 @@ import type {
   PipelineLaneStatus,
   PipelineStatusResponse,
 } from '../api/types';
+import { formatErrorCode, formatJobType, formatLaneLabel } from '../utils/labels';
 
 interface PipelineDrawerProps {
   open: boolean;
@@ -37,40 +38,66 @@ interface PipelineDrawerProps {
 }
 
 const CANONICAL_LANES: Array<{ lane: LaneName; label: string; desc: string }> = [
-  { lane: 'ui_urgent', label: 'UI Urgent', desc: 'On-demand loupe previews & interactive jobs' },
-  { lane: 'ingest_fast', label: 'Ingest Fast', desc: 'File discovery, hashing & EXIF/GeoNames' },
-  { lane: 'thumbs', label: 'Thumbnails', desc: 'pyvips micro/grid proxies & video posters' },
-  { lane: 'face_cpu', label: 'Faces (CPU)', desc: 'InsightFace ONNX CPU (0 MiB VRAM)' },
-  { lane: 'vlm_local', label: 'Local VLM', desc: 'llama-server structured tagging (1 slot)' },
-  { lane: 'cloud_optin', label: 'Cloud Opt-In', desc: 'Explicitly approved Gemini & Nano Banana 3' },
+  {
+    lane: 'ui_urgent',
+    label: 'Quick Previews',
+    desc: 'Instant previews and interactive actions while you browse',
+  },
+  {
+    lane: 'ingest_fast',
+    label: 'Photo Import & Info',
+    desc: 'Finds new photos, reads camera details, and looks up places',
+  },
+  {
+    lane: 'thumbs',
+    label: 'Thumbnails',
+    desc: 'Builds fast grid previews and video cover frames',
+  },
+  {
+    lane: 'face_cpu',
+    label: 'Face Detection',
+    desc: 'Finds and groups faces privately on your processor (no GPU memory used)',
+  },
+  {
+    lane: 'vlm_local',
+    label: 'Local AI Tagging',
+    desc: 'Describes scenes and adds searchable tags using your local AI model',
+  },
+  {
+    lane: 'cloud_optin',
+    label: 'Cloud AI (Opt-In)',
+    desc: 'Runs only the Gemini tasks you explicitly approve',
+  },
 ];
 
 function isLanePaused(state: string): boolean {
   return state !== 'running';
 }
 
-function pausedBadgeLabel(state: string): string {
-  if (state === 'paused_offline') return 'PAUSED (OFFLINE)';
-  if (state === 'paused_circuit_breaker') return 'PAUSED (CIRCUIT)';
-  return 'PAUSED';
+function pausedBadgeLabel(state: string, lane: string): string {
+  if (state === 'paused_offline') return 'Paused (Offline)';
+  if (state === 'paused_circuit_breaker') {
+    return lane === 'vlm_local' ? 'Waiting for Local AI' : 'Paused (Auto-Retry)';
+  }
+  return 'Paused';
 }
 
-function circuitBadge(circuitState: string): { label: string; cls: string } {
+function circuitBadge(circuitState: string, lane: string): { label: string; cls: string } {
   const s = circuitState.toLowerCase();
   if (s === 'open') {
     return {
-      label: 'OPEN',
+      label: lane === 'vlm_local' ? 'Waiting for Local AI' : 'Auto-Paused',
       cls: 'border-[var(--mm-danger)]/50 bg-[var(--mm-danger)]/15 text-[var(--mm-danger)]',
     };
   }
   if (s === 'half_open') {
     return {
-      label: 'HALF-OPEN',
+      label: 'Checking…',
       cls: 'border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]',
     };
   }
   return {
-    label: 'CLOSED',
+    label: 'Ready',
     cls: 'border-[var(--mm-success)]/40 bg-[var(--mm-success)]/10 text-[var(--mm-success)]',
   };
 }
@@ -140,7 +167,7 @@ export function PipelineDrawer({
       className="fixed inset-0 z-40 flex justify-end bg-black/50 backdrop-blur-[1px]"
       role="dialog"
       aria-modal="true"
-      aria-label="Pipeline Status"
+      aria-label="Background Tasks"
       onClick={onClose}
     >
       <div
@@ -151,7 +178,7 @@ export function PipelineDrawer({
         <div className="shrink-0 px-4 py-3 border-b border-[var(--mm-border)] flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Activity className="w-4 h-4 text-[var(--mm-accent)]" />
-            <h2 className="text-sm font-semibold text-[var(--mm-fg)]">Background Pipeline</h2>
+            <h2 className="text-sm font-semibold text-[var(--mm-fg)]">Background Tasks</h2>
             {status?.offline_mode && (
               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)] rounded">
                 <WifiOff className="w-2.5 h-2.5" />
@@ -163,8 +190,8 @@ export function PipelineDrawer({
             <button
               type="button"
               onClick={() => void runAction('refresh', onRefresh)}
-              title="Refresh pipeline status"
-              aria-label="Refresh pipeline status"
+              title="Refresh background task status"
+              aria-label="Refresh background task status"
               className="p-1.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${busyKey === 'refresh' ? 'animate-spin' : ''}`} />
@@ -172,7 +199,7 @@ export function PipelineDrawer({
             <button
               type="button"
               onClick={onClose}
-              aria-label="Close pipeline drawer"
+              aria-label="Close background tasks drawer"
               className="p-1.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
             >
               <X className="w-4 h-4" />
@@ -209,11 +236,11 @@ export function PipelineDrawer({
             <div className="grid grid-cols-5 gap-1.5 font-mono-tabular text-center">
               {[
                 { label: 'QUEUED', val: status.counts.queued, color: 'var(--mm-fg)', title: 'Tasks waiting to run' },
-                { label: 'RUN', val: status.counts.running, color: 'var(--mm-accent)', title: 'Tasks currently running' },
+                { label: 'ACTIVE', val: status.counts.running, color: 'var(--mm-accent)', title: 'Tasks running right now' },
                 { label: 'DONE', val: status.counts.succeeded, color: 'var(--mm-success)', title: 'Completed tasks' },
-                { label: 'FAIL', val: status.counts.failed, color: 'var(--mm-warning)', title: 'Tasks that failed and may retry' },
+                { label: 'RETRYING', val: status.counts.failed, color: 'var(--mm-warning)', title: 'Temporary failures waiting to retry' },
                 {
-                  label: 'STOPPED',
+                  label: 'FAILED',
                   val: status.counts.dead_letter,
                   color: 'var(--mm-danger)',
                   title:
@@ -249,7 +276,7 @@ export function PipelineDrawer({
                   )}
                   <span>
                     {status.system_health.on_ac_power
-                      ? 'AC Power'
+                      ? 'Plugged In'
                       : `Battery${status.system_health.battery_pct !== null ? ` ${status.system_health.battery_pct}%` : ''}`}
                   </span>
                 </span>
@@ -258,7 +285,7 @@ export function PipelineDrawer({
                   <span>{status.system_health.disk_free_gib.toFixed(0)} GiB free</span>
                 </span>
                 <span className="text-[var(--mm-fg-muted)]">
-                  RAM {status.system_health.ram_used_pct.toFixed(0)}%
+                  Memory {status.system_health.ram_used_pct.toFixed(0)}%
                 </span>
               </div>
 
@@ -278,26 +305,26 @@ export function PipelineDrawer({
             </div>
           )}
 
-          {/* llama-server Connection Card */}
+          {/* Local AI Server Connection Card */}
           <div className="border border-[var(--mm-border)] bg-[var(--mm-bg)]/80 p-3 mm-radius space-y-1.5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-1.5 text-xs font-medium">
                 <Server className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-                <span>llama-server</span>
+                <span>Local AI Server (llama-server)</span>
               </div>
               {status?.llama_status ? (
                 <span
-                  className={`px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold rounded border ${
+                  className={`px-1.5 py-0.5 text-[10px] font-medium rounded border ${
                     status.llama_status.reachable
                       ? 'border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]'
                       : 'border-[var(--mm-danger)]/50 bg-[var(--mm-danger)]/15 text-[var(--mm-danger)]'
                   }`}
                 >
-                  {status.llama_status.reachable ? 'ONLINE' : 'OFFLINE'}
+                  {status.llama_status.reachable ? 'Connected' : 'Offline'}
                 </span>
               ) : (
-                <span className="text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
-                  UNKNOWN
+                <span className="text-[10px] text-[var(--mm-fg-muted)]">
+                  Checking…
                 </span>
               )}
             </div>
@@ -308,17 +335,17 @@ export function PipelineDrawer({
                 <div className="flex items-center gap-1.5">
                   <Cpu className="w-3 h-3 text-[var(--mm-fg-muted)] shrink-0" />
                   <span className="text-[var(--mm-fg)] truncate">
-                    {status.llama_status.active_model ?? 'No active model loaded'}
+                    {status.llama_status.active_model ?? 'No model currently loaded'}
                   </span>
                 </div>
               </div>
             )}
           </div>
 
-          {/* 6 Lanes List */}
+          {/* Task Queues List */}
           <div className="space-y-2">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
-              Worker Lanes (6)
+              Task Queues
             </div>
 
             {CANONICAL_LANES.map((meta) => {
@@ -332,7 +359,9 @@ export function PipelineDrawer({
                 failed: 0,
               };
               const paused = isLanePaused(data.state);
-              const circuit = circuitBadge(data.circuit_state);
+              const circuit = circuitBadge(data.circuit_state, meta.lane);
+              const circuitOpenPaused =
+                data.state === 'paused_circuit_breaker' && data.circuit_state === 'open';
 
               return (
                 <div
@@ -345,9 +374,6 @@ export function PipelineDrawer({
                       <div className="flex items-center gap-1.5">
                         <span className="text-xs font-semibold text-[var(--mm-fg)]">
                           {meta.label}
-                        </span>
-                        <span className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
-                          {meta.lane}
                         </span>
                       </div>
                       <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">{meta.desc}</p>
@@ -373,17 +399,17 @@ export function PipelineDrawer({
                     </button>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--mm-border)]/60 font-mono-tabular text-[11px]">
-                    <div className="flex items-center gap-3 text-[var(--mm-fg-muted)]">
+                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--mm-border)]/60 text-[11px]">
+                    <div className="flex items-center gap-3 font-mono-tabular text-[var(--mm-fg-muted)]">
                       <span>
-                        Q: <strong className="text-[var(--mm-fg)]">{data.queued}</strong>
+                        Queued: <strong className="text-[var(--mm-fg)]">{data.queued}</strong>
                       </span>
                       <span>
-                        R: <strong className="text-[var(--mm-accent)]">{data.running}</strong>/
+                        Active: <strong className="text-[var(--mm-accent)]">{data.running}</strong>/
                         {data.concurrency_limit}
                       </span>
                       <span>
-                        F:{' '}
+                        Failed:{' '}
                         <strong
                           className={
                             data.failed > 0 ? 'text-[var(--mm-danger)]' : 'text-[var(--mm-fg)]'
@@ -395,17 +421,19 @@ export function PipelineDrawer({
                     </div>
 
                     <div className="flex items-center gap-1.5">
-                      {paused && (
-                        <span className="px-1.5 py-0.5 text-[10px] rounded border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]">
-                          {pausedBadgeLabel(data.state)}
+                      {paused && !circuitOpenPaused && (
+                        <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]">
+                          {pausedBadgeLabel(data.state, meta.lane)}
                         </span>
                       )}
-                      <span
-                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] rounded border ${circuit.cls}`}
-                      >
-                        {data.circuit_state === 'open' && <AlertTriangle className="w-2.5 h-2.5" />}
-                        {circuit.label}
-                      </span>
+                      {(!paused || data.circuit_state !== 'closed') && (
+                        <span
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border ${circuit.cls}`}
+                        >
+                          {data.circuit_state === 'open' && <AlertTriangle className="w-2.5 h-2.5" />}
+                          {circuit.label}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -464,12 +492,12 @@ export function PipelineDrawer({
                       data-testid={`dead-letter-job-${job.id}`}
                       className="p-2 border border-[var(--mm-border)]/70 bg-[var(--mm-bg-elevated)]/60 mm-radius space-y-1.5"
                     >
-                      <div className="flex items-center justify-between gap-2 font-mono-tabular text-[11px]">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
                         <span className="font-semibold text-[var(--mm-fg)]">
-                          {job.job_type} · {job.lane}
+                          {formatJobType(job.job_type)} · {formatLaneLabel(job.lane)}
                         </span>
-                        <span className="text-[var(--mm-danger)]">
-                          {job.error_code ?? 'FAILED'} ({job.attempts} tries)
+                        <span className="text-[var(--mm-danger)] shrink-0">
+                          {formatErrorCode(job.error_code)} ({job.attempts} attempts)
                         </span>
                       </div>
                       {job.last_error && (

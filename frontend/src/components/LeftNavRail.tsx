@@ -97,8 +97,8 @@ export function LeftNavRail({
         <button
           type="button"
           onClick={onOpenCommandSearch}
-          aria-label="Hybrid Search Command Bar"
-          title="Hybrid Search (Ctrl+K)"
+          aria-label="Search and Filters"
+          title="Search & Filters (Ctrl+K)"
           className="w-9 h-8 flex items-center justify-center mm-radius border border-transparent hover:border-[var(--mm-accent)]/50 text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] transition-colors"
         >
           <Search className="w-4 h-4" />
@@ -106,8 +106,8 @@ export function LeftNavRail({
         <button
           type="button"
           onClick={onOpenPipeline}
-          aria-label="Pipeline Drawer"
-          title="Pipeline (g p)"
+          aria-label="Background Tasks"
+          title="Background Tasks (g p)"
           className="relative w-9 h-8 flex items-center justify-center mm-radius border border-transparent hover:border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] transition-colors"
         >
           <Activity className="w-4 h-4" />

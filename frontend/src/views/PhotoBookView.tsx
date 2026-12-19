@@ -28,6 +28,7 @@ import type {
   SpreadTemplate,
 } from '../api/types';
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
+import { formatCollectionKind, formatSpreadTemplate } from '../utils/labels';
 
 interface PhotoBookViewProps {
   onOpenCloudApproval: (launch: CloudApprovalLaunch) => void;
@@ -43,9 +44,9 @@ const SPREAD_TEMPLATES: Array<{ id: SpreadTemplate; label: string; slotCount: nu
   { id: 'cover', label: 'Cover', slotCount: 1 },
   { id: 'title', label: 'Title Page', slotCount: 1 },
   { id: 'chapter_opener', label: 'Chapter Opener', slotCount: 1 },
-  { id: '1up_full_bleed', label: '1-Up Full Bleed', slotCount: 1 },
-  { id: '2up_asymmetric', label: '2-Up Asymmetric', slotCount: 2 },
-  { id: '4up_grid', label: '4-Up Grid', slotCount: 4 },
+  { id: '1up_full_bleed', label: '1-Photo Full Bleed', slotCount: 1 },
+  { id: '2up_asymmetric', label: '2-Photo Asymmetric', slotCount: 2 },
+  { id: '4up_grid', label: '4-Photo Grid', slotCount: 4 },
 ];
 
 function slotCountForTemplate(template: SpreadTemplate): number {
@@ -358,14 +359,17 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <label className="hidden lg:inline-flex items-center gap-1.5 text-[11px] text-[var(--mm-fg-muted)] cursor-pointer">
+            <label
+              title="Replaces people's real names with Person_A, Person_B before sending to Gemini"
+              className="hidden lg:inline-flex items-center gap-1.5 text-[11px] text-[var(--mm-fg-muted)] cursor-pointer"
+            >
               <input
                 type="checkbox"
                 checked={pseudonymizePeople}
                 onChange={(e) => setPseudonymizePeople(e.target.checked)}
                 className="accent-[var(--mm-accent)]"
               />
-              <span>Pseudonymize names</span>
+              <span>Hide real names</span>
             </label>
 
             <button
@@ -476,7 +480,7 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
                   >
                     <div className="flex items-center justify-between gap-1">
                       <span className="font-mono-tabular text-[11px] font-semibold truncate">
-                        #{idx + 1} · {spread.chapter_title || spread.template}
+                        #{idx + 1} · {spread.chapter_title || formatSpreadTemplate(spread.template)}
                       </span>
                       {spread.has_dpi_warning && (
                         <AlertTriangle
@@ -486,7 +490,7 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
                       )}
                     </div>
                     <div className="flex items-center justify-between text-[10px] text-[var(--mm-fg-muted)]">
-                      <span>{spread.template}</span>
+                      <span>{formatSpreadTemplate(spread.template)}</span>
                       <div className="flex items-center gap-0.5">
                         <button
                           type="button"
@@ -777,9 +781,9 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
                                   onClick={() =>
                                     void handleAssignSlot(pickingSlotIndex, a.id, variants[0]!.id)
                                   }
-                                  className="w-full py-0.5 text-[9px] font-mono-tabular bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] rounded"
+                                  className="w-full py-0.5 text-[9px] font-medium bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] rounded"
                                 >
-                                  Use Variant
+                                  Use Cleaned Copy
                                 </button>
                               )}
                             </div>
@@ -845,8 +849,8 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
           <div className="max-w-md mx-auto mt-12 p-6 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60 mm-radius text-center space-y-3">
             <p className="text-sm font-medium">No photo books yet</p>
             <p className="text-xs text-[var(--mm-fg-muted)]">
-              Design print-ready spreads from any collection or trip with automatic &lt;240 DPI
-              checks and optional Gemini narrative curation.
+              Design print-ready spreads from any collection or trip with automatic low-resolution
+              (&lt;240 DPI) warnings and optional Gemini story curation.
             </p>
             <button
               type="button"
@@ -1007,7 +1011,7 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
               {collections.length > 0 && (
                 <label className="block space-y-1">
                   <span className="text-[10px] uppercase text-[var(--mm-fg-muted)]">
-                    Seed from Collection / Trip (optional)
+                    Start from Collection or Trip (optional)
                   </span>
                   <select
                     aria-label="Source collection"
@@ -1018,7 +1022,7 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
                     <option value="">Start blank</option>
                     {collections.map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.name} ({c.kind}, {c.asset_count} photos)
+                        {c.name} ({formatCollectionKind(c.kind)}, {c.asset_count} photos)
                       </option>
                     ))}
                   </select>

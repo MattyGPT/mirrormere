@@ -76,7 +76,7 @@ describe('SettingsView', () => {
 
     // Wait for masked hint from GET /api/settings
     const statusBadge = await screen.findByTestId('gemini-key-status');
-    expect(statusBadge).toHaveTextContent('Configured (AIza...x9Q)');
+    expect(statusBadge).toHaveTextContent('Saved (AIza...x9Q)');
 
     // Input must be write-only password field, empty initially
     const keyInput = screen.getByLabelText('Gemini API Key') as HTMLInputElement;
@@ -92,7 +92,7 @@ describe('SettingsView', () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId('gemini-key-status')).toHaveTextContent('Configured (AIza...77Z)');
+      expect(screen.getByTestId('gemini-key-status')).toHaveTextContent('Saved (AIza...77Z)');
     });
     expect(keyInput.value).toBe('');
     expect(document.body.textContent).not.toContain(rawSecret);
@@ -101,7 +101,7 @@ describe('SettingsView', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
     await waitFor(() => {
       expect(deleteKeySpy).toHaveBeenCalledTimes(1);
-      expect(screen.getByTestId('gemini-key-status')).toHaveTextContent('Not configured');
+      expect(screen.getByTestId('gemini-key-status')).toHaveTextContent('Not set');
     });
   });
 
@@ -136,7 +136,7 @@ describe('SettingsView', () => {
 
     // Switch to Faces & Location tab
     fireEvent.click(screen.getByRole('tab', { name: /Faces & Location/i }));
-    expect(await screen.findByText(/--enrich-landmarks: ENABLED/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Landmarks: Included/i)).toBeInTheDocument();
     expect(screen.getByText('245,120')).toBeInTheDocument();
 
     // Switch to Performance tab
@@ -146,7 +146,7 @@ describe('SettingsView', () => {
 
     // Switch to Appearance tab
     fireEvent.click(screen.getByRole('tab', { name: /Appearance/i }));
-    expect(await screen.findByText(/Live Omarchy colors\.toml Theme Sync/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Sync with Omarchy Desktop Theme/i)).toBeInTheDocument();
   });
 
   it('applies Overnight Preset with active status badge while preserving auto-probed model list', async () => {
@@ -197,7 +197,7 @@ describe('SettingsView', () => {
 
     expect(await screen.findByTestId('overnight-preset-active-badge')).toHaveTextContent('Active');
     expect(screen.getByTestId('overnight-preset-button')).toHaveTextContent(
-      'Applied — Local VLM tagging active',
+      'Applied — Local AI tagging active',
     );
     expect(screen.getByTestId('local-ai-mode-status')).toHaveTextContent(
       /Overnight preset: qwen\/qwen3\.5-4b/i,

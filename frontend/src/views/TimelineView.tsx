@@ -28,6 +28,7 @@ import {
   type ActiveHybridSearch,
   hasActiveHybridCriteria,
 } from '../components/SearchCommandBar';
+import { formatSearchMode } from '../utils/labels';
 
 export type QuickFilter = 'all' | 'picks' | 'four_plus' | 'videos' | 'unreviewed';
 
@@ -252,10 +253,10 @@ export function TimelineView({
     return list;
   }, [buckets]);
 
-  // Compute pipeline dot indicator state
+  // Compute background task status indicator state
   const pipelineIndicator = useMemo(() => {
     if (!pipelineStatus) {
-      return { color: 'var(--mm-fg-muted)', label: 'Pipeline idle', pulsing: false };
+      return { color: 'var(--mm-fg-muted)', label: 'Background tasks idle', pulsing: false };
     }
     const hasOpenCircuit = pipelineStatus.lanes.some((l) => l.circuit_state === 'open');
     const running = pipelineStatus.counts.running;
@@ -264,19 +265,23 @@ export function TimelineView({
       pipelineStatus.lanes.length > 0 && pipelineStatus.lanes.every((l) => l.state !== 'running');
 
     if (hasOpenCircuit) {
-      return { color: 'var(--mm-danger)', label: 'Pipeline circuit open', pulsing: false };
+      return {
+        color: 'var(--mm-danger)',
+        label: 'Background task waiting to retry',
+        pulsing: false,
+      };
     }
     if (allPaused) {
-      return { color: 'var(--mm-warning)', label: 'Pipeline paused', pulsing: false };
+      return { color: 'var(--mm-warning)', label: 'Background tasks paused', pulsing: false };
     }
     if (running > 0 || queued > 0) {
       return {
         color: 'var(--mm-accent)',
-        label: `Pipeline active: ${running} running, ${queued} queued`,
+        label: `Background tasks active: ${running} running, ${queued} queued`,
         pulsing: true,
       };
     }
-    return { color: 'var(--mm-success)', label: 'Pipeline idle & healthy', pulsing: false };
+    return { color: 'var(--mm-success)', label: 'Background tasks up to date', pulsing: false };
   }, [pipelineStatus]);
 
   const quickPills: Array<{ id: QuickFilter; label: string }> = [
@@ -426,7 +431,7 @@ export function TimelineView({
             <button
               type="button"
               onClick={onOpenCommandSearch}
-              title="Hybrid Search & Facets (Ctrl+K)"
+              title="Search & Filters (Ctrl+K)"
               className="px-2 h-7 text-[11px] font-mono-tabular border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] mm-radius"
             >
               Ctrl+K
@@ -473,7 +478,7 @@ export function TimelineView({
             type="button"
             onClick={onOpenPipeline}
             title={`${pipelineIndicator.label} (g p)`}
-            aria-label="Open pipeline status"
+            aria-label="Open background tasks"
             className="flex items-center gap-1.5 px-2 h-7 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)]/60 bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius transition-colors"
           >
             <span className="relative flex h-2 w-2">
@@ -527,8 +532,8 @@ export function TimelineView({
           className="shrink-0 px-3 py-1.5 border-b border-[var(--mm-accent)]/35 bg-[var(--mm-accent)]/10 flex items-center justify-between gap-2 text-xs"
         >
           <div className="flex items-center gap-2 flex-wrap min-w-0">
-            <span className="font-semibold text-[var(--mm-accent)] uppercase text-[10px] font-mono-tabular">
-              {searchMeta?.mode ?? activeSearch.mode} search
+            <span className="font-semibold text-[var(--mm-accent)] uppercase text-[10px]">
+              {formatSearchMode(searchMeta?.mode ?? activeSearch.mode)} search
             </span>
             {activeSearch.q.trim() && (
               <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
@@ -579,7 +584,7 @@ export function TimelineView({
                 onClick={onOpenCommandSearch}
                 className="px-2 py-0.5 text-[11px] border border-[var(--mm-border)] bg-[var(--mm-bg)] hover:border-[var(--mm-accent)] rounded"
               >
-                Edit / Save Smart
+                Edit / Save Collection
               </button>
             )}
             {onClearHybridSearch && (
@@ -629,12 +634,12 @@ export function TimelineView({
           <div className="flex-1 flex items-center justify-center p-6">
             <div className="text-center space-y-3 max-w-sm">
               <p className="text-sm font-medium text-[var(--mm-fg)]">
-                {hasActiveFilters ? 'No assets match the current filters' : 'No photos indexed yet'}
+                {hasActiveFilters ? 'No photos match your current filters' : 'No photos indexed yet'}
               </p>
               <p className="text-xs text-[var(--mm-fg-muted)]">
                 {hasActiveFilters
                   ? 'Try adjusting your quick filter, search query, or date selection.'
-                  : 'Run a scan from Settings → Libraries or check the Pipeline drawer.'}
+                  : 'Run a scan from Settings → Libraries & Storage or open Background Tasks.'}
               </p>
               {hasActiveFilters && (
                 <button
@@ -820,8 +825,8 @@ export function TimelineView({
             )}
 
             {loadingMore && (
-              <div className="py-4 text-center text-xs text-[var(--mm-fg-muted)] font-mono-tabular">
-                Loading more assets…
+              <div className="py-4 text-center text-xs text-[var(--mm-fg-muted)]">
+                Loading more photos…
               </div>
             )}
           </div>

@@ -17,21 +17,21 @@ const GROUPS: ShortcutGroup[] = [
       { keys: ['h', 'j', 'k', 'l'], desc: 'Move selection (or Arrow keys)' },
       { keys: ['g g'], desc: 'Jump to newest (top)' },
       { keys: ['G'], desc: 'Jump to oldest loaded (bottom)' },
-      { keys: ['Enter'], desc: 'Open selected asset in Loupe' },
-      { keys: ['/'], desc: 'Focus inline search bar' },
-      { keys: ['Ctrl+K'], desc: 'Open Hybrid Search & Facets palette' },
+      { keys: ['Enter'], desc: 'Open selected photo full-screen' },
+      { keys: ['/'], desc: 'Focus quick search bar' },
+      { keys: ['Ctrl+K'], desc: 'Open Search & Filters bar' },
     ],
   },
   {
-    title: 'Loupe, Edit & Burst Review',
+    title: 'Photo Viewer, Edits & Bursts',
     items: [
       { keys: ['h', 'l'], desc: 'Previous / Next photo (or ← / →)' },
-      { keys: ['i'], desc: 'Toggle right EXIF / Geo / VLM Inspector' },
-      { keys: ['e'], desc: 'Toggle Parametric Edit Panel' },
-      { keys: ['\\'], desc: 'Toggle Before / After Variant Split Compare' },
-      { keys: ['f'], desc: 'Toggle Face Bounding-Box Overlay' },
+      { keys: ['i'], desc: 'Toggle Photo Info & AI Tags sidebar' },
+      { keys: ['e'], desc: 'Toggle Photo Edit panel' },
+      { keys: ['\\'], desc: 'Compare Original vs. Cleaned photo' },
+      { keys: ['f'], desc: 'Show / Hide Face Boxes' },
       { keys: ['Space'], desc: 'Play / Pause video or Live Photo motion' },
-      { keys: ['[', ']', 'b'], desc: 'Step Burst frames / Pick Burst Winner' },
+      { keys: ['[', ']', 'b'], desc: 'Step Burst shots / Pick Best Shot' },
       { keys: ['Esc'], desc: 'Return to grid' },
     ],
   },
@@ -45,7 +45,7 @@ const GROUPS: ShortcutGroup[] = [
       { keys: ['g b'], desc: 'Go to Photo Books' },
       { keys: ['g o'], desc: 'Go to On This Day memories' },
       { keys: ['g d'], desc: 'Go to Duplicates review' },
-      { keys: ['g p'], desc: 'Toggle Background Pipeline drawer' },
+      { keys: ['g p'], desc: 'Toggle Background Tasks drawer' },
     ],
   },
   {
@@ -57,7 +57,7 @@ const GROUPS: ShortcutGroup[] = [
       { keys: ['Ctrl+Z'], desc: 'Undo last People/Face action' },
       { keys: [','], desc: 'Open Settings (also Ctrl+,)' },
       { keys: ['?'], desc: 'Toggle this Keyboard Shortcuts guide' },
-      { keys: ['Esc'], desc: 'Close overlay, modal, or blur input' },
+      { keys: ['Esc'], desc: 'Close overlay, modal, or leave text box' },
     ],
   },
 ];
@@ -82,7 +82,7 @@ export function ShortcutOverlay({ open, onClose }: ShortcutOverlayProps) {
             <Keyboard className="w-4 h-4 text-[var(--mm-accent)]" />
             <span>Keyboard Shortcuts</span>
             <span className="text-xs text-[var(--mm-fg-muted)] font-normal ml-1">
-              Bare keys disabled inside text inputs
+              Single-key shortcuts pause while typing
             </span>
           </div>
           <button

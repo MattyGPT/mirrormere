@@ -52,6 +52,14 @@ import {
 import { BeforeAfterSlider } from '../components/BeforeAfterSlider';
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
 import { XmpExportModal } from '../components/XmpExportModal';
+import {
+  formatMediaType,
+  formatProposalStatus,
+  formatProposalTrack,
+  formatQualityExposure,
+  formatQualityFraming,
+  formatQualitySharpness,
+} from '../utils/labels';
 
 interface LoupeViewProps {
   summary: AssetSummary;
@@ -149,7 +157,7 @@ function formatLocationBadge(source: LocationSource | null): {
   }
   if (s === 'vlm' || s === 'vlm_inferred') {
     return {
-      label: 'VLM',
+      label: 'AI Estimated',
       tone: 'border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]',
     };
   }
@@ -742,8 +750,8 @@ export function LoupeView({
               {(
                 [
                   { id: 'original', label: 'Original' },
-                  { id: 'variant', label: 'Cleaned v1' },
-                  { id: 'split', label: 'Split (\\)' },
+                  { id: 'variant', label: 'Cleaned' },
+                  { id: 'split', label: 'Compare (\\)' },
                 ] as const
               ).map((m) => (
                 <button
@@ -775,7 +783,7 @@ export function LoupeView({
               onClick={handleToggleEdit}
               aria-label="Toggle Edit Panel"
               aria-pressed={showEditPanel}
-              title="Toggle Parametric Edit Panel (e)"
+              title="Toggle Photo Edit Panel (e)"
               className={`flex items-center gap-1 px-2 py-1 text-xs border mm-radius transition-colors ${
                 showEditPanel
                   ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
@@ -793,7 +801,7 @@ export function LoupeView({
               onClick={handleToggleFaces}
               aria-label="Toggle Face Boxes"
               aria-pressed={showFacesOverlay}
-              title="Toggle Face Bounding-Box Overlay (f)"
+              title="Show / Hide Face Boxes (f)"
               className={`flex items-center gap-1 px-2 py-1 text-xs border mm-radius transition-colors ${
                 showFacesOverlay
                   ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
@@ -1101,7 +1109,7 @@ export function LoupeView({
                           className="inline-flex items-center gap-1 text-[11px] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
                         >
                           <EyeOff className="w-3 h-3" />
-                          <span>Ignore Non-Face</span>
+                          <span>Not a Face</span>
                         </button>
                       </div>
                     </div>
@@ -1199,7 +1207,7 @@ export function LoupeView({
                     className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 mm-radius"
                   >
                     <Cloud className="w-3.5 h-3.5" />
-                    <span>Score Burst with Gemini</span>
+                    <span>Pick Best Shot with Gemini</span>
                   </button>
                 )}
 
@@ -1208,10 +1216,10 @@ export function LoupeView({
                   disabled={pickingWinner}
                   onClick={() => void handlePickBurstWinner()}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[var(--mm-warning)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
-                  title="Pick active burst frame as winner (b)"
+                  title="Set current burst frame as best shot (b)"
                 >
                   <Crown className="w-3.5 h-3.5" />
-                  <span>{pickingWinner ? 'Picking…' : 'Pick Burst Winner'}</span>
+                  <span>{pickingWinner ? 'Saving…' : 'Set as Best Shot'}</span>
                 </button>
               </div>
             </div>
@@ -1221,14 +1229,14 @@ export function LoupeView({
         {/* Interactive Right Parametric Edit Panel (e) */}
         {showEditPanel && !isVideo && (
           <aside
-            aria-label="Parametric Editor"
+            aria-label="Photo Editor"
             data-testid="loupe-edit-panel"
             className="w-80 xl:w-96 shrink-0 border-l border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] overflow-y-auto p-4 space-y-4 text-xs"
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <SlidersHorizontal className="w-4 h-4 text-[var(--mm-accent)]" />
-                <h2 className="text-sm font-semibold">Parametric Edit</h2>
+                <h2 className="text-sm font-semibold">Edit Photo</h2>
                 {activeStack && (
                   <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular rounded border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]">
                     v{activeStack.version}
@@ -1241,7 +1249,7 @@ export function LoupeView({
                 className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius"
               >
                 <FileCode2 className="w-3 h-3 text-[var(--mm-accent)]" />
-                <span>Export XMP…</span>
+                <span>Export .xmp…</span>
               </button>
             </div>
 
@@ -1273,11 +1281,11 @@ export function LoupeView({
               </button>
             </div>
 
-            {/* Crop & Geometry */}
+            {/* Crop & Rotate */}
             <section className="space-y-2.5 pt-3 border-t border-[var(--mm-border)]">
               <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
                 <Crop className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-                <span>Crop &amp; Geometry</span>
+                <span>Crop &amp; Rotate</span>
               </div>
 
               <div className="flex flex-wrap gap-1">
@@ -1404,7 +1412,7 @@ export function LoupeView({
               <section className="space-y-3 pt-3 border-t border-[var(--mm-border)]">
                 <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
                   <Cloud className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-                  <span>Opt-In Cloud AI</span>
+                  <span>Cloud AI Tools (Opt-In)</span>
                 </div>
 
                 <button
@@ -1418,7 +1426,7 @@ export function LoupeView({
                   className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 font-medium mm-radius"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
-                  <span>Propose Tasteful Edit (Gemini)</span>
+                  <span>Suggest Edits with Gemini</span>
                 </button>
 
                 {/* Custom Nano Banana 3 Cleanup */}
@@ -1461,18 +1469,20 @@ export function LoupeView({
                 {proposals.length > 0 && (
                   <div className="space-y-2">
                     <div className="text-[10px] uppercase text-[var(--mm-fg-muted)]">
-                      Proposals ({proposals.length})
+                      Suggestions ({proposals.length})
                     </div>
                     {proposals.map((prop) => (
                       <div
                         key={prop.id}
                         className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius space-y-2"
                       >
-                        <div className="flex items-center justify-between text-[10px] font-mono-tabular">
-                          <span className="text-[var(--mm-accent)] uppercase">
-                            {prop.title || prop.track}
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="text-[var(--mm-accent)] font-medium">
+                            {prop.title || formatProposalTrack(prop.track)}
                           </span>
-                          <span className="text-[var(--mm-fg-muted)]">{prop.status}</span>
+                          <span className="text-[var(--mm-fg-muted)]">
+                            {formatProposalStatus(prop.status)}
+                          </span>
                         </div>
                         {prop.rationale && (
                           <p className="text-[11px] leading-snug text-[var(--mm-fg)]">
@@ -1499,7 +1509,7 @@ export function LoupeView({
                                 }
                                 className="flex-1 py-1 bg-[var(--mm-accent)] text-[#11121a] font-medium rounded"
                               >
-                                Run Nano Banana 3 Cleanup
+                                Run AI Distraction Cleanup
                               </button>
                             ) : (
                               <button
@@ -1507,7 +1517,7 @@ export function LoupeView({
                                 onClick={() => void handleProposalAction(prop, 'accept')}
                                 className="flex-1 py-1 bg-[var(--mm-success)] text-[#11121a] font-medium rounded"
                               >
-                                Accept &amp; Apply
+                                Apply Edit
                               </button>
                             )}
                             <button
@@ -1515,7 +1525,7 @@ export function LoupeView({
                               onClick={() => void handleProposalAction(prop, 'reject')}
                               className="px-2 py-1 border border-[var(--mm-border)] text-[var(--mm-fg-muted)] rounded"
                             >
-                              Reject
+                              Dismiss
                             </button>
                           </div>
                         )}
@@ -1541,8 +1551,8 @@ export function LoupeView({
                 <h2 className="text-sm font-semibold text-[var(--mm-fg)] break-all leading-snug">
                   {asset.filename}
                 </h2>
-                <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular uppercase border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] rounded shrink-0">
-                  {asset.media_type}
+                <span className="px-1.5 py-0.5 text-[10px] font-medium border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] rounded shrink-0">
+                  {formatMediaType(asset.media_type)}
                 </span>
               </div>
               <p className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] break-all">
@@ -1596,11 +1606,11 @@ export function LoupeView({
               </div>
             ) : (
               <>
-                {/* EXIF Camera / Lens / Exposure Block */}
+                {/* Camera & Exposure Block */}
                 <section className="space-y-2 pt-3 border-t border-[var(--mm-border)]">
                   <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
                     <Camera className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-                    <span>EXIF & Exposure</span>
+                    <span>Camera &amp; Exposure</span>
                   </div>
                   {detail?.metadata ? (
                     <div className="space-y-2 bg-[var(--mm-bg)]/70 border border-[var(--mm-border)]/70 p-2.5 mm-radius">
@@ -1645,7 +1655,9 @@ export function LoupeView({
                       )}
                     </div>
                   ) : (
-                    <p className="text-[11px] text-[var(--mm-fg-muted)]">No EXIF data available.</p>
+                    <p className="text-[11px] text-[var(--mm-fg-muted)]">
+                      No camera details available.
+                    </p>
                   )}
                 </section>
 
@@ -1676,12 +1688,12 @@ export function LoupeView({
                   )}
                 </section>
 
-                {/* Local VLM Structured Annotation */}
+                {/* Local AI Tags */}
                 <section className="space-y-2.5 pt-3 border-t border-[var(--mm-border)]">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
                       <Sparkles className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-                      <span>Local VLM</span>
+                      <span>Local AI Tags</span>
                     </div>
                     <button
                       type="button"
@@ -1690,7 +1702,7 @@ export function LoupeView({
                       className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
                     >
                       <RefreshCw className={`w-3 h-3 ${retagging ? 'animate-spin' : ''}`} />
-                      <span>{retagQueued ? 'Queued' : 'Re-tag with Local VLM'}</span>
+                      <span>{retagQueued ? 'Queued' : 'Re-tag with Local AI'}</span>
                     </button>
                   </div>
 
@@ -1701,7 +1713,7 @@ export function LoupeView({
                           <span>{detail.vlm.model_id}</span>
                           {detail.vlm.aesthetic_tier !== null && (
                             <span className="px-1.5 py-0.5 rounded bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] font-semibold">
-                              Tier {detail.vlm.aesthetic_tier}/5
+                              Quality {detail.vlm.aesthetic_tier}/5
                             </span>
                           )}
                         </div>
@@ -1717,29 +1729,29 @@ export function LoupeView({
                       <div className="flex flex-wrap gap-1.5">
                         {detail.vlm.quality_sharpness && (
                           <span
-                            className={`px-1.5 py-0.5 text-[10px] font-mono-tabular border rounded ${qualityTone(
+                            className={`px-1.5 py-0.5 text-[10px] border rounded ${qualityTone(
                               detail.vlm.quality_sharpness,
                             )}`}
                           >
-                            sharpness: {detail.vlm.quality_sharpness}
+                            Sharpness: {formatQualitySharpness(detail.vlm.quality_sharpness)}
                           </span>
                         )}
                         {detail.vlm.quality_exposure && (
                           <span
-                            className={`px-1.5 py-0.5 text-[10px] font-mono-tabular border rounded ${qualityTone(
+                            className={`px-1.5 py-0.5 text-[10px] border rounded ${qualityTone(
                               detail.vlm.quality_exposure,
                             )}`}
                           >
-                            exposure: {detail.vlm.quality_exposure}
+                            Exposure: {formatQualityExposure(detail.vlm.quality_exposure)}
                           </span>
                         )}
                         {detail.vlm.quality_framing && (
                           <span
-                            className={`px-1.5 py-0.5 text-[10px] font-mono-tabular border rounded ${qualityTone(
+                            className={`px-1.5 py-0.5 text-[10px] border rounded ${qualityTone(
                               detail.vlm.quality_framing,
                             )}`}
                           >
-                            framing: {detail.vlm.quality_framing}
+                            Framing: {formatQualityFraming(detail.vlm.quality_framing)}
                           </span>
                         )}
                       </div>
@@ -1791,7 +1803,7 @@ export function LoupeView({
                       {detail.vlm.ocr_text && (
                         <div className="pt-1 border-t border-[var(--mm-border)]/60">
                           <div className="text-[10px] uppercase text-[var(--mm-fg-muted)] mb-1">
-                            OCR Text
+                            Detected Text
                           </div>
                           <p className="font-mono-tabular text-[11px] text-[var(--mm-fg)]/85 whitespace-pre-wrap">
                             {detail.vlm.ocr_text}
@@ -1801,7 +1813,7 @@ export function LoupeView({
                     </div>
                   ) : (
                     <p className="text-[11px] text-[var(--mm-fg-muted)]">
-                      Not yet tagged by local VLM.
+                      Not yet tagged by local AI.
                     </p>
                   )}
                 </section>

@@ -19,6 +19,7 @@ import type {
   SmartQueryAst,
   SmartRule,
 } from '../api/types';
+import { formatSearchMode } from '../utils/labels';
 
 export interface ActiveHybridSearch {
   q: string;
@@ -105,10 +106,10 @@ interface SearchCommandBarProps {
   onSavedSmartCollection?: () => void;
 }
 
-const MODES: Array<{ id: SearchMode; label: string }> = [
-  { id: 'hybrid', label: 'Hybrid' },
-  { id: 'keyword', label: 'Keyword' },
-  { id: 'semantic', label: 'Semantic' },
+const MODES: Array<{ id: SearchMode; label: string; title: string }> = [
+  { id: 'hybrid', label: 'Smart', title: 'Combines exact words, tags, and visual meaning' },
+  { id: 'keyword', label: 'Keywords', title: 'Matches filenames, captions, places, and tags' },
+  { id: 'semantic', label: 'Meaning', title: 'Finds photos by mood, scene, or visual description' },
 ];
 
 export function SearchCommandBar({
@@ -230,7 +231,7 @@ export function SearchCommandBar({
       className="fixed inset-0 z-50 flex items-start justify-center pt-[8vh] bg-black/70 backdrop-blur-xs p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="Hybrid Search Command Bar"
+      aria-label="Search and Filter Photos"
       data-testid="search-command-bar"
       onClick={onClose}
     >
@@ -249,8 +250,8 @@ export function SearchCommandBar({
             type="text"
             value={draft.q}
             onChange={(e) => setDraft({ ...draft, q: e.target.value })}
-            placeholder='Search naturally… e.g. "moody rainy neon street in Tokyo 2024"'
-            aria-label="Hybrid search query"
+            placeholder='Describe what you want… e.g. "moody rainy neon street in Tokyo 2024"'
+            aria-label="Search photos query"
             className="flex-1 bg-transparent text-sm text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] focus:outline-none"
           />
 
@@ -264,6 +265,7 @@ export function SearchCommandBar({
               <button
                 key={m.id}
                 type="button"
+                title={m.title}
                 onClick={() => setDraft({ ...draft, mode: m.id })}
                 aria-pressed={draft.mode === m.id}
                 className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
@@ -292,7 +294,7 @@ export function SearchCommandBar({
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
               <Filter className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-              <span>Structured Facets</span>
+              <span>Filters</span>
             </div>
             {hasActiveHybridCriteria(draft) && (
               <button
@@ -473,7 +475,7 @@ export function SearchCommandBar({
                     : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)]'
                 }`}
               >
-                sharp
+                Sharp
               </button>
               <button
                 type="button"
@@ -490,7 +492,7 @@ export function SearchCommandBar({
                     : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)]'
                 }`}
               >
-                balanced
+                Well-Exposed
               </button>
             </div>
           </div>
@@ -609,11 +611,11 @@ export function SearchCommandBar({
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[10px]"
                 >
                   <Clock className="w-2.5 h-2.5 text-[var(--mm-accent)]" />
-                  {preview.query_ms.toFixed(1)} ms · {preview.mode}
+                  {preview.query_ms.toFixed(1)} ms · {formatSearchMode(preview.mode)}
                 </span>
               </>
             ) : (
-              <span>Type a query or pick facets to run hybrid search</span>
+              <span>Type a description or pick filters to search your library</span>
             )}
           </div>
 

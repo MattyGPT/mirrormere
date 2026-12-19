@@ -16,6 +16,14 @@ import type {
   SmartRuleField,
   SmartRuleOp,
 } from '../api/types';
+import {
+  formatCollectionKind,
+  formatFlagLabel,
+  formatMediaType,
+  formatQualityExposure,
+  formatQualityFraming,
+  formatQualitySharpness,
+} from '../utils/labels';
 
 interface CollectionsViewProps {
   onOpenLoupeWithAssets: (assets: AssetSummary[], index: number) => void;
@@ -26,31 +34,75 @@ const RULE_FIELDS: Array<{
   value: SmartRuleField;
   label: string;
   type: 'text' | 'number' | 'select';
-  options?: string[];
+  options?: Array<{ value: string; label: string }>;
   allowedOps: SmartRuleOp[];
   defaultOp: SmartRuleOp;
 }> = [
   { value: 'rating', label: 'Rating (0–5)', type: 'number', allowedOps: ['eq', 'neq', 'gte', 'lte'], defaultOp: 'gte' },
-  { value: 'flag', label: 'Flag', type: 'select', options: ['pick', 'reject', 'none'], allowedOps: ['eq', 'neq'], defaultOp: 'eq' },
-  { value: 'media_type', label: 'Media Type', type: 'select', options: ['photo', 'video', 'animated'], allowedOps: ['eq', 'neq'], defaultOp: 'eq' },
+  {
+    value: 'flag',
+    label: 'Flag',
+    type: 'select',
+    options: ['pick', 'reject', 'none'].map((v) => ({ value: v, label: formatFlagLabel(v) })),
+    allowedOps: ['eq', 'neq'],
+    defaultOp: 'eq',
+  },
+  {
+    value: 'media_type',
+    label: 'Media Type',
+    type: 'select',
+    options: ['photo', 'video', 'animated'].map((v) => ({ value: v, label: formatMediaType(v) })),
+    allowedOps: ['eq', 'neq'],
+    defaultOp: 'eq',
+  },
   { value: 'country', label: 'Country', type: 'text', allowedOps: ['eq', 'neq', 'contains'], defaultOp: 'eq' },
   { value: 'region', label: 'Region / State', type: 'text', allowedOps: ['eq', 'neq', 'contains'], defaultOp: 'eq' },
   { value: 'city', label: 'City', type: 'text', allowedOps: ['eq', 'neq', 'contains'], defaultOp: 'eq' },
   { value: 'camera_model', label: 'Camera Model', type: 'text', allowedOps: ['eq', 'neq', 'contains'], defaultOp: 'eq' },
   { value: 'lens_model', label: 'Lens Model', type: 'text', allowedOps: ['eq', 'neq', 'contains'], defaultOp: 'eq' },
   { value: 'year', label: 'Year', type: 'number', allowedOps: ['eq', 'neq', 'gte', 'lte'], defaultOp: 'gte' },
-  { value: 'tag', label: 'VLM Tag', type: 'text', allowedOps: ['eq', 'neq', 'contains'], defaultOp: 'eq' },
-  { value: 'quality_sharpness', label: 'Sharpness', type: 'select', options: ['sharp', 'slightly_soft', 'motion_blur', 'out_of_focus'], allowedOps: ['eq', 'neq'], defaultOp: 'eq' },
-  { value: 'quality_exposure', label: 'Exposure', type: 'select', options: ['balanced', 'underexposed', 'overexposed', 'high_contrast'], allowedOps: ['eq', 'neq'], defaultOp: 'eq' },
-  { value: 'quality_framing', label: 'Framing', type: 'select', options: ['strong', 'adequate', 'clipped_subject', 'tilted_horizon', 'cluttered'], allowedOps: ['eq', 'neq'], defaultOp: 'eq' },
+  { value: 'tag', label: 'AI Tag', type: 'text', allowedOps: ['eq', 'neq', 'contains'], defaultOp: 'eq' },
+  {
+    value: 'quality_sharpness',
+    label: 'Sharpness',
+    type: 'select',
+    options: ['sharp', 'slightly_soft', 'motion_blur', 'out_of_focus'].map((v) => ({
+      value: v,
+      label: formatQualitySharpness(v),
+    })),
+    allowedOps: ['eq', 'neq'],
+    defaultOp: 'eq',
+  },
+  {
+    value: 'quality_exposure',
+    label: 'Exposure',
+    type: 'select',
+    options: ['balanced', 'underexposed', 'overexposed', 'high_contrast'].map((v) => ({
+      value: v,
+      label: formatQualityExposure(v),
+    })),
+    allowedOps: ['eq', 'neq'],
+    defaultOp: 'eq',
+  },
+  {
+    value: 'quality_framing',
+    label: 'Framing',
+    type: 'select',
+    options: ['strong', 'adequate', 'clipped_subject', 'tilted_horizon', 'cluttered'].map((v) => ({
+      value: v,
+      label: formatQualityFraming(v),
+    })),
+    allowedOps: ['eq', 'neq'],
+    defaultOp: 'eq',
+  },
   { value: 'text', label: 'Text / Scene Search', type: 'text', allowedOps: ['contains', 'eq'], defaultOp: 'contains' },
 ];
 
 const RULE_OPS: Array<{ value: SmartRuleOp; label: string }> = [
   { value: 'eq', label: 'is' },
   { value: 'neq', label: 'is not' },
-  { value: 'gte', label: '>=' },
-  { value: 'lte', label: '<=' },
+  { value: 'gte', label: 'at least (≥)' },
+  { value: 'lte', label: 'at most (≤)' },
   { value: 'contains', label: 'contains' },
 ];
 
@@ -183,11 +235,11 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
               <span>Collections</span>
             </button>
             <h1 className="text-sm font-semibold truncate">{selectedCollection.name}</h1>
-            <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular uppercase rounded border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-accent)]">
-              {selectedCollection.kind}
+            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-accent)]">
+              {formatCollectionKind(selectedCollection.kind)}
             </span>
             <span className="font-mono-tabular text-xs text-[var(--mm-fg-muted)]">
-              {detailAssets.length} items
+              {detailAssets.length} photos
             </span>
           </div>
 
@@ -203,12 +255,12 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
 
         <div className="flex-1 overflow-y-auto p-4">
           {loadingDetail ? (
-            <div className="text-xs text-[var(--mm-fg-muted)] font-mono-tabular py-8 text-center">
-              Loading collection assets…
+            <div className="text-xs text-[var(--mm-fg-muted)] py-8 text-center">
+              Loading collection photos…
             </div>
           ) : detailAssets.length === 0 ? (
             <div className="text-center py-12 text-xs text-[var(--mm-fg-muted)]">
-              No assets in this collection yet.
+              No photos in this collection yet.
             </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
@@ -299,7 +351,8 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
           <div className="max-w-md mx-auto mt-12 p-6 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60 mm-radius text-center space-y-3">
             <p className="text-sm font-medium">No collections yet</p>
             <p className="text-xs text-[var(--mm-fg-muted)]">
-              Group photos manually or create a dynamic Smart Collection backed by structured rules.
+              Group photos manually or create a Smart Collection that updates automatically from
+              your rules.
             </p>
             <button
               type="button"
@@ -479,7 +532,7 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
                                   ? nextField === 'year'
                                     ? 2024
                                     : 4
-                                  : nextMeta.options?.[0] ?? '';
+                                  : nextMeta.options?.[0]?.value ?? '';
                               setSmartRules((prev) =>
                                 prev.map((r, i) =>
                                   i === idx
@@ -538,8 +591,8 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
                               className="flex-1 px-2 py-1 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
                             >
                               {fieldMeta.options.map((opt) => (
-                                <option key={opt} value={opt}>
-                                  {opt}
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
                                 </option>
                               ))}
                             </select>

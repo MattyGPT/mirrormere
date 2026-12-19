@@ -682,7 +682,7 @@ function MirrormereShell() {
     <div className="h-full w-full flex relative overflow-hidden">
       {bootstrapError && (
         <div className="fixed bottom-3 left-16 z-50 px-3 py-2 text-xs border border-[var(--mm-danger)]/50 bg-[var(--mm-bg-elevated)] text-[var(--mm-danger)] mm-radius shadow-lg">
-          Backend unavailable ({bootstrapError})
+          Cannot reach Mirrormere server ({bootstrapError})
         </div>
       )}
 

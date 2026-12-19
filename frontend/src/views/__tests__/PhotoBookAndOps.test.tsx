@@ -266,7 +266,7 @@ describe('Milestone 5 Photo Book Builder, Pipeline Health & Ops UI', () => {
     const healthBox = screen.getByTestId('pipeline-system-health');
     expect(healthBox).toHaveTextContent('Battery 42%');
     expect(healthBox).toHaveTextContent('Low free disk space (14.5 GiB)');
-    expect(screen.getByText('STOPPED')).toBeInTheDocument();
+    expect(screen.getByText('FAILED')).toBeInTheDocument();
     expect(screen.getByText('Failed Tasks (Stopped Retrying)')).toBeInTheDocument();
 
     const job901 = await screen.findByTestId('dead-letter-job-901');
@@ -356,7 +356,7 @@ describe('Milestone 5 Photo Book Builder, Pipeline Health & Ops UI', () => {
 
     await screen.findByTestId('settings-ops-backup-card');
 
-    fireEvent.click(screen.getByRole('button', { name: /Create Online Backup/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Create Compressed Catalog Backup/i }));
     await waitFor(() => {
       expect(backupSpy).toHaveBeenCalledTimes(1);
       expect(screen.getByTestId('backup-result-card')).toHaveTextContent(
@@ -364,13 +364,15 @@ describe('Milestone 5 Photo Book Builder, Pipeline Health & Ops UI', () => {
       );
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /Verify Catalog Integrity/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Check Catalog Health/i }));
     await waitFor(() => {
       expect(verifySpy).toHaveBeenCalledTimes(1);
-      expect(screen.getByTestId('verify-result-card')).toHaveTextContent('Integrity: ok (schema v5)');
+      expect(screen.getByTestId('verify-result-card')).toHaveTextContent(
+        'Catalog status: Healthy (format v5)',
+      );
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /Export Non-Secret Settings JSON/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Export Settings \(without API keys\)/i }));
     await waitFor(() => {
       expect(exportSettingsSpy).toHaveBeenCalledTimes(1);
       expect(screen.getByTestId('exported-settings-preview')).toHaveTextContent('gemini_api_key');

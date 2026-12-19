@@ -206,9 +206,9 @@ describe('TimelineView & LoupeView', () => {
     expect(screen.getByText('GPS')).toBeInTheDocument();
     expect(screen.getByText(/Pedestrians crossing a rain-slicked intersection/i)).toBeInTheDocument();
     expect(screen.getByText('#neon')).toBeInTheDocument();
-    expect(screen.getByText('Tier 5/5')).toBeInTheDocument();
+    expect(screen.getByText('Quality 5/5')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Re-tag with Local VLM/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Re-tag with Local AI/i }));
     expect(onRetagVlm).toHaveBeenCalledWith(101);
     expect(await screen.findByText('Queued')).toBeInTheDocument();
   });

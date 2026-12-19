@@ -18,6 +18,7 @@ import type {
   CloudOperationType,
   CloudOutputResolution,
 } from '../api/types';
+import { formatCloudModelName, formatCloudStatus } from '../utils/labels';
 
 export interface CloudApprovalLaunch {
   operationType: CloudOperationType;
@@ -41,11 +42,11 @@ const IMAGE_MODELS = ['gemini-nano-banana-3', 'gemini-3-pro-image'];
 function operationTitle(op: CloudOperationType): string {
   switch (op) {
     case 'cloud_burst_score':
-      return 'Score Burst Frames (Gemini)';
+      return 'Pick Best Burst Shot (Gemini)';
     case 'cloud_edit_propose':
-      return 'Propose Tasteful Edit (Gemini)';
+      return 'Suggest Photo Edits (Gemini)';
     case 'cloud_cleanup_nano':
-      return 'Generative Distraction Cleanup (Nano Banana 3)';
+      return 'Remove Distraction (Nano Banana 3)';
     case 'cloud_book_curate':
       return 'Curate Photo Book (Gemini)';
   }
@@ -116,11 +117,11 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
 
   const blockedReason = estimate
     ? estimate.offline_mode
-      ? 'Global Offline Mode is ON. Turn off Offline Mode in Settings → Cloud AI to approve cloud jobs.'
+      ? 'Offline Mode is ON. Turn off Offline Mode in Settings → Cloud AI & Privacy to approve cloud requests.'
       : !estimate.api_key_configured
-        ? 'No Gemini API key configured. Add a write-only key in Settings → Cloud AI first.'
+        ? 'No Gemini API key saved. Add your API key in Settings → Cloud AI & Privacy first.'
         : estimate.would_exceed_budget
-          ? `Estimated cost ($${estimate.estimated_cost_usd.toFixed(4)}) would exceed your remaining monthly budget ($${estimate.remaining_budget_usd.toFixed(2)}).`
+          ? `Estimated cost ($${estimate.estimated_cost_usd.toFixed(4)}) would exceed your remaining monthly spend cap ($${estimate.remaining_budget_usd.toFixed(2)}).`
           : null
     : null;
 
@@ -202,7 +203,8 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
           >
             <ShieldCheck className="w-4 h-4 shrink-0" />
             <span className="font-medium">
-              EXIF &amp; GPS stripped — originals never uploaded.
+              Resized preview only · GPS &amp; camera info stripped · original never leaves your
+              computer
             </span>
           </div>
 
@@ -215,11 +217,11 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
                 value={modelId}
                 onChange={(e) => setModelId(e.target.value)}
                 disabled={Boolean(approval)}
-                className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+                className="w-full h-8 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
               >
                 {(isImageOp ? IMAGE_MODELS : REASONING_MODELS).map((m) => (
                   <option key={m} value={m}>
-                    {m}
+                    {formatCloudModelName(m)}
                   </option>
                 ))}
               </select>
@@ -256,8 +258,8 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
                 className="accent-[var(--mm-accent)]"
               />
               <span>
-                Pseudonymize people names (<code>Person_A</code>, <code>Person_B</code>) before
-                sending metadata
+                Hide people&apos;s real names (replaces with <code>Person_A</code>,{' '}
+                <code>Person_B</code> before sending)
               </span>
             </label>
           )}
@@ -279,7 +281,7 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
               </span>
               {estimate && (
                 <span className="font-mono-tabular">
-                  Proxy: {estimate.proxy_tier} (max {estimate.max_proxy_long_edge}px ·{' '}
+                  Resized preview (max {estimate.max_proxy_long_edge}px ·{' '}
                   {estimate.estimated_payload_mb.toFixed(2)} MB)
                 </span>
               )}
@@ -308,14 +310,14 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
 
           {/* Token & Cost Breakdown */}
           {loading ? (
-            <div className="py-4 text-center font-mono-tabular text-[var(--mm-fg-muted)]">
-              Calculating token &amp; USD estimate…
+            <div className="py-4 text-center text-[var(--mm-fg-muted)]">
+              Estimating cost…
             </div>
           ) : estimate ? (
             <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius space-y-2.5">
               <div className="grid grid-cols-3 gap-2 font-mono-tabular text-center">
                 <div className="p-2 bg-[var(--mm-bg-elevated)] rounded">
-                  <div className="text-[9px] text-[var(--mm-fg-muted)]">EST. TOKENS</div>
+                  <div className="text-[9px] text-[var(--mm-fg-muted)]">EST. USAGE</div>
                   <div className="text-xs font-semibold">
                     {estimate.estimated_input_tokens.toLocaleString()} in /{' '}
                     {estimate.estimated_output_tokens.toLocaleString()} out
@@ -392,8 +394,8 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
             >
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>
-                Approved (#{approval.approval_id}) — job {approval.status}. 30-min approval TTL
-                enforced.
+                Approved (#{approval.approval_id}) — {formatCloudStatus(approval.status)}. Expires
+                automatically in 30 minutes if unused.
               </span>
             </div>
           )}
@@ -403,7 +405,7 @@ export function CloudApprovalModal({ launch, onClose, onApproved }: CloudApprova
         <div className="px-4 py-3 border-t border-[var(--mm-border)] bg-[var(--mm-bg)]/55 flex items-center justify-between gap-2">
           <div className="inline-flex items-center gap-1 text-[11px] text-[var(--mm-fg-muted)]">
             <DollarSign className="w-3.5 h-3.5" />
-            <span>Strictly opt-in · logged to append-only ledger</span>
+            <span>Only runs with your approval · recorded in usage log</span>
           </div>
           <div className="flex items-center gap-2">
             <button

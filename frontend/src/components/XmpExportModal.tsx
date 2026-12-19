@@ -91,7 +91,7 @@ export function XmpExportModal({
         <div className="px-4 py-3 border-b border-[var(--mm-border)] flex items-center justify-between">
           <div className="flex items-center gap-2">
             <FileCode2 className="w-4 h-4 text-[var(--mm-accent)]" />
-            <h2 className="text-sm font-semibold">Export XMP Sidecars ({assetIds.length})</h2>
+            <h2 className="text-sm font-semibold">Export .xmp Edit Sidecars ({assetIds.length})</h2>
           </div>
           <button
             type="button"
@@ -104,17 +104,25 @@ export function XmpExportModal({
         </div>
 
         <div className="p-4 space-y-4">
+          <p className="text-[11px] text-[var(--mm-fg-muted)] leading-snug">
+            Creates standard <code className="font-mono-tabular">.xmp</code> sidecar files carrying
+            your ratings, tags, crops, and light/color edits so you can open them in Lightroom,
+            Darktable, or DxO PhotoLab.
+          </p>
+
           {mode === 'export_bundle' && (
             <div className="flex items-center gap-2 px-3 py-2 border border-[var(--mm-success)]/45 bg-[var(--mm-success)]/12 text-[var(--mm-success)] mm-radius">
               <ShieldCheck className="w-4 h-4 shrink-0" />
-              <span>~/photos stays 100% untouched — exports to a separate bundle directory.</span>
+              <span>
+                Your photo folders stay 100% untouched — files are exported to a separate folder.
+              </span>
             </div>
           )}
 
           {/* Mode Selection */}
           <div className="space-y-1.5">
             <label className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
-              Export Mode
+              Export Destination
             </label>
             <select
               aria-label="XMP Export Mode"
@@ -127,13 +135,14 @@ export function XmpExportModal({
               className="w-full h-8 px-2.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
             >
               <option value="export_bundle">
-                Mode A: export_bundle (Default — hardlinked originals + XMPs)
+                Export to Separate Folder (Default — keeps originals untouched)
               </option>
               <option value="sidecar_tree">
-                Mode B: sidecar_tree (Mirrored XMP folder only)
+                Sidecar Files Only (mirrored folder structure)
               </option>
               <option value="in_place" disabled={!allowInPlaceXmp}>
-                Mode C: in_place (Opt-in only{!allowInPlaceXmp ? ' — locked in Library Settings' : ''})
+                Save Next to Originals (opt-in only
+                {!allowInPlaceXmp ? ' — enable in Library Settings first' : ''})
               </option>
             </select>
           </div>
@@ -143,8 +152,9 @@ export function XmpExportModal({
               <div className="flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>
-                  Writes .xmp sidecars next to originals. Originals remain untouched and foreign
-                  .xmp files are skipped unless overwrite is explicitly checked.
+                  Saves .xmp sidecar files directly next to your original photos. Your original
+                  image files remain untouched, and existing .xmp files from other editors are
+                  skipped unless you check overwrite below.
                 </span>
               </div>
               <label className="flex items-center gap-2 cursor-pointer text-[var(--mm-fg)]">
@@ -154,7 +164,7 @@ export function XmpExportModal({
                   onChange={(e) => setConfirmInPlace(e.target.checked)}
                   className="accent-[var(--mm-warning)]"
                 />
-                <span>I explicitly confirm writing in-place .xmp sidecars</span>
+                <span>I confirm saving .xmp sidecar files next to my original photos</span>
               </label>
             </div>
           )}
@@ -162,7 +172,7 @@ export function XmpExportModal({
           {/* Naming Convention */}
           <div className="space-y-1.5">
             <label className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
-              Editor Naming Convention
+              Photo Editor Compatibility
             </label>
             <select
               aria-label="XMP Naming Style"
@@ -171,10 +181,10 @@ export function XmpExportModal({
               className="w-full h-8 px-2.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
             >
               <option value="standard_stem">
-                Lightroom / DxO / Darktable Import (&lt;stem&gt;.xmp)
+                Lightroom / DxO / Standard (photo.xmp)
               </option>
               <option value="darktable_ext">
-                Darktable Native Metadata (&lt;stem&gt;.&lt;ext&gt;.xmp)
+                Darktable Native (photo.JPG.xmp)
               </option>
             </select>
           </div>
@@ -185,7 +195,7 @@ export function XmpExportModal({
                 htmlFor="xmp-output-dir"
                 className="text-[10px] uppercase text-[var(--mm-fg-muted)] block"
               >
-                Output Directory (optional — defaults to Mirrormere export dir)
+                Export Folder (optional — uses Mirrormere&apos;s default export folder if blank)
               </label>
               <div className="flex gap-1.5">
                 <input
@@ -218,7 +228,7 @@ export function XmpExportModal({
               onChange={(e) => setOverwriteForeign(e.target.checked)}
               className="accent-[var(--mm-accent)]"
             />
-            <span>Overwrite pre-existing foreign .xmp sidecars (off by default)</span>
+            <span>Overwrite existing .xmp files created by other photo editors (off by default)</span>
           </label>
 
           {error && (
@@ -234,7 +244,7 @@ export function XmpExportModal({
             >
               <div className="flex items-center gap-1.5 font-medium">
                 <CheckCircle2 className="w-4 h-4" />
-                <span>Exported {result.exported_count} XMP sidecar(s)</span>
+                <span>Exported {result.exported_count} .xmp sidecar file(s)</span>
               </div>
               {result.output_dir && (
                 <div className="font-mono-tabular text-[11px] truncate">{result.output_dir}</div>
@@ -256,7 +266,7 @@ export function XmpExportModal({
             disabled={exporting || inPlaceBlocked}
             className="px-3.5 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] disabled:opacity-40 mm-radius"
           >
-            {exporting ? 'Exporting…' : 'Export XMP'}
+            {exporting ? 'Exporting…' : 'Export .xmp'}
           </button>
         </div>
       </form>

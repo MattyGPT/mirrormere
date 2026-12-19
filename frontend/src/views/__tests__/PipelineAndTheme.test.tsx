@@ -137,12 +137,12 @@ describe('PipelineDrawer & ThemeProvider', () => {
     }
 
     expect(screen.getByText('qwen/qwen4-35b-a3b')).toBeInTheDocument();
-    expect(screen.getByText('ONLINE')).toBeInTheDocument();
-    expect(screen.getByText('OPEN')).toBeInTheDocument();
+    expect(screen.getByText('Connected')).toBeInTheDocument();
+    expect(screen.getByText('Waiting for Local AI')).toBeInTheDocument();
 
-    // Verify backend paused_* enum states show PAUSED badges and toggle Pause -> Resume
+    // Verify backend paused_* enum states show plain-English Paused badges and toggle Pause -> Resume
     const faceCard = screen.getByTestId('pipeline-lane-face_cpu');
-    expect(within(faceCard).getByText('PAUSED')).toBeInTheDocument();
+    expect(within(faceCard).getByText('Paused')).toBeInTheDocument();
     const resumeFaceBtn = within(faceCard).getByRole('button', { name: 'Resume' });
     fireEvent.click(resumeFaceBtn);
     await waitFor(() => {
@@ -150,11 +150,11 @@ describe('PipelineDrawer & ThemeProvider', () => {
     });
 
     const cloudCard = screen.getByTestId('pipeline-lane-cloud_optin');
-    expect(within(cloudCard).getByText('PAUSED (OFFLINE)')).toBeInTheDocument();
+    expect(within(cloudCard).getByText('Paused (Offline)')).toBeInTheDocument();
     expect(within(cloudCard).getByRole('button', { name: 'Resume' })).toBeInTheDocument();
 
     const vlmCard = screen.getByTestId('pipeline-lane-vlm_local');
-    expect(within(vlmCard).getByText('PAUSED (CIRCUIT)')).toBeInTheDocument();
+    expect(within(vlmCard).getByText('Waiting for Local AI')).toBeInTheDocument();
 
     const pauseAllBtn = screen.getByRole('button', { name: 'Pause All' });
     fireEvent.click(pauseAllBtn);

@@ -25,6 +25,7 @@ import type {
   PersonDetailOut,
   PersonSummaryOut,
 } from '../api/types';
+import { formatUndoAction } from '../utils/labels';
 
 interface PeopleViewProps {
   initialPersonId?: number | null;
@@ -135,7 +136,7 @@ export function PeopleView({
     try {
       const res = await apiClient.undoFaceAction(batchUuid);
       showToast(
-        `Undid ${res.action_type} (${res.affected_faces} faces, ${res.affected_people} people)`,
+        `Undid ${formatUndoAction(res.action_type)} (${res.affected_faces} faces, ${res.affected_people} people)`,
       );
       await loadOverview();
       if (selectedPersonId !== null) {
@@ -200,7 +201,7 @@ export function PeopleView({
     try {
       const res = await apiClient.nameCluster(cluster.id, { name });
       setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
-      showToast(`Named cluster as "${res.person.name}"`);
+      showToast(`Named face group as "${res.person.name}"`);
       await loadOverview();
     } finally {
       setBusy(null);
@@ -214,7 +215,7 @@ export function PeopleView({
     try {
       const res = await apiClient.nameCluster(cluster.id, { person_id: Number(rawId) });
       setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
-      showToast(`Assigned cluster to "${res.person.name}"`);
+      showToast(`Added face group to "${res.person.name}"`);
       await loadOverview();
     } finally {
       setBusy(null);
@@ -225,7 +226,7 @@ export function PeopleView({
     setBusy(`cluster-ignore-${clusterId}`);
     try {
       await apiClient.ignoreCluster(clusterId);
-      showToast('Cluster ignored (Ctrl+Z to undo)');
+      showToast('Face group hidden (Ctrl+Z to undo)');
       await loadOverview();
     } finally {
       setBusy(null);
@@ -235,8 +236,8 @@ export function PeopleView({
   const handleRecluster = async () => {
     setBusy('recluster');
     try {
-      const res = await apiClient.reclusterFaces();
-      showToast(`Face clustering ${res.status}`);
+      await apiClient.reclusterFaces();
+      showToast('Grouping unnamed faces…');
       await loadOverview();
     } finally {
       setBusy(null);
@@ -275,7 +276,7 @@ export function PeopleView({
     setBusy(`reject-${faceId}`);
     try {
       await apiClient.rejectFace(faceId, { person_id: personDetail.id });
-      showToast(`Marked "Not ${personDetail.name}" (permanent constraint)`);
+      showToast(`Marked "Not ${personDetail.name}" (won't suggest again)`);
       await Promise.all([loadOverview(), loadPersonDetail(personDetail.id)]);
     } finally {
       setBusy(null);
@@ -303,7 +304,11 @@ export function PeopleView({
         set_as_cover: setAsCover,
       });
       setPersonDetail(updated);
-      showToast(setAsCover ? 'Updated cover portrait & pinned exemplar' : 'Pinned era exemplar');
+      showToast(
+        setAsCover
+          ? 'Updated cover photo & pinned reference face'
+          : 'Pinned as reference face (helps recognize across ages)',
+      );
       await loadOverview();
     } finally {
       setBusy(null);
@@ -315,7 +320,7 @@ export function PeopleView({
     setBusy(`ignore-${faceId}`);
     try {
       await apiClient.ignoreFace(faceId);
-      showToast('Marked as non-face');
+      showToast('Hidden as not a face');
       await Promise.all([loadOverview(), loadPersonDetail(personDetail.id)]);
     } finally {
       setBusy(null);
@@ -553,7 +558,7 @@ export function PeopleView({
                             disabled={busy !== null}
                             onClick={() => void handleRejectFace(face.id)}
                             aria-label={`Not This Person ${face.id}`}
-                            title="Not This Person (permanent negative constraint)"
+                            title="Not This Person (won't suggest again)"
                             className="py-1.5 flex items-center justify-center text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15"
                           >
                             <X className="w-3.5 h-3.5" />
@@ -627,7 +632,7 @@ export function PeopleView({
                           onChange={(e) => setSplitAddNegative(e.target.checked)}
                           className="accent-[var(--mm-accent)]"
                         />
-                        <span>Add negative constraint</span>
+                        <span>Don&apos;t auto-match to this person again</span>
                       </label>
                       <button
                         type="submit"
@@ -687,7 +692,7 @@ export function PeopleView({
 
                             {(face.is_exemplar || isCover) && (
                               <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 text-[9px] font-mono-tabular bg-black/75 text-[var(--mm-accent)] rounded">
-                                {isCover ? 'COVER' : 'EXEMPLAR'}
+                                {isCover ? 'COVER' : 'REFERENCE'}
                               </span>
                             )}
                           </div>
@@ -696,8 +701,8 @@ export function PeopleView({
                             <button
                               type="button"
                               onClick={() => void handlePinExemplar(face.id, false)}
-                              title="Pin Era Exemplar"
-                              aria-label={`Pin Era Exemplar ${face.id}`}
+                              title="Pin as Reference Face (helps recognize across ages)"
+                              aria-label={`Pin Reference Face ${face.id}`}
                               className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)]"
                             >
                               <Pin className="w-3.5 h-3.5" />
@@ -705,7 +710,7 @@ export function PeopleView({
                             <button
                               type="button"
                               onClick={() => void handlePinExemplar(face.id, true)}
-                              title="Set Cover"
+                              title="Set as Cover Photo"
                               aria-label={`Set Cover ${face.id}`}
                               className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-warning)]"
                             >
@@ -723,8 +728,8 @@ export function PeopleView({
                             <button
                               type="button"
                               onClick={() => void handleIgnoreFace(face.id)}
-                              title="Ignore Non-Face"
-                              aria-label={`Ignore Non-Face ${face.id}`}
+                              title="Not a Face"
+                              aria-label={`Not a Face ${face.id}`}
                               className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
                             >
                               <EyeOff className="w-3.5 h-3.5" />
@@ -765,7 +770,7 @@ export function PeopleView({
                 {overview.stats.named_people} Named
               </span>
               <span className="px-2 py-0.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] rounded text-[var(--mm-fg-muted)]">
-                {overview.stats.unnamed_clusters} Clusters
+                {overview.stats.unnamed_clusters} Unnamed Groups
               </span>
               {overview.stats.suggested_faces > 0 && (
                 <span className="px-2 py-0.5 border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/12 rounded text-[var(--mm-warning)]">
@@ -797,7 +802,7 @@ export function PeopleView({
             className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${busy === 'recluster' ? 'animate-spin' : ''}`} />
-            <span>Re-cluster Faces</span>
+            <span>Group Faces</span>
           </button>
         </div>
       </header>
@@ -867,7 +872,7 @@ export function PeopleView({
       <div className="flex-1 overflow-y-auto p-4 space-y-6">
         {loading && !overview ? (
           <div className="text-xs font-mono-tabular text-[var(--mm-fg-muted)] py-10 text-center">
-            Loading people & face clusters…
+            Loading people &amp; face groups…
           </div>
         ) : (
           <>
@@ -884,7 +889,7 @@ export function PeopleView({
 
               {people.length === 0 ? (
                 <div className="p-5 border border-dashed border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/40 mm-radius text-center text-xs text-[var(--mm-fg-muted)]">
-                  No named people yet. Name a cluster below or tag a face in Loupe (<kbd className="font-mono-tabular">f</kbd>).
+                  No named people yet. Name a face group below or tag a face while viewing a photo (<kbd className="font-mono-tabular">f</kbd>).
                 </div>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-7 gap-4">
@@ -952,15 +957,15 @@ export function PeopleView({
               )}
             </section>
 
-            {/* Unnamed Clusters Section */}
+            {/* Unnamed Face Groups Section */}
             <section className="space-y-3 pt-4 border-t border-[var(--mm-border)]">
               <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
-                Unnamed Clusters ({clusters.length})
+                Unnamed Face Groups ({clusters.length})
               </h2>
 
               {clusters.length === 0 ? (
                 <div className="p-4 border border-dashed border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/30 mm-radius text-xs text-[var(--mm-fg-muted)]">
-                  No unnamed face clusters awaiting review.
+                  No unnamed face groups waiting for review.
                 </div>
               ) : (
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
@@ -972,7 +977,7 @@ export function PeopleView({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 text-xs">
-                          <span className="font-semibold">Cluster #{cluster.id}</span>
+                          <span className="font-semibold">Group #{cluster.id}</span>
                           <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
                             {cluster.face_count} faces
                           </span>

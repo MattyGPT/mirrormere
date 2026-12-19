@@ -249,7 +249,7 @@ describe('Milestone 3 People & Face Management UI', () => {
     await waitFor(() => {
       expect(undoSpy).toHaveBeenCalledWith('batch-merge-999');
     });
-    expect(await screen.findByTestId('people-toast')).toHaveTextContent(/Undid merge_people/i);
+    expect(await screen.findByTestId('people-toast')).toHaveTextContent(/Undid person merge/i);
   });
 
   it('confirms & rejects suggestions on Person Detail and splits selected faces into a new person', async () => {
@@ -373,10 +373,10 @@ describe('Milestone 3 People & Face Management UI', () => {
       expect(assignSpy).toHaveBeenCalledWith(504, { person_id: 2 });
     });
 
-    // Click suggested face #503 and click Ignore Non-Face
+    // Click suggested face #503 and click Not a Face
     fireEvent.click(screen.getByTestId('face-box-503'));
     const popover = await screen.findByTestId('face-popover');
-    fireEvent.click(within(popover).getByRole('button', { name: /Ignore Non-Face/i }));
+    fireEvent.click(within(popover).getByRole('button', { name: /Not a Face/i }));
 
     await waitFor(() => {
       expect(ignoreSpy).toHaveBeenCalledWith(503);

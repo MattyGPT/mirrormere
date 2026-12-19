@@ -122,8 +122,8 @@ export function DuplicatesView() {
           <div className="max-w-md mx-auto mt-12 p-6 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60 mm-radius text-center space-y-2">
             <p className="text-sm font-medium">No unresolved duplicates</p>
             <p className="text-xs text-[var(--mm-fg-muted)]">
-              Exact SHA-256 copies and perceptually near-duplicate photos will appear here for
-              safe side-by-side review.
+              Exact file copies and visually similar duplicate photos will appear here for safe
+              side-by-side review.
             </p>
           </div>
         ) : (
@@ -151,8 +151,11 @@ export function DuplicatesView() {
                       {pair.pair_type === 'exact_duplicate' ? 'Exact Copy' : 'Near Duplicate'}
                     </span>
                     {pair.distance !== undefined && pair.distance !== null && (
-                      <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
-                        distance: {pair.distance}
+                      <span
+                        title="Lower number means more visually identical (0 = exact copy)"
+                        className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]"
+                      >
+                        Similarity gap: {pair.distance}
                       </span>
                     )}
                   </div>

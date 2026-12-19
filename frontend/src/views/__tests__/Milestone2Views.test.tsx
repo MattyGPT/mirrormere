@@ -82,17 +82,17 @@ describe('Milestone 2 Views & Components', () => {
       />,
     );
 
-    const queryInput = screen.getByLabelText('Hybrid search query');
+    const queryInput = screen.getByLabelText('Search photos query');
     fireEvent.change(queryInput, { target: { value: 'moody rainy neon street' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Semantic' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Meaning' }));
 
     const countrySelect = await screen.findByLabelText('Facet Country');
     await waitFor(() => {
       expect(within(countrySelect).getByText('Japan')).toBeInTheDocument();
     });
     fireEvent.change(countrySelect, { target: { value: 'Japan' } });
-    fireEvent.click(screen.getByRole('button', { name: 'sharp' }));
-    fireEvent.click(screen.getByRole('button', { name: 'balanced' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Sharp' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Well-Exposed' }));
 
     await waitFor(() => {
       expect(searchSpy).toHaveBeenLastCalledWith(
@@ -108,7 +108,7 @@ describe('Milestone 2 Views & Components', () => {
     });
 
     expect(await screen.findByTestId('search-result-count')).toHaveTextContent('14 results');
-    expect(screen.getByTestId('search-latency-pill')).toHaveTextContent('8.4 ms · semantic');
+    expect(screen.getByTestId('search-latency-pill')).toHaveTextContent('8.4 ms · Meaning');
 
     // Save as Smart Collection
     fireEvent.click(screen.getByRole('button', { name: /Save as Smart Collection/i }));
@@ -241,7 +241,7 @@ describe('Milestone 2 Views & Components', () => {
     expect(screen.getByText('0.94')).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId('burst-frame-202'));
-    fireEvent.click(screen.getByRole('button', { name: /Pick Burst Winner/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Set as Best Shot/i }));
 
     await waitFor(() => {
       expect(pickSpy).toHaveBeenCalledWith(9, 202);

@@ -35,6 +35,14 @@ import type {
 } from '../api/types';
 import { FolderPickerModal, deriveFolderName } from '../components/FolderPickerModal';
 import { type ThemeMode, useTheme } from '../theme/ThemeProvider';
+import {
+  formatCloudOperation,
+  formatCloudStatus,
+  formatPerfProfile,
+  formatThemeSource,
+  formatVlmPolicy,
+  formatXmpMode,
+} from '../utils/labels';
 
 interface SettingsViewProps {
   open: boolean;
@@ -48,7 +56,7 @@ interface SettingsViewProps {
 const TABS = [
   { id: 0, label: 'Libraries & Storage', icon: FolderOpen },
   { id: 1, label: 'Local AI', icon: Cpu },
-  { id: 2, label: 'Cloud AI & Guardrails', icon: Cloud },
+  { id: 2, label: 'Cloud AI & Privacy', icon: Cloud },
   { id: 3, label: 'Faces & Location', icon: Globe },
   { id: 4, label: 'Performance', icon: Gauge },
   { id: 5, label: 'Appearance & Data', icon: Palette },
@@ -267,9 +275,9 @@ export function SettingsView({
       setNewLibName('');
       setNewLibPath('');
       await onLibrariesChanged();
-      showNotice('ok', `Added library "${name}" (read-only)`);
+      showNotice('ok', `Added folder "${name}" (read-only)`);
     } catch (err) {
-      showNotice('err', `Could not add library: ${String(err)}`);
+      showNotice('err', `Could not add folder: ${String(err)}`);
     } finally {
       setSavingKey(null);
     }
@@ -280,9 +288,9 @@ export function SettingsView({
     try {
       await apiClient.deleteLibrary(id);
       await onLibrariesChanged();
-      showNotice('ok', `Removed library "${name}" from catalog (source files untouched)`);
+      showNotice('ok', `Removed "${name}" from Mirrormere (your original files were not touched)`);
     } catch (err) {
-      showNotice('err', `Could not remove library: ${String(err)}`);
+      showNotice('err', `Could not remove folder: ${String(err)}`);
     } finally {
       setSavingKey(null);
     }
@@ -292,7 +300,7 @@ export function SettingsView({
     setSavingKey(`scan-${id}`);
     try {
       await apiClient.scanLibrary(id);
-      showNotice('ok', `Queued non-destructive scan for "${name}"`);
+      showNotice('ok', `Started scanning "${name}" for photos`);
     } catch (err) {
       showNotice('err', `Scan failed: ${String(err)}`);
     } finally {
@@ -306,12 +314,12 @@ export function SettingsView({
       const res = await apiClient.probeLocalAi(llamaUrlDraft.trim() || undefined);
       setProbeResult(res);
       if (res.reachable) {
-        showNotice('ok', `Connected to llama-server (${res.models.length} models detected)`);
+        showNotice('ok', `Connected to local AI server (${res.models.length} models found)`);
       } else {
-        showNotice('err', res.error || 'llama-server is unreachable');
+        showNotice('err', res.error || 'Local AI server (llama-server) is unreachable');
       }
     } catch (err) {
-      showNotice('err', `Probe error: ${String(err)}`);
+      showNotice('err', `Connection test failed: ${String(err)}`);
     } finally {
       setProbing(false);
     }
@@ -324,7 +332,7 @@ export function SettingsView({
         vlm_backfill_model: 'qwen/qwen3.5-4b',
         vlm_allow_model_swap: 'true',
       },
-      'Applied — Local VLM tagging active (qwen/qwen3.5-4b overnight preset)',
+      'Applied — Local AI tagging active (Qwen 3.5 4B overnight preset)',
     );
   };
 
@@ -345,7 +353,7 @@ export function SettingsView({
             }
           : prev,
       );
-      showNotice('ok', 'Gemini API key saved securely to OS keyring (write-only)');
+      showNotice('ok', 'Gemini API key saved securely on this computer');
     } catch (err) {
       showNotice('err', `Failed to save API key: ${String(err)}`);
     } finally {
@@ -494,11 +502,12 @@ export function SettingsView({
                   <div className="space-y-5" data-testid="settings-tab-libraries">
                     <section className="space-y-3">
                       <div>
-                        <h3 className="text-sm font-semibold">Photo Libraries (Read-Only)</h3>
+                        <h3 className="text-sm font-semibold">Photo Folders (Read-Only)</h3>
                         <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
-                          Pick a photo folder visually with Browse (or type/paste a path).
-                          Mirrormere opens source folders strictly read-only — proxies, catalog DB,
-                          and shadow XMPs live in app directories.
+                          Pick a photo folder with Browse (or paste a path). Mirrormere opens your
+                          folders read-only and never modifies or deletes your original files —
+                          fast previews, catalog data, and edits are kept separately in Mirrormere&apos;s
+                          own app folder.
                         </p>
                       </div>
 
@@ -568,12 +577,12 @@ export function SettingsView({
                                   <span className="font-semibold text-[var(--mm-fg)]">
                                     {lib.name}
                                   </span>
-                                  <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular rounded border border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)]">
-                                    READ-ONLY
+                                  <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)]">
+                                    Read-Only
                                   </span>
                                   {lib.asset_count !== undefined && (
                                     <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
-                                      {lib.asset_count.toLocaleString()} assets
+                                      {lib.asset_count.toLocaleString()} photos &amp; videos
                                     </span>
                                   )}
                                 </div>
@@ -596,8 +605,8 @@ export function SettingsView({
                                           showNotice(
                                             'ok',
                                             allow
-                                              ? `Opt-in in-place XMP enabled for "${lib.name}" (originals stay read-only)`
-                                              : `Locked in-place XMP off for "${lib.name}"`,
+                                              ? `Allowed saving .xmp sidecar files next to originals in "${lib.name}" (originals stay untouched)`
+                                              : `Turned off saving .xmp files inside "${lib.name}"`,
                                           );
                                         } catch (err) {
                                           showNotice(
@@ -648,13 +657,14 @@ export function SettingsView({
                     </section>
 
                     <section className="space-y-3 pt-4 border-t border-[var(--mm-border)]">
-                      <h3 className="text-sm font-semibold">Proxy Cache & XMP Export</h3>
+                      <h3 className="text-sm font-semibold">Preview Cache &amp; Editor Export (.xmp)</h3>
 
                       <div className="flex items-center justify-between gap-4 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius">
                         <div>
-                          <div className="font-medium">Proxy Cache LRU Cap</div>
+                          <div className="font-medium">Preview Cache Limit</div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                            WebP grid/loupe proxies cached in XDG cache directory.
+                            Temporary fast previews stored outside your photo folders; safely
+                            rebuilt anytime.
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
@@ -667,10 +677,10 @@ export function SettingsView({
                             onChange={(e) =>
                               void patchSettings(
                                 { proxy_cache_max_gib: e.target.value },
-                                `Proxy cache cap set to ${e.target.value} GiB`,
+                                `Preview cache limit set to ${e.target.value} GiB`,
                               )
                             }
-                            aria-label="Proxy cache cap GiB"
+                            aria-label="Preview cache limit GiB"
                             className="w-28 accent-[var(--mm-accent)]"
                           />
                           <span className="font-mono-tabular w-14 text-right">
@@ -682,10 +692,10 @@ export function SettingsView({
                       <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2">
                         <div className="flex items-center justify-between gap-3">
                           <div>
-                            <div className="font-medium">XMP Export Policy</div>
+                            <div className="font-medium">Default .xmp Export Behavior</div>
                             <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                              Default <code className="font-mono-tabular">export_bundle</code> never
-                              writes inside your photo library.
+                              Where Mirrormere saves .xmp edit files for Lightroom, Darktable, or
+                              DxO. By default, your original photo folders stay 100% untouched.
                             </div>
                           </div>
                           <select
@@ -699,23 +709,30 @@ export function SettingsView({
                                 setConfirmInPlaceXmp(false);
                                 void patchSettings(
                                   { xmp_export_default_mode: next },
-                                  `XMP export policy set to ${next}`,
+                                  `Default .xmp export set to ${formatXmpMode(next)}`,
                                 );
                               }
                             }}
                             className="px-2.5 py-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
                           >
-                            <option value="export_bundle">export_bundle (Default, Immutable)</option>
-                            <option value="sidecar_tree">sidecar_tree (Separate Folder)</option>
-                            <option value="in_place">in_place (Opt-In Only)</option>
+                            <option value="export_bundle">
+                              Export to Separate Folder (Default — keeps originals untouched)
+                            </option>
+                            <option value="sidecar_tree">
+                              Sidecar Files Only (mirrored folder)
+                            </option>
+                            <option value="in_place">
+                              Save Next to Originals (opt-in per folder)
+                            </option>
                           </select>
                         </div>
 
                         {confirmInPlaceXmp && (
                           <div className="p-2.5 border border-[var(--mm-warning)]/60 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)] mm-radius flex items-center justify-between gap-2">
                             <span className="text-[11px]">
-                              Confirm enabling in-place XMP sidecars? Originals remain untouched,
-                              but .xmp files will be written alongside them on export.
+                              Set &ldquo;Save Next to Originals&rdquo; as the default? Your original
+                              image files are still never modified, and you must also enable it per
+                              photo folder above.
                             </span>
                             <div className="flex gap-1.5 shrink-0">
                               <button
@@ -731,7 +748,7 @@ export function SettingsView({
                                   setConfirmInPlaceXmp(false);
                                   void patchSettings(
                                     { xmp_export_default_mode: 'in_place' },
-                                    'Enabled opt-in in_place XMP export mode',
+                                    'Default .xmp export set to Save Next to Originals',
                                   );
                                 }}
                                 className="px-2 py-1 bg-[var(--mm-warning)] text-[#11121a] font-medium rounded"
@@ -750,16 +767,18 @@ export function SettingsView({
                 {activeTab === 1 && (
                   <div className="space-y-4" data-testid="settings-tab-local-ai">
                     <div>
-                      <h3 className="text-sm font-semibold">Local AI (llama-server)</h3>
+                      <h3 className="text-sm font-semibold">Local AI (Private, On-Device)</h3>
                       <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
-                        Connects to your local llama-server router with polite 1-slot concurrency.
+                        Connects to your local AI server (llama-server) to describe photos and add
+                        searchable tags privately on this computer — gently taking one slot at a
+                        time so it won&apos;t slow down your desktop.
                       </p>
                     </div>
 
                     <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
                       <label className="block space-y-1">
                         <span className="text-[11px] text-[var(--mm-fg-muted)]">
-                          llama-server Base URL
+                          Local AI Server Address (llama-server)
                         </span>
                         <div className="flex gap-2">
                           <input
@@ -774,12 +793,12 @@ export function SettingsView({
                             onClick={() =>
                               void patchSettings(
                                 { llama_base_url: llamaUrlDraft.trim() },
-                                'Updated llama-server URL',
+                                'Updated local AI server address',
                               )
                             }
                             className="px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
                           >
-                            Save URL
+                            Save Address
                           </button>
                           <button
                             type="button"
@@ -788,14 +807,14 @@ export function SettingsView({
                             className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
                           >
                             <RefreshCw className={`w-3.5 h-3.5 ${probing ? 'animate-spin' : ''}`} />
-                            <span>Test & Refresh Models</span>
+                            <span>Test &amp; Refresh Models</span>
                           </button>
                         </div>
                       </label>
 
                       {!probeResult && autoProbing && (
-                        <div className="pt-2 border-t border-[var(--mm-border)]/70 text-[11px] text-[var(--mm-fg-muted)] font-mono-tabular">
-                          Probing llama-server models…
+                        <div className="pt-2 border-t border-[var(--mm-border)]/70 text-[11px] text-[var(--mm-fg-muted)]">
+                          Checking local AI server for available models…
                         </div>
                       )}
 
@@ -810,8 +829,8 @@ export function SettingsView({
                               }
                             >
                               {probeResult.reachable
-                                ? `Reachable — ${probeResult.models.length} models`
-                                : `Unreachable: ${probeResult.error ?? 'Connection refused'}`}
+                                ? `Connected — ${probeResult.models.length} models available`
+                                : `Not reachable: ${probeResult.error ?? 'Connection refused'}`}
                             </span>
                           </div>
 
@@ -936,26 +955,28 @@ export function SettingsView({
                     <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
                       <div className="flex items-center justify-between gap-3">
                         <div>
-                          <div className="font-medium">Backfill Policy</div>
+                          <div className="font-medium">Model Selection Mode</div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                            Default <code className="font-mono-tabular">prefer_loaded_vision</code>{' '}
-                            avoids evicting your active interactive model.
+                            Auto uses whichever Vision model is already loaded in llama-server so it
+                            never interrupts anything you&apos;re using.
                           </div>
                         </div>
                         <select
-                          aria-label="Backfill policy"
+                          aria-label="Model selection mode"
                           value={vlmPolicy === 'pinned_model' ? 'pinned' : vlmPolicy}
                           onChange={(e) =>
                             void patchSettings(
                               { vlm_backfill_policy: e.target.value },
-                              `Backfill policy set to ${e.target.value}`,
+                              `Model selection mode set to ${formatVlmPolicy(e.target.value)}`,
                             )
                           }
                           className="px-2.5 py-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
                         >
-                          <option value="prefer_loaded_vision">prefer_loaded_vision (Default)</option>
-                          <option value="fast_overnight">fast_overnight (qwen/qwen3.5-4b)</option>
-                          <option value="pinned">pinned</option>
+                          <option value="prefer_loaded_vision">
+                            Auto (use currently loaded model)
+                          </option>
+                          <option value="fast_overnight">Fast Overnight (Qwen 3.5 4B)</option>
+                          <option value="pinned">Pinned Model</option>
                         </select>
                       </div>
 
@@ -963,8 +984,9 @@ export function SettingsView({
                         <div>
                           <div className="font-medium">Allow Automatic Model Swap</div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                            Off by default so Mirrormere never evicts your loaded model under
-                            --models-max 1.
+                            Lets Mirrormere load or switch models in llama-server automatically when
+                            needed. Turn off if you want Mirrormere to never disturb a chat model
+                            you&apos;re using.
                           </div>
                         </div>
                         <input
@@ -973,7 +995,7 @@ export function SettingsView({
                           onChange={(e) =>
                             void patchSettings(
                               { vlm_allow_model_swap: String(e.target.checked) },
-                              `allow_model_swap set to ${e.target.checked}`,
+                              `Automatic model swap ${e.target.checked ? 'enabled' : 'disabled'}`,
                             )
                           }
                           className="w-4 h-4 accent-[var(--mm-accent)]"
@@ -983,19 +1005,19 @@ export function SettingsView({
                       <div className="pt-2 border-t border-[var(--mm-border)]/60 flex items-center justify-between gap-3">
                         <div>
                           <div className="flex items-center gap-2">
-                            <span className="font-medium">Fast Overnight Backfill Preset</span>
+                            <span className="font-medium">Fast Overnight Tagging Preset</span>
                             {isOvernightPresetActive && (
                               <span
                                 data-testid="overnight-preset-active-badge"
-                                className="px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold rounded border border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]"
+                                className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]"
                               >
                                 Active
                               </span>
                             )}
                           </div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                            1-click switch to <code className="font-mono-tabular">qwen/qwen3.5-4b</code>{' '}
-                            (fits wholly in 8 GiB VRAM for high-speed overnight tagging).
+                            One-click setup with Qwen 3.5 4B — fast photo tagging that fits
+                            comfortably in 8 GB of graphics memory.
                           </div>
                         </div>
                         <button
@@ -1012,7 +1034,7 @@ export function SettingsView({
                           {isOvernightPresetActive ? (
                             <>
                               <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>Applied — Local VLM tagging active</span>
+                              <span>Applied — Local AI tagging active</span>
                             </>
                           ) : (
                             <>
@@ -1026,51 +1048,52 @@ export function SettingsView({
                   </div>
                 )}
 
-                {/* TAB 3: Cloud AI & Guardrails */}
+                {/* TAB 3: Cloud AI & Privacy */}
                 {activeTab === 2 && (
                   <div className="space-y-4" data-testid="settings-tab-cloud">
                     <div>
-                      <h3 className="text-sm font-semibold">Cloud AI & Guardrails</h3>
+                      <h3 className="text-sm font-semibold">Cloud AI &amp; Privacy Controls</h3>
                       <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
-                        Cloud calls are strictly opt-in, EXIF-stripped, and guarded by Offline Mode
-                        and monthly spend limits.
+                        Cloud AI is completely optional and only runs when you explicitly approve
+                        each request. Location and camera info are always stripped before anything
+                        leaves your computer.
                       </p>
                     </div>
 
-                    {/* Global Offline Mode */}
+                    {/* Offline Mode */}
                     <label className="flex items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius cursor-pointer">
                       <div className="flex items-center gap-2.5">
                         <WifiOff className="w-4 h-4 text-[var(--mm-warning)] shrink-0" />
                         <div>
-                          <div className="font-medium">Global Offline Mode</div>
+                          <div className="font-medium">Offline Mode (Block All Cloud AI)</div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                            Immediately halts the cloud_optin lane and blocks all outbound cloud API
-                            requests.
+                            Immediately pauses all cloud AI features and guarantees no photo data
+                            leaves your computer.
                           </div>
                         </div>
                       </div>
                       <input
                         type="checkbox"
-                        aria-label="Global Offline Mode"
+                        aria-label="Offline Mode"
                         checked={offlineMode}
                         onChange={(e) =>
                           void patchSettings(
                             { offline_mode: String(e.target.checked) },
                             e.target.checked
-                              ? 'Offline Mode enabled — cloud AI halted'
-                              : 'Offline Mode disabled',
+                              ? 'Offline Mode turned on — all cloud AI blocked'
+                              : 'Offline Mode turned off',
                           )
                         }
                         className="w-4 h-4 accent-[var(--mm-warning)]"
                       />
                     </label>
 
-                    {/* Write-Only Gemini API Key */}
+                    {/* Gemini API Key */}
                     <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2.5">
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-1.5 font-medium">
                           <KeyRound className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-                          <span>Gemini API Key (Write-Only)</span>
+                          <span>Gemini API Key</span>
                         </div>
                         <span
                           data-testid="gemini-key-status"
@@ -1081,14 +1104,13 @@ export function SettingsView({
                           }`}
                         >
                           {secretState.configured
-                            ? `Configured (${secretState.hint ?? '••••'})`
-                            : 'Not configured'}
+                            ? `Saved (${secretState.hint ?? '••••'})`
+                            : 'Not set'}
                         </span>
                       </div>
 
                       <p className="text-[11px] text-[var(--mm-fg-muted)]">
-                        Stored in your OS keyring. The backend never returns the plaintext key to
-                        the UI.
+                        Stored securely on this computer (never shown again after saving).
                       </p>
 
                       <form onSubmit={(e) => void handleSaveGeminiKey(e)} className="flex gap-2">
@@ -1175,9 +1197,10 @@ export function SettingsView({
 
                       <div className="flex items-center justify-between gap-3">
                         <div>
-                          <div className="font-medium">Reasoning / Critique / Burst Model</div>
+                          <div className="font-medium">Photo Review &amp; Selection Model</div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                            Modern Gemini 4 & 3.8 Flash presets.
+                            Used when you ask Gemini to pick the best burst shot, suggest edits, or
+                            curate a photo book.
                           </div>
                         </div>
                         <select
@@ -1193,14 +1216,14 @@ export function SettingsView({
                           onChange={(e) =>
                             void patchSettings(
                               { cloud_model_reasoning: e.target.value },
-                              `Cloud reasoning model set to ${e.target.value}`,
+                              `Photo review model set to ${e.target.value}`,
                             )
                           }
-                          className="px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                          className="px-2.5 py-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
                         >
-                          <option value="gemini-4-neon">gemini-4-neon (Default)</option>
-                          <option value="gemini-4-carbon">gemini-4-carbon (Flagship)</option>
-                          <option value="gemini-3.8-flash">gemini-3.8-flash (Fast/Low-Cost)</option>
+                          <option value="gemini-4-neon">Gemini 4 Neon (Default)</option>
+                          <option value="gemini-4-carbon">Gemini 4 Carbon (Highest Quality)</option>
+                          <option value="gemini-3.8-flash">Gemini 3.8 Flash (Fast &amp; Low-Cost)</option>
                           {cloudModels
                             .filter(
                               (m) =>
@@ -1208,7 +1231,7 @@ export function SettingsView({
                             )
                             .map((m) => (
                               <option key={m.id} value={m.id}>
-                                {m.id}
+                                {m.display_name || m.id}
                               </option>
                             ))}
                         </select>
@@ -1216,9 +1239,10 @@ export function SettingsView({
 
                       <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--mm-border)]/60">
                         <div>
-                          <div className="font-medium">Generative Cleanup Model</div>
+                          <div className="font-medium">Distraction Cleanup Model</div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                            On-demand non-destructive variants saved outside photo folders.
+                            Removes unwanted objects into a separate cleaned copy — your original
+                            photo is never touched.
                           </div>
                         </div>
                         <select
@@ -1234,13 +1258,13 @@ export function SettingsView({
                           onChange={(e) =>
                             void patchSettings(
                               { cloud_model_image: e.target.value },
-                              `Generative model set to ${e.target.value}`,
+                              `Cleanup model set to ${e.target.value}`,
                             )
                           }
-                          className="px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                          className="px-2.5 py-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
                         >
-                          <option value="gemini-nano-banana-3">gemini-nano-banana-3 (Default)</option>
-                          <option value="gemini-3-pro-image">gemini-3-pro-image</option>
+                          <option value="gemini-nano-banana-3">Nano Banana 3 (Default)</option>
+                          <option value="gemini-3-pro-image">Gemini 3 Pro Image</option>
                           {cloudModels
                             .filter(
                               (m) =>
@@ -1248,7 +1272,7 @@ export function SettingsView({
                             )
                             .map((m) => (
                               <option key={m.id} value={m.id}>
-                                {m.id}
+                                {m.display_name || m.id}
                               </option>
                             ))}
                         </select>
@@ -1256,9 +1280,10 @@ export function SettingsView({
 
                       <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--mm-border)]/60">
                         <div>
-                          <div className="font-medium">Monthly USD Budget Cap</div>
+                          <div className="font-medium">Monthly Spend Cap (USD)</div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                            Hard cap enforced before dispatching any cloud job.
+                            Maximum you can spend on cloud AI each month. Requests that would go
+                            over this limit are blocked automatically.
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5">
@@ -1269,7 +1294,7 @@ export function SettingsView({
                             step={1}
                             value={budgetDraft}
                             onChange={(e) => setBudgetDraft(e.target.value)}
-                            aria-label="Monthly USD budget cap"
+                            aria-label="Monthly spend cap USD"
                             className="w-20 px-2 py-1 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
                           />
                           <button
@@ -1277,7 +1302,7 @@ export function SettingsView({
                             onClick={() =>
                               void patchSettings(
                                 { cloud_monthly_budget_usd: budgetDraft },
-                                `Monthly budget cap set to $${budgetDraft}`,
+                                `Monthly spend cap set to $${budgetDraft}`,
                               )
                             }
                             className="px-2.5 py-1 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
@@ -1288,21 +1313,21 @@ export function SettingsView({
                       </div>
                     </div>
 
-                    {/* Monthly Spend & Usage Ledger */}
+                    {/* Monthly Spend & Activity Log */}
                     <div
                       data-testid="cloud-spend-ledger"
                       className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3"
                     >
                       <div className="flex items-center justify-between">
                         <div className="font-medium">
-                          Monthly Spend &amp; Usage Ledger
+                          Monthly Spend &amp; Activity Log
                           {cloudLedger?.month_utc ? ` (${cloudLedger.month_utc})` : ''}
                         </div>
                         {cloudLedger && (
                           <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
                             ${cloudLedger.monthly_spent_usd.toFixed(4)} / $
                             {cloudLedger.monthly_budget_usd.toFixed(2)} · {cloudLedger.total_calls}{' '}
-                            calls ({cloudLedger.blocked_calls} blocked)
+                            requests ({cloudLedger.blocked_calls} blocked)
                           </span>
                         )}
                       </div>
@@ -1329,18 +1354,23 @@ export function SettingsView({
 
                           {cloudLedger.entries.length === 0 ? (
                             <p className="text-[11px] text-[var(--mm-fg-muted)]">
-                              No cloud API usage recorded this month.
+                              No cloud AI requests recorded this month.
                             </p>
                           ) : (
                             <div className="overflow-x-auto">
-                              <table className="w-full text-left font-mono-tabular text-[11px] border-collapse">
+                              <table className="w-full text-left text-[11px] border-collapse">
                                 <thead>
                                   <tr className="border-b border-[var(--mm-border)] text-[10px] text-[var(--mm-fg-muted)]">
                                     <th className="py-1 pr-2">Time</th>
-                                    <th className="py-1 pr-2">Operation</th>
+                                    <th className="py-1 pr-2">Task</th>
                                     <th className="py-1 pr-2">Model</th>
                                     <th className="py-1 pr-2">Tokens</th>
-                                    <th className="py-1 pr-2">Proxy</th>
+                                    <th
+                                      className="py-1 pr-2"
+                                      title="Resized preview (location & camera info stripped)"
+                                    >
+                                      Resized Preview
+                                    </th>
                                     <th className="py-1 pr-2">Cost</th>
                                     <th className="py-1">Status</th>
                                   </tr>
@@ -1351,20 +1381,27 @@ export function SettingsView({
                                       key={entry.id}
                                       className="border-b border-[var(--mm-border)]/40 last:border-0"
                                     >
-                                      <td className="py-1 pr-2 text-[var(--mm-fg-muted)]">
+                                      <td className="py-1 pr-2 font-mono-tabular text-[var(--mm-fg-muted)]">
                                         {entry.created_at.replace('T', ' ').slice(0, 16)}
                                       </td>
-                                      <td className="py-1 pr-2">{entry.operation_type}</td>
-                                      <td className="py-1 pr-2">{entry.model_id}</td>
-                                      <td className="py-1 pr-2 text-[var(--mm-fg-muted)]">
+                                      <td className="py-1 pr-2">
+                                        {formatCloudOperation(entry.operation_type)}
+                                      </td>
+                                      <td className="py-1 pr-2 font-mono-tabular">
+                                        {entry.model_id}
+                                      </td>
+                                      <td className="py-1 pr-2 font-mono-tabular text-[var(--mm-fg-muted)]">
                                         {entry.input_tokens ?? 0}/{entry.output_tokens ?? 0}
                                       </td>
-                                      <td className="py-1 pr-2 text-[var(--mm-fg-muted)]">
+                                      <td
+                                        className="py-1 pr-2 font-mono-tabular text-[var(--mm-fg-muted)]"
+                                        title="Resized preview (location & camera info stripped)"
+                                      >
                                         {entry.proxy_width && entry.proxy_height
                                           ? `${entry.proxy_width}×${entry.proxy_height}`
                                           : '—'}
                                       </td>
-                                      <td className="py-1 pr-2">
+                                      <td className="py-1 pr-2 font-mono-tabular">
                                         ${(entry.estimated_cost_usd ?? 0).toFixed(4)}
                                       </td>
                                       <td className="py-1" title={entry.error_message ?? undefined}>
@@ -1377,7 +1414,7 @@ export function SettingsView({
                                                 : 'text-[var(--mm-danger)]'
                                           }
                                         >
-                                          {entry.status}
+                                          {formatCloudStatus(entry.status)}
                                         </span>
                                       </td>
                                     </tr>
@@ -1396,19 +1433,20 @@ export function SettingsView({
                 {activeTab === 3 && (
                   <div className="space-y-4" data-testid="settings-tab-faces-location">
                     <div>
-                      <h3 className="text-sm font-semibold">Faces & Offline Location</h3>
+                      <h3 className="text-sm font-semibold">Faces &amp; Places (100% Offline)</h3>
                       <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
-                        InsightFace runs strictly on CPU ONNX (0 MiB VRAM) and GeoNames resolves
-                        GPS coordinates offline in &lt;1ms.
+                        Face grouping and city/landmark lookups run completely offline on your
+                        computer without using graphics memory or sending photos anywhere.
                       </p>
                     </div>
 
                     <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
                       <div className="flex items-center justify-between gap-4">
                         <div>
-                          <div className="font-medium">InsightFace CPU Thread Budget</div>
+                          <div className="font-medium">Face Detection Speed</div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                            Bounded CPU threads for SCRFD + ArcFace (never touches GPU VRAM).
+                            How many processor threads Mirrormere uses to find faces in the
+                            background (uses zero graphics memory).
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
@@ -1420,10 +1458,10 @@ export function SettingsView({
                             onChange={(e) =>
                               void patchSettings(
                                 { face_cpu_threads: e.target.value },
-                                `InsightFace CPU thread budget set to ${e.target.value}`,
+                                `Face detection speed set to ${e.target.value} threads`,
                               )
                             }
-                            aria-label="InsightFace CPU thread budget"
+                            aria-label="Face detection speed threads"
                             className="w-28 accent-[var(--mm-accent)]"
                           />
                           <span className="font-mono-tabular w-16 text-right">
@@ -1435,9 +1473,17 @@ export function SettingsView({
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[var(--mm-border)]/60">
                         <label className="space-y-1">
                           <div className="flex justify-between text-[11px]">
-                            <span className="text-[var(--mm-fg-muted)]">Auto-Assign Similarity</span>
-                            <span className="font-mono-tabular">{faceAutoAssign.toFixed(2)}</span>
+                            <span className="font-medium text-[var(--mm-fg)]">
+                              Auto-Match Confidence
+                            </span>
+                            <span className="font-mono-tabular">
+                              {Math.round(faceAutoAssign * 100)}%
+                            </span>
                           </div>
+                          <p className="text-[10px] text-[var(--mm-fg-muted)] leading-snug">
+                            Higher = fewer mistakes when automatically labeling a face as someone
+                            you&apos;ve named.
+                          </p>
                           <input
                             type="range"
                             min={0.45}
@@ -1447,19 +1493,27 @@ export function SettingsView({
                             onChange={(e) =>
                               void patchSettings(
                                 { face_auto_assign_threshold: e.target.value },
-                                `Auto-assign threshold set to ${e.target.value}`,
+                                `Auto-match confidence set to ${Math.round(Number(e.target.value) * 100)}%`,
                               )
                             }
-                            aria-label="Face auto-assign threshold"
+                            aria-label="Auto-Match Confidence"
                             className="w-full accent-[var(--mm-accent)]"
                           />
                         </label>
 
                         <label className="space-y-1">
                           <div className="flex justify-between text-[11px]">
-                            <span className="text-[var(--mm-fg-muted)]">Suggest Similarity</span>
-                            <span className="font-mono-tabular">{faceSuggest.toFixed(2)}</span>
+                            <span className="font-medium text-[var(--mm-fg)]">
+                              Suggestion Confidence
+                            </span>
+                            <span className="font-mono-tabular">
+                              {Math.round(faceSuggest * 100)}%
+                            </span>
                           </div>
+                          <p className="text-[10px] text-[var(--mm-fg-muted)] leading-snug">
+                            Controls when Mirrormere asks &ldquo;Is this the same person?&rdquo;
+                            for you to confirm.
+                          </p>
                           <input
                             type="range"
                             min={0.35}
@@ -1469,19 +1523,27 @@ export function SettingsView({
                             onChange={(e) =>
                               void patchSettings(
                                 { face_suggest_threshold: e.target.value },
-                                `Suggest threshold set to ${e.target.value}`,
+                                `Suggestion confidence set to ${Math.round(Number(e.target.value) * 100)}%`,
                               )
                             }
-                            aria-label="Face suggest threshold"
+                            aria-label="Suggestion Confidence"
                             className="w-full accent-[var(--mm-accent)]"
                           />
                         </label>
 
                         <label className="space-y-1">
                           <div className="flex justify-between text-[11px]">
-                            <span className="text-[var(--mm-fg-muted)]">Min Distinct-Person Margin</span>
-                            <span className="font-mono-tabular">{faceMinMargin.toFixed(2)}</span>
+                            <span className="font-medium text-[var(--mm-fg)]">
+                              Lookalike Safety Margin
+                            </span>
+                            <span className="font-mono-tabular">
+                              {Math.round(faceMinMargin * 100)}%
+                            </span>
                           </div>
+                          <p className="text-[10px] text-[var(--mm-fg-muted)] leading-snug">
+                            Avoids mixing up siblings or lookalikes by requiring a clear lead over
+                            the next closest person.
+                          </p>
                           <input
                             type="range"
                             min={0.01}
@@ -1491,19 +1553,26 @@ export function SettingsView({
                             onChange={(e) =>
                               void patchSettings(
                                 { face_min_margin: e.target.value },
-                                `Minimum face margin set to ${e.target.value}`,
+                                `Lookalike safety margin set to ${Math.round(Number(e.target.value) * 100)}%`,
                               )
                             }
-                            aria-label="Face minimum margin"
+                            aria-label="Lookalike Safety Margin"
                             className="w-full accent-[var(--mm-accent)]"
                           />
                         </label>
 
                         <label className="space-y-1">
                           <div className="flex justify-between text-[11px]">
-                            <span className="text-[var(--mm-fg-muted)]">Detection Min Score</span>
-                            <span className="font-mono-tabular">{faceDetMinScore.toFixed(2)}</span>
+                            <span className="font-medium text-[var(--mm-fg)]">
+                              Minimum Face Clarity
+                            </span>
+                            <span className="font-mono-tabular">
+                              {Math.round(faceDetMinScore * 100)}%
+                            </span>
                           </div>
+                          <p className="text-[10px] text-[var(--mm-fg-muted)] leading-snug">
+                            Higher = skips tiny, blurry background faces and false detections.
+                          </p>
                           <input
                             type="range"
                             min={0.3}
@@ -1513,10 +1582,10 @@ export function SettingsView({
                             onChange={(e) =>
                               void patchSettings(
                                 { face_det_min_score: e.target.value },
-                                `Face detection min score set to ${e.target.value}`,
+                                `Minimum face clarity set to ${Math.round(Number(e.target.value) * 100)}%`,
                               )
                             }
-                            aria-label="Face detection min score"
+                            aria-label="Minimum Face Clarity"
                             className="w-full accent-[var(--mm-accent)]"
                           />
                         </label>
@@ -1524,7 +1593,8 @@ export function SettingsView({
 
                       <div className="pt-2 border-t border-[var(--mm-border)]/60 flex items-center justify-between gap-3">
                         <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                          Run deterministic Chinese Whispers clustering over unassigned faces.
+                          Group unnamed faces that look like the same person so you can name them
+                          together.
                         </div>
                         <button
                           type="button"
@@ -1532,10 +1602,10 @@ export function SettingsView({
                           onClick={async () => {
                             setSavingKey('recluster');
                             try {
-                              const res = await apiClient.reclusterFaces();
-                              showNotice('ok', `Face re-clustering ${res.status}`);
+                              await apiClient.reclusterFaces();
+                              showNotice('ok', 'Started grouping unnamed faces');
                             } catch (err) {
-                              showNotice('err', `Re-cluster failed: ${String(err)}`);
+                              showNotice('err', `Could not group faces: ${String(err)}`);
                             } finally {
                               setSavingKey(null);
                             }
@@ -1543,21 +1613,21 @@ export function SettingsView({
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/25 font-medium mm-radius shrink-0"
                         >
                           <RefreshCw className={`w-3.5 h-3.5 ${savingKey === 'recluster' ? 'animate-spin' : ''}`} />
-                          <span>Re-cluster Faces Now</span>
+                          <span>Group Unnamed Faces Now</span>
                         </button>
                       </div>
                     </div>
 
-                    {/* GeoNames Status Card */}
+                    {/* Offline Places & Landmarks Database Card */}
                     <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2">
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-1.5 font-medium">
                           <Globe className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-                          <span>Offline GeoNames Database</span>
+                          <span>Offline Places &amp; Landmarks Database</span>
                         </div>
                         <div className="flex items-center gap-1.5">
                           <span
-                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono-tabular rounded border ${
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border ${
                               geoStatus?.installed
                                 ? 'border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]'
                                 : 'border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]'
@@ -1568,37 +1638,45 @@ export function SettingsView({
                             ) : (
                               <ShieldAlert className="w-3 h-3" />
                             )}
-                            {geoStatus?.installed ? 'INSTALLED' : 'NOT INSTALLED'}
+                            {geoStatus?.installed ? 'Installed' : 'Not Installed'}
                           </span>
                           <span
-                            className={`px-1.5 py-0.5 text-[10px] font-mono-tabular rounded border ${
+                            data-testid="geonames-landmarks-badge"
+                            className={`px-1.5 py-0.5 text-[10px] font-medium rounded border ${
                               geoStatus?.has_landmarks
                                 ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
                                 : 'border-[var(--mm-border)] text-[var(--mm-fg-muted)]'
                             }`}
                           >
-                            --enrich-landmarks: {geoStatus?.has_landmarks ? 'ENABLED' : 'OFF'}
+                            Landmarks: {geoStatus?.has_landmarks ? 'Included' : 'Not Installed'}
                           </span>
                         </div>
                       </div>
 
-                      <div className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] space-y-0.5">
+                      <div className="text-[11px] text-[var(--mm-fg-muted)] space-y-0.5">
                         <div>
                           Places indexed:{' '}
-                          <span className="text-[var(--mm-fg)]">
+                          <span className="font-mono-tabular text-[var(--mm-fg)]">
                             {(geoStatus?.place_count ?? 0).toLocaleString()}
                           </span>
                         </div>
-                        {geoStatus?.path && <div className="truncate">Path: {geoStatus.path}</div>}
+                        {geoStatus?.path && (
+                          <div className="font-mono-tabular text-[10px] truncate">
+                            Database file: {geoStatus.path}
+                          </div>
+                        )}
                       </div>
                     </div>
 
                     <label className="flex items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius cursor-pointer">
                       <div>
-                        <div className="font-medium">VLM Visual Location Fallback (Missing GPS Only)</div>
+                        <div className="font-medium">
+                          Estimate Missing Locations with Local AI
+                        </div>
                         <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                          Only infers location when EXIF GPS is absent; never overwrites GPS or
-                          manual overrides.
+                          When a photo has no GPS coordinates, lets local AI estimate the city or
+                          landmark from the image. Never overwrites real GPS data or your manual
+                          edits.
                         </div>
                       </div>
                       <input
@@ -1607,7 +1685,7 @@ export function SettingsView({
                         onChange={(e) =>
                           void patchSettings(
                             { vlm_infer_missing_gps: String(e.target.checked) },
-                            `VLM missing-GPS fallback set to ${e.target.checked}`,
+                            `AI location estimates ${e.target.checked ? 'enabled' : 'disabled'}`,
                           )
                         }
                         className="w-4 h-4 accent-[var(--mm-accent)]"
@@ -1620,38 +1698,39 @@ export function SettingsView({
                 {activeTab === 4 && (
                   <div className="space-y-4" data-testid="settings-tab-performance">
                     <div>
-                      <h3 className="text-sm font-semibold">Performance & Hardware</h3>
+                      <h3 className="text-sm font-semibold">Performance &amp; Hardware</h3>
                       <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
-                        Detected host hardware profile and live worker resource controls.
+                        Your computer&apos;s detected hardware and controls for how gently
+                        Mirrormere runs background tasks.
                       </p>
                     </div>
 
                     {hw && (
                       <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 font-mono-tabular">
                         <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius">
-                          <div className="text-[10px] text-[var(--mm-fg-muted)]">CPU CORES</div>
-                          <div className="text-sm font-semibold mt-0.5">{hw.cpu_cores}</div>
+                          <div className="text-[10px] text-[var(--mm-fg-muted)]">PROCESSOR</div>
+                          <div className="text-sm font-semibold mt-0.5">{hw.cpu_cores} cores</div>
                         </div>
                         <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius">
-                          <div className="text-[10px] text-[var(--mm-fg-muted)]">RAM</div>
+                          <div className="text-[10px] text-[var(--mm-fg-muted)]">MEMORY</div>
                           <div className="text-sm font-semibold mt-0.5">
                             {hw.ram_gib.toFixed(1)} GiB
                           </div>
                         </div>
                         <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius col-span-2 sm:col-span-1">
-                          <div className="text-[10px] text-[var(--mm-fg-muted)]">GPU</div>
+                          <div className="text-[10px] text-[var(--mm-fg-muted)]">GRAPHICS</div>
                           <div className="text-xs font-semibold mt-1 truncate" title={hw.gpu_name ?? 'None'}>
                             {hw.gpu_name ?? 'CPU Only'}
                           </div>
                         </div>
                         <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius">
-                          <div className="text-[10px] text-[var(--mm-fg-muted)]">VRAM</div>
+                          <div className="text-[10px] text-[var(--mm-fg-muted)]">GPU MEMORY</div>
                           <div className="text-sm font-semibold mt-0.5">
                             {hw.vram_mib ? `${hw.vram_mib} MiB` : '—'}
                           </div>
                         </div>
                         <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius">
-                          <div className="text-[10px] text-[var(--mm-fg-muted)]">DISK FREE</div>
+                          <div className="text-[10px] text-[var(--mm-fg-muted)]">FREE SPACE</div>
                           <div className="text-sm font-semibold mt-0.5">
                             {hw.disk_free_gib.toFixed(0)} GiB
                           </div>
@@ -1662,36 +1741,37 @@ export function SettingsView({
                     <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
                       <div className="flex items-center justify-between gap-3">
                         <div>
-                          <div className="font-medium">Concurrency Profile</div>
+                          <div className="font-medium">Background Speed Profile</div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                            Auto-scales lane concurrency to your CPU/RAM/VRAM budget.
+                            Automatically balances import, thumbnail, and AI speed so your computer
+                            stays responsive while you work.
                           </div>
                         </div>
                         <select
-                          aria-label="Concurrency profile"
+                          aria-label="Background speed profile"
                           value={perfProfile}
                           onChange={(e) =>
                             void patchSettings(
                               { performance_profile: e.target.value },
-                              `Performance profile set to ${e.target.value}`,
+                              `Background speed set to ${formatPerfProfile(e.target.value)}`,
                             )
                           }
                           className="px-2.5 py-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
                         >
-                          <option value="auto">Auto-Detected</option>
+                          <option value="auto">Automatic (Recommended)</option>
                           <option value="balanced">Balanced</option>
-                          <option value="quiet">Quiet / Low-Heat</option>
-                          <option value="overnight">Overnight Max</option>
+                          <option value="quiet">Quiet (Low Fan / Heat)</option>
+                          <option value="overnight">Overnight Max Speed</option>
                           <option value="custom">Custom</option>
                         </select>
                       </div>
 
                       <label className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--mm-border)]/60 cursor-pointer">
                         <div>
-                          <div className="font-medium">Auto-Pause Heavy Lanes on Battery</div>
+                          <div className="font-medium">Pause Heavy Tasks on Battery</div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                            Automatically pauses bulk VLM and face indexing when AC power is
-                            disconnected.
+                            Automatically pauses AI photo tagging and face detection when unplugged
+                            to save laptop battery.
                           </div>
                         </div>
                         <input
@@ -1700,7 +1780,7 @@ export function SettingsView({
                           onChange={(e) =>
                             void patchSettings(
                               { pause_on_battery: String(e.target.checked) },
-                              `Battery auto-pause set to ${e.target.checked}`,
+                              `Battery auto-pause ${e.target.checked ? 'enabled' : 'disabled'}`,
                             )
                           }
                           className="w-4 h-4 accent-[var(--mm-accent)]"
@@ -1710,23 +1790,23 @@ export function SettingsView({
                   </div>
                 )}
 
-                {/* TAB 6: Appearance */}
+                {/* TAB 6: Appearance & Data */}
                 {activeTab === 5 && (
                   <div className="space-y-4" data-testid="settings-tab-appearance">
                     <div>
-                      <h3 className="text-sm font-semibold">Appearance & Omarchy Theme Sync</h3>
+                      <h3 className="text-sm font-semibold">Appearance &amp; Catalog Data</h3>
                       <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
-                        Live-follows <code className="font-mono-tabular">colors.toml</code> over SSE
-                        with Tokyo Night dark fallback.
+                        Customize colors, back up your catalog database, or transfer settings to
+                        another computer.
                       </p>
                     </div>
 
                     <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
                       <label className="flex items-center justify-between gap-3 cursor-pointer">
                         <div>
-                          <div className="font-medium">Live Omarchy colors.toml Theme Sync</div>
+                          <div className="font-medium">Sync with Omarchy Desktop Theme</div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                            Active source: <code className="font-mono-tabular">{theme.source}</code>
+                            Active theme: {formatThemeSource(theme.source)}
                           </div>
                         </div>
                         <input
@@ -1739,7 +1819,7 @@ export function SettingsView({
                               { omarchy_theme_sync: String(nextSync) },
                               nextSync
                                 ? 'Live Omarchy theme sync enabled'
-                                : 'Switched to static dark theme',
+                                : 'Switched to built-in dark theme',
                             );
                           }}
                           className="w-4 h-4 accent-[var(--mm-accent)]"
@@ -1770,30 +1850,30 @@ export function SettingsView({
                       </div>
                     </div>
 
-                    {/* Theme Token Swatch Preview */}
+                    {/* Theme Colors Preview */}
                     <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2.5">
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-1.5 font-medium">
                           <Sparkles className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-                          <span>Active CSS Tokens</span>
+                          <span>Theme Colors</span>
                         </div>
                         <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
-                          radius: {activeTokens.radius_px}px
+                          Corner roundness: {activeTokens.radius_px}px
                         </span>
                       </div>
 
                       <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
                         {(
                           [
-                            ['bg', activeTokens.bg],
-                            ['bg_elevated', activeTokens.bg_elevated],
-                            ['fg', activeTokens.fg],
-                            ['fg_muted', activeTokens.fg_muted],
-                            ['accent', activeTokens.accent],
-                            ['border', activeTokens.border],
-                            ['success', activeTokens.success],
-                            ['warning', activeTokens.warning],
-                            ['danger', activeTokens.danger],
+                            ['Background', activeTokens.bg],
+                            ['Surface', activeTokens.bg_elevated],
+                            ['Text', activeTokens.fg],
+                            ['Muted Text', activeTokens.fg_muted],
+                            ['Accent', activeTokens.accent],
+                            ['Border', activeTokens.border],
+                            ['Success', activeTokens.success],
+                            ['Warning', activeTokens.warning],
+                            ['Danger', activeTokens.danger],
                           ] as Array<[string, string]>
                         ).map(([name, hex]) => (
                           <div
@@ -1804,7 +1884,7 @@ export function SettingsView({
                               className="h-5 w-full rounded border border-white/10"
                               style={{ backgroundColor: hex }}
                             />
-                            <div className="font-mono-tabular text-[10px] truncate">{name}</div>
+                            <div className="text-[10px] font-medium truncate">{name}</div>
                             <div className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
                               {hex}
                             </div>
@@ -1813,14 +1893,20 @@ export function SettingsView({
                       </div>
                     </div>
 
-                    {/* Catalog Backup, Integrity & Non-Secret Settings Transfer */}
+                    {/* Catalog Backup, Health & Settings Transfer */}
                     <div
                       data-testid="settings-ops-backup-card"
                       className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3"
                     >
-                      <div className="flex items-center gap-1.5 font-medium">
-                        <DatabaseBackup className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-                        <span>Catalog Backup, Integrity &amp; Settings Transfer</span>
+                      <div>
+                        <div className="flex items-center gap-1.5 font-medium">
+                          <DatabaseBackup className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                          <span>Catalog Backup, Health &amp; Settings</span>
+                        </div>
+                        <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
+                          Safely back up your ratings, albums, faces, and tags (compressed snapshot
+                          — your original photo files are not duplicated).
+                        </p>
                       </div>
 
                       <div className="flex flex-wrap gap-2">
@@ -1832,17 +1918,18 @@ export function SettingsView({
                             try {
                               const res = await apiClient.createOnlineBackup();
                               setBackupResult(res);
-                              showNotice('ok', `Online zstd backup created: ${res.filename}`);
+                              showNotice('ok', `Catalog backup saved: ${res.filename}`);
                             } catch (err) {
                               showNotice('err', `Backup failed: ${String(err)}`);
                             } finally {
                               setSavingKey(null);
                             }
                           }}
+                          title="Creates a safe compressed SQLite snapshot (zstd) while Mirrormere is running"
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
                         >
                           <DatabaseBackup className="w-3.5 h-3.5" />
-                          <span>Create Online Backup (zstd)</span>
+                          <span>Create Compressed Catalog Backup</span>
                         </button>
 
                         <button
@@ -1855,18 +1942,21 @@ export function SettingsView({
                               setVerifyResult(res);
                               showNotice(
                                 res.ok ? 'ok' : 'err',
-                                `Catalog verify: ${res.integrity_status}`,
+                                res.ok
+                                  ? 'Catalog health check passed'
+                                  : `Catalog health check found issues (${res.integrity_status})`,
                               );
                             } catch (err) {
-                              showNotice('err', `Verify failed: ${String(err)}`);
+                              showNotice('err', `Health check failed: ${String(err)}`);
                             } finally {
                               setSavingKey(null);
                             }
                           }}
+                          title="Runs SQLite integrity check and checks for unused previews or failed tasks"
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
                         >
                           <ShieldCheck className="w-3.5 h-3.5 text-[var(--mm-success)]" />
-                          <span>Verify Catalog Integrity</span>
+                          <span>Check Catalog Health</span>
                         </button>
 
                         <button
@@ -1879,7 +1969,7 @@ export function SettingsView({
                               setExportedSettings(payload);
                               showNotice(
                                 'ok',
-                                `Exported ${Object.keys(payload.settings).length} non-secret settings`,
+                                `Exported ${Object.keys(payload.settings).length} settings (API keys excluded)`,
                               );
                             } catch (err) {
                               showNotice('err', `Export failed: ${String(err)}`);
@@ -1890,7 +1980,7 @@ export function SettingsView({
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
                         >
                           <Download className="w-3.5 h-3.5" />
-                          <span>Export Non-Secret Settings JSON</span>
+                          <span>Export Settings (without API keys)</span>
                         </button>
 
                         <button
@@ -1899,7 +1989,7 @@ export function SettingsView({
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
                         >
                           <Upload className="w-3.5 h-3.5" />
-                          <span>Import Settings JSON</span>
+                          <span>Import Settings</span>
                         </button>
                       </div>
 
@@ -1912,9 +2002,9 @@ export function SettingsView({
                             {backupResult.filename}
                           </div>
                           <div className="text-[var(--mm-fg-muted)]">
-                            Compressed: {(backupResult.compressed_bytes / 1024).toFixed(1)} KB (from{' '}
-                            {(backupResult.uncompressed_bytes / 1024).toFixed(1)} KB) · Retained:{' '}
-                            {backupResult.total_backups}
+                            Size: {(backupResult.compressed_bytes / 1024).toFixed(1)} KB (compressed
+                            from {(backupResult.uncompressed_bytes / 1024).toFixed(1)} KB) ·{' '}
+                            {backupResult.total_backups} backups kept
                           </div>
                         </div>
                       )}
@@ -1922,20 +2012,21 @@ export function SettingsView({
                       {verifyResult && (
                         <div
                           data-testid="verify-result-card"
-                          className={`p-2.5 border mm-radius font-mono-tabular text-[11px] space-y-1 ${
+                          className={`p-2.5 border mm-radius text-[11px] space-y-1 ${
                             verifyResult.ok
                               ? 'border-[var(--mm-success)]/40 bg-[var(--mm-success)]/10'
                               : 'border-[var(--mm-warning)]/40 bg-[var(--mm-warning)]/10'
                           }`}
                         >
                           <div className="font-medium">
-                            Integrity: {verifyResult.integrity_status} (schema v
+                            Catalog status:{' '}
+                            {verifyResult.ok ? 'Healthy' : verifyResult.integrity_status} (format v
                             {verifyResult.schema_version})
                           </div>
-                          <div className="text-[var(--mm-fg-muted)]">
-                            Assets: {verifyResult.asset_count} · Orphan proxies:{' '}
-                            {verifyResult.orphan_proxy_count} · Missing variants:{' '}
-                            {verifyResult.missing_variant_count} · Dead-letter:{' '}
+                          <div className="font-mono-tabular text-[var(--mm-fg-muted)]">
+                            Photos &amp; videos: {verifyResult.asset_count} · Unused previews:{' '}
+                            {verifyResult.orphan_proxy_count} · Missing cleaned copies:{' '}
+                            {verifyResult.missing_variant_count} · Failed tasks:{' '}
                             {verifyResult.dead_letter_count}
                           </div>
                         </div>
@@ -1947,7 +2038,8 @@ export function SettingsView({
                           className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] mm-radius space-y-1.5"
                         >
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                            Secrets excluded: {exportedSettings.excluded_secrets.join(', ') || 'all API keys'}
+                            Excluded for security:{' '}
+                            {exportedSettings.excluded_secrets.join(', ') || 'all API keys'}
                           </div>
                           <pre className="max-h-32 overflow-auto font-mono-tabular text-[10px] text-[var(--mm-fg)]">
                             {JSON.stringify(exportedSettings, null, 2)}
@@ -1973,10 +2065,7 @@ export function SettingsView({
                               const res = await apiClient.importSettings(map);
                               setImportPanelOpen(false);
                               setImportJsonDraft('');
-                              showNotice(
-                                'ok',
-                                `Imported ${res.imported_count} settings (v${res.settings_version})`,
-                              );
+                              showNotice('ok', `Imported ${res.imported_count} settings`);
                             } catch (err) {
                               showNotice('err', `Import failed: ${String(err)}`);
                             } finally {
@@ -1989,7 +2078,7 @@ export function SettingsView({
                             rows={4}
                             value={importJsonDraft}
                             onChange={(e) => setImportJsonDraft(e.target.value)}
-                            placeholder='Paste exported JSON (e.g. {"settings": {"performance_profile": "balanced"}})'
+                            placeholder="Paste your exported settings JSON here…"
                             aria-label="Import settings JSON"
                             className="w-full p-2 font-mono-tabular text-[11px] bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
                           />
@@ -2006,7 +2095,7 @@ export function SettingsView({
                               disabled={!importJsonDraft.trim() || savingKey === 'settings-import'}
                               className="px-3 py-1 text-[11px] font-medium bg-[var(--mm-accent)] text-[#11121a] mm-radius disabled:opacity-40"
                             >
-                              Apply Import
+                              Import Settings
                             </button>
                           </div>
                         </form>

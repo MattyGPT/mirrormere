@@ -172,7 +172,8 @@ export function TripsView({ onOpenLoupeWithAssets }: TripsViewProps) {
           <div className="max-w-md mx-auto mt-12 p-6 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60 mm-radius text-center space-y-3">
             <p className="text-sm font-medium">No trips detected yet</p>
             <p className="text-xs text-[var(--mm-fg-muted)]">
-              Mirrormere clusters geotagged photos offline using time gaps and GeoNames locations.
+              Mirrormere automatically groups your travel photos offline using photo dates and
+              locations.
             </p>
             <button
               type="button"

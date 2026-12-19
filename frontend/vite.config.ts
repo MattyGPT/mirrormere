@@ -24,9 +24,18 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: {
-          vendor: ['react', 'react-dom', '@tanstack/react-virtual'],
-          icons: ['lucide-react'],
+        manualChunks(id) {
+          if (id.includes('node_modules/lucide-react')) return 'icons';
+          if (
+            id.includes('node_modules/react') ||
+            id.includes('node_modules/@tanstack/react-virtual')
+          ) {
+            return 'vendor';
+          }
+          if (id.includes('/src/views/SettingsView') || id.includes('/src/views/PhotoBookView')) {
+            return 'studio-views';
+          }
+          return undefined;
         },
       },
     },
