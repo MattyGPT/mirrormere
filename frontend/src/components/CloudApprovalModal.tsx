@@ -18,13 +18,22 @@ import type {
   CloudEstimateResponse,
   CloudOperationType,
   CloudOutputResolution,
+  CloudProvider,
   LikenessReferenceOut,
 } from '../api/types';
-import { formatCloudModelName, formatCloudStatus } from '../utils/labels';
+import {
+  formatCloudModelName,
+  formatCloudProvider,
+  formatCloudStatus,
+} from '../utils/labels';
 
 export interface CloudApprovalLaunch {
   operationType: CloudOperationType;
   assets: AssetSummary[];
+  provider?: CloudProvider;
+  batchLimit?: number;
+  yearFilter?: number | null;
+  collectionId?: number | null;
   baseAssetId?: number;
   burstGroupId?: number;
   bookId?: number;
@@ -39,23 +48,48 @@ export interface CloudApprovalLaunch {
 interface CloudApprovalModalProps {
   launch: CloudApprovalLaunch | null;
   defaultAttachLikenessRefs?: boolean;
+  defaultCloudProvider?: CloudProvider;
+  geminiConfigured?: boolean;
+  openAiCompatConfigured?: boolean;
+  defaultReasoningModel?: string;
+  defaultTagModel?: string;
+  openAiCompatModel?: string;
+  availableYears?: number[];
   onClose: () => void;
   onApproved?: (approval: CloudApprovalOut) => void;
 }
 
 const REASONING_MODELS = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-3.8-flash'];
+const TAG_MODELS = ['gemini-3.8-flash', 'gemini-4-neon', 'gemini-4-carbon'];
 const IMAGE_MODELS = ['gemini-nano-banana-3', 'gemini-3-pro-image'];
+const BATCH_SIZE_OPTIONS = [100, 500, 2500, 5000, 10000] as const;
 
-function operationTitle(op: CloudOperationType): string {
+const PROVIDER_SWITCHABLE_OPS = new Set<CloudOperationType>([
+  'cloud_vlm_tag',
+  'cloud_burst_score',
+  'cloud_edit_propose',
+  'cloud_book_curate',
+  'cloud_ask',
+]);
+
+function operationTitle(op: CloudOperationType, provider: CloudProvider): string {
   switch (op) {
+    case 'cloud_vlm_tag':
+      return 'Accelerate AI Tagging with Cloud AI';
     case 'cloud_burst_score':
-      return 'Pick Best Burst Shot (Gemini)';
+      return provider === 'openai_compat'
+        ? 'Pick Best Burst Shot (Cloud AI)'
+        : 'Pick Best Burst Shot (Gemini)';
     case 'cloud_edit_propose':
-      return 'Suggest Photo Edits (Gemini)';
+      return provider === 'openai_compat'
+        ? 'Suggest Photo Edits (Cloud AI)'
+        : 'Suggest Photo Edits (Gemini)';
     case 'cloud_cleanup_nano':
       return 'Remove Distraction (Nano Banana 3)';
     case 'cloud_book_curate':
-      return 'Curate Photo Book (Gemini)';
+      return provider === 'openai_compat'
+        ? 'Curate Photo Book (Cloud AI)'
+        : 'Curate Photo Book (Gemini)';
     case 'cloud_synthesize_best':
       return 'Synthesize Best Photo (Best Take)';
     case 'cloud_ask':
@@ -63,20 +97,61 @@ function operationTitle(op: CloudOperationType): string {
   }
 }
 
+function resolveDefaultModel(
+  op: CloudOperationType | undefined,
+  provider: CloudProvider,
+  defaultReasoningModel: string,
+  defaultTagModel: string,
+  openAiCompatModel: string,
+): string {
+  if (op === 'cloud_cleanup_nano' || op === 'cloud_synthesize_best') {
+    return 'gemini-nano-banana-3';
+  }
+  if (provider === 'openai_compat') {
+    return openAiCompatModel;
+  }
+  if (op === 'cloud_vlm_tag') {
+    return defaultTagModel;
+  }
+  return defaultReasoningModel;
+}
+
 export function CloudApprovalModal({
   launch,
   defaultAttachLikenessRefs = true,
+  defaultCloudProvider = 'gemini',
+  geminiConfigured = false,
+  openAiCompatConfigured = false,
+  defaultReasoningModel = 'gemini-4-neon',
+  defaultTagModel = 'gemini-3.8-flash',
+  openAiCompatModel = '',
+  availableYears = [],
   onClose,
   onApproved,
 }: CloudApprovalModalProps) {
+  const isBulkTagOp = launch?.operationType === 'cloud_vlm_tag';
   const isSynthesizeOp = launch?.operationType === 'cloud_synthesize_best';
   const isImageOp =
     launch?.operationType === 'cloud_cleanup_nano' ||
     launch?.operationType === 'cloud_synthesize_best';
   const isBookOp = launch?.operationType === 'cloud_book_curate';
+
+  const initialProvider: CloudProvider = isImageOp
+    ? 'gemini'
+    : (launch?.provider ?? defaultCloudProvider);
+
+  const [provider, setProvider] = useState<CloudProvider>(initialProvider);
   const [modelId, setModelId] = useState<string>(
-    isImageOp ? 'gemini-nano-banana-3' : 'gemini-4-neon',
+    resolveDefaultModel(
+      launch?.operationType,
+      initialProvider,
+      defaultReasoningModel,
+      defaultTagModel,
+      openAiCompatModel,
+    ),
   );
+  const [batchLimit, setBatchLimit] = useState<number>(launch?.batchLimit ?? 500);
+  const [yearFilter, setYearFilter] = useState<number | null>(launch?.yearFilter ?? null);
   const [resolution, setResolution] = useState<CloudOutputResolution>('2K');
   const [baseAssetId, setBaseAssetId] = useState<number | null>(
     launch?.baseAssetId ?? launch?.assets[0]?.id ?? null,
@@ -101,7 +176,21 @@ export function CloudApprovalModal({
     const isImg =
       launch.operationType === 'cloud_cleanup_nano' ||
       launch.operationType === 'cloud_synthesize_best';
-    setModelId(isImg ? 'gemini-nano-banana-3' : 'gemini-4-neon');
+    const nextProvider: CloudProvider = isImg
+      ? 'gemini'
+      : (launch.provider ?? defaultCloudProvider);
+    setProvider(nextProvider);
+    setModelId(
+      resolveDefaultModel(
+        launch.operationType,
+        nextProvider,
+        defaultReasoningModel,
+        defaultTagModel,
+        openAiCompatModel,
+      ),
+    );
+    setBatchLimit(launch.batchLimit ?? 500);
+    setYearFilter(launch.yearFilter ?? null);
     setResolution('2K');
     setBaseAssetId(launch.baseAssetId ?? launch.assets[0]?.id ?? null);
     setGuidancePrompt(launch.instruction ?? '');
@@ -111,7 +200,14 @@ export function CloudApprovalModal({
     setSelectedRefFaceIds([]);
     setApproval(null);
     setError(null);
-  }, [launch, defaultAttachLikenessRefs]);
+  }, [
+    launch,
+    defaultAttachLikenessRefs,
+    defaultCloudProvider,
+    defaultReasoningModel,
+    defaultTagModel,
+    openAiCompatModel,
+  ]);
 
   useEffect(() => {
     if (!launch) return;
@@ -123,17 +219,24 @@ export function CloudApprovalModal({
       launch.operationType === 'cloud_synthesize_best'
         ? (baseAssetId ?? launch.baseAssetId ?? launch.assets[0]?.id)
         : undefined;
+    const effectiveProvider: CloudProvider = isImageOp ? 'gemini' : provider;
+    const effectiveModelId =
+      effectiveProvider === 'openai_compat' ? modelId.trim() || undefined : modelId;
 
     apiClient
       .estimateCloud({
         operation_type: launch.operationType,
         asset_ids: launch.assets.map((a) => a.id),
+        provider: effectiveProvider,
+        batch_limit: isBulkTagOp ? batchLimit : undefined,
+        year_filter: isBulkTagOp ? yearFilter : undefined,
+        collection_id: isBulkTagOp ? launch.collectionId : undefined,
         base_asset_id: effectiveBaseId,
         burst_group_id: launch.burstGroupId,
         book_id: launch.bookId,
         pseudonymize_people: isBookOp ? pseudonymizePeople : undefined,
         attach_likeness_refs: isImageOp ? attachLikenessRefs : undefined,
-        model_id: modelId,
+        model_id: effectiveModelId,
         instruction: launch.instruction,
         proposal_id: launch.proposalId,
         output_resolution: isImageOp ? resolution : undefined,
@@ -163,8 +266,12 @@ export function CloudApprovalModal({
     };
   }, [
     launch,
+    provider,
     modelId,
+    batchLimit,
+    yearFilter,
     resolution,
+    isBulkTagOp,
     isImageOp,
     isBookOp,
     pseudonymizePeople,
@@ -174,20 +281,50 @@ export function CloudApprovalModal({
 
   if (!launch) return null;
 
+  const activeProvider: CloudProvider = isImageOp ? 'gemini' : provider;
+  const showProviderToggle =
+    !isImageOp &&
+    PROVIDER_SWITCHABLE_OPS.has(launch.operationType) &&
+    (isBulkTagOp || (geminiConfigured && openAiCompatConfigured));
+
+  const yearOptions =
+    availableYears.length > 0
+      ? availableYears
+      : Array.from({ length: 12 }, (_, idx) => new Date().getFullYear() - idx);
+
+  const handleSelectProvider = (nextProvider: CloudProvider) => {
+    setProvider(nextProvider);
+    setModelId(
+      resolveDefaultModel(
+        launch.operationType,
+        nextProvider,
+        defaultReasoningModel,
+        defaultTagModel,
+        openAiCompatModel,
+      ),
+    );
+  };
+
+  const noUntaggedMatch = isBulkTagOp && estimate !== null && estimate.asset_count === 0;
+
   const blockedReason = estimate
     ? estimate.offline_mode
       ? 'Offline Mode is ON. Turn off Offline Mode in Settings → Cloud AI & Privacy to approve cloud requests.'
       : !estimate.api_key_configured
-        ? 'No Gemini API key saved. Add your API key in Settings → Cloud AI & Privacy first.'
+        ? activeProvider === 'openai_compat'
+          ? 'No OpenAI-Compatible API key saved. Add your API key in Settings → Cloud AI & Privacy first.'
+          : 'No Gemini API key saved. Add your API key in Settings → Cloud AI & Privacy first.'
         : estimate.would_exceed_budget
           ? `Estimated cost ($${estimate.estimated_cost_usd.toFixed(4)}) would exceed your remaining monthly spend cap ($${estimate.remaining_budget_usd.toFixed(2)}).`
           : null
     : null;
 
-  const canConfirm = Boolean(estimate && !blockedReason && !loading && !submitting && !approval);
+  const canConfirm = Boolean(
+    estimate && !blockedReason && !noUntaggedMatch && !loading && !submitting && !approval,
+  );
 
   const handleConfirm = async () => {
-    if (!estimate || blockedReason) return;
+    if (!estimate || blockedReason || noUntaggedMatch) return;
     setSubmitting(true);
     setError(null);
     try {
@@ -203,9 +340,18 @@ export function CloudApprovalModal({
           : isImageOp
             ? attachLikenessRefs
             : undefined;
+      const effectiveModelId =
+        activeProvider === 'openai_compat'
+          ? modelId.trim() || estimate.model_id || undefined
+          : modelId;
+
       const res = await apiClient.approveCloud({
         operation_type: launch.operationType,
         asset_ids: launch.assets.map((a) => a.id),
+        provider: activeProvider,
+        batch_limit: isBulkTagOp ? batchLimit : undefined,
+        year_filter: isBulkTagOp ? yearFilter : undefined,
+        collection_id: isBulkTagOp ? launch.collectionId : undefined,
         base_asset_id: effectiveBaseId,
         burst_group_id: launch.burstGroupId,
         book_id: launch.bookId,
@@ -216,14 +362,14 @@ export function CloudApprovalModal({
             ? selectedRefFaceIds
             : []
           : undefined,
-        model_id: modelId,
+        model_id: effectiveModelId,
         proxy_tier: estimate.proxy_tier,
         instruction: effectiveInstruction,
         proposal_id: launch.proposalId,
         output_resolution: isImageOp ? resolution : undefined,
         user_confirmed: true,
         max_budget_usd: Math.max(0.05, Number((estimate.estimated_cost_usd * 1.5).toFixed(4))),
-        sync_execute: isSynthesizeOp || launch.syncExecute ? true : undefined,
+        sync_execute: isBulkTagOp ? false : isSynthesizeOp || launch.syncExecute ? true : undefined,
       });
       setApproval(res);
       onApproved?.(res);
@@ -245,6 +391,17 @@ export function CloudApprovalModal({
         )
       : 0;
 
+  const queuedBatchCount = estimate?.asset_count ?? batchLimit;
+  const untaggedRemaining = estimate?.untagged_total;
+  const providerDisplay =
+    estimate?.provider_label ?? formatCloudProvider(estimate?.provider ?? activeProvider);
+
+  const geminiModelChoices = isImageOp
+    ? IMAGE_MODELS
+    : isBulkTagOp
+      ? TAG_MODELS
+      : REASONING_MODELS;
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
@@ -263,8 +420,17 @@ export function CloudApprovalModal({
           <div className="space-y-0.5 min-w-0">
             <div className="flex items-center gap-2">
               <Cloud className="w-4 h-4 text-[var(--mm-accent)] shrink-0" />
-              <h2 className="text-sm font-semibold">{operationTitle(launch.operationType)}</h2>
+              <h2 className="text-sm font-semibold">
+                {operationTitle(launch.operationType, activeProvider)}
+              </h2>
             </div>
+            {isBulkTagOp && (
+              <p className="text-[11px] text-[var(--mm-fg-muted)] leading-snug">
+                Tags a batch of untagged photos in parallel using resized previews (location &amp;
+                camera info stripped). Local AI won&apos;t re-tag photos already completed by Cloud
+                AI.
+              </p>
+            )}
             {isSynthesizeOp && (
               <p className="text-[11px] text-[var(--mm-fg-muted)] leading-snug">
                 Combines the sharpest details, open eyes, and best expressions from your selected
@@ -298,23 +464,156 @@ export function CloudApprovalModal({
             </span>
           </div>
 
+          {/* Provider Selector (for bulk tagging or when both Gemini & OpenAI-Compatible are configured) */}
+          {showProviderToggle && (
+            <div className="space-y-1.5" data-testid="cloud-modal-provider-selector">
+              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
+                Cloud AI Provider
+              </span>
+              <div
+                role="group"
+                aria-label="Choose Cloud AI provider"
+                className="grid grid-cols-2 gap-1.5 p-1 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+              >
+                <button
+                  type="button"
+                  disabled={Boolean(approval) || submitting}
+                  aria-pressed={activeProvider === 'gemini'}
+                  data-testid="cloud-modal-provider-gemini"
+                  onClick={() => handleSelectProvider('gemini')}
+                  className={`py-1.5 px-2.5 text-xs font-medium mm-radius transition-colors ${
+                    activeProvider === 'gemini'
+                      ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                      : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                  }`}
+                >
+                  Google Gemini
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(approval) || submitting}
+                  aria-pressed={activeProvider === 'openai_compat'}
+                  data-testid="cloud-modal-provider-openai_compat"
+                  onClick={() => handleSelectProvider('openai_compat')}
+                  className={`py-1.5 px-2.5 text-xs font-medium mm-radius transition-colors ${
+                    activeProvider === 'openai_compat'
+                      ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                      : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                  }`}
+                >
+                  OpenAI-Compatible
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Bulk Cloud Tagging Batch Size & Year Filter */}
+          {isBulkTagOp && (
+            <div
+              data-testid="cloud-bulk-tag-controls"
+              className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3"
+            >
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] uppercase text-[var(--mm-fg-muted)]">
+                    Batch Size
+                  </span>
+                  {untaggedRemaining !== undefined && (
+                    <span
+                      data-testid="cloud-untagged-remaining"
+                      className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]"
+                    >
+                      {untaggedRemaining.toLocaleString()} untagged remaining
+                    </span>
+                  )}
+                </div>
+                <div
+                  role="group"
+                  aria-label="Batch size"
+                  className="grid grid-cols-5 gap-1.5"
+                >
+                  {BATCH_SIZE_OPTIONS.map((size) => {
+                    const selected = batchLimit === size;
+                    return (
+                      <button
+                        key={size}
+                        type="button"
+                        disabled={Boolean(approval) || submitting}
+                        aria-pressed={selected}
+                        data-testid={`cloud-batch-size-${size}`}
+                        onClick={() => setBatchLimit(size)}
+                        className={`py-1.5 px-1 font-mono-tabular text-[11px] font-medium border mm-radius transition-colors ${
+                          selected
+                            ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
+                            : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/60'
+                        }`}
+                      >
+                        {size.toLocaleString()}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--mm-border)]/60">
+                <span className="text-[11px] text-[var(--mm-fg-muted)]">
+                  Year Filter (Optional)
+                </span>
+                <select
+                  aria-label="Filter untagged photos by year"
+                  data-testid="cloud-bulk-year-filter"
+                  value={yearFilter === null ? '' : String(yearFilter)}
+                  disabled={Boolean(approval) || submitting}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setYearFilter(raw ? Number(raw) : null);
+                  }}
+                  className="h-7 px-2 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius text-[11px] font-mono-tabular"
+                >
+                  <option value="">All years</option>
+                  {yearOptions.map((y) => (
+                    <option key={y} value={y}>
+                      {y}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
           {/* Model & Resolution Selectors */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="space-y-1">
               <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">Model</span>
-              <select
-                aria-label="Cloud model"
-                value={modelId}
-                onChange={(e) => setModelId(e.target.value)}
-                disabled={Boolean(approval)}
-                className="w-full h-8 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
-              >
-                {(isImageOp ? IMAGE_MODELS : REASONING_MODELS).map((m) => (
-                  <option key={m} value={m}>
-                    {formatCloudModelName(m)}
-                  </option>
-                ))}
-              </select>
+              {activeProvider === 'openai_compat' ? (
+                <input
+                  type="text"
+                  aria-label="Cloud model"
+                  value={modelId}
+                  onChange={(e) => setModelId(e.target.value)}
+                  disabled={Boolean(approval) || submitting}
+                  placeholder={estimate?.model_id || 'Default OpenAI-Compatible model'}
+                  className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                />
+              ) : (
+                <select
+                  aria-label="Cloud model"
+                  value={
+                    geminiModelChoices.includes(modelId)
+                      ? modelId
+                      : (geminiModelChoices[0] ?? 'gemini-4-neon')
+                  }
+                  onChange={(e) => setModelId(e.target.value)}
+                  disabled={Boolean(approval)}
+                  className="w-full h-8 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+                >
+                  {geminiModelChoices.map((m) => (
+                    <option key={m} value={m}>
+                      {formatCloudModelName(m)}
+                    </option>
+                  ))}
+                </select>
+              )}
             </label>
 
             {isImageOp && (
@@ -380,64 +679,83 @@ export function CloudApprovalModal({
             )
           )}
 
-          {/* Asset Preview Strip */}
-          {(launch.assets.length > 0 || launch.operationType !== 'cloud_ask') && (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[11px] text-[var(--mm-fg-muted)]">
+          {/* Bulk Tagging Summary OR Asset Preview Strip */}
+          {isBulkTagOp ? (
+            estimate && (
+              <div className="flex items-center justify-between text-[11px] text-[var(--mm-fg-muted)] px-1">
                 <span>
-                  Photos included ({launch.assets.length})
-                  {isSynthesizeOp && ' · click a photo to set base framing'}
+                  Selected batch:{' '}
+                  <strong className="text-[var(--mm-fg)] font-mono-tabular">
+                    {estimate.asset_count.toLocaleString()}
+                  </strong>{' '}
+                  {estimate.asset_count === 1 ? 'photo' : 'photos'}
+                  {yearFilter ? ` (${yearFilter})` : ''}
                 </span>
-                {estimate && (
-                  <span className="font-mono-tabular">
-                    Resized preview (max {estimate.max_proxy_long_edge}px ·{' '}
-                    {estimate.estimated_payload_mb.toFixed(2)} MB)
+                <span className="font-mono-tabular">
+                  Resized preview (max {estimate.max_proxy_long_edge}px ·{' '}
+                  {estimate.estimated_payload_mb.toFixed(2)} MB)
+                </span>
+              </div>
+            )
+          ) : (
+            (launch.assets.length > 0 || launch.operationType !== 'cloud_ask') && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-[var(--mm-fg-muted)]">
+                  <span>
+                    Photos included ({launch.assets.length})
+                    {isSynthesizeOp && ' · click a photo to set base framing'}
                   </span>
-                )}
+                  {estimate && (
+                    <span className="font-mono-tabular">
+                      Resized preview (max {estimate.max_proxy_long_edge}px ·{' '}
+                      {estimate.estimated_payload_mb.toFixed(2)} MB)
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 overflow-x-auto py-0.5">
+                  {launch.assets.slice(0, 8).map((a) => {
+                    const isBase =
+                      isSynthesizeOp &&
+                      a.id === (baseAssetId ?? launch.baseAssetId ?? launch.assets[0]?.id);
+                    return (
+                      <button
+                        key={a.id}
+                        type="button"
+                        disabled={!isSynthesizeOp || Boolean(approval) || submitting}
+                        onClick={() => isSynthesizeOp && setBaseAssetId(a.id)}
+                        title={
+                          isSynthesizeOp
+                            ? `${a.filename}${isBase ? ' (Base Framing)' : ' — click to use as base framing'}`
+                            : a.filename
+                        }
+                        className={`relative w-14 h-14 shrink-0 overflow-hidden mm-radius border bg-[var(--mm-bg)] ${
+                          isBase
+                            ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)]/60'
+                            : 'border-[var(--mm-border)]'
+                        } ${isSynthesizeOp ? 'cursor-pointer' : 'cursor-default'}`}
+                      >
+                        {a.micro_url || a.grid_url ? (
+                          <img
+                            src={a.micro_url || a.grid_url || ''}
+                            alt={a.filename}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center text-[9px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                            #{a.id}
+                          </div>
+                        )}
+                        {isBase && (
+                          <span className="absolute bottom-0 inset-x-0 bg-[var(--mm-accent)] text-[#11121a] text-[9px] font-semibold text-center leading-tight py-0.5">
+                            Base
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <div className="flex items-center gap-1.5 overflow-x-auto py-0.5">
-                {launch.assets.slice(0, 8).map((a) => {
-                  const isBase =
-                    isSynthesizeOp &&
-                    a.id === (baseAssetId ?? launch.baseAssetId ?? launch.assets[0]?.id);
-                  return (
-                    <button
-                      key={a.id}
-                      type="button"
-                      disabled={!isSynthesizeOp || Boolean(approval) || submitting}
-                      onClick={() => isSynthesizeOp && setBaseAssetId(a.id)}
-                      title={
-                        isSynthesizeOp
-                          ? `${a.filename}${isBase ? ' (Base Framing)' : ' — click to use as base framing'}`
-                          : a.filename
-                      }
-                      className={`relative w-14 h-14 shrink-0 overflow-hidden mm-radius border bg-[var(--mm-bg)] ${
-                        isBase
-                          ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)]/60'
-                          : 'border-[var(--mm-border)]'
-                      } ${isSynthesizeOp ? 'cursor-pointer' : 'cursor-default'}`}
-                    >
-                      {a.micro_url || a.grid_url ? (
-                        <img
-                          src={a.micro_url || a.grid_url || ''}
-                          alt={a.filename}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center text-[9px] font-mono-tabular text-[var(--mm-fg-muted)]">
-                          #{a.id}
-                        </div>
-                      )}
-                      {isBase && (
-                        <span className="absolute bottom-0 inset-x-0 bg-[var(--mm-accent)] text-[#11121a] text-[9px] font-semibold text-center leading-tight py-0.5">
-                          Base
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            )
           )}
 
           {/* Likeness Reference Picker for Nano Banana 3 */}
@@ -587,15 +905,23 @@ export function CloudApprovalModal({
                     }}
                   />
                 </div>
-                <div className="flex items-center justify-between text-[10px] text-[var(--mm-fg-muted)]">
-                  <span>{estimate.pricing_note}</span>
-                  <span className="font-mono-tabular">
+                <div className="flex items-center justify-between text-[10px] text-[var(--mm-fg-muted)] gap-2">
+                  <span className="truncate">
+                    {providerDisplay} · {estimate.pricing_note}
+                  </span>
+                  <span className="font-mono-tabular shrink-0">
                     Remaining: ${estimate.remaining_budget_usd.toFixed(2)}
                   </span>
                 </div>
               </div>
             </div>
           ) : null}
+
+          {noUntaggedMatch && !blockedReason && (
+            <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 text-[var(--mm-fg-muted)] mm-radius">
+              No untagged photos remain for this selection.
+            </div>
+          )}
 
           {/* Blocking Guardrail Warning */}
           {blockedReason && (
@@ -629,7 +955,9 @@ export function CloudApprovalModal({
               <span>
                 {approval.variant_url
                   ? `Synthesized Best Photo ready (#${approval.approval_id}) — saved as a new version while originals stay untouched.`
-                  : `Approved (#${approval.approval_id}) — ${formatCloudStatus(approval.status)}. Expires automatically in 30 minutes if unused.`}
+                  : isBulkTagOp && approval.enqueued_count !== undefined
+                    ? `Queued ${approval.enqueued_count.toLocaleString()} photos for parallel Cloud AI tagging (#${approval.approval_id}). Local AI will skip photos completed by Cloud AI.`
+                    : `Approved (#${approval.approval_id}) — ${formatCloudStatus(approval.status)}. Expires automatically in 30 minutes if unused.`}
               </span>
             </div>
           )}
@@ -661,8 +989,12 @@ export function CloudApprovalModal({
                   {submitting
                     ? isSynthesizeOp
                       ? 'Synthesizing Best Photo…'
-                      : 'Approving…'
-                    : 'Approve & Send to Cloud'}
+                      : isBulkTagOp
+                        ? 'Queueing Photos…'
+                        : 'Approving…'
+                    : isBulkTagOp
+                      ? `Approve & Queue ${queuedBatchCount.toLocaleString()} Photos`
+                      : 'Approve & Send to Cloud'}
                 </span>
               </button>
             )}

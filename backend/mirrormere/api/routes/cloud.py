@@ -19,9 +19,16 @@ from mirrormere.models import (
     CloudApproveRequest,
     CloudEstimateRequest,
     CloudEstimateResponse,
+    CloudProviderModelsRequest,
+    CloudProviderTestRequest,
     CloudSpendSummaryResponse,
+    UntaggedCountResponse,
 )
-from mirrormere.secrets import GEMINI_API_KEY_NAME, get_secret
+from mirrormere.secrets import (
+    GEMINI_API_KEY_NAME,
+    OPENAI_COMPAT_API_KEY_NAME,
+    get_secret,
+)
 
 router = APIRouter(tags=["cloud"])
 
@@ -71,6 +78,7 @@ async def approve_cloud_endpoint(request: Request, body: CloudApproveRequest) ->
     use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
 
     payload_dict: dict[str, Any] = {}
+    sync_jobs: list[tuple[int, dict[str, Any]]] = []
     try:
         with db.write_tx() as conn:
             approval = edits_q.create_cloud_approval_and_job(
@@ -80,22 +88,25 @@ async def approve_cloud_endpoint(request: Request, body: CloudApproveRequest) ->
                 use_keyring=use_keyring,
             )
             if body.sync_execute:
-                job_row = conn.execute(
-                    "SELECT payload_json FROM jobs WHERE id = ?",
-                    (approval.job_id,),
-                ).fetchone()
-                if job_row is not None and job_row["payload_json"]:
-                    payload_dict = json.loads(str(job_row["payload_json"]))
-                if body.book_id is not None:
-                    payload_dict.setdefault("book_id", body.book_id)
-                if body.base_asset_id is not None:
-                    payload_dict.setdefault("base_asset_id", body.base_asset_id)
-                if body.operation_type == "cloud_book_curate":
-                    payload_dict.setdefault("pseudonymize_people", body.pseudonymize_people)
-                if body.operation_type in ("cloud_cleanup_nano", "cloud_synthesize_best"):
-                    payload_dict.setdefault("attach_likeness_refs", bool(body.attach_likeness_refs))
-                    if body.reference_face_ids is not None:
-                        payload_dict.setdefault("reference_face_ids", list(body.reference_face_ids))
+                job_rows = conn.execute(
+                    "SELECT id, payload_json FROM jobs WHERE approval_id = ? ORDER BY id ASC",
+                    (approval.approval_id,),
+                ).fetchall()
+                for jrow in job_rows:
+                    pdict = json.loads(str(jrow["payload_json"])) if jrow["payload_json"] else {}
+                    if body.book_id is not None:
+                        pdict.setdefault("book_id", body.book_id)
+                    if body.base_asset_id is not None:
+                        pdict.setdefault("base_asset_id", body.base_asset_id)
+                    if body.operation_type == "cloud_book_curate":
+                        pdict.setdefault("pseudonymize_people", body.pseudonymize_people)
+                    if body.operation_type in ("cloud_cleanup_nano", "cloud_synthesize_best"):
+                        pdict.setdefault("attach_likeness_refs", bool(body.attach_likeness_refs))
+                        if body.reference_face_ids is not None:
+                            pdict.setdefault("reference_face_ids", list(body.reference_face_ids))
+                    sync_jobs.append((int(jrow["id"]), pdict))
+                if sync_jobs:
+                    payload_dict = sync_jobs[0][1]
     except CloudGuardrailError as exc:
         _raise_for_guardrail(exc)
     except ValueError as exc:
@@ -107,64 +118,70 @@ async def approve_cloud_endpoint(request: Request, body: CloudApproveRequest) ->
         except ImportError as exc:
             raise HTTPException(
                 status_code=503,
-                detail="Cloud Gemini executor is not available yet",
+                detail="Cloud executor is not available yet",
             ) from exc
 
         transport = getattr(request.app.state, "cloud_transport", None)
-        try:
-            exec_result = await asyncio.to_thread(
-                execute_cloud_job,
-                db,
-                config,
-                job_id=approval.job_id,
-                job_type=body.operation_type,
-                approval_id=approval.approval_id,
-                payload=payload_dict,
-                transport=transport,
-                use_keyring=use_keyring,
-            )
-        except CloudGuardrailError as exc:
+        exec_result: dict[str, Any] = {}
+        affected_ids: list[int] = []
+        jobs_to_run = sync_jobs or [(approval.job_id, payload_dict)]
+        for jid, jpayload in jobs_to_run:
+            try:
+                exec_result = await asyncio.to_thread(
+                    execute_cloud_job,
+                    db,
+                    config,
+                    job_id=jid,
+                    job_type=body.operation_type,
+                    approval_id=approval.approval_id,
+                    payload=jpayload,
+                    transport=transport,
+                    use_keyring=use_keyring,
+                )
+            except CloudGuardrailError as exc:
+                with db.write_tx() as conn:
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                        SET status = 'failed',
+                            error_code = ?,
+                            last_error = ?,
+                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        WHERE id = ?
+                        """,
+                        (exc.code, str(exc), jid),
+                    )
+                _raise_for_guardrail(exc)
+            except Exception as exc:
+                with db.write_tx() as conn:
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                        SET status = 'failed',
+                            last_error = ?,
+                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        WHERE id = ?
+                        """,
+                        (str(exc), jid),
+                    )
+                raise HTTPException(status_code=502, detail=f"Cloud execution failed: {exc}") from exc
+
             with db.write_tx() as conn:
                 conn.execute(
                     """
                     UPDATE jobs
-                    SET status = 'failed',
-                        error_code = ?,
-                        last_error = ?,
+                    SET status = 'succeeded',
+                        completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                     WHERE id = ?
                     """,
-                    (exc.code, str(exc), approval.job_id),
+                    (jid,),
                 )
-            _raise_for_guardrail(exc)
-        except Exception as exc:
-            with db.write_tx() as conn:
-                conn.execute(
-                    """
-                    UPDATE jobs
-                    SET status = 'failed',
-                        last_error = ?,
-                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                    WHERE id = ?
-                    """,
-                    (str(exc), approval.job_id),
-                )
-            raise HTTPException(status_code=502, detail=f"Cloud execution failed: {exc}") from exc
 
-        with db.write_tx() as conn:
-            conn.execute(
-                """
-                UPDATE jobs
-                SET status = 'succeeded',
-                    completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                WHERE id = ?
-                """,
-                (approval.job_id,),
-            )
+            for aid in jpayload.get("asset_ids") or []:
+                affected_ids.append(int(aid))
 
-        affected_ids = payload_dict.get("asset_ids") or body.asset_ids
-        for aid in affected_ids:
+        for aid in dict.fromkeys(affected_ids or list(body.asset_ids)):
             hub.publish("asset_updated", {"id": aid, "asset_id": aid})
 
         updates: dict[str, Any] = {"status": "consumed"}
@@ -189,9 +206,29 @@ def get_cloud_ledger_endpoint(
         return edits_q.get_cloud_spend_summary(conn, limit=limit)
 
 
+@router.get("/api/cloud/untagged-count", response_model=UntaggedCountResponse)
+def get_cloud_untagged_count_endpoint(
+    request: Request,
+    year_filter: Annotated[int | None, Query()] = None,
+    collection_id: Annotated[int | None, Query()] = None,
+) -> UntaggedCountResponse:
+    """Return fast count of active photos not yet tagged by Local or Cloud VLM."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        cnt = edits_q.count_untagged_assets(
+            conn,
+            year_filter=year_filter,
+            collection_id=collection_id,
+        )
+    return UntaggedCountResponse(untagged_count=cnt)
+
+
 @router.post("/api/cloud/models/refresh")
-async def refresh_cloud_models_endpoint(request: Request) -> dict[str, Any]:
-    """Query Gemini API /v1beta/models using stored keyring secret (blocked in offline_mode)."""
+async def refresh_cloud_models_endpoint(
+    request: Request,
+    body: CloudProviderModelsRequest | None = None,
+) -> dict[str, Any]:
+    """Query active (or specified) cloud provider's models endpoint (blocked in offline_mode)."""
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
     use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
@@ -202,30 +239,64 @@ async def refresh_cloud_models_endpoint(request: Request) -> dict[str, Any]:
                 status_code=403,
                 detail="[CLOUD_OFFLINE] Global Offline Mode is enabled; cannot refresh cloud models.",
             )
+        provider = (
+            edits_q.normalize_cloud_provider(body.provider)
+            if body is not None and body.provider is not None
+            else edits_q.get_active_cloud_provider(conn)
+        )
+        saved_base_url = (
+            settings_q.get_setting(
+                conn, "openai_compat_base_url", edits_q.DEFAULT_OPENAI_COMPAT_BASE_URL
+            )
+            or edits_q.DEFAULT_OPENAI_COMPAT_BASE_URL
+        ).strip()
 
+    secret_name = (
+        OPENAI_COMPAT_API_KEY_NAME if provider == "openai_compat" else GEMINI_API_KEY_NAME
+    )
     api_key = get_secret(
-        GEMINI_API_KEY_NAME,
+        secret_name,
         data_dir=config.data_dir,
         use_keyring=use_keyring,
     )
     if not api_key:
+        label = "OpenAI-compatible" if provider == "openai_compat" else "Gemini"
         raise HTTPException(
             status_code=400,
-            detail="[CLOUD_API_KEY_MISSING] Gemini API key is not configured.",
+            detail=f"[CLOUD_API_KEY_MISSING] {label} API key is not configured.",
         )
 
     try:
-        from mirrormere.worker.handlers.cloud_gemini import list_gemini_models
+        from mirrormere.worker.handlers.cloud_gemini import (
+            list_cloud_models,
+            list_gemini_models,
+        )
     except ImportError as exc:
-        raise HTTPException(status_code=503, detail="Cloud Gemini client is unavailable") from exc
+        raise HTTPException(status_code=503, detail="Cloud client is unavailable") from exc
 
     transport = getattr(request.app.state, "cloud_transport", None)
+    base_url = (
+        body.base_url.strip()
+        if body is not None and body.base_url and body.base_url.strip()
+        else saved_base_url
+    )
     try:
-        models = await asyncio.to_thread(list_gemini_models, api_key, transport=transport)
+        if provider == "openai_compat":
+            models = await asyncio.to_thread(
+                list_cloud_models,
+                "openai_compat",
+                api_key,
+                base_url=base_url,
+                transport=transport,
+            )
+        else:
+            models = await asyncio.to_thread(list_gemini_models, api_key, transport=transport)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Failed to list Gemini models: {exc}") from exc
+        raise HTTPException(status_code=502, detail=f"Failed to list cloud models: {exc}") from exc
 
-    return {"models": models}
+    return {"models": models, "provider": provider}
 
 
 @router.post("/api/settings/secrets/gemini-api-key/test")
@@ -257,4 +328,59 @@ async def test_gemini_api_key_endpoint(request: Request) -> dict[str, Any]:
 
     transport = getattr(request.app.state, "cloud_transport", None)
     valid, message = await asyncio.to_thread(test_gemini_api_key, api_key, transport=transport)
+    return {"valid": bool(valid), "message": str(message)}
+
+
+@router.post("/api/settings/secrets/openai-compat-api-key/test")
+async def test_openai_compat_api_key_endpoint(
+    request: Request,
+    body: CloudProviderTestRequest | None = None,
+) -> dict[str, Any]:
+    """Verify stored OpenAI-compatible API key against GET <base_url>/models (blocked in offline_mode)."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
+
+    with db.read_conn() as conn:
+        if settings_q.is_offline_mode(conn):
+            raise HTTPException(
+                status_code=403,
+                detail="[CLOUD_OFFLINE] Global Offline Mode is enabled; disable Offline Mode to test API key.",
+            )
+        saved_base_url = (
+            settings_q.get_setting(
+                conn, "openai_compat_base_url", edits_q.DEFAULT_OPENAI_COMPAT_BASE_URL
+            )
+            or edits_q.DEFAULT_OPENAI_COMPAT_BASE_URL
+        ).strip()
+
+    api_key = get_secret(
+        OPENAI_COMPAT_API_KEY_NAME,
+        data_dir=config.data_dir,
+        use_keyring=use_keyring,
+    )
+    if not api_key:
+        return {"valid": False, "message": "OpenAI-compatible API key is not configured."}
+
+    try:
+        from mirrormere.worker.handlers.cloud_gemini import test_cloud_api_key
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail="Cloud client is unavailable") from exc
+
+    base_url = (
+        body.base_url.strip()
+        if body is not None and body.base_url and body.base_url.strip()
+        else saved_base_url
+    )
+    transport = getattr(request.app.state, "cloud_transport", None)
+    try:
+        valid, message = await asyncio.to_thread(
+            test_cloud_api_key,
+            "openai_compat",
+            api_key,
+            base_url=base_url,
+            transport=transport,
+        )
+    except ValueError as exc:
+        return {"valid": False, "message": str(exc)}
     return {"valid": bool(valid), "message": str(message)}

@@ -96,6 +96,32 @@ def patch_settings(
                 """
             )
 
+    if "cloud_concurrency" in filtered:
+        try:
+            clamped = max(1, min(8, int(float(filtered["cloud_concurrency"].strip()))))
+        except ValueError:
+            clamped = 4
+        filtered["cloud_concurrency"] = str(clamped)
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value_json, updated_at)
+            VALUES ('cloud_concurrency', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            """,
+            (str(clamped),),
+        )
+        conn.execute(
+            """
+            UPDATE pipeline_lanes
+            SET concurrency_limit = ?,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE lane = 'cloud_optin'
+            """,
+            (clamped,),
+        )
+
     new_version = get_settings_version(conn)
     if filtered:
         new_version += 1
@@ -117,7 +143,11 @@ def export_non_secret_settings(conn: sqlite3.Connection) -> SettingsExportPayloa
     """Export all non-secret app_settings as portable JSON (explicitly excluding API keys/secrets)."""
     all_settings = get_all_settings(conn)
     exported: dict[str, str] = {}
-    excluded: list[str] = ["gemini_api_key", "tailscale_bearer_token"]
+    excluded: list[str] = [
+        "gemini_api_key",
+        "openai_compat_api_key",
+        "tailscale_bearer_token",
+    ]
     for key, val in all_settings.items():
         if key in RESERVED_KEYS:
             continue

@@ -34,6 +34,7 @@ from mirrormere.worker.handlers.faces import (
     _nms,
     build_cpu_session_options,
     ensure_face_crop,
+    maybe_enqueue_face_cluster,
 )
 from mirrormere.worker.handlers.proxies import ensure_proxy
 from mirrormere.worker.handlers.visual_embed import (
@@ -545,13 +546,7 @@ def process_pet_detect(
                     asset_id=caid,
                 )
             if unassigned_eligible > 0:
-                enqueue_job(
-                    wconn,
-                    lane="face_cpu",
-                    job_type="face_cluster",
-                    dedupe_key="face_cluster:global",
-                    priority=200,
-                )
+                maybe_enqueue_face_cluster(wconn)
 
     faces_out: list[FaceDetectionOut] = []
     if face_ids:

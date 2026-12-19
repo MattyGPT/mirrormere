@@ -1,6 +1,7 @@
 import type {
   AssetFlag,
   CloudOperationType,
+  CloudProvider,
   CollectionKind,
   MediaType,
   SearchMode,
@@ -151,8 +152,21 @@ export function formatCloudOperation(op: CloudOperationType | string): string {
       return 'Synthesize Best Photo (Best Take)';
     case 'cloud_ask':
       return 'Ask Mirrormere (Cloud AI)';
+    case 'cloud_vlm_tag':
+      return 'Cloud AI Tagging';
     default:
       return titleCaseFallback(op);
+  }
+}
+
+export function formatCloudProvider(provider: CloudProvider | string | null | undefined): string {
+  switch ((provider ?? 'gemini').toLowerCase()) {
+    case 'gemini':
+      return 'Google Gemini';
+    case 'openai_compat':
+      return 'OpenAI-Compatible';
+    default:
+      return titleCaseFallback(String(provider ?? 'Cloud AI'));
   }
 }
 
@@ -318,6 +332,8 @@ export function formatJobType(jobType: string): string {
       return 'Best Take Synthesis';
     case 'cloud_ask':
       return 'Ask Mirrormere (Cloud AI)';
+    case 'cloud_vlm_tag':
+      return 'Cloud AI Tagging';
     default:
       return titleCaseFallback(jobType);
   }

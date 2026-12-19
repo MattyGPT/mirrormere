@@ -7,6 +7,7 @@ import io
 import logging
 import math
 import os
+import sqlite3
 import threading
 import zipfile
 from collections.abc import Sequence
@@ -50,6 +51,11 @@ MIN_FACE_SHARPNESS = 15.0
 MIN_EYE_SYMMETRY_RATIO = 0.25
 DET_FLOOR_SCORE = 0.45
 DEFAULT_DET_MIN_SCORE = 0.60
+
+FACE_CLUSTER_PRIORITY = 60
+FACE_CLUSTER_INITIAL_THRESHOLD = 20
+FACE_CLUSTER_INCREMENTAL_THRESHOLD = 250
+_PROTOTYPE_MATCH_BATCH_SIZE = 250
 
 # Canonical 112x112 ArcFace 5-point reference landmarks (left eye, right eye, nose, left mouth, right mouth)
 ARCFACE_REF_LMK_112 = np.array(
@@ -1173,13 +1179,7 @@ def process_face_detect(
                     asset_id=caid,
                 )
             if unassigned_eligible > 0:
-                enqueue_job(
-                    wconn,
-                    lane="face_cpu",
-                    job_type="face_cluster",
-                    dedupe_key="face_cluster:global",
-                    priority=200,
-                )
+                maybe_enqueue_face_cluster(wconn)
 
     return {
         "asset_id": asset_id,
@@ -1191,6 +1191,75 @@ def process_face_detect(
     }
 
 
+def maybe_enqueue_face_cluster(
+    conn: sqlite3.Connection,
+    *,
+    priority: int = FACE_CLUSTER_PRIORITY,
+    initial_threshold: int = FACE_CLUSTER_INITIAL_THRESHOLD,
+    incremental_threshold: int = FACE_CLUSTER_INCREMENTAL_THRESHOLD,
+) -> tuple[int, bool] | None:
+    """Progressively enqueue `face_cluster:global` at priority 60 ahead of `face_detect` (150).
+
+    Throttles clustering during large scans while guaranteeing fast initial groups and
+    end-of-scan / single-photo tail clustering:
+      (i)   no face_clusters exist yet and >= 20 eligible unassigned faces exist, OR
+      (ii)  >= 250 eligible unassigned faces currently have cluster_id IS NULL, OR
+      (iii) <= 1 face_detect jobs remain queued.
+    """
+    unclustered_cnt = int(
+        conn.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT 1
+                FROM face_detections
+                WHERE cluster_eligible = 1
+                  AND assignment_state = 'unassigned'
+                  AND cluster_id IS NULL
+                LIMIT ?
+            )
+            """,
+            (incremental_threshold,),
+        ).fetchone()[0]
+    )
+
+    should_enqueue = unclustered_cnt >= incremental_threshold
+    if not should_enqueue and unclustered_cnt >= initial_threshold:
+        has_clusters = (
+            conn.execute("SELECT 1 FROM face_clusters LIMIT 1").fetchone() is not None
+        )
+        if not has_clusters:
+            should_enqueue = True
+
+    if not should_enqueue:
+        queued_face_detect = int(
+            conn.execute(
+                """
+                SELECT COUNT(*) FROM (
+                    SELECT 1
+                    FROM jobs
+                    WHERE lane = 'face_cpu'
+                      AND status = 'queued'
+                      AND job_type = 'face_detect'
+                    LIMIT 2
+                )
+                """
+            ).fetchone()[0]
+        )
+        if queued_face_detect <= 1:
+            should_enqueue = True
+
+    if not should_enqueue:
+        return None
+
+    return enqueue_job(
+        conn,
+        lane="face_cpu",
+        job_type="face_cluster",
+        dedupe_key="face_cluster:global",
+        priority=priority,
+    )
+
+
 def _build_knn_graph(
     embeddings: np.ndarray,
     asset_ids: list[int],
@@ -1200,43 +1269,51 @@ def _build_knn_graph(
 ) -> list[list[tuple[int, float]]]:
     """Build undirected weighted cosine kNN graph with strict same-asset mutual exclusion."""
     n = embeddings.shape[0]
-    adj_maps: list[dict[int, float]] = [{} for _ in range(n)]
     if n < 2:
         return [[] for _ in range(n)]
 
-    chunk_size = 512
+    adj_maps: list[dict[int, float]] = [{} for _ in range(n)]
+    asset_arr = np.asarray(asset_ids, dtype=np.int64)
+    # Keep per-chunk similarity buffer bounded (~128 MiB max even at 100k+ faces)
+    chunk_size = min(512, max(64, (32 * 1024 * 1024) // max(1, n)))
     k_eff = min(max(1, int(k_neighbors)), n - 1)
+    emb_t = embeddings.T
 
     for start in range(0, n, chunk_size):
         end = min(n, start + chunk_size)
-        sims = embeddings[start:end] @ embeddings.T  # shape (chunk, n)
+        sims = embeddings[start:end] @ emb_t  # shape (chunk, n)
+        sims[np.arange(end - start), np.arange(start, end)] = -2.0  # exclude self
+
         for local_i, i in enumerate(range(start, end)):
             row = sims[local_i]
-            row[i] = -2.0  # exclude self
-            above = np.where(row >= sim_threshold)[0]
+            above = np.flatnonzero(row >= sim_threshold)
             if above.size == 0:
                 continue
+            vals = row[above]
             if above.size > k_eff:
-                top_local = np.argpartition(row[above], -k_eff)[-k_eff:]
-                cand_indices = above[top_local]
-            else:
-                cand_indices = above
-            # Sort candidates deterministically by (-sim, j)
-            cand_sorted = sorted(
-                (int(j) for j in cand_indices),
-                key=lambda j: (-float(row[j]), j),
-            )
+                top_local = np.argpartition(vals, -k_eff)[-k_eff:]
+                above = above[top_local]
+                vals = vals[top_local]
+
             aid_i = asset_ids[i]
-            for j in cand_sorted:
-                if asset_ids[j] == aid_i:
-                    # Same-photo mutual exclusion: two faces in the same photo never share an edge
+            diff = asset_arr[above] != aid_i
+            if not np.all(diff):
+                # Same-photo mutual exclusion: two faces in the same photo never share an edge
+                above = above[diff]
+                vals = vals[diff]
+                if above.size == 0:
                     continue
-                sim_val = float(row[j])
-                weight = sim_val * sim_val
-                if weight > adj_maps[i].get(j, 0.0):
-                    adj_maps[i][j] = weight
-                if weight > adj_maps[j].get(i, 0.0):
-                    adj_maps[j][i] = weight
+
+            weights = (vals.astype(np.float64) ** 2).tolist()
+            adj_i = adj_maps[i]
+            for j, weight in zip(above.tolist(), weights, strict=True):
+                prev_i = adj_i.get(j)
+                if prev_i is None or weight > prev_i:
+                    adj_i[j] = weight
+                adj_j = adj_maps[j]
+                prev_j = adj_j.get(i)
+                if prev_j is None or weight > prev_j:
+                    adj_j[i] = weight
 
     return [sorted(m.items(), key=lambda kv: kv[0]) for m in adj_maps]
 
@@ -1306,46 +1383,219 @@ def run_face_clustering(
 ) -> dict[str, int]:
     """Run incremental person matching + deterministic Chinese Whispers discovery clustering.
 
+    Heavy NumPy kNN / Chinese Whispers computation runs completely outside any SQLite
+    write transaction so concurrent workers and user actions never encounter lock contention.
     Exported for both `face_cluster` background jobs and `POST /api/people/recluster?sync=true`.
     """
     thresholds = _read_face_thresholds(db)
     matched_to_people = 0
-    changed_assets: set[int] = set()
 
-    with db.write_tx() as wconn:
-        # Step 1: Match eligible unassigned/suggested faces against current person prototypes
-        cand_rows = wconn.execute(
+    # Step 1: Only match against person prototypes when prototypes actually exist.
+    # Chunk writes into short transactions so large libraries never stall SQLite writers.
+    with db.read_conn() as rconn:
+        initial_proto_count = int(
+            rconn.execute("SELECT COUNT(*) FROM person_prototypes").fetchone()[0]
+        )
+        cand_ids = (
+            [
+                int(r["id"])
+                for r in rconn.execute(
+                    """
+                    SELECT id FROM face_detections
+                    WHERE cluster_eligible = 1
+                      AND assignment_state IN ('unassigned', 'auto_suggested')
+                    ORDER BY id ASC
+                    """
+                ).fetchall()
+            ]
+            if initial_proto_count > 0
+            else []
+        )
+
+    if cand_ids:
+        for batch_start in range(0, len(cand_ids), _PROTOTYPE_MATCH_BATCH_SIZE):
+            batch = cand_ids[batch_start : batch_start + _PROTOTYPE_MATCH_BATCH_SIZE]
+            batch_changed_assets: set[int] = set()
+            with db.write_tx() as wconn:
+                for fid in batch:
+                    try:
+                        res = match_face_to_people(
+                            wconn,
+                            fid,
+                            auto_max_dist=thresholds["auto_max_dist"],
+                            suggest_max_dist=thresholds["suggest_max_dist"],
+                            min_margin=thresholds["min_margin"],
+                        )
+                    except ValueError:
+                        # Face removed concurrently between snapshot read and batch write
+                        continue
+                    if res["state"] in ("auto_assigned", "auto_suggested"):
+                        matched_to_people += 1
+                    for caid in res.get("changed_asset_ids", ()):
+                        batch_changed_assets.add(int(caid))
+
+                for caid in sorted(batch_changed_assets):
+                    enqueue_job(
+                        wconn,
+                        lane="ingest_fast",
+                        job_type="text_embed",
+                        dedupe_key=f"text_embed:{caid}",
+                        priority=80,
+                        asset_id=caid,
+                    )
+
+    # Step 2: Read remaining eligible unassigned faces on a read-only connection (zero write lock)
+    with db.read_conn() as rconn:
+        all_face_rows = rconn.execute(
             """
-            SELECT id FROM face_detections
+            SELECT id, asset_id, embedding_f32, quality_score, entity_type
+            FROM face_detections
             WHERE cluster_eligible = 1
-              AND assignment_state IN ('unassigned', 'auto_suggested')
+              AND assignment_state = 'unassigned'
             ORDER BY id ASC
             """
         ).fetchall()
-        for r in cand_rows:
-            res = match_face_to_people(
-                wconn,
-                int(r["id"]),
-                auto_max_dist=thresholds["auto_max_dist"],
-                suggest_max_dist=thresholds["suggest_max_dist"],
-                min_margin=thresholds["min_margin"],
-            )
-            if res["state"] in ("auto_assigned", "auto_suggested"):
-                matched_to_people += 1
-            for caid in res.get("changed_asset_ids", ()):
-                changed_assets.add(int(caid))
+        proto_count = int(rconn.execute("SELECT COUNT(*) FROM person_prototypes").fetchone()[0])
+        neg_by_face: dict[int, set[int]] = {}
+        if proto_count > 0 and len(all_face_rows) >= min_cluster_size:
+            for nr in rconn.execute(
+                "SELECT face_id, rejected_person_id FROM person_negative_constraints"
+            ).fetchall():
+                neg_by_face.setdefault(int(nr["face_id"]), set()).add(
+                    int(nr["rejected_person_id"])
+                )
 
-        for caid in sorted(changed_assets):
-            enqueue_job(
-                wconn,
-                lane="ingest_fast",
-                job_type="text_embed",
-                dedupe_key=f"text_embed:{caid}",
-                priority=80,
-                asset_id=caid,
+    total_n = len(all_face_rows)
+    if total_n < min_cluster_size:
+        with db.write_tx() as wconn:
+            wconn.execute(
+                """
+                UPDATE face_detections
+                SET cluster_id = NULL
+                WHERE assignment_state = 'unassigned'
+                  AND cluster_id IN (SELECT id FROM face_clusters WHERE status = 'unreviewed')
+                """
+            )
+            wconn.execute("DELETE FROM face_clusters WHERE status = 'unreviewed'")
+        return {
+            "matched_to_people": matched_to_people,
+            "clusters_created": 0,
+            "clustered_faces": 0,
+            "unclustered_faces": total_n,
+        }
+
+    # Step 3: Pure-CPU NumPy normalization, kNN graph, Chinese Whispers, centroids & cohesion
+    # executed completely outside any write transaction.
+    rows_by_entity: dict[str, list[Any]] = {"person": [], "pet": []}
+    quality_by_fid: dict[int, float] = {}
+    for r in all_face_rows:
+        et = str(r["entity_type"]) if r["entity_type"] in ("person", "pet") else "person"
+        rows_by_entity[et].append(r)
+        quality_by_fid[int(r["id"])] = float(r["quality_score"])
+
+    computed_clusters: list[dict[str, Any]] = []
+    for entity_type in ("person", "pet"):
+        face_rows = rows_by_entity[entity_type]
+        if len(face_rows) < min_cluster_size:
+            continue
+
+        face_ids = [int(r["id"]) for r in face_rows]
+        asset_ids = [int(r["asset_id"]) for r in face_rows]
+        qualities = [float(r["quality_score"]) for r in face_rows]
+        vecs = np.vstack(
+            [np.frombuffer(r["embedding_f32"], dtype=np.float32).copy() for r in face_rows]
+        )
+        norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+        norms = np.where(norms > 0.0, norms, 1.0)
+        vecs = (vecs / norms).astype(np.float32)
+
+        adj = _build_knn_graph(
+            vecs,
+            asset_ids,
+            sim_threshold=sim_threshold,
+            k_neighbors=k_neighbors,
+        )
+        labels = _run_chinese_whispers(
+            adj,
+            asset_ids,
+            max_iterations=max_iterations,
+            seed=seed,
+        )
+
+        groups_by_label: dict[int, list[int]] = {}
+        for idx, lbl in enumerate(labels):
+            groups_by_label.setdefault(lbl, []).append(idx)
+
+        valid_groups = [g for g in groups_by_label.values() if len(g) >= min_cluster_size]
+        valid_groups.sort(key=lambda g: (-len(g), min(face_ids[i] for i in g)))
+
+        for member_indices in valid_groups:
+            member_fids = [face_ids[i] for i in member_indices]
+            rep_idx = max(member_indices, key=lambda i: (qualities[i], -face_ids[i]))
+            rep_face_id = face_ids[rep_idx]
+
+            cluster_vecs = vecs[member_indices]
+            centroid = cluster_vecs.mean(axis=0)
+            c_norm = float(np.linalg.norm(centroid))
+            if c_norm > 0.0:
+                centroid = (centroid / np.float32(c_norm)).astype(np.float32)
+            cohesion = round(float(np.mean(cluster_vecs @ centroid)), 4)
+
+            computed_clusters.append(
+                {
+                    "entity_type": entity_type,
+                    "member_fids": member_fids,
+                    "rep_face_id": rep_face_id,
+                    "cohesion": cohesion,
+                    "centroid_bytes": centroid.tobytes(),
+                    "suggested_pid": None,
+                    "suggested_conf": None,
+                }
             )
 
-        # Step 2: Reset unreviewed clusters & detach unassigned faces cleanly
+    # Optional cluster-level person/pet suggestion lookup on read-only connection (zero write lock)
+    if proto_count > 0 and computed_clusters:
+        k_probe = min(max(proto_count, 1), 32)
+        with db.read_conn() as rconn:
+            for item in computed_clusters:
+                blocked_pids: set[int] = set()
+                for fid in item["member_fids"]:
+                    blocked_pids.update(neg_by_face.get(fid, ()))
+                cand = rconn.execute(
+                    """
+                    WITH centroid_hits AS MATERIALIZED (
+                        SELECT person_id, distance
+                        FROM vec_person_centroids
+                        WHERE embedding MATCH ?
+                          AND k = ?
+                        ORDER BY distance ASC
+                    )
+                    SELECT ch.person_id, MIN(ch.distance) AS best_dist
+                    FROM centroid_hits ch
+                    JOIN people p ON p.id = ch.person_id
+                    WHERE p.entity_type = ?
+                      AND p.merged_into_person_id IS NULL
+                      AND p.is_hidden = 0
+                    GROUP BY ch.person_id
+                    ORDER BY best_dist ASC
+                    """,
+                    (item["centroid_bytes"], k_probe, item["entity_type"]),
+                ).fetchall()
+                for crow in cand:
+                    pid = int(crow["person_id"])
+                    dist = float(crow["best_dist"])
+                    if pid in blocked_pids:
+                        continue
+                    if dist <= thresholds["suggest_max_dist"]:
+                        item["suggested_pid"] = pid
+                        item["suggested_conf"] = round(max(0.0, min(1.0, 1.0 - dist)), 4)
+                    break
+
+    # Step 4: Short atomic write transaction ONLY to replace unreviewed clusters and assign cluster_id,
+    # strictly guarding `assignment_state = 'unassigned'` so concurrent manual naming is never overwritten.
+    clusters_created = 0
+    clustered_faces = 0
+    with db.write_tx() as wconn:
         wconn.execute(
             """
             UPDATE face_detections
@@ -1356,163 +1606,60 @@ def run_face_clustering(
         )
         wconn.execute("DELETE FROM face_clusters WHERE status = 'unreviewed'")
 
-        # Step 3: Load remaining eligible unassigned faces partitioned strictly by entity_type
-        all_face_rows = wconn.execute(
-            """
-            SELECT id, asset_id, embedding_f32, quality_score, entity_type
-            FROM face_detections
-            WHERE cluster_eligible = 1
-              AND assignment_state = 'unassigned'
-            ORDER BY id ASC
-            """
-        ).fetchall()
+        still_unassigned: set[int] = {
+            int(r["id"])
+            for r in wconn.execute(
+                """
+                SELECT id FROM face_detections
+                WHERE cluster_eligible = 1
+                  AND assignment_state = 'unassigned'
+                """
+            ).fetchall()
+        }
 
-        total_n = len(all_face_rows)
-        if total_n < min_cluster_size:
-            return {
-                "matched_to_people": matched_to_people,
-                "clusters_created": 0,
-                "clustered_faces": 0,
-                "unclustered_faces": total_n,
-            }
-
-        # Load negative constraints for optional cluster suggestion filtering
-        neg_by_face: dict[int, set[int]] = {}
-        for nr in wconn.execute(
-            "SELECT face_id, rejected_person_id FROM person_negative_constraints"
-        ).fetchall():
-            neg_by_face.setdefault(int(nr["face_id"]), set()).add(int(nr["rejected_person_id"]))
-
-        proto_count = int(wconn.execute("SELECT COUNT(*) FROM person_prototypes").fetchone()[0])
-
-        rows_by_entity: dict[str, list[Any]] = {"person": [], "pet": []}
-        for r in all_face_rows:
-            et = str(r["entity_type"]) if r["entity_type"] in ("person", "pet") else "person"
-            rows_by_entity[et].append(r)
-
-        clusters_created = 0
-        clustered_faces = 0
-
-        for entity_type in ("person", "pet"):
-            face_rows = rows_by_entity[entity_type]
-            if len(face_rows) < min_cluster_size:
+        for item in computed_clusters:
+            active_fids = [fid for fid in item["member_fids"] if fid in still_unassigned]
+            if len(active_fids) < min_cluster_size:
                 continue
+            rep_face_id = item["rep_face_id"]
+            if rep_face_id not in still_unassigned:
+                rep_face_id = max(active_fids, key=lambda fid: (quality_by_fid.get(fid, 0.0), -fid))
 
-            face_ids = [int(r["id"]) for r in face_rows]
-            asset_ids = [int(r["asset_id"]) for r in face_rows]
-            qualities = [float(r["quality_score"]) for r in face_rows]
-            vecs = np.vstack(
-                [np.frombuffer(r["embedding_f32"], dtype=np.float32).copy() for r in face_rows]
-            )
-            norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-            norms = np.where(norms > 0.0, norms, 1.0)
-            vecs = (vecs / norms).astype(np.float32)
-
-            # Step 4: Weighted cosine kNN graph + deterministic Chinese Whispers (isolated per entity_type)
-            adj = _build_knn_graph(
-                vecs,
-                asset_ids,
-                sim_threshold=sim_threshold,
-                k_neighbors=k_neighbors,
-            )
-            labels = _run_chinese_whispers(
-                adj,
-                asset_ids,
-                max_iterations=max_iterations,
-                seed=seed,
-            )
-
-            groups_by_label: dict[int, list[int]] = {}
-            for idx, lbl in enumerate(labels):
-                groups_by_label.setdefault(lbl, []).append(idx)
-
-            valid_groups = [g for g in groups_by_label.values() if len(g) >= min_cluster_size]
-            valid_groups.sort(key=lambda g: (-len(g), min(face_ids[i] for i in g)))
-
-            for member_indices in valid_groups:
-                member_fids = [face_ids[i] for i in member_indices]
-                rep_idx = max(member_indices, key=lambda i: (qualities[i], -face_ids[i]))
-                rep_face_id = face_ids[rep_idx]
-
-                cluster_vecs = vecs[member_indices]
-                centroid = cluster_vecs.mean(axis=0)
-                c_norm = float(np.linalg.norm(centroid))
-                if c_norm > 0.0:
-                    centroid = (centroid / np.float32(c_norm)).astype(np.float32)
-                cohesion = round(float(np.mean(cluster_vecs @ centroid)), 4)
-
-                # Optional cluster-level person/pet suggestion (strictly matching entity_type & negative constraints)
-                suggested_pid: int | None = None
-                suggested_conf: float | None = None
-                if proto_count > 0:
-                    blocked_pids: set[int] = set()
-                    for fid in member_fids:
-                        blocked_pids.update(neg_by_face.get(fid, ()))
-                    k_probe = min(max(proto_count, 1), 32)
-                    cand = wconn.execute(
-                        """
-                        WITH centroid_hits AS MATERIALIZED (
-                            SELECT person_id, distance
-                            FROM vec_person_centroids
-                            WHERE embedding MATCH ?
-                              AND k = ?
-                            ORDER BY distance ASC
-                        )
-                        SELECT ch.person_id, MIN(ch.distance) AS best_dist
-                        FROM centroid_hits ch
-                        JOIN people p ON p.id = ch.person_id
-                        WHERE p.entity_type = ?
-                          AND p.merged_into_person_id IS NULL
-                          AND p.is_hidden = 0
-                        GROUP BY ch.person_id
-                        ORDER BY best_dist ASC
-                        """,
-                        (centroid.tobytes(), k_probe, entity_type),
-                    ).fetchall()
-                    for crow in cand:
-                        pid = int(crow["person_id"])
-                        dist = float(crow["best_dist"])
-                        if pid in blocked_pids:
-                            continue
-                        if dist <= thresholds["suggest_max_dist"]:
-                            suggested_pid = pid
-                            suggested_conf = round(max(0.0, min(1.0, 1.0 - dist)), 4)
-                        break
-
-                cur = wconn.execute(
-                    """
-                    INSERT INTO face_clusters (
-                        algorithm, representative_face_id, face_count, cohesion_score,
-                        status, suggested_person_id, suggestion_confidence, entity_type
-                    )
-                    VALUES ('chinese_whispers', ?, ?, ?, 'unreviewed', ?, ?, ?)
-                    RETURNING id
-                    """,
-                    (
-                        rep_face_id,
-                        len(member_fids),
-                        cohesion,
-                        suggested_pid,
-                        suggested_conf,
-                        entity_type,
-                    ),
+            cur = wconn.execute(
+                """
+                INSERT INTO face_clusters (
+                    algorithm, representative_face_id, face_count, cohesion_score,
+                    status, suggested_person_id, suggestion_confidence, entity_type
                 )
-                cluster_id = int(cur.fetchone()["id"])
-                wconn.executemany(
-                    """
-                    UPDATE face_detections
-                    SET cluster_id = ?,
-                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                    WHERE id = ?
-                    """,
-                    [(cluster_id, fid) for fid in member_fids],
-                )
-                clusters_created += 1
-                clustered_faces += len(member_fids)
+                VALUES ('chinese_whispers', ?, ?, ?, 'unreviewed', ?, ?, ?)
+                RETURNING id
+                """,
+                (
+                    rep_face_id,
+                    len(active_fids),
+                    item["cohesion"],
+                    item["suggested_pid"],
+                    item["suggested_conf"],
+                    item["entity_type"],
+                ),
+            )
+            cluster_id = int(cur.fetchone()["id"])
+            wconn.executemany(
+                """
+                UPDATE face_detections
+                SET cluster_id = ?,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE id = ?
+                  AND assignment_state = 'unassigned'
+                """,
+                [(cluster_id, fid) for fid in active_fids],
+            )
+            clusters_created += 1
+            clustered_faces += len(active_fids)
 
     return {
         "matched_to_people": matched_to_people,
         "clusters_created": clusters_created,
         "clustered_faces": clustered_faces,
-        "unclustered_faces": total_n - clustered_faces,
+        "unclustered_faces": max(0, total_n - clustered_faces),
     }

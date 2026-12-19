@@ -108,6 +108,7 @@ def pipeline_status_fingerprint(status: PipelineStatus) -> tuple[Any, ...]:
             lane.concurrency_limit,
             lane.queued,
             lane.running,
+            lane.succeeded,
             lane.failed,
         )
         for lane in status.lanes

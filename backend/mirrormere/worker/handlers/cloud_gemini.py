@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import inspect
@@ -17,19 +18,25 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
+import httpx
 import pyvips
 from PIL import Image
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
+from mirrormere.db.queries.assets import sync_asset_search_doc
 from mirrormere.db.queries.books import replace_book_spreads_from_curation
 from mirrormere.db.queries.edits_cloud import (
+    DEFAULT_OPENAI_COMPAT_BASE_URL,
     MAX_CLOUD_PROXY_LONG_EDGE,
     CloudGuardrailError,
+    compute_cloud_text_cost_usd,
     create_asset_variant,
     create_edit_proposal,
     mark_approval_consumed,
+    normalize_cloud_provider,
     record_ai_usage,
     validate_cloud_approval,
 )
@@ -37,11 +44,27 @@ from mirrormere.db.queries.faces import (
     resolve_likeness_references_by_face_ids,
     select_likeness_references,
 )
-from mirrormere.models import ParametricRecipe, clamp_ai_parametric_recipe
-from mirrormere.secrets import GEMINI_API_KEY_NAME, get_secret
+from mirrormere.db.queries.jobs import enqueue_job
+from mirrormere.db.queries.settings import get_setting
+from mirrormere.models import (
+    ParametricRecipe,
+    VlmPhotoAnalysis,
+    clamp_ai_parametric_recipe,
+)
+from mirrormere.secrets import (
+    GEMINI_API_KEY_NAME,
+    OPENAI_COMPAT_API_KEY_NAME,
+    get_secret,
+)
 from mirrormere.worker.handlers.faces import ensure_face_crop
+from mirrormere.worker.handlers.pets import is_pet_tag_list
 from mirrormere.worker.handlers.proxies import ensure_proxy
 from mirrormere.worker.handlers.taste_profile import compute_taste_profile
+from mirrormere.worker.handlers.vlm_local import (
+    _build_inferred_display_path,
+    _extract_json_content,
+    _read_setting_with_aliases,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +157,7 @@ class GoogleGenAITransport:
 
         config = types.GenerateContentConfig(
             response_mime_type="application/json",
-            response_schema=response_schema,
+            response_json_schema=response_schema,
             temperature=0.2,
         )
         resp = client.models.generate_content(
@@ -142,7 +165,7 @@ class GoogleGenAITransport:
             contents=contents,
             config=config,
         )
-        text = getattr(resp, "text", None) or "{}"
+        text = _extract_json_content(getattr(resp, "text", None) or "{}")
         parsed = json.loads(text)
         usage = getattr(resp, "usage_metadata", None)
         in_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
@@ -342,6 +365,394 @@ class GoogleGenAITransport:
             return True, "Gemini API key verified"
         except Exception as exc:
             return False, str(exc)
+
+
+_OPENAI_NON_VISION_HINTS = (
+    "embedding",
+    "embed",
+    "whisper",
+    "tts",
+    "dall-e",
+    "moderation",
+    "davinci",
+    "babbage",
+    "audio",
+    "realtime",
+    "transcribe",
+)
+
+_OPENAI_VISION_HINTS = (
+    "gpt-4.1",
+    "gpt-4o",
+    "gpt-4-vision",
+    "gpt-4-turbo",
+    "gpt-5",
+    "o1",
+    "o3",
+    "o4",
+    "claude-3",
+    "claude-4",
+    "gemini",
+    "vision",
+    "-vl",
+    "_vl",
+    "pixtral",
+    "llama-4",
+    "llama-3.2-11b",
+    "llama-3.2-90b",
+    "qwen",
+    "gemma-3",
+    "gemma-4",
+    "grok-2-vision",
+    "grok-3",
+    "grok-4",
+    "nova-lite",
+    "nova-pro",
+    "minicpm-v",
+    "internvl",
+    "llava",
+)
+
+
+def _validate_openai_base_url(base_url: str) -> str:
+    cleaned = (base_url or DEFAULT_OPENAI_COMPAT_BASE_URL).strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid OpenAI-compatible base URL: {base_url!r}")
+    return cleaned
+
+
+def _openai_model_is_vision(entry: dict[str, Any], model_id: str) -> bool:
+    """Heuristically detect whether an OpenAI-compatible /models entry supports image inputs."""
+    arch = entry.get("architecture")
+    if isinstance(arch, dict):
+        modalities = arch.get("input_modalities") or arch.get("modalities")
+        if isinstance(modalities, list):
+            lowered_mods = {str(m).strip().lower() for m in modalities}
+            if lowered_mods & {"image", "vision", "multimodal"}:
+                return True
+            if lowered_mods == {"text"}:
+                return False
+        modality_str = arch.get("modality")
+        if isinstance(modality_str, str) and modality_str.strip():
+            low_mod = modality_str.lower()
+            if "image" in low_mod or "vision" in low_mod or "multimodal" in low_mod:
+                return True
+            if low_mod.startswith("text->"):
+                return False
+
+    caps = entry.get("capabilities")
+    if isinstance(caps, dict):
+        if caps.get("vision") is True or caps.get("multimodal") is True or caps.get("image") is True:
+            return True
+    elif isinstance(caps, list) and any(
+        str(c).strip().lower() in ("vision", "image", "multimodal") for c in caps
+    ):
+        return True
+
+    if entry.get("supports_vision") is True or entry.get("is_vision") is True:
+        return True
+
+    lowered = model_id.lower()
+    if any(bad in lowered for bad in _OPENAI_NON_VISION_HINTS):
+        return False
+    return any(hint in lowered for hint in _OPENAI_VISION_HINTS)
+
+
+def _normalize_openai_model_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    model_id = str(entry.get("id") or entry.get("name") or "").strip()
+    display_name = str(entry.get("display_name") or entry.get("name") or model_id)
+    description = str(entry.get("description") or "")
+    supports_vision = _openai_model_is_vision(entry, model_id)
+    return {
+        "id": model_id,
+        "display_name": display_name,
+        "description": description,
+        "supports_vision": bool(supports_vision),
+        "supports_image_gen": False,
+    }
+
+
+class OpenAICompatCloudTransport:
+    """OpenAI-compatible cloud vision/chat transport (OpenAI, OpenRouter, Groq, Together, custom)."""
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = DEFAULT_OPENAI_COMPAT_BASE_URL,
+        *,
+        http_client: httpx.Client | None = None,
+        timeout: float = 120.0,
+    ) -> None:
+        if not api_key or not api_key.strip():
+            raise CloudGuardrailError(
+                "CLOUD_API_KEY_MISSING",
+                "OpenAI-compatible API key is not configured.",
+            )
+        self._api_key = api_key.strip()
+        self._base_url = _validate_openai_base_url(base_url)
+        self._http_client = http_client
+        self._timeout = float(timeout)
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._api_key}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> httpx.Response:
+        url = f"{self._base_url}{path}"
+        eff_timeout = self._timeout if timeout is None else float(timeout)
+        if self._http_client is not None:
+            return self._http_client.request(
+                method,
+                url,
+                headers=self._headers(),
+                json=json_body,
+                timeout=eff_timeout,
+            )
+        with httpx.Client(timeout=eff_timeout) as client:
+            return client.request(
+                method,
+                url,
+                headers=self._headers(),
+                json=json_body,
+                timeout=eff_timeout,
+            )
+
+    def generate_json(
+        self,
+        model_id: str,
+        prompt: str,
+        images: list[tuple[bytes, str]],
+        response_schema: dict[str, Any],
+    ) -> CloudJsonResponse:
+        user_content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        for img_bytes, mime in images:
+            b64 = base64.b64encode(img_bytes).decode("ascii")
+            user_content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime};base64,{b64}"},
+                }
+            )
+
+        base_messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a precise vision analysis assistant. "
+                    "Respond strictly with valid JSON matching the requested schema."
+                ),
+            },
+            {
+                "role": "user",
+                "content": user_content if images else prompt,
+            },
+        ]
+
+        strict_payload: dict[str, Any] = {
+            "model": model_id,
+            "temperature": 0.2,
+            "messages": base_messages,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "mirrormere_structured_response",
+                    "strict": True,
+                    "schema": response_schema,
+                },
+            },
+        }
+
+        resp = self._request("POST", "/chat/completions", json_body=strict_payload)
+        if resp.status_code in (400, 422):
+            # Clean automatic retry with json_object for providers that don't support strict json_schema
+            fallback_payload: dict[str, Any] = {
+                "model": model_id,
+                "temperature": 0.2,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a precise vision analysis assistant. "
+                            "Respond with a single valid JSON object matching this JSON schema: "
+                            f"{json.dumps(response_schema, separators=(',', ':'))}"
+                        ),
+                    },
+                    base_messages[1],
+                ],
+                "response_format": {"type": "json_object"},
+            }
+            resp = self._request("POST", "/chat/completions", json_body=fallback_payload)
+
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"OpenAI-compatible endpoint returned HTTP {resp.status_code}: {resp.text[:300]}"
+            )
+
+        resp_json = resp.json()
+        choices = resp_json.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise ValueError("OpenAI-compatible response missing choices[0]")
+        raw_content = choices[0].get("message", {}).get("content")
+        cleaned = _extract_json_content(raw_content)
+        parsed = json.loads(cleaned)
+        if not isinstance(parsed, dict):
+            raise ValueError("OpenAI-compatible JSON response must be a JSON object")
+
+        usage = resp_json.get("usage") if isinstance(resp_json.get("usage"), dict) else {}
+        in_tok = int(usage.get("prompt_tokens") or 0)
+        out_tok = int(usage.get("completion_tokens") or 0)
+        return CloudJsonResponse(
+            data=parsed,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            http_status=resp.status_code,
+        )
+
+    def generate_image_cleanup(
+        self,
+        model_id: str,
+        instruction: str,
+        image_bytes: bytes,
+        mime_type: str,
+        output_resolution: str,
+        reference_images: list[tuple[bytes, str]] | None = None,
+    ) -> CloudImageResponse:
+        raise CloudGuardrailError(
+            "CLOUD_PROVIDER_UNSUPPORTED",
+            "Generative image cleanup requires Google Gemini (Nano Banana 3).",
+        )
+
+    def generate_image_synthesis(
+        self,
+        *,
+        model_id: str,
+        instruction: str,
+        images: list[tuple[bytes, str]],
+        output_resolution: str = "2K",
+        reference_images: list[tuple[bytes, str]] | None = None,
+    ) -> CloudImageResponse:
+        raise CloudGuardrailError(
+            "CLOUD_PROVIDER_UNSUPPORTED",
+            "Multi-frame Best Take synthesis requires Google Gemini (Nano Banana 3).",
+        )
+
+    def list_models(self) -> list[dict[str, Any]]:
+        resp = self._request("GET", "/models", timeout=15.0)
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"Failed to list models from {self._base_url}/models (HTTP {resp.status_code}): {resp.text[:240]}"
+            )
+        payload = resp.json()
+        raw_items: list[Any] = []
+        if isinstance(payload, dict):
+            if isinstance(payload.get("data"), list):
+                raw_items = payload["data"]
+            elif isinstance(payload.get("models"), list):
+                raw_items = payload["models"]
+        elif isinstance(payload, list):
+            raw_items = payload
+
+        models: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or item.get("name") or "").strip()
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            models.append(_normalize_openai_model_entry(item))
+        return models
+
+    def test_key(self) -> tuple[bool, str]:
+        try:
+            resp = self._request("GET", "/models", timeout=15.0)
+        except Exception as exc:
+            return False, f"Connection failed: {exc}"
+
+        if resp.status_code in (401, 403):
+            return False, f"Authentication rejected (HTTP {resp.status_code})"
+        if resp.status_code != 200:
+            return False, f"Endpoint returned HTTP {resp.status_code}: {resp.text[:160]}"
+
+        try:
+            payload = resp.json()
+            raw_list = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(raw_list, list):
+                return True, f"OpenAI-compatible endpoint verified ({len(raw_list)} models available)"
+        except ValueError:
+            pass
+        return True, "OpenAI-compatible API key verified"
+
+
+def build_cloud_transport(
+    provider: str,
+    api_key: str,
+    *,
+    base_url: str | None = None,
+    http_client: httpx.Client | None = None,
+) -> CloudTransport:
+    """Construct the provider-appropriate CloudTransport ('gemini' or 'openai_compat')."""
+    normalized = normalize_cloud_provider(provider)
+    if normalized == "openai_compat":
+        return OpenAICompatCloudTransport(
+            api_key,
+            base_url=base_url or DEFAULT_OPENAI_COMPAT_BASE_URL,
+            http_client=http_client,
+        )
+    return GoogleGenAITransport(api_key)
+
+
+def test_cloud_api_key(
+    provider: str,
+    api_key: str,
+    *,
+    base_url: str | None = None,
+    transport: CloudTransport | None = None,
+    http_client: httpx.Client | None = None,
+) -> tuple[bool, str]:
+    """Verify a cloud provider API key via transport."""
+    t = (
+        transport
+        if transport is not None
+        else build_cloud_transport(provider, api_key, base_url=base_url, http_client=http_client)
+    )
+    return t.test_key()
+
+
+test_cloud_api_key.__test__ = False  # type: ignore[attr-defined]
+
+
+def list_cloud_models(
+    provider: str,
+    api_key: str,
+    *,
+    base_url: str | None = None,
+    transport: CloudTransport | None = None,
+    http_client: httpx.Client | None = None,
+) -> list[dict[str, Any]]:
+    """List available models for 'gemini' or 'openai_compat' via transport."""
+    normalized = normalize_cloud_provider(provider)
+    t = (
+        transport
+        if transport is not None
+        else build_cloud_transport(normalized, api_key, base_url=base_url, http_client=http_client)
+    )
+    raw_models = t.list_models()
+    if normalized == "openai_compat":
+        return [_normalize_openai_model_entry(m) for m in raw_models]
+    return [_normalize_model_entry(m) for m in raw_models]
 
 
 def test_gemini_api_key(
@@ -780,12 +1191,15 @@ def execute_cloud_job(
             if valid_fk_approval_id is None:
                 ledger_status = "blocked_unapproved"
 
+            blocked_provider = normalize_cloud_provider(
+                str((approval or {}).get("provider") or payload.get("provider") or "gemini")
+            )
             record_ai_usage(
                 wconn,
                 approval_id=valid_fk_approval_id,
                 asset_id=valid_fk_asset_id,
                 job_id=valid_fk_job_id,
-                provider="gemini",
+                provider=blocked_provider,
                 model_id=str(
                     (approval or {}).get("model_id")
                     or payload.get("model_id")
@@ -805,35 +1219,56 @@ def execute_cloud_job(
         raise guardrail_err
 
     assert approval is not None and approval_id is not None
+    provider = normalize_cloud_provider(
+        str(approval.get("provider") or payload.get("provider") or "gemini")
+    )
     model_id = str(approval["model_id"])
     proxy_tier = str(approval["proxy_tier"])
     max_edge = min(int(approval["max_proxy_long_edge"]), MAX_CLOUD_PROXY_LONG_EDGE)
     est_cost = float(approval["estimated_cost_usd"])
 
-    # Resolve transport (injectable mock or real google-genai with write-only secret)
+    # Resolve transport (injectable mock or provider-agnostic transport with write-only secret)
     active_transport = transport
     if active_transport is None:
+        secret_name = (
+            OPENAI_COMPAT_API_KEY_NAME if provider == "openai_compat" else GEMINI_API_KEY_NAME
+        )
         api_key = get_secret(
-            GEMINI_API_KEY_NAME,
+            secret_name,
             data_dir=config.data_dir,
             use_keyring=use_keyring,
         )
         if not api_key:
+            missing_label = (
+                "OpenAI-compatible" if provider == "openai_compat" else "Gemini"
+            )
             with db.write_tx() as wconn:
                 record_ai_usage(
                     wconn,
                     approval_id=approval_id,
                     asset_id=asset_ids[0] if asset_ids else None,
                     job_id=job_id,
-                    provider="gemini",
+                    provider=provider,
                     model_id=model_id,
                     operation_type=job_type,
                     status="blocked_unapproved",
                     estimated_cost_usd=0.0,
-                    error_message="Gemini API key not configured",
+                    error_message=f"{missing_label} API key not configured",
                 )
-            raise CloudGuardrailError("CLOUD_API_KEY_MISSING", "Gemini API key is not configured.")
-        active_transport = GoogleGenAITransport(api_key)
+            raise CloudGuardrailError(
+                "CLOUD_API_KEY_MISSING",
+                f"{missing_label} API key is not configured.",
+            )
+        base_url: str | None = None
+        if provider == "openai_compat":
+            base_url = str(payload.get("base_url") or "").strip() or None
+            if not base_url:
+                with db.read_conn() as rconn:
+                    base_url = (
+                        get_setting(rconn, "openai_compat_base_url", DEFAULT_OPENAI_COMPAT_BASE_URL)
+                        or DEFAULT_OPENAI_COMPAT_BASE_URL
+                    ).strip()
+        active_transport = build_cloud_transport(provider, api_key, base_url=base_url)
 
     # Layer 5: Load strictly EXIF/GPS-stripped resized proxies (NEVER originals)
     proxy_blobs: list[tuple[int, bytes, int, int, str]] = []
@@ -909,7 +1344,7 @@ def execute_cloud_job(
                     approval_id=approval_id,
                     asset_id=best_asset_id,
                     job_id=job_id,
-                    provider="gemini",
+                    provider=provider,
                     model_id=model_id,
                     operation_type=job_type,
                     proxy_width=first_w,
@@ -1004,7 +1439,7 @@ def execute_cloud_job(
                     approval_id=approval_id,
                     asset_id=target_asset_id,
                     job_id=job_id,
-                    provider="gemini",
+                    provider=provider,
                     model_id=model_id,
                     operation_type=job_type,
                     proxy_width=first_w,
@@ -1449,7 +1884,7 @@ def execute_cloud_job(
                     approval_id=approval_id,
                     asset_id=asset_ids[0] if asset_ids else None,
                     job_id=job_id,
-                    provider="gemini",
+                    provider=provider,
                     model_id=model_id,
                     operation_type=job_type,
                     proxy_width=first_w,
@@ -1473,6 +1908,356 @@ def execute_cloud_job(
                 "usage_ledger_id": ledger_id,
             }
 
+        if job_type == "cloud_vlm_tag":
+            if not proxy_blobs:
+                raise ValueError("cloud_vlm_tag requires at least one approved asset")
+            target_asset_id = proxy_blobs[0][0]
+
+            with db.read_conn() as rconn:
+                asset_row = rconn.execute(
+                    """
+                    SELECT a.id, a.captured_year, a.captured_month, a.has_gps,
+                           m.camera_make, m.camera_model
+                    FROM assets a
+                    LEFT JOIN asset_metadata m ON m.asset_id = a.id
+                    WHERE a.id = ?
+                    """,
+                    (target_asset_id,),
+                ).fetchone()
+                if asset_row is None:
+                    raise ValueError(f"Asset {target_asset_id} not found")
+                loc_row = rconn.execute(
+                    "SELECT source, is_user_locked FROM asset_locations WHERE asset_id = ?",
+                    (target_asset_id,),
+                ).fetchone()
+                infer_missing_gps = (
+                    _read_setting_with_aliases(
+                        rconn,
+                        ("vlm_missing_gps_fallback", "vlm_infer_missing_gps"),
+                        "true",
+                    )
+                    .strip()
+                    .lower()
+                    == "true"
+                )
+                try:
+                    min_loc_conf = float(
+                        _read_setting_with_aliases(
+                            rconn, ("vlm_location_min_confidence",), "0.75"
+                        )
+                    )
+                except ValueError:
+                    min_loc_conf = 0.75
+
+            gps_known = bool(asset_row["has_gps"]) or (
+                loc_row is not None
+                and (
+                    str(loc_row["source"]) in ("exif_gps", "user_override")
+                    or int(loc_row["is_user_locked"]) == 1
+                )
+            )
+            cam_parts = [p for p in (asset_row["camera_make"], asset_row["camera_model"]) if p]
+            camera_str = " ".join(str(p) for p in cam_parts) if cam_parts else "unknown"
+            captured_month = (
+                f"{int(asset_row['captured_year']):04d}-{int(asset_row['captured_month']):02d}"
+            )
+            prompt = (
+                "You analyze personal photographs for a local search catalog. "
+                "Output strictly valid JSON matching the schema. Never guess personal names of people. "
+                "Only populate inferred_location if GPS_KNOWN is false and visual evidence is strong; "
+                "otherwise set inferred_location to null.\n"
+                f"Analyze this photo. Metadata context: "
+                f"GPS_KNOWN={'true' if gps_known else 'false'}, "
+                f"captured_month={captured_month}, camera={camera_str}."
+            )
+            vlm_schema = VlmPhotoAnalysis.response_format_for_llama()["json_schema"]["schema"]
+            resp = active_transport.generate_json(
+                model_id,
+                prompt,
+                [(proxy_blobs[0][1], proxy_blobs[0][4])],
+                vlm_schema,
+            )
+            latency_ms = int((time.monotonic() - t0) * 1000)
+
+            analysis = VlmPhotoAnalysis.model_validate(resp.data)
+            inferred_loc = None if gps_known else analysis.inferred_location
+            inferred_loc_json = (
+                inferred_loc.model_dump_json() if inferred_loc is not None else None
+            )
+            inferred_loc_conf = inferred_loc.confidence if inferred_loc is not None else None
+
+            total_approved_assets = max(1, int(approval["asset_count"]))
+            per_asset_est_cost = round(est_cost / total_approved_assets, 6)
+
+            with db.write_tx() as wconn:
+                wconn.execute(
+                    """
+                    INSERT INTO ai_model_configs (provider, model_id, task_type, prompt_version, schema_version)
+                    VALUES (?, ?, 'vlm_tag', 'v1', 'v1')
+                    ON CONFLICT(provider, model_id, task_type, prompt_version, schema_version) DO NOTHING
+                    """,
+                    (provider, model_id),
+                )
+                mc_row = wconn.execute(
+                    """
+                    SELECT id FROM ai_model_configs
+                    WHERE provider = ?
+                      AND model_id = ?
+                      AND task_type = 'vlm_tag'
+                      AND prompt_version = 'v1'
+                      AND schema_version = 'v1'
+                    """,
+                    (provider, model_id),
+                ).fetchone()
+                assert mc_row is not None
+                model_config_id = int(mc_row["id"])
+
+                wconn.execute(
+                    "UPDATE vlm_annotations SET is_active = 0 WHERE asset_id = ? AND is_active = 1",
+                    (target_asset_id,),
+                )
+                ann_row = wconn.execute(
+                    """
+                    INSERT INTO vlm_annotations (
+                        asset_id, model_config_id, is_active,
+                        scene_summary, tags_json, subjects_json, objects_json,
+                        setting, lighting, mood_json, dominant_colors_json, ocr_text,
+                        inferred_location_json, vlm_location_confidence,
+                        quality_sharpness, quality_exposure, quality_framing,
+                        is_screenshot_or_doc, aesthetic_tier,
+                        raw_response_json, proxy_tier_used, inference_ms,
+                        prompt_tokens, completion_tokens
+                    )
+                    VALUES (
+                        ?, ?, 1,
+                        ?, ?, ?, '[]',
+                        ?, ?, ?, ?, ?,
+                        ?, ?,
+                        ?, ?, ?,
+                        ?, ?,
+                        ?, ?, ?,
+                        ?, ?
+                    )
+                    ON CONFLICT(asset_id, model_config_id) DO UPDATE SET
+                        is_active               = 1,
+                        scene_summary           = excluded.scene_summary,
+                        tags_json               = excluded.tags_json,
+                        subjects_json           = excluded.subjects_json,
+                        setting                 = excluded.setting,
+                        lighting                = excluded.lighting,
+                        mood_json               = excluded.mood_json,
+                        dominant_colors_json    = excluded.dominant_colors_json,
+                        ocr_text                = excluded.ocr_text,
+                        inferred_location_json  = excluded.inferred_location_json,
+                        vlm_location_confidence = excluded.vlm_location_confidence,
+                        quality_sharpness       = excluded.quality_sharpness,
+                        quality_exposure        = excluded.quality_exposure,
+                        quality_framing         = excluded.quality_framing,
+                        is_screenshot_or_doc    = excluded.is_screenshot_or_doc,
+                        aesthetic_tier          = excluded.aesthetic_tier,
+                        raw_response_json       = excluded.raw_response_json,
+                        proxy_tier_used         = excluded.proxy_tier_used,
+                        inference_ms            = excluded.inference_ms,
+                        prompt_tokens           = excluded.prompt_tokens,
+                        completion_tokens       = excluded.completion_tokens,
+                        created_at              = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    RETURNING id
+                    """,
+                    (
+                        target_asset_id,
+                        model_config_id,
+                        analysis.scene_summary,
+                        json.dumps(analysis.tags),
+                        json.dumps(analysis.subjects),
+                        analysis.setting,
+                        analysis.lighting,
+                        json.dumps(analysis.mood),
+                        json.dumps(analysis.dominant_colors),
+                        analysis.ocr_text,
+                        inferred_loc_json,
+                        inferred_loc_conf,
+                        analysis.quality.sharpness,
+                        analysis.quality.exposure,
+                        analysis.quality.framing,
+                        1 if analysis.quality.is_screenshot_or_doc else 0,
+                        analysis.quality.aesthetic_tier,
+                        json.dumps(resp.data, separators=(",", ":")),
+                        proxy_tier,
+                        latency_ms,
+                        int(resp.input_tokens),
+                        int(resp.output_tokens),
+                    ),
+                ).fetchone()
+                annotation_id = int(ann_row["id"])
+
+                wconn.execute(
+                    """
+                    UPDATE assets
+                    SET has_vlm = 1,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE id = ?
+                    """,
+                    (target_asset_id,),
+                )
+
+                # Strict GPS/user precedence: ONLY write vlm_inferred if no exif_gps/user_override
+                # exists AND confidence >= min_loc_conf (default 0.75).
+                if (
+                    not gps_known
+                    and infer_missing_gps
+                    and inferred_loc is not None
+                    and inferred_loc.confidence >= min_loc_conf
+                ):
+                    display_path = _build_inferred_display_path(
+                        inferred_loc.country,
+                        inferred_loc.region,
+                        inferred_loc.city,
+                        inferred_loc.landmark,
+                    )
+                    if display_path:
+                        existing_loc = wconn.execute(
+                            "SELECT source, is_user_locked FROM asset_locations WHERE asset_id = ?",
+                            (target_asset_id,),
+                        ).fetchone()
+                        can_write_vlm_loc = existing_loc is None or (
+                            str(existing_loc["source"]) == "vlm_inferred"
+                            and int(existing_loc["is_user_locked"]) == 0
+                        )
+                        if can_write_vlm_loc:
+                            wconn.execute(
+                                """
+                                INSERT INTO asset_locations (
+                                    asset_id, country_name, admin1_name, city_name,
+                                    neighborhood_or_landmark, display_path,
+                                    source, confidence, vlm_annotation_id, is_user_locked, updated_at
+                                )
+                                VALUES (
+                                    ?, ?, ?, ?,
+                                    ?, ?,
+                                    'vlm_inferred', ?, ?, 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                                )
+                                ON CONFLICT(asset_id) DO UPDATE SET
+                                    country_name             = excluded.country_name,
+                                    admin1_name              = excluded.admin1_name,
+                                    city_name                = excluded.city_name,
+                                    neighborhood_or_landmark = excluded.neighborhood_or_landmark,
+                                    display_path             = excluded.display_path,
+                                    source                   = 'vlm_inferred',
+                                    confidence               = excluded.confidence,
+                                    vlm_annotation_id        = excluded.vlm_annotation_id,
+                                    updated_at               = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                                WHERE asset_locations.source = 'vlm_inferred'
+                                  AND asset_locations.is_user_locked = 0
+                                """,
+                                (
+                                    target_asset_id,
+                                    inferred_loc.country,
+                                    inferred_loc.region,
+                                    inferred_loc.city,
+                                    inferred_loc.landmark,
+                                    display_path,
+                                    inferred_loc.confidence,
+                                    annotation_id,
+                                ),
+                            )
+
+                if sync_asset_search_doc(wconn, target_asset_id):
+                    enqueue_job(
+                        wconn,
+                        lane="ingest_fast",
+                        job_type="text_embed",
+                        dedupe_key=f"text_embed:{target_asset_id}",
+                        priority=80,
+                        asset_id=target_asset_id,
+                    )
+
+                pet_reid_enabled = (
+                    (get_setting(wconn, "pet_reid_enabled", "true") or "true").strip().lower()
+                    == "true"
+                )
+                if pet_reid_enabled and is_pet_tag_list([*analysis.tags, *analysis.subjects]):
+                    enqueue_job(
+                        wconn,
+                        lane="face_cpu",
+                        job_type="pet_detect",
+                        dedupe_key=f"pet_detect:{target_asset_id}",
+                        priority=120,
+                        asset_id=target_asset_id,
+                    )
+
+                # Cancel any pending queued local vlm_tag job for this asset so Local & Cloud AI
+                # never duplicate work on the same photo!
+                cancelled_cur = wconn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'cancelled',
+                        error_code = 'SUPERSEDED_BY_CLOUD_VLM',
+                        last_error = 'Cancelled because photo was tagged by Cloud AI',
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE asset_id = ?
+                      AND job_type = 'vlm_tag'
+                      AND lane = 'vlm_local'
+                      AND status = 'queued'
+                    """,
+                    (target_asset_id,),
+                )
+                cancelled_local_jobs = int(cancelled_cur.rowcount)
+
+                if resp.input_tokens > 0 or resp.output_tokens > 0:
+                    actual_cost = compute_cloud_text_cost_usd(
+                        wconn, provider, model_id, resp.input_tokens, resp.output_tokens
+                    )
+                else:
+                    actual_cost = per_asset_est_cost
+
+                ledger_id = record_ai_usage(
+                    wconn,
+                    approval_id=approval_id,
+                    asset_id=target_asset_id,
+                    job_id=job_id,
+                    provider=provider,
+                    model_id=model_id,
+                    operation_type=job_type,
+                    proxy_width=first_w,
+                    proxy_height=first_h,
+                    proxy_bytes=total_proxy_bytes,
+                    input_tokens=resp.input_tokens,
+                    output_tokens=resp.output_tokens,
+                    estimated_cost_usd=actual_cost,
+                    latency_ms=latency_ms,
+                    http_status=resp.http_status,
+                    status="succeeded",
+                )
+
+                # For bulk cloud_vlm_tag approvals (asset_count > 1), keep approval active until
+                # all approved batch jobs finish or expires_at (12-hour TTL).
+                if total_approved_assets <= 1:
+                    mark_approval_consumed(wconn, approval_id)
+                else:
+                    rem_row = wconn.execute(
+                        """
+                        SELECT COUNT(*) AS cnt
+                        FROM jobs
+                        WHERE approval_id = ?
+                          AND job_type = 'cloud_vlm_tag'
+                          AND status IN ('queued', 'leased', 'running', 'paused')
+                          AND (? IS NULL OR id != ?)
+                        """,
+                        (approval_id, job_id, job_id),
+                    ).fetchone()
+                    if rem_row is not None and int(rem_row["cnt"]) == 0:
+                        mark_approval_consumed(wconn, approval_id)
+
+            return {
+                "operation_type": job_type,
+                "asset_id": target_asset_id,
+                "provider": provider,
+                "model_id": model_id,
+                "annotation_id": annotation_id,
+                "cancelled_local_jobs": cancelled_local_jobs,
+                "usage_ledger_id": ledger_id,
+            }
+
         raise ValueError(f"Unsupported cloud operation_type: {job_type!r}")
     except CloudGuardrailError:
         raise
@@ -1484,7 +2269,7 @@ def execute_cloud_job(
                 approval_id=approval_id,
                 asset_id=asset_ids[0] if asset_ids else None,
                 job_id=job_id,
-                provider="gemini",
+                provider=provider,
                 model_id=model_id,
                 operation_type=job_type,
                 proxy_width=first_w,

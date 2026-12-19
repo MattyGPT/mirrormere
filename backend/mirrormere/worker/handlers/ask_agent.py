@@ -22,12 +22,16 @@ from mirrormere.db.queries.collections import (
 )
 from mirrormere.db.queries.edits_cloud import (
     _TEXT_MODEL_PRICING_PER_M,
+    DEFAULT_OPENAI_COMPAT_BASE_URL,
     CloudGuardrailError,
+    compute_cloud_text_cost_usd,
     mark_approval_consumed,
+    normalize_cloud_provider,
     record_ai_usage,
     validate_cloud_approval,
 )
 from mirrormere.db.queries.search import hybrid_search
+from mirrormere.db.queries.settings import get_setting
 from mirrormere.db.queries.video_intel import find_transcript_match_timestamp
 from mirrormere.db.queries.visual_search import find_visually_similar
 from mirrormere.models import (
@@ -40,8 +44,15 @@ from mirrormere.models import (
     SmartQueryAst,
     SmartRule,
 )
-from mirrormere.secrets import GEMINI_API_KEY_NAME, get_secret
-from mirrormere.worker.handlers.cloud_gemini import CloudTransport, GoogleGenAITransport
+from mirrormere.secrets import (
+    GEMINI_API_KEY_NAME,
+    OPENAI_COMPAT_API_KEY_NAME,
+    get_secret,
+)
+from mirrormere.worker.handlers.cloud_gemini import (
+    CloudTransport,
+    build_cloud_transport,
+)
 from mirrormere.worker.handlers.vlm_local import (
     DEFAULT_LLAMA_BASE_URL,
     _read_setting_with_aliases,
@@ -1323,12 +1334,16 @@ def run_ask_agent(
     if req.provider == "cloud":
         guardrail_error: CloudGuardrailError | None = None
         cloud_model_id = DEFAULT_CLOUD_ASK_MODEL
+        cloud_provider = normalize_cloud_provider("gemini")
         with db.write_tx() as wconn:
             ok, block_reason, approval = validate_cloud_approval(wconn, req.approval_id, [])
             if ok and approval is not None and str(approval.get("operation_type")) != "cloud_ask":
                 ok = False
                 block_reason = "blocked_unapproved"
 
+            cloud_provider = normalize_cloud_provider(
+                str((approval or {}).get("provider") or "gemini")
+            )
             if not ok:
                 status_val: CloudLedgerStatus = (
                     block_reason
@@ -1353,7 +1368,7 @@ def run_ask_agent(
                 record_ai_usage(
                     wconn,
                     approval_id=req.approval_id,
-                    provider="gemini",
+                    provider=cloud_provider,
                     model_id=model_for_log,
                     operation_type="cloud_ask",
                     status=status_val,
@@ -1371,21 +1386,41 @@ def run_ask_agent(
         # Resolve transport (strictly text + metadata only; zero raw image uploads)
         transport = cloud_transport
         if transport is None:
-            api_key = get_secret(GEMINI_API_KEY_NAME, data_dir=config.data_dir)
+            secret_name = (
+                OPENAI_COMPAT_API_KEY_NAME
+                if cloud_provider == "openai_compat"
+                else GEMINI_API_KEY_NAME
+            )
+            api_key = get_secret(secret_name, data_dir=config.data_dir)
             if not api_key:
+                missing_label = (
+                    "OpenAI-compatible" if cloud_provider == "openai_compat" else "Gemini"
+                )
                 with db.write_tx() as wconn:
                     record_ai_usage(
                         wconn,
                         approval_id=req.approval_id,
-                        provider="gemini",
+                        provider=cloud_provider,
                         model_id=cloud_model_id,
                         operation_type="cloud_ask",
                         status="blocked_unapproved",
                         estimated_cost_usd=0.0,
-                        error_message="Gemini API key is not configured.",
+                        error_message=f"{missing_label} API key is not configured.",
                     )
-                raise CloudGuardrailError("CLOUD_API_KEY_MISSING", "Gemini API key is not configured.")
-            transport = GoogleGenAITransport(api_key)
+                raise CloudGuardrailError(
+                    "CLOUD_API_KEY_MISSING",
+                    f"{missing_label} API key is not configured.",
+                )
+            base_url: str | None = None
+            if cloud_provider == "openai_compat":
+                with db.read_conn() as rconn:
+                    base_url = (
+                        get_setting(
+                            rconn, "openai_compat_base_url", DEFAULT_OPENAI_COMPAT_BASE_URL
+                        )
+                        or DEFAULT_OPENAI_COMPAT_BASE_URL
+                    ).strip()
+            transport = build_cloud_transport(cloud_provider, api_key, base_url=base_url)
 
         with db.read_conn() as rconn:
             vocab = _load_catalog_vocab(rconn)
@@ -1437,7 +1472,7 @@ def run_ask_agent(
                 record_ai_usage(
                     wconn,
                     approval_id=req.approval_id,
-                    provider="gemini",
+                    provider=cloud_provider,
                     model_id=cloud_model_id,
                     operation_type="cloud_ask",
                     status="failed",
@@ -1456,16 +1491,20 @@ def run_ask_agent(
                 visual_query_embedder=visual_query_embedder,
             )
 
-        actual_cost = _compute_text_cost_usd(
-            cloud_model_id, cloud_resp.input_tokens, cloud_resp.output_tokens
-        )
         with db.write_tx() as wconn:
+            actual_cost = compute_cloud_text_cost_usd(
+                wconn,
+                cloud_provider,
+                cloud_model_id,
+                cloud_resp.input_tokens,
+                cloud_resp.output_tokens,
+            )
             if req.approval_id is not None:
                 mark_approval_consumed(wconn, int(req.approval_id))
             record_ai_usage(
                 wconn,
                 approval_id=req.approval_id,
-                provider="gemini",
+                provider=cloud_provider,
                 model_id=cloud_model_id,
                 operation_type="cloud_ask",
                 status="succeeded",

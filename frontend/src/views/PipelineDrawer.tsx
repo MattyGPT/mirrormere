@@ -14,6 +14,7 @@ import {
   RefreshCw,
   RotateCcw,
   Server,
+  Sparkles,
   Trash2,
   WifiOff,
   X,
@@ -37,6 +38,7 @@ interface PipelineDrawerProps {
   onResumeLane: (lane: string) => Promise<void> | void;
   onPauseAll: () => Promise<void> | void;
   onResumeAll: () => Promise<void> | void;
+  onAccelerateCloudTagging?: () => void;
 }
 
 const CANONICAL_LANES: Array<{ lane: LaneName; label: string; desc: string }> = [
@@ -83,7 +85,7 @@ const CANONICAL_LANES: Array<{ lane: LaneName; label: string; desc: string }> = 
   {
     lane: 'cloud_optin',
     label: 'Cloud AI (Opt-In)',
-    desc: 'Runs only the Gemini tasks you explicitly approve',
+    desc: 'Runs only the Cloud AI tasks you explicitly approve',
   },
 ];
 
@@ -140,6 +142,7 @@ export function PipelineDrawer({
   onResumeLane,
   onPauseAll,
   onResumeAll,
+  onAccelerateCloudTagging,
 }: PipelineDrawerProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [deadLetterOpen, setDeadLetterOpen] = useState(false);
@@ -675,12 +678,17 @@ export function PipelineDrawer({
                 circuit_state: 'closed',
                 queued: 0,
                 running: 0,
+                succeeded: 0,
                 failed: 0,
               };
               const paused = isLanePaused(data.state);
               const circuit = circuitBadge(data.circuit_state, meta.lane, data.running, paused);
               const circuitOpenPaused =
                 data.state === 'paused_circuit_breaker' && data.circuit_state === 'open';
+              const laneDone = data.succeeded ?? 0;
+              const laneTotal = laneDone + data.queued + data.running;
+              const lanePct =
+                laneTotal > 0 ? Math.min(100, Math.max(0, (laneDone / laneTotal) * 100)) : 0;
 
               return (
                 <div
@@ -719,7 +727,18 @@ export function PipelineDrawer({
                   </div>
 
                   <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--mm-border)]/60 text-[11px]">
-                    <div className="flex items-center gap-3 font-mono-tabular tabular-nums text-[var(--mm-fg-muted)]">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono-tabular tabular-nums text-[var(--mm-fg-muted)]">
+                      <span>
+                        Done:{' '}
+                        <strong className="text-[var(--mm-success)] tabular-nums">
+                          <FlashNumber
+                            value={laneDone}
+                            tone="success"
+                            onlyOnIncrease
+                            data-testid={`pipeline-lane-${meta.lane}-done`}
+                          />
+                        </strong>
+                      </span>
                       <span>
                         Queued:{' '}
                         <strong className="text-[var(--mm-fg)] tabular-nums">
@@ -765,7 +784,7 @@ export function PipelineDrawer({
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       {paused && !circuitOpenPaused && (
                         <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]">
                           {pausedBadgeLabel(data.state, meta.lane)}
@@ -781,6 +800,51 @@ export function PipelineDrawer({
                       )}
                     </div>
                   </div>
+
+                  {laneTotal > 0 && (
+                    <div
+                      data-testid={`pipeline-lane-${meta.lane}-progress`}
+                      className="flex items-center gap-2 pt-0.5"
+                    >
+                      <div
+                        role="progressbar"
+                        aria-label={`${meta.label} progress`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={Math.round(lanePct)}
+                        className="h-1 flex-1 rounded-full bg-[var(--mm-bg-elevated)] overflow-hidden"
+                      >
+                        <div
+                          className="h-full rounded-full bg-[var(--mm-success)] transition-[width] duration-500 ease-out"
+                          style={{ width: `${lanePct}%` }}
+                        />
+                      </div>
+                      <span className="font-mono-tabular tabular-nums text-[10px] text-[var(--mm-fg-muted)] shrink-0">
+                        {laneDone === laneTotal ? '100%' : `${lanePct.toFixed(1)}%`}
+                      </span>
+                    </div>
+                  )}
+
+                  {meta.lane === 'vlm_local' && data.queued > 0 && onAccelerateCloudTagging && (
+                    <div
+                      data-testid="pipeline-vlm-cloud-accelerate"
+                      className="pt-2 border-t border-[var(--mm-border)]/60 flex items-center justify-between gap-2.5"
+                    >
+                      <p className="text-[10px] text-[var(--mm-fg-muted)] leading-snug">
+                        Local AI processes 1 photo at a time on your GPU; Cloud AI can process
+                        batches in parallel.
+                      </p>
+                      <button
+                        type="button"
+                        data-testid="pipeline-accelerate-cloud-btn"
+                        onClick={onAccelerateCloudTagging}
+                        className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/25 mm-radius transition-colors"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        <span>Accelerate with Cloud AI</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })}

@@ -19,6 +19,7 @@ from mirrormere.models import (
     HardwareProfileOut,
     LlamaModelInfo,
     LlamaProbeResponse,
+    OpenAICompatKeyRequest,
     SecretStatus,
     SettingsExportPayload,
     SettingsImportRequest,
@@ -28,6 +29,7 @@ from mirrormere.models import (
 )
 from mirrormere.secrets import (
     GEMINI_API_KEY_NAME,
+    OPENAI_COMPAT_API_KEY_NAME,
     delete_secret,
     get_secret_status,
     set_secret,
@@ -119,6 +121,20 @@ def expand_setting_aliases(updates: dict[str, str]) -> dict[str, str]:
                 "true" if expanded[bool_key].strip().lower() in ("true", "1", "yes") else "false"
             )
 
+    # Normalize cloud provider & concurrency cleanly
+    if "cloud_provider" in expanded:
+        norm_provider = expanded["cloud_provider"].strip().lower()
+        if norm_provider not in ("gemini", "openai_compat"):
+            raise ValueError("cloud_provider must be 'gemini' or 'openai_compat'")
+        expanded["cloud_provider"] = norm_provider
+
+    if "cloud_concurrency" in expanded:
+        try:
+            clamped_cc = max(1, min(8, int(float(expanded["cloud_concurrency"].strip()))))
+        except ValueError as exc:
+            raise ValueError("cloud_concurrency must be an integer between 1 and 8") from exc
+        expanded["cloud_concurrency"] = str(clamped_cc)
+
     return expanded
 
 
@@ -151,6 +167,13 @@ def mirror_setting_aliases(raw_settings: dict[str, str]) -> dict[str, str]:
     mirrored.setdefault("pet_reid_enabled", "true")
     mirrored.setdefault("likeness_refs_default", "true")
     mirrored.setdefault("xmp_ai_provenance", "true")
+    mirrored.setdefault("cloud_provider", "gemini")
+    mirrored.setdefault("openai_compat_base_url", "https://api.openai.com/v1")
+    mirrored.setdefault("openai_compat_model", "gpt-4.1-mini")
+    mirrored.setdefault("openai_compat_input_price_per_m", "0.40")
+    mirrored.setdefault("openai_compat_output_price_per_m", "1.60")
+    mirrored.setdefault("cloud_tag_model", "gemini-3.8-flash")
+    mirrored.setdefault("cloud_concurrency", "4")
 
     return mirrored
 
@@ -279,11 +302,19 @@ def get_settings_endpoint(request: Request) -> SettingsResponse:
         data_dir=config.data_dir,
         use_keyring=use_keyring,
     )
+    openai_compat_status = get_secret_status(
+        OPENAI_COMPAT_API_KEY_NAME,
+        data_dir=config.data_dir,
+        use_keyring=use_keyring,
+    )
 
     return SettingsResponse(
         settings_version=version,
         settings=mirror_setting_aliases(raw),
-        secrets={"gemini_api_key": gemini_status},
+        secrets={
+            "gemini_api_key": gemini_status,
+            "openai_compat_api_key": openai_compat_status,
+        },
         hardware_profile=_get_hardware_profile_out(request),
     )
 
@@ -330,7 +361,10 @@ def patch_settings_endpoint(request: Request, body: SettingsPatch) -> SettingsPa
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
 
-    expanded = expand_setting_aliases(body.updates)
+    try:
+        expanded = expand_setting_aliases(body.updates)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     touched_vlm = any(_is_vlm_setting_key(k) for k in expanded)
     with db.write_tx() as conn:
         new_version, raw = settings_q.patch_settings(conn, expanded)
@@ -380,6 +414,37 @@ def delete_gemini_api_key_endpoint(request: Request) -> SecretStatus:
     use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
     return delete_secret(
         GEMINI_API_KEY_NAME,
+        data_dir=config.data_dir,
+        use_keyring=use_keyring,
+    )
+
+
+@router.put("/secrets/openai-compat-api-key", response_model=SecretStatus)
+def set_openai_compat_api_key_endpoint(
+    request: Request,
+    body: OpenAICompatKeyRequest,
+) -> SecretStatus:
+    """Store OpenAI-compatible API key write-only via keyring/0600 fallback; returns masked hint only."""
+    config: BootstrapConfig = request.app.state.config
+    use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
+    try:
+        return set_secret(
+            OPENAI_COMPAT_API_KEY_NAME,
+            body.api_key,
+            data_dir=config.data_dir,
+            use_keyring=use_keyring,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/secrets/openai-compat-api-key", response_model=SecretStatus)
+def delete_openai_compat_api_key_endpoint(request: Request) -> SecretStatus:
+    """Remove stored OpenAI-compatible API key from keyring and fallback store."""
+    config: BootstrapConfig = request.app.state.config
+    use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
+    return delete_secret(
+        OPENAI_COMPAT_API_KEY_NAME,
         data_dir=config.data_dir,
         use_keyring=use_keyring,
     )

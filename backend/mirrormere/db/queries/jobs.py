@@ -41,7 +41,7 @@ def enqueue_job(
     """Idempotently enqueue a job; returns (job_id, created). Enforces DB cloud CHECK guardrail."""
     existing = conn.execute(
         """
-        SELECT id FROM jobs
+        SELECT id, status, priority FROM jobs
         WHERE dedupe_key = ?
           AND status IN ('queued', 'leased', 'running', 'paused')
         LIMIT 1
@@ -49,7 +49,19 @@ def enqueue_job(
         (dedupe_key,),
     ).fetchone()
     if existing is not None:
-        return int(existing["id"]), False
+        existing_id = int(existing["id"])
+        if str(existing["status"]) == "queued" and int(priority) < int(existing["priority"]):
+            conn.execute(
+                """
+                UPDATE jobs
+                SET priority = MIN(priority, ?),
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE id = ?
+                  AND status = 'queued'
+                """,
+                (int(priority), existing_id),
+            )
+        return existing_id, False
 
     payload_json = json.dumps(payload or {}, separators=(",", ":"))
     cur = conn.execute(
@@ -563,6 +575,7 @@ def get_pipeline_status(
             pl.consecutive_failures,
             COALESCE(SUM(CASE WHEN j.status = 'queued' THEN 1 ELSE 0 END), 0) AS queued_cnt,
             COALESCE(SUM(CASE WHEN j.status IN ('leased', 'running') THEN 1 ELSE 0 END), 0) AS running_cnt,
+            COALESCE(SUM(CASE WHEN j.status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded_cnt,
             COALESCE(SUM(CASE WHEN j.status IN ('failed', 'dead_letter') THEN 1 ELSE 0 END), 0) AS failed_cnt
         FROM pipeline_lanes pl
         LEFT JOIN jobs j ON j.lane = pl.lane
@@ -582,6 +595,7 @@ def get_pipeline_status(
             consecutive_failures=int(r["consecutive_failures"]),
             queued=int(r["queued_cnt"]),
             running=int(r["running_cnt"]),
+            succeeded=int(r["succeeded_cnt"]),
             failed=int(r["failed_cnt"]),
         )
         for r in lane_rows

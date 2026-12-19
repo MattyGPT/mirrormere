@@ -315,17 +315,22 @@ def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
         "cloud_cleanup_nano",
         "cloud_book_curate",
         "cloud_synthesize_best",
+        "cloud_vlm_tag",
     ):
         raw_approval = job.get("approval_id")
         if raw_approval is None and payload.get("approval_id") is not None:
             raw_approval = payload["approval_id"]
+        effective_payload = dict(payload)
+        if asset_id is not None and "asset_id" not in effective_payload and not effective_payload.get("asset_ids"):
+            effective_payload["asset_id"] = asset_id
+            effective_payload["asset_ids"] = [asset_id]
         execute_cloud_job(
             ctx.db,
             ctx.config,
             job_id=int(job["id"]) if job.get("id") is not None else None,
             job_type=job_type,
             approval_id=int(raw_approval) if raw_approval is not None else None,
-            payload=payload,
+            payload=effective_payload,
             transport=ctx.cloud_transport,
         )
         return

@@ -18,6 +18,7 @@ from mirrormere.models import SecretStatus
 
 KEYRING_SERVICE = APP_SLUG
 GEMINI_API_KEY_NAME = "gemini_api_key"
+OPENAI_COMPAT_API_KEY_NAME = "openai_compat_api_key"
 TAILSCALE_AUTH_TOKEN_NAME = "tailscale_bearer_token"
 
 

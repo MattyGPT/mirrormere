@@ -25,6 +25,7 @@ import { apiClient } from '../api/client';
 import type {
   BackupResultOut,
   CloudModelOption,
+  CloudProvider,
   CloudSpendSummaryResponse,
   GeoNamesStatusResponse,
   Library,
@@ -51,6 +52,7 @@ interface SettingsViewProps {
   onClose: () => void;
   onLibrariesChanged: () => Promise<void> | void;
   onSettingsChanged: (settings: Record<string, string>, version: number) => void;
+  onSecretsChanged?: (secrets: SettingsResponse['secrets']) => void;
 }
 
 const TABS = [
@@ -63,7 +65,14 @@ const TABS = [
 ] as const;
 
 const REASONING_MODEL_PRESETS = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-3.8-flash'];
+const TAG_MODEL_PRESETS = ['gemini-3.8-flash', 'gemini-4-neon', 'gemini-4-carbon'];
 const IMAGE_MODEL_PRESETS = ['gemini-nano-banana-3', 'gemini-3-pro-image'];
+const OPENAI_COMPAT_PRESETS = [
+  { id: 'openai', label: 'OpenAI', baseUrl: 'https://api.openai.com/v1' },
+  { id: 'openrouter', label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1' },
+  { id: 'groq', label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1' },
+  { id: 'together', label: 'Together', baseUrl: 'https://api.together.xyz/v1' },
+] as const;
 
 function boolSetting(settings: Record<string, string>, key: string, fallback: boolean): boolean {
   const raw = settings[key];
@@ -84,6 +93,7 @@ export function SettingsView({
   onClose,
   onLibrariesChanged,
   onSettingsChanged,
+  onSecretsChanged,
 }: SettingsViewProps) {
   const { theme, mode, activeTokens, setThemeMode } = useTheme();
   const [activeTab, setActiveTab] = useState<number>(initialTab);
@@ -108,13 +118,21 @@ export function SettingsView({
   const [autoProbing, setAutoProbing] = useState(false);
   const autoProbedLocalAiRef = useRef(false);
 
-  // Tab 3: Write-only Gemini key input (never pre-populated from API!) + Cloud Ledger + Refreshed Models
+  // Tab 3: Write-only Cloud API key inputs (never pre-populated from API!) + Cloud Ledger + Refreshed Models
   const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [openaiApiKeyDraft, setOpenaiApiKeyDraft] = useState('');
+  const [openaiBaseUrlDraft, setOpenaiBaseUrlDraft] = useState('https://api.openai.com/v1');
+  const [openaiModelDraft, setOpenaiModelDraft] = useState('gpt-4.1-mini');
+  const [openaiInputPriceDraft, setOpenaiInputPriceDraft] = useState('');
+  const [openaiOutputPriceDraft, setOpenaiOutputPriceDraft] = useState('');
   const [budgetDraft, setBudgetDraft] = useState('10.0');
   const [cloudLedger, setCloudLedger] = useState<CloudSpendSummaryResponse | null>(null);
   const [cloudModels, setCloudModels] = useState<CloudModelOption[]>([]);
+  const [openaiModels, setOpenaiModels] = useState<CloudModelOption[]>([]);
   const [testingKey, setTestingKey] = useState(false);
+  const [testingOpenAiKey, setTestingOpenAiKey] = useState(false);
   const [refreshingCloudModels, setRefreshingCloudModels] = useState(false);
+  const [refreshingOpenAiModels, setRefreshingOpenAiModels] = useState(false);
 
   // Tab 6: Ops Backup, Health & Non-Secret Settings Transfer
   const [backupResult, setBackupResult] = useState<BackupResultOut | null>(null);
@@ -151,6 +169,14 @@ export function SettingsView({
         setBudgetDraft(
           strSetting(settingsRes.settings, 'cloud_monthly_budget_usd', '10.0'),
         );
+        setOpenaiBaseUrlDraft(
+          strSetting(settingsRes.settings, 'openai_compat_base_url', 'https://api.openai.com/v1'),
+        );
+        setOpenaiModelDraft(
+          strSetting(settingsRes.settings, 'openai_compat_model', 'gpt-4.1-mini'),
+        );
+        setOpenaiInputPriceDraft(settingsRes.settings.openai_compat_input_price_per_m ?? '');
+        setOpenaiOutputPriceDraft(settingsRes.settings.openai_compat_output_price_per_m ?? '');
       })
       .catch((err) => {
         if (!cancelled) {
@@ -345,14 +371,15 @@ export function SettingsView({
       const status = await apiClient.setGeminiApiKey(key);
       // Immediately clear plaintext draft from component state
       setApiKeyDraft('');
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              secrets: { ...prev.secrets, gemini_api_key: status },
-            }
-          : prev,
-      );
+      setData((prev) => {
+        if (!prev) return prev;
+        const nextSecrets = { ...prev.secrets, gemini_api_key: status };
+        onSecretsChanged?.(nextSecrets);
+        return {
+          ...prev,
+          secrets: nextSecrets,
+        };
+      });
       showNotice('ok', 'Gemini API key saved securely on this computer');
     } catch (err) {
       showNotice('err', `Failed to save API key: ${String(err)}`);
@@ -366,15 +393,64 @@ export function SettingsView({
     try {
       const status = await apiClient.deleteGeminiApiKey();
       setApiKeyDraft('');
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              secrets: { ...prev.secrets, gemini_api_key: status },
-            }
-          : prev,
-      );
+      setData((prev) => {
+        if (!prev) return prev;
+        const nextSecrets = { ...prev.secrets, gemini_api_key: status };
+        onSecretsChanged?.(nextSecrets);
+        return {
+          ...prev,
+          secrets: nextSecrets,
+        };
+      });
       showNotice('ok', 'Gemini API key cleared');
+    } catch (err) {
+      showNotice('err', `Failed to clear API key: ${String(err)}`);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleSaveOpenAiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const key = openaiApiKeyDraft.trim();
+    if (!key) return;
+    setSavingKey('openai-key');
+    try {
+      const status = await apiClient.setOpenAiCompatApiKey(key);
+      // Immediately clear plaintext draft from component state
+      setOpenaiApiKeyDraft('');
+      setData((prev) => {
+        if (!prev) return prev;
+        const nextSecrets = { ...prev.secrets, openai_compat_api_key: status };
+        onSecretsChanged?.(nextSecrets);
+        return {
+          ...prev,
+          secrets: nextSecrets,
+        };
+      });
+      showNotice('ok', 'OpenAI-Compatible API key saved securely on this computer');
+    } catch (err) {
+      showNotice('err', `Failed to save API key: ${String(err)}`);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleClearOpenAiKey = async () => {
+    setSavingKey('openai-key-del');
+    try {
+      const status = await apiClient.deleteOpenAiCompatApiKey();
+      setOpenaiApiKeyDraft('');
+      setData((prev) => {
+        if (!prev) return prev;
+        const nextSecrets = { ...prev.secrets, openai_compat_api_key: status };
+        onSecretsChanged?.(nextSecrets);
+        return {
+          ...prev,
+          secrets: nextSecrets,
+        };
+      });
+      showNotice('ok', 'OpenAI-Compatible API key cleared');
     } catch (err) {
       showNotice('err', `Failed to clear API key: ${String(err)}`);
     } finally {
@@ -396,8 +472,17 @@ export function SettingsView({
     vlmPolicy === 'fast_overnight' &&
     pinnedVlmModel === 'qwen/qwen3.5-4b' &&
     allowModelSwap;
+  const cloudProvider: CloudProvider =
+    strSetting(settings, 'cloud_provider', 'gemini') === 'openai_compat'
+      ? 'openai_compat'
+      : 'gemini';
   const reasoningModel = strSetting(settings, 'cloud_model_reasoning', 'gemini-4-neon');
+  const cloudTagModel = strSetting(settings, 'cloud_tag_model', 'gemini-3.8-flash');
   const imageModel = strSetting(settings, 'cloud_model_image', 'gemini-nano-banana-3');
+  const cloudConcurrency = Math.min(
+    8,
+    Math.max(1, Number(strSetting(settings, 'cloud_concurrency', '4')) || 4),
+  );
   const faceThreads = Number(strSetting(settings, 'face_cpu_threads', '4')) || 4;
   const faceAutoAssign = Number(strSetting(settings, 'face_auto_assign_threshold', '0.62')) || 0.62;
   const faceSuggest = Number(strSetting(settings, 'face_suggest_threshold', '0.52')) || 0.52;
@@ -413,6 +498,7 @@ export function SettingsView({
   const pauseOnBattery = boolSetting(settings, 'pause_on_battery', true);
   const omarchySync = boolSetting(settings, 'omarchy_theme_sync', true);
   const secretState = data?.secrets.gemini_api_key ?? { configured: false, hint: null };
+  const openaiSecretState = data?.secrets.openai_compat_api_key ?? { configured: false, hint: null };
   const hw = data?.hardware_profile;
 
   return (
@@ -1109,6 +1195,65 @@ export function SettingsView({
                       </p>
                     </div>
 
+                    {/* Active Cloud AI Provider Selector */}
+                    <div
+                      data-testid="cloud-provider-selector"
+                      className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="font-medium">Active Cloud AI Provider</div>
+                        <div
+                          role="group"
+                          aria-label="Active Cloud AI Provider"
+                          className="inline-flex p-0.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                        >
+                          <button
+                            type="button"
+                            aria-pressed={cloudProvider === 'gemini'}
+                            data-testid="cloud-provider-gemini"
+                            disabled={savingKey !== null}
+                            onClick={() =>
+                              void patchSettings(
+                                { cloud_provider: 'gemini' },
+                                'Active Cloud AI provider set to Google Gemini',
+                              )
+                            }
+                            className={`px-3 py-1 text-[11px] font-medium mm-radius transition-colors ${
+                              cloudProvider === 'gemini'
+                                ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                                : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                            }`}
+                          >
+                            Google Gemini
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={cloudProvider === 'openai_compat'}
+                            data-testid="cloud-provider-openai_compat"
+                            disabled={savingKey !== null}
+                            onClick={() =>
+                              void patchSettings(
+                                { cloud_provider: 'openai_compat' },
+                                'Active Cloud AI provider set to OpenAI-Compatible API',
+                              )
+                            }
+                            className={`px-3 py-1 text-[11px] font-medium mm-radius transition-colors ${
+                              cloudProvider === 'openai_compat'
+                                ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                                : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                            }`}
+                          >
+                            OpenAI-Compatible API
+                          </button>
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-[var(--mm-fg-muted)] leading-snug">
+                        Used for photo analysis, Ask Mirrormere, photo books, and optional fast
+                        cloud tagging. Image cleanup &amp; Best Take use Google Gemini Nano Banana 3
+                        when a Gemini key is configured.
+                      </p>
+                    </div>
+
                     {/* Offline Mode */}
                     <label className="flex items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius cursor-pointer">
                       <div className="flex items-center gap-2.5">
@@ -1160,98 +1305,39 @@ export function SettingsView({
                       />
                     </label>
 
-                    {/* Gemini API Key */}
-                    <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-1.5 font-medium">
-                          <KeyRound className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-                          <span>Gemini API Key</span>
-                        </div>
-                        <span
-                          data-testid="gemini-key-status"
-                          className={`px-2 py-0.5 text-[10px] font-mono-tabular rounded border ${
-                            secretState.configured
-                              ? 'border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]'
-                              : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)]'
-                          }`}
-                        >
-                          {secretState.configured
-                            ? `Saved (${secretState.hint ?? '••••'})`
-                            : 'Not set'}
-                        </span>
-                      </div>
-
-                      <p className="text-[11px] text-[var(--mm-fg-muted)]">
-                        Stored securely on this computer (never shown again after saving).
-                      </p>
-
-                      <form onSubmit={(e) => void handleSaveGeminiKey(e)} className="flex gap-2">
-                        <input
-                          type="password"
-                          autoComplete="off"
-                          value={apiKeyDraft}
-                          onChange={(e) => setApiKeyDraft(e.target.value)}
-                          placeholder={
-                            secretState.configured
-                              ? 'Enter new key to replace…'
-                              : 'Paste Gemini API key…'
-                          }
-                          aria-label="Gemini API Key"
-                          className="flex-1 px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
-                        />
-                        <button
-                          type="submit"
-                          disabled={!apiKeyDraft.trim() || savingKey === 'gemini-key'}
-                          className="px-3 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-40 mm-radius"
-                        >
-                          Save
-                        </button>
-                        {secretState.configured && (
-                          <>
-                            <button
-                              type="button"
-                              disabled={testingKey}
-                              onClick={async () => {
-                                setTestingKey(true);
-                                try {
-                                  const res = await apiClient.testGeminiApiKey();
-                                  showNotice(res.valid ? 'ok' : 'err', res.message);
-                                } catch (err) {
-                                  showNotice('err', `Key test failed: ${String(err)}`);
-                                } finally {
-                                  setTestingKey(false);
-                                }
-                              }}
-                              className="px-2.5 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
-                            >
-                              {testingKey ? 'Testing…' : 'Test API Key'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={savingKey === 'gemini-key-del'}
-                              onClick={() => void handleClearGeminiKey()}
-                              className="px-3 py-1.5 border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15 mm-radius"
-                            >
-                              Clear
-                            </button>
-                          </>
-                        )}
-                      </form>
-                    </div>
-
-                    {/* Modern Model Presets */}
-                    <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
+                    {/* Google Gemini Card */}
+                    <div
+                      data-testid="cloud-gemini-card"
+                      className={`p-3 border bg-[var(--mm-bg)]/60 mm-radius space-y-3 ${
+                        cloudProvider === 'gemini'
+                          ? 'border-[var(--mm-accent)]/55'
+                          : 'border-[var(--mm-border)]'
+                      }`}
+                    >
                       <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--mm-border)]/60">
-                        <span className="font-medium">Cloud Models</span>
+                        <div className="flex items-center gap-2">
+                          <Sparkles className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                          <span className="font-semibold">Google Gemini</span>
+                          {cloudProvider === 'gemini' && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]">
+                              Active
+                            </span>
+                          )}
+                        </div>
                         <button
                           type="button"
                           disabled={refreshingCloudModels}
                           onClick={async () => {
                             setRefreshingCloudModels(true);
                             try {
-                              const res = await apiClient.refreshCloudModels();
+                              const res = await apiClient.refreshCloudModels({
+                                provider: 'gemini',
+                              });
                               setCloudModels(res.models ?? []);
-                              showNotice('ok', `Loaded ${res.models.length} available cloud models`);
+                              showNotice(
+                                'ok',
+                                `Loaded ${res.models.length} available Gemini models`,
+                              );
                             } catch (err) {
                               showNotice('err', `Refresh models failed: ${String(err)}`);
                             } finally {
@@ -1263,11 +1349,90 @@ export function SettingsView({
                           <RefreshCw
                             className={`w-3 h-3 ${refreshingCloudModels ? 'animate-spin' : ''}`}
                           />
-                          <span>Refresh Available Models</span>
+                          <span>Refresh Models</span>
                         </button>
                       </div>
 
-                      <div className="flex items-center justify-between gap-3">
+                      {/* Gemini API Key */}
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-1.5 font-medium">
+                            <KeyRound className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                            <span>Gemini API Key</span>
+                          </div>
+                          <span
+                            data-testid="gemini-key-status"
+                            className={`px-2 py-0.5 text-[10px] font-mono-tabular rounded border ${
+                              secretState.configured
+                                ? 'border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]'
+                                : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)]'
+                            }`}
+                          >
+                            {secretState.configured
+                              ? `Saved (${secretState.hint ?? '••••'})`
+                              : 'Not set'}
+                          </span>
+                        </div>
+
+                        <p className="text-[11px] text-[var(--mm-fg-muted)]">
+                          Stored securely on this computer (never shown again after saving).
+                        </p>
+
+                        <form onSubmit={(e) => void handleSaveGeminiKey(e)} className="flex gap-2">
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            value={apiKeyDraft}
+                            onChange={(e) => setApiKeyDraft(e.target.value)}
+                            placeholder={
+                              secretState.configured
+                                ? 'Enter new key to replace…'
+                                : 'Paste Gemini API key…'
+                            }
+                            aria-label="Gemini API Key"
+                            className="flex-1 px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                          />
+                          <button
+                            type="submit"
+                            disabled={!apiKeyDraft.trim() || savingKey === 'gemini-key'}
+                            className="px-3 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-40 mm-radius"
+                          >
+                            Save
+                          </button>
+                          {secretState.configured && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={testingKey}
+                                onClick={async () => {
+                                  setTestingKey(true);
+                                  try {
+                                    const res = await apiClient.testGeminiApiKey();
+                                    showNotice(res.valid ? 'ok' : 'err', res.message);
+                                  } catch (err) {
+                                    showNotice('err', `Key test failed: ${String(err)}`);
+                                  } finally {
+                                    setTestingKey(false);
+                                  }
+                                }}
+                                className="px-2.5 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                              >
+                                {testingKey ? 'Testing…' : 'Test API Key'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingKey === 'gemini-key-del'}
+                                onClick={() => void handleClearGeminiKey()}
+                                className="px-3 py-1.5 border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15 mm-radius"
+                              >
+                                Clear
+                              </button>
+                            </>
+                          )}
+                        </form>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--mm-border)]/60">
                         <div>
                           <div className="font-medium">Photo Review &amp; Selection Model</div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
@@ -1311,10 +1476,50 @@ export function SettingsView({
 
                       <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--mm-border)]/60">
                         <div>
-                          <div className="font-medium">Distraction Cleanup Model</div>
+                          <div className="font-medium">Bulk Tagging Model</div>
                           <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                            Removes unwanted objects into a separate cleaned copy — your original
-                            photo is never touched.
+                            Fast, low-cost model used when you accelerate photo tagging in batches.
+                          </div>
+                        </div>
+                        <select
+                          aria-label="Cloud bulk tagging model"
+                          value={
+                            [
+                              ...TAG_MODEL_PRESETS,
+                              ...cloudModels.filter((m) => m.supports_vision).map((m) => m.id),
+                            ].includes(cloudTagModel)
+                              ? cloudTagModel
+                              : 'gemini-3.8-flash'
+                          }
+                          onChange={(e) =>
+                            void patchSettings(
+                              { cloud_tag_model: e.target.value },
+                              `Bulk tagging model set to ${e.target.value}`,
+                            )
+                          }
+                          className="px-2.5 py-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                        >
+                          <option value="gemini-3.8-flash">Gemini 3.8 Flash (Default · Fastest)</option>
+                          <option value="gemini-4-neon">Gemini 4 Neon</option>
+                          <option value="gemini-4-carbon">Gemini 4 Carbon (Highest Quality)</option>
+                          {cloudModels
+                            .filter(
+                              (m) => m.supports_vision && !TAG_MODEL_PRESETS.includes(m.id),
+                            )
+                            .map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.display_name || m.id}
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--mm-border)]/60">
+                        <div>
+                          <div className="font-medium">Distraction Cleanup &amp; Best Take Model</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Removes unwanted objects or blends group shots into a separate copy —
+                            your original photo is never touched.
                           </div>
                         </div>
                         <select
@@ -1348,6 +1553,365 @@ export function SettingsView({
                               </option>
                             ))}
                         </select>
+                      </div>
+                    </div>
+
+                    {/* OpenAI-Compatible API Card */}
+                    <div
+                      data-testid="cloud-openai-compat-card"
+                      className={`p-3 border bg-[var(--mm-bg)]/60 mm-radius space-y-3 ${
+                        cloudProvider === 'openai_compat'
+                          ? 'border-[var(--mm-accent)]/55'
+                          : 'border-[var(--mm-border)]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--mm-border)]/60">
+                        <div className="flex items-center gap-2">
+                          <Cloud className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                          <span className="font-semibold">OpenAI-Compatible API</span>
+                          {cloudProvider === 'openai_compat' && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]">
+                              Active
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          data-testid="openai-compat-key-status"
+                          className={`px-2 py-0.5 text-[10px] font-mono-tabular rounded border ${
+                            openaiSecretState.configured
+                              ? 'border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]'
+                              : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)]'
+                          }`}
+                        >
+                          {openaiSecretState.configured
+                            ? `Saved (${openaiSecretState.hint ?? '••••'})`
+                            : 'Not set'}
+                        </span>
+                      </div>
+
+                      {/* Provider Presets */}
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                          Quick Presets (or enter any custom address below)
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {OPENAI_COMPAT_PRESETS.map((preset) => {
+                            const selected =
+                              openaiBaseUrlDraft.trim().replace(/\/+$/, '') ===
+                              preset.baseUrl.replace(/\/+$/, '');
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                data-testid={`openai-preset-${preset.id}`}
+                                disabled={savingKey !== null}
+                                onClick={() => {
+                                  setOpenaiBaseUrlDraft(preset.baseUrl);
+                                  void patchSettings(
+                                    { openai_compat_base_url: preset.baseUrl },
+                                    `Set OpenAI-Compatible address to ${preset.label}`,
+                                  );
+                                }}
+                                className={`px-2.5 py-1 text-[11px] font-medium border mm-radius transition-colors ${
+                                  selected
+                                    ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/18 text-[var(--mm-accent)]'
+                                    : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/60'
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Base URL */}
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-[var(--mm-fg-muted)]">
+                          Base URL
+                        </span>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            aria-label="OpenAI-Compatible Base URL"
+                            value={openaiBaseUrlDraft}
+                            onChange={(e) => setOpenaiBaseUrlDraft(e.target.value)}
+                            placeholder="https://api.openai.com/v1"
+                            className="flex-1 px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                          />
+                          <button
+                            type="button"
+                            disabled={!openaiBaseUrlDraft.trim() || savingKey !== null}
+                            onClick={() =>
+                              void patchSettings(
+                                { openai_compat_base_url: openaiBaseUrlDraft.trim() },
+                                'Saved OpenAI-Compatible base URL',
+                              )
+                            }
+                            className="px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] disabled:opacity-40 mm-radius"
+                          >
+                            Save URL
+                          </button>
+                        </div>
+                      </label>
+
+                      {/* API Key (write-only) */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-1.5 font-medium">
+                          <KeyRound className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                          <span>API Key</span>
+                        </div>
+                        <p className="text-[11px] text-[var(--mm-fg-muted)]">
+                          Stored securely on this computer (never shown again after saving).
+                        </p>
+                        <form
+                          onSubmit={(e) => void handleSaveOpenAiKey(e)}
+                          className="flex flex-wrap gap-2"
+                        >
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            value={openaiApiKeyDraft}
+                            onChange={(e) => setOpenaiApiKeyDraft(e.target.value)}
+                            placeholder={
+                              openaiSecretState.configured
+                                ? 'Enter new key to replace…'
+                                : 'Paste API key…'
+                            }
+                            aria-label="OpenAI-Compatible API Key"
+                            className="flex-1 min-w-[180px] px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                          />
+                          <button
+                            type="submit"
+                            data-testid="openai-compat-save-key"
+                            disabled={!openaiApiKeyDraft.trim() || savingKey === 'openai-key'}
+                            className="px-3 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-40 mm-radius"
+                          >
+                            Save Key
+                          </button>
+                          {openaiSecretState.configured && (
+                            <>
+                              <button
+                                type="button"
+                                data-testid="openai-compat-test-key"
+                                disabled={testingOpenAiKey}
+                                onClick={async () => {
+                                  setTestingOpenAiKey(true);
+                                  try {
+                                    const res = await apiClient.testOpenAiCompatApiKey(
+                                      openaiBaseUrlDraft.trim() || undefined,
+                                    );
+                                    showNotice(res.valid ? 'ok' : 'err', res.message);
+                                  } catch (err) {
+                                    showNotice('err', `Connection test failed: ${String(err)}`);
+                                  } finally {
+                                    setTestingOpenAiKey(false);
+                                  }
+                                }}
+                                className="px-2.5 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                              >
+                                {testingOpenAiKey ? 'Testing…' : 'Test Connection'}
+                              </button>
+                              <button
+                                type="button"
+                                aria-label="Clear OpenAI-Compatible API Key"
+                                data-testid="openai-compat-clear-key"
+                                disabled={savingKey === 'openai-key-del'}
+                                onClick={() => void handleClearOpenAiKey()}
+                                className="px-3 py-1.5 border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15 mm-radius"
+                              >
+                                Clear
+                              </button>
+                            </>
+                          )}
+                        </form>
+                      </div>
+
+                      {/* Default Vision Model + Fetch Models */}
+                      <div className="space-y-1.5 pt-2 border-t border-[var(--mm-border)]/60">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium">Default Vision Model</span>
+                          <button
+                            type="button"
+                            data-testid="openai-compat-fetch-models"
+                            disabled={refreshingOpenAiModels}
+                            onClick={async () => {
+                              setRefreshingOpenAiModels(true);
+                              try {
+                                const res = await apiClient.refreshCloudModels({
+                                  provider: 'openai_compat',
+                                  base_url: openaiBaseUrlDraft.trim() || undefined,
+                                });
+                                setOpenaiModels(res.models ?? []);
+                                showNotice(
+                                  'ok',
+                                  `Fetched ${res.models.length} models from endpoint`,
+                                );
+                              } catch (err) {
+                                showNotice('err', `Fetch models failed: ${String(err)}`);
+                              } finally {
+                                setRefreshingOpenAiModels(false);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                          >
+                            <RefreshCw
+                              className={`w-3 h-3 ${refreshingOpenAiModels ? 'animate-spin' : ''}`}
+                            />
+                            <span>Fetch Models</span>
+                          </button>
+                        </div>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            aria-label="OpenAI-Compatible Vision Model"
+                            value={openaiModelDraft}
+                            onChange={(e) => setOpenaiModelDraft(e.target.value)}
+                            placeholder="e.g. gpt-4.1-mini"
+                            className="flex-1 px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                          />
+                          <button
+                            type="button"
+                            disabled={!openaiModelDraft.trim() || savingKey !== null}
+                            onClick={() =>
+                              void patchSettings(
+                                { openai_compat_model: openaiModelDraft.trim() },
+                                `Default vision model set to ${openaiModelDraft.trim()}`,
+                              )
+                            }
+                            className="px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] disabled:opacity-40 mm-radius"
+                          >
+                            Save Model
+                          </button>
+                        </div>
+
+                        {openaiModels.length > 0 && (
+                          <div className="space-y-1 pt-1">
+                            <span className="text-[10px] text-[var(--mm-fg-muted)] block">
+                              Fetched Models (click to select)
+                            </span>
+                            <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
+                              {openaiModels.map((m) => {
+                                const selected = openaiModelDraft.trim() === m.id;
+                                return (
+                                  <button
+                                    key={m.id}
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenaiModelDraft(m.id);
+                                      void patchSettings(
+                                        { openai_compat_model: m.id },
+                                        `Default vision model set to ${m.id}`,
+                                      );
+                                    }}
+                                    className={`w-full text-left flex items-center justify-between px-2 py-1 text-[11px] font-mono-tabular border mm-radius ${
+                                      selected
+                                        ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-fg)]'
+                                        : 'border-[var(--mm-border)]/60 bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/60'
+                                    }`}
+                                  >
+                                    <span className="truncate">{m.display_name || m.id}</span>
+                                    {m.supports_vision && (
+                                      <span className="px-1.5 py-0.5 text-[9px] rounded border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/10 text-[var(--mm-accent)] shrink-0">
+                                        Vision
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Optional Cost Estimate Rates */}
+                      <div className="space-y-1.5 pt-2 border-t border-[var(--mm-border)]/60">
+                        <div>
+                          <div className="font-medium">
+                            Cost Estimate Rates (Optional · USD per 1M tokens)
+                          </div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Helps keep cost estimates and your monthly spend cap accurate for any
+                            endpoint.
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="inline-flex items-center gap-1.5">
+                            <span className="text-[11px] text-[var(--mm-fg-muted)]">Input $</span>
+                            <input
+                              type="number"
+                              min={0}
+                              step={0.01}
+                              value={openaiInputPriceDraft}
+                              onChange={(e) => setOpenaiInputPriceDraft(e.target.value)}
+                              placeholder="0.40"
+                              aria-label="OpenAI-Compatible input cost per 1M tokens"
+                              className="w-20 px-2 py-1 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                            />
+                          </label>
+                          <label className="inline-flex items-center gap-1.5">
+                            <span className="text-[11px] text-[var(--mm-fg-muted)]">Output $</span>
+                            <input
+                              type="number"
+                              min={0}
+                              step={0.01}
+                              value={openaiOutputPriceDraft}
+                              onChange={(e) => setOpenaiOutputPriceDraft(e.target.value)}
+                              placeholder="1.60"
+                              aria-label="OpenAI-Compatible output cost per 1M tokens"
+                              className="w-20 px-2 py-1 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            disabled={savingKey !== null}
+                            onClick={() =>
+                              void patchSettings(
+                                {
+                                  openai_compat_input_price_per_m: openaiInputPriceDraft.trim(),
+                                  openai_compat_output_price_per_m: openaiOutputPriceDraft.trim(),
+                                },
+                                'Saved cost estimate rates',
+                              )
+                            }
+                            className="px-2.5 py-1 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                          >
+                            Save Rates
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Cloud Parallel Speed & Monthly Spend Cap */}
+                    <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
+                      <div className="flex items-center justify-between gap-4">
+                        <div>
+                          <div className="font-medium">Parallel Cloud Tasks</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Runs up to {cloudConcurrency} cloud tagging requests at once for faster
+                            batch tagging.
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <input
+                            type="range"
+                            min={1}
+                            max={8}
+                            step={1}
+                            value={cloudConcurrency}
+                            aria-label="Parallel cloud tasks"
+                            onChange={(e) =>
+                              void patchSettings(
+                                { cloud_concurrency: e.target.value },
+                                `Parallel cloud tasks set to ${e.target.value}`,
+                              )
+                            }
+                            className="w-28 accent-[var(--mm-accent)]"
+                          />
+                          <span className="font-mono-tabular w-6 text-right">
+                            {cloudConcurrency}
+                          </span>
+                        </div>
                       </div>
 
                       <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--mm-border)]/60">

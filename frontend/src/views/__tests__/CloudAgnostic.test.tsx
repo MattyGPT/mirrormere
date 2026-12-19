@@ -1,0 +1,468 @@
+import { useState } from 'react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { apiClient } from '../../api/client';
+import type {
+  AssetSummary,
+  CloudEstimateResponse,
+  PipelineStatusResponse,
+} from '../../api/types';
+import {
+  type CloudApprovalLaunch,
+  CloudApprovalModal,
+} from '../../components/CloudApprovalModal';
+import { ThemeProvider } from '../../theme/ThemeProvider';
+import { formatCloudOperation, formatJobType } from '../../utils/labels';
+import { PipelineDrawer } from '../PipelineDrawer';
+import { SettingsView } from '../SettingsView';
+
+const PIPELINE_WITH_VLM_QUEUE: PipelineStatusResponse = {
+  lanes: [
+    {
+      lane: 'vlm_local',
+      state: 'running',
+      concurrency_limit: 1,
+      circuit_state: 'closed',
+      queued: 1420,
+      running: 1,
+      failed: 0,
+    },
+    {
+      lane: 'cloud_optin',
+      state: 'running',
+      concurrency_limit: 4,
+      circuit_state: 'closed',
+      queued: 0,
+      running: 0,
+      failed: 0,
+    },
+  ],
+  counts: {
+    queued: 1420,
+    running: 1,
+    succeeded: 350,
+    failed: 0,
+    dead_letter: 0,
+  },
+  llama_status: {
+    reachable: true,
+    base_url: 'http://127.0.0.1:1234',
+    loaded_models: ['qwen/qwen3.5-4b'],
+    active_model: 'qwen/qwen3.5-4b',
+  },
+  offline_mode: false,
+};
+
+const SAMPLE_ASSET: AssetSummary = {
+  id: 301,
+  library_id: 1,
+  rel_path: '2025/Coast/DSC_301.JPG',
+  filename: 'DSC_301.JPG',
+  media_type: 'photo',
+  width: 6000,
+  height: 4000,
+  aspect_ratio: 1.5,
+  captured_at: '2025-07-12T18:20:00Z',
+  rating: 4,
+  flag: 'pick',
+  has_live_photo: false,
+  has_raw_pair: false,
+  location_short: 'Oregon Coast',
+  scene_summary: 'Ocean sunset cliffs',
+  blurhash_or_color: '#1a1b26',
+  micro_url: '/media/micro/301.webp',
+  grid_url: '/media/grid/301.webp',
+};
+
+function makeBulkEstimate(overrides: Partial<CloudEstimateResponse> = {}): CloudEstimateResponse {
+  return {
+    operation_type: 'cloud_vlm_tag',
+    provider: 'gemini',
+    provider_label: 'Google Gemini',
+    untagged_total: 1420,
+    model_id: 'gemini-3.8-flash',
+    asset_count: 500,
+    asset_ids: [],
+    proxy_tier: 'vlm_1024',
+    max_proxy_long_edge: 1024,
+    estimated_payload_mb: 32.5,
+    estimated_input_tokens: 450000,
+    estimated_output_tokens: 125000,
+    estimated_cost_usd: 0.215,
+    monthly_spent_usd: 0.4,
+    monthly_budget_usd: 25.0,
+    remaining_budget_usd: 24.6,
+    would_exceed_budget: false,
+    offline_mode: false,
+    api_key_configured: true,
+    exif_stripped: true,
+    pricing_note: 'gemini-3.8-flash ($0.20/$0.80 per 1M tokens)',
+    ...overrides,
+  };
+}
+
+function PipelineToCloudModalHarness({ status }: { status: PipelineStatusResponse }) {
+  const [launch, setLaunch] = useState<CloudApprovalLaunch | null>(null);
+  return (
+    <>
+      <PipelineDrawer
+        open
+        status={status}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+        onAccelerateCloudTagging={() =>
+          setLaunch({
+            operationType: 'cloud_vlm_tag',
+            assets: [],
+            batchLimit: 500,
+            syncExecute: false,
+          })
+        }
+      />
+      <CloudApprovalModal
+        launch={launch}
+        defaultCloudProvider="gemini"
+        geminiConfigured
+        openAiCompatConfigured
+        defaultTagModel="gemini-3.8-flash"
+        openAiCompatModel="gpt-4.1-mini"
+        availableYears={[2025, 2024, 2023]}
+        onClose={() => setLaunch(null)}
+      />
+    </>
+  );
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('Provider-Agnostic Cloud AI & Bulk Cloud Tagging', () => {
+  it('Settings Cloud AI saves/masks OpenAI-Compatible key, applies OpenRouter preset, tests connection, fetches models, and switches cloud_provider', async () => {
+    vi.spyOn(apiClient, 'getSettings').mockResolvedValue({
+      settings_version: 9,
+      settings: {
+        offline_mode: 'false',
+        cloud_provider: 'gemini',
+        cloud_model_reasoning: 'gemini-4-neon',
+        cloud_tag_model: 'gemini-3.8-flash',
+        cloud_model_image: 'gemini-nano-banana-3',
+        cloud_monthly_budget_usd: '25.0',
+        cloud_concurrency: '4',
+        openai_compat_base_url: 'https://api.openai.com/v1',
+        openai_compat_model: 'gpt-4.1-mini',
+        openai_compat_input_price_per_m: '0.40',
+        openai_compat_output_price_per_m: '1.60',
+      },
+      secrets: {
+        gemini_api_key: { configured: true, hint: 'AIza...99A' },
+        openai_compat_api_key: { configured: false, hint: null },
+      },
+      hardware_profile: {
+        cpu_cores: 16,
+        ram_gib: 32,
+        gpu_name: 'RTX 4070',
+        vram_mib: 8188,
+        disk_free_gib: 1200,
+      },
+    });
+    vi.spyOn(apiClient, 'getGeoNamesStatus').mockResolvedValue({
+      installed: true,
+      path: '/var/lib/mirrormere/geonames.db',
+      place_count: 100000,
+      has_landmarks: true,
+    });
+    vi.spyOn(apiClient, 'getCloudLedger').mockResolvedValue({
+      month_utc: '2026-12',
+      monthly_spent_usd: 0,
+      monthly_budget_usd: 25,
+      total_calls: 0,
+      blocked_calls: 0,
+      entries: [],
+    });
+
+    const patchSpy = vi.spyOn(apiClient, 'patchSettings').mockImplementation(async (updates) => ({
+      settings_version: 10,
+      settings: updates,
+    }));
+    const rawSecret = 'sk-or-v1-SUPER_SECRET_OPENROUTER_TOKEN_88X';
+    const setKeySpy = vi.spyOn(apiClient, 'setOpenAiCompatApiKey').mockResolvedValue({
+      configured: true,
+      hint: 'sk-o...88X',
+    });
+    const testKeySpy = vi.spyOn(apiClient, 'testOpenAiCompatApiKey').mockResolvedValue({
+      valid: true,
+      message: 'Connected to OpenRouter endpoint',
+    });
+    const refreshModelsSpy = vi.spyOn(apiClient, 'refreshCloudModels').mockResolvedValue({
+      models: [
+        {
+          id: 'openai/gpt-4.1-mini',
+          display_name: 'GPT-4.1 Mini',
+          supports_vision: true,
+          supports_image_gen: false,
+        },
+      ],
+    });
+    const deleteKeySpy = vi.spyOn(apiClient, 'deleteOpenAiCompatApiKey').mockResolvedValue({
+      configured: false,
+      hint: null,
+    });
+
+    render(
+      <ThemeProvider>
+        <SettingsView
+          open
+          initialTab={2}
+          libraries={[]}
+          onClose={vi.fn()}
+          onLibrariesChanged={vi.fn()}
+          onSettingsChanged={vi.fn()}
+        />
+      </ThemeProvider>,
+    );
+
+    const statusBadge = await screen.findByTestId('openai-compat-key-status');
+    expect(statusBadge).toHaveTextContent('Not set');
+
+    // Click OpenRouter preset pill -> updates Base URL & patches settings
+    fireEvent.click(screen.getByTestId('openai-preset-openrouter'));
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith({
+        openai_compat_base_url: 'https://openrouter.ai/api/v1',
+      });
+    });
+    expect(
+      (screen.getByLabelText('OpenAI-Compatible Base URL') as HTMLInputElement).value,
+    ).toBe('https://openrouter.ai/api/v1');
+
+    // Save write-only OpenAI-Compatible API key -> masked hint shown, raw secret never leaks
+    const keyInput = screen.getByLabelText('OpenAI-Compatible API Key') as HTMLInputElement;
+    expect(keyInput.type).toBe('password');
+    expect(keyInput.value).toBe('');
+    fireEvent.change(keyInput, { target: { value: rawSecret } });
+    fireEvent.submit(keyInput.closest('form')!);
+
+    await waitFor(() => {
+      expect(setKeySpy).toHaveBeenCalledWith(rawSecret);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('openai-compat-key-status')).toHaveTextContent(
+        'Saved (sk-o...88X)',
+      );
+    });
+    expect(keyInput.value).toBe('');
+    expect(document.body.textContent).not.toContain(rawSecret);
+
+    // Click Test Connection
+    fireEvent.click(screen.getByTestId('openai-compat-test-key'));
+    await waitFor(() => {
+      expect(testKeySpy).toHaveBeenCalledWith('https://openrouter.ai/api/v1');
+    });
+    expect(await screen.findByText('Connected to OpenRouter endpoint')).toBeInTheDocument();
+
+    // Fetch Models for OpenAI-Compatible endpoint
+    fireEvent.click(screen.getByTestId('openai-compat-fetch-models'));
+    await waitFor(() => {
+      expect(refreshModelsSpy).toHaveBeenCalledWith({
+        provider: 'openai_compat',
+        base_url: 'https://openrouter.ai/api/v1',
+      });
+    });
+    expect(await screen.findByText('GPT-4.1 Mini')).toBeInTheDocument();
+
+    // Switch active cloud_provider to OpenAI-Compatible API
+    fireEvent.click(screen.getByTestId('cloud-provider-openai_compat'));
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith({ cloud_provider: 'openai_compat' });
+    });
+    expect(screen.getByTestId('cloud-provider-openai_compat')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    // Adjust Parallel Cloud Tasks concurrency slider
+    fireEvent.change(screen.getByLabelText('Parallel cloud tasks'), { target: { value: '6' } });
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith({ cloud_concurrency: '6' });
+    });
+
+    // Clear OpenAI-Compatible key
+    fireEvent.click(screen.getByTestId('openai-compat-clear-key'));
+    await waitFor(() => {
+      expect(deleteKeySpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('openai-compat-key-status')).toHaveTextContent('Not set');
+    });
+  });
+
+  it('PipelineDrawer Accelerate with Cloud AI opens CloudApprovalModal for cloud_vlm_tag, re-estimates batch 100 -> 500, and submits sync_execute: false', async () => {
+    const estimateSpy = vi
+      .spyOn(apiClient, 'estimateCloud')
+      .mockImplementation(async (req) => {
+        const count = req.batch_limit ?? 500;
+        const unitCost = req.provider === 'openai_compat' ? 0.0008 : 0.00043;
+        return makeBulkEstimate({
+          provider: req.provider ?? 'gemini',
+          provider_label:
+            req.provider === 'openai_compat' ? 'OpenAI-Compatible' : 'Google Gemini',
+          model_id: req.model_id ?? (req.provider === 'openai_compat' ? 'gpt-4.1-mini' : 'gemini-3.8-flash'),
+          asset_count: count,
+          estimated_input_tokens: count * 900,
+          estimated_output_tokens: count * 250,
+          estimated_cost_usd: Number((count * unitCost).toFixed(4)),
+        });
+      });
+
+    const approveSpy = vi.spyOn(apiClient, 'approveCloud').mockResolvedValue({
+      approval_id: 512,
+      job_id: 9001,
+      status: 'queued',
+      expires_at: '2026-12-19T23:59:00Z',
+      estimated_cost_usd: 0.215,
+      model_id: 'gemini-3.8-flash',
+      proxy_tier: 'vlm_1024',
+      max_proxy_long_edge: 1024,
+      provider: 'gemini',
+      enqueued_count: 500,
+    });
+
+    render(<PipelineToCloudModalHarness status={PIPELINE_WITH_VLM_QUEUE} />);
+
+    // Verify Accelerate with Cloud AI button & plain hint appear on vlm_local card
+    const vlmCard = screen.getByTestId('pipeline-lane-vlm_local');
+    expect(vlmCard).toHaveTextContent(
+      /Local AI processes 1 photo at a time on your GPU; Cloud AI can process batches in parallel/i,
+    );
+    const accelerateBtn = within(vlmCard).getByRole('button', {
+      name: /Accelerate with Cloud AI/i,
+    });
+    fireEvent.click(accelerateBtn);
+
+    // Modal opens for cloud_vlm_tag with default batch 500
+    const modal = await screen.findByTestId('cloud-approval-modal');
+    expect(
+      within(modal).getByRole('heading', { name: 'Accelerate AI Tagging with Cloud AI' }),
+    ).toBeInTheDocument();
+    expect(await within(modal).findByTestId('cloud-untagged-remaining')).toHaveTextContent(
+      '1,420 untagged remaining',
+    );
+    expect(within(modal).getByTestId('cloud-estimated-cost')).toHaveTextContent('$0.2150');
+
+    // Change batch size to 100 -> re-estimates cost
+    fireEvent.click(within(modal).getByTestId('cloud-batch-size-100'));
+    await waitFor(() => {
+      expect(estimateSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_vlm_tag',
+          provider: 'gemini',
+          batch_limit: 100,
+        }),
+      );
+    });
+    expect(await within(modal).findByTestId('cloud-estimated-cost')).toHaveTextContent('$0.0430');
+    expect(
+      within(modal).getByRole('button', { name: /Approve & Queue 100 Photos/i }),
+    ).toBeInTheDocument();
+
+    // Change batch size back to 500 -> re-estimates cost
+    fireEvent.click(within(modal).getByTestId('cloud-batch-size-500'));
+    await waitFor(() => {
+      expect(estimateSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_vlm_tag',
+          provider: 'gemini',
+          batch_limit: 500,
+        }),
+      );
+    });
+    expect(await within(modal).findByTestId('cloud-estimated-cost')).toHaveTextContent('$0.2150');
+
+    // Submit approval -> sync_execute MUST be false
+    fireEvent.click(within(modal).getByRole('button', { name: /Approve & Queue 500 Photos/i }));
+    await waitFor(() => {
+      expect(approveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_vlm_tag',
+          provider: 'gemini',
+          batch_limit: 500,
+          user_confirmed: true,
+          sync_execute: false,
+        }),
+      );
+    });
+    expect(await within(modal).findByTestId('cloud-approval-success')).toHaveTextContent(
+      /Queued 500 photos for parallel Cloud AI tagging/i,
+    );
+  });
+
+  it('supports switching providers on cloud_edit_propose when both providers are configured and formats cloud_vlm_tag in plain English', async () => {
+    expect(formatCloudOperation('cloud_vlm_tag')).toBe('Cloud AI Tagging');
+    expect(formatJobType('cloud_vlm_tag')).toBe('Cloud AI Tagging');
+
+    const estSpy = vi.spyOn(apiClient, 'estimateCloud').mockImplementation(async (req) => ({
+      operation_type: 'cloud_edit_propose',
+      provider: req.provider ?? 'gemini',
+      provider_label: req.provider === 'openai_compat' ? 'OpenAI-Compatible' : 'Google Gemini',
+      model_id: req.provider === 'openai_compat' ? 'gpt-4.1-mini' : 'gemini-4-neon',
+      asset_count: 1,
+      asset_ids: [301],
+      proxy_tier: 'vlm_1024',
+      max_proxy_long_edge: 1024,
+      estimated_payload_mb: 0.12,
+      estimated_input_tokens: 1500,
+      estimated_output_tokens: 500,
+      estimated_cost_usd: req.provider === 'openai_compat' ? 0.0014 : 0.012,
+      monthly_spent_usd: 0,
+      monthly_budget_usd: 25,
+      remaining_budget_usd: 25,
+      would_exceed_budget: false,
+      offline_mode: false,
+      api_key_configured: true,
+      exif_stripped: true,
+      pricing_note: req.provider === 'openai_compat' ? 'gpt-4.1-mini' : 'gemini-4-neon',
+    }));
+
+    render(
+      <CloudApprovalModal
+        launch={{ operationType: 'cloud_edit_propose', assets: [SAMPLE_ASSET] }}
+        defaultCloudProvider="gemini"
+        geminiConfigured
+        openAiCompatConfigured
+        openAiCompatModel="gpt-4.1-mini"
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByTestId('cloud-estimated-cost')).toHaveTextContent('$0.0120');
+
+    // Switch provider to OpenAI-Compatible
+    fireEvent.click(screen.getByTestId('cloud-modal-provider-openai_compat'));
+    await waitFor(() => {
+      expect(estSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_edit_propose',
+          provider: 'openai_compat',
+          model_id: 'gpt-4.1-mini',
+        }),
+      );
+    });
+    expect(await screen.findByTestId('cloud-estimated-cost')).toHaveTextContent('$0.0014');
+  });
+
+  it('hides Accelerate with Cloud AI button on Local AI Tagging card when queued is 0', () => {
+    const idlePipeline: PipelineStatusResponse = {
+      ...PIPELINE_WITH_VLM_QUEUE,
+      lanes: PIPELINE_WITH_VLM_QUEUE.lanes.map((l) =>
+        l.lane === 'vlm_local' ? { ...l, queued: 0, running: 0 } : l,
+      ),
+      counts: { queued: 0, running: 0, succeeded: 350, failed: 0, dead_letter: 0 },
+    };
+
+    render(<PipelineToCloudModalHarness status={idlePipeline} />);
+    expect(screen.queryByTestId('pipeline-accelerate-cloud-btn')).not.toBeInTheDocument();
+  });
+});

@@ -18,8 +18,10 @@ import type {
   CloudApproveRequest,
   CloudEstimateRequest,
   CloudEstimateResponse,
+  CloudModelsRefreshRequest,
   CloudModelsRefreshResponse,
   CloudSpendSummaryResponse,
+  CloudUntaggedCountResponse,
   ClusterNameResponse,
   CollectionCreateRequest,
   CollectionListResponse,
@@ -335,6 +337,26 @@ export const apiClient = {
   async deleteGeminiApiKey(): Promise<SecretStatus> {
     return request<SecretStatus>('/api/settings/secrets/gemini-api-key', {
       method: 'DELETE',
+    });
+  },
+
+  async setOpenAiCompatApiKey(apiKey: string): Promise<SecretStatus> {
+    return request<SecretStatus>('/api/settings/secrets/openai-compat-api-key', {
+      method: 'PUT',
+      body: JSON.stringify({ api_key: apiKey }),
+    });
+  },
+
+  async deleteOpenAiCompatApiKey(): Promise<SecretStatus> {
+    return request<SecretStatus>('/api/settings/secrets/openai-compat-api-key', {
+      method: 'DELETE',
+    });
+  },
+
+  async testOpenAiCompatApiKey(baseUrl?: string): Promise<GeminiKeyTestResponse> {
+    return request<GeminiKeyTestResponse>('/api/settings/secrets/openai-compat-api-key/test', {
+      method: 'POST',
+      body: JSON.stringify(baseUrl ? { base_url: baseUrl } : {}),
     });
   },
 
@@ -795,10 +817,23 @@ export const apiClient = {
     return request<CloudSpendSummaryResponse>(`/api/cloud/ledger${qs}`);
   },
 
-  async refreshCloudModels(): Promise<CloudModelsRefreshResponse> {
+  async refreshCloudModels(
+    payload?: CloudModelsRefreshRequest,
+  ): Promise<CloudModelsRefreshResponse> {
     return request<CloudModelsRefreshResponse>('/api/cloud/models/refresh', {
       method: 'POST',
+      body: payload ? JSON.stringify(payload) : undefined,
     });
+  },
+
+  async getCloudUntaggedCount(
+    params: { year_filter?: number | null; collection_id?: number | null } = {},
+  ): Promise<CloudUntaggedCountResponse> {
+    const qs = buildQuery({
+      year_filter: params.year_filter,
+      collection_id: params.collection_id,
+    });
+    return request<CloudUntaggedCountResponse>(`/api/cloud/untagged-count${qs}`);
   },
 
   async testGeminiApiKey(): Promise<GeminiKeyTestResponse> {

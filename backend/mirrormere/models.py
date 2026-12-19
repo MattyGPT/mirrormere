@@ -466,6 +466,7 @@ class LaneState(BaseModel):
     consecutive_failures: int = 0
     queued: int = 0
     running: int = 0
+    succeeded: int = 0
     failed: int = 0
 
 
@@ -868,6 +869,7 @@ class UndoResponse(BaseModel):
 # Milestone 4 DTOs: Dual-Track Edits, XMP Export & 5-Layer Cloud Guardrails
 # ============================================================================
 
+CloudProvider = Literal["gemini", "openai_compat"]
 CloudOperationType = Literal[
     "cloud_burst_score",
     "cloud_edit_propose",
@@ -875,6 +877,7 @@ CloudOperationType = Literal[
     "cloud_book_curate",
     "cloud_synthesize_best",
     "cloud_ask",
+    "cloud_vlm_tag",
 ]
 CloudOutputResolution = Literal["1K", "2K", "4K"]
 XmpExportMode = Literal["export_bundle", "sidecar_tree", "in_place"]
@@ -938,6 +941,7 @@ class LikenessReferenceOut(BaseModel):
 
 class CloudEstimateRequest(BaseModel):
     operation_type: CloudOperationType
+    provider: CloudProvider | None = None
     asset_ids: list[int] = Field(default_factory=list)
     base_asset_id: int | None = None
     burst_group_id: int | None = None
@@ -950,13 +954,19 @@ class CloudEstimateRequest(BaseModel):
     output_resolution: CloudOutputResolution | None = None
     attach_likeness_refs: bool = True
     reference_face_ids: list[int] | None = None
+    batch_limit: int | None = Field(default=None, ge=1, le=10000)
+    year_filter: int | None = None
+    collection_id: int | None = None
 
 
 class CloudEstimateResponse(BaseModel):
     operation_type: CloudOperationType
+    provider: CloudProvider = "gemini"
+    provider_label: str = ""
     model_id: str
     asset_count: int
     asset_ids: list[int]
+    untagged_total: int = 0
     proxy_tier: Literal["micro_320", "grid_640", "vlm_1024", "loupe_2560"]
     max_proxy_long_edge: int = Field(le=2560)
     estimated_payload_mb: float
@@ -983,6 +993,8 @@ class CloudApproveRequest(CloudEstimateRequest):
 class CloudApprovalOut(BaseModel):
     approval_id: int
     job_id: int
+    provider: CloudProvider = "gemini"
+    enqueued_count: int = 1
     status: str
     expires_at: str
     estimated_cost_usd: float
@@ -991,6 +1003,24 @@ class CloudApprovalOut(BaseModel):
     max_proxy_long_edge: int
     variant_id: int | None = None
     variant_url: str | None = None
+
+
+class OpenAICompatKeyRequest(BaseModel):
+    api_key: str = Field(min_length=1, max_length=4096)
+
+
+class CloudProviderTestRequest(BaseModel):
+    provider: CloudProvider = "openai_compat"
+    base_url: str | None = None
+
+
+class CloudProviderModelsRequest(BaseModel):
+    provider: CloudProvider | None = None
+    base_url: str | None = None
+
+
+class UntaggedCountResponse(BaseModel):
+    untagged_count: int = 0
 
 
 class CloudLedgerEntryOut(BaseModel):

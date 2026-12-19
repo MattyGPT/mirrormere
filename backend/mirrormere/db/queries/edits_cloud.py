@@ -7,6 +7,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from mirrormere.db.queries.faces import (
     resolve_likeness_references_by_face_ids,
@@ -24,16 +25,29 @@ from mirrormere.models import (
     CloudLedgerEntryOut,
     CloudLedgerStatus,
     CloudOutputResolution,
+    CloudProvider,
     CloudSpendSummaryResponse,
     EditProposalOut,
     EditStackOut,
     LikenessReferenceOut,
     ParametricRecipe,
 )
-from mirrormere.secrets import GEMINI_API_KEY_NAME, get_secret_status
+from mirrormere.secrets import (
+    GEMINI_API_KEY_NAME,
+    OPENAI_COMPAT_API_KEY_NAME,
+    get_secret_status,
+)
 
 MAX_CLOUD_PROXY_LONG_EDGE = 2560
 APPROVAL_TTL_MINUTES = 30
+BULK_TAG_APPROVAL_TTL_HOURS = 12
+DEFAULT_CLOUD_TAG_MODEL = "gemini-3.8-flash"
+DEFAULT_OPENAI_COMPAT_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_OPENAI_COMPAT_MODEL = "gpt-4.1-mini"
+DEFAULT_OPENAI_COMPAT_INPUT_PRICE_PER_M = 0.40
+DEFAULT_OPENAI_COMPAT_OUTPUT_PRICE_PER_M = 1.60
+DEFAULT_BULK_TAG_BATCH_LIMIT = 500
+MAX_BULK_TAG_BATCH_LIMIT = 10_000
 
 # Verified Dec 2026 pricing (USD per 1M tokens)
 _TEXT_MODEL_PRICING_PER_M: dict[str, tuple[float, float]] = {
@@ -42,6 +56,16 @@ _TEXT_MODEL_PRICING_PER_M: dict[str, tuple[float, float]] = {
     "gemini-3.8-flash": (0.75, 3.75),
     "gemini-nano-banana-3": (1.50, 7.50),
     "gemini-3-pro-image": (2.00, 12.00),
+}
+
+# Built-in OpenAI-compatible pricing table (USD per 1M tokens); unknown models fall back
+# to user-configured openai_compat_input_price_per_m / openai_compat_output_price_per_m.
+_OPENAI_COMPAT_PRICING_PER_M: dict[str, tuple[float, float]] = {
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4.1": (2.00, 8.00),
+    "gpt-4.1-nano": (0.10, 0.40),
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4o": (2.50, 10.00),
 }
 
 # Verified Dec 2026 per-image generative output pricing (USD)
@@ -666,9 +690,98 @@ def _get_monthly_spent_usd(conn: sqlite3.Connection, month_utc: str) -> float:
     return round(float(row["spent"]), 6) if row is not None else 0.0
 
 
+def normalize_cloud_provider(raw: str | None) -> CloudProvider:
+    cleaned = (raw or "gemini").strip().lower()
+    if cleaned == "openai_compat":
+        return "openai_compat"
+    return "gemini"
+
+
+def get_active_cloud_provider(conn: sqlite3.Connection) -> CloudProvider:
+    return normalize_cloud_provider(get_setting(conn, "cloud_provider", "gemini"))
+
+
+def get_cloud_provider_label(conn: sqlite3.Connection, provider: CloudProvider) -> str:
+    if provider == "gemini":
+        return "Google Gemini"
+    base_url = (
+        get_setting(conn, "openai_compat_base_url", DEFAULT_OPENAI_COMPAT_BASE_URL)
+        or DEFAULT_OPENAI_COMPAT_BASE_URL
+    ).strip()
+    host = urlparse(base_url).netloc
+    if host:
+        return f"OpenAI-Compatible ({host})"
+    return "OpenAI-Compatible API"
+
+
+def resolve_text_pricing_per_m(
+    conn: sqlite3.Connection,
+    provider: CloudProvider,
+    model_id: str,
+) -> tuple[float, float]:
+    """Return (input_usd_per_1m, output_usd_per_1m) for a cloud provider & model."""
+    cleaned_model = model_id.strip()
+    if provider == "openai_compat":
+        direct = _OPENAI_COMPAT_PRICING_PER_M.get(cleaned_model)
+        if direct is not None:
+            return direct
+        stripped = cleaned_model.removeprefix("openai/")
+        if stripped in _OPENAI_COMPAT_PRICING_PER_M:
+            return _OPENAI_COMPAT_PRICING_PER_M[stripped]
+
+        raw_in = get_setting(
+            conn,
+            "openai_compat_input_price_per_m",
+            str(DEFAULT_OPENAI_COMPAT_INPUT_PRICE_PER_M),
+        )
+        raw_out = get_setting(
+            conn,
+            "openai_compat_output_price_per_m",
+            str(DEFAULT_OPENAI_COMPAT_OUTPUT_PRICE_PER_M),
+        )
+        try:
+            in_rate = max(0.0, float(raw_in)) if raw_in is not None else DEFAULT_OPENAI_COMPAT_INPUT_PRICE_PER_M
+        except ValueError:
+            in_rate = DEFAULT_OPENAI_COMPAT_INPUT_PRICE_PER_M
+        try:
+            out_rate = max(0.0, float(raw_out)) if raw_out is not None else DEFAULT_OPENAI_COMPAT_OUTPUT_PRICE_PER_M
+        except ValueError:
+            out_rate = DEFAULT_OPENAI_COMPAT_OUTPUT_PRICE_PER_M
+        return in_rate, out_rate
+
+    return _TEXT_MODEL_PRICING_PER_M.get(cleaned_model, (3.00, 15.00))
+
+
+def compute_cloud_text_cost_usd(
+    conn: sqlite3.Connection,
+    provider: CloudProvider,
+    model_id: str,
+    input_tokens: int,
+    output_tokens: int,
+) -> float:
+    """Compute exact USD cost from token counts for any configured cloud provider."""
+    in_rate, out_rate = resolve_text_pricing_per_m(conn, provider, model_id)
+    cost = (max(0, int(input_tokens)) / 1_000_000.0) * in_rate + (
+        max(0, int(output_tokens)) / 1_000_000.0
+    ) * out_rate
+    return round(cost, 6)
+
+
+def _resolve_cloud_provider(
+    conn: sqlite3.Connection,
+    req: CloudEstimateRequest,
+) -> CloudProvider:
+    if req.provider is not None:
+        return normalize_cloud_provider(req.provider)
+    if req.operation_type in ("cloud_cleanup_nano", "cloud_synthesize_best"):
+        return "gemini"
+    return get_active_cloud_provider(conn)
+
+
 def _resolve_cloud_model_and_tier(
     conn: sqlite3.Connection,
     req: CloudEstimateRequest,
+    provider: CloudProvider,
 ) -> tuple[str, Literal["micro_320", "grid_640", "vlm_1024", "loupe_2560"], CloudOutputResolution]:
     if req.operation_type in ("cloud_cleanup_nano", "cloud_synthesize_best"):
         default_model = (
@@ -689,11 +802,25 @@ def _resolve_cloud_model_and_tier(
             tier = "loupe_2560" if resolution in ("2K", "4K") else "vlm_1024"
         return model_id, tier, resolution
 
-    default_model = (
-        get_setting(conn, "cloud_model_default")
-        or get_setting(conn, "cloud_model_reasoning")
-        or "gemini-4-neon"
-    )
+    if req.operation_type == "cloud_vlm_tag":
+        if provider == "openai_compat":
+            default_model = (
+                get_setting(conn, "openai_compat_model") or DEFAULT_OPENAI_COMPAT_MODEL
+            )
+        else:
+            default_model = get_setting(conn, "cloud_tag_model") or DEFAULT_CLOUD_TAG_MODEL
+        model_id = (req.model_id or default_model).strip()
+        tier = req.proxy_tier if req.proxy_tier is not None else "vlm_1024"
+        return model_id, tier, "1K"
+
+    if provider == "openai_compat":
+        default_model = get_setting(conn, "openai_compat_model") or DEFAULT_OPENAI_COMPAT_MODEL
+    else:
+        default_model = (
+            get_setting(conn, "cloud_model_default")
+            or get_setting(conn, "cloud_model_reasoning")
+            or "gemini-4-neon"
+        )
     model_id = (req.model_id or default_model).strip()
     if req.proxy_tier is not None:
         tier = req.proxy_tier
@@ -704,6 +831,108 @@ def _resolve_cloud_model_and_tier(
     else:
         tier = "vlm_1024"
     return model_id, tier, "1K"
+
+
+def _untagged_asset_where_clause(
+    conn: sqlite3.Connection,
+    *,
+    year_filter: int | None = None,
+    collection_id: int | None = None,
+) -> tuple[str, list[Any]] | None:
+    """Build SQL WHERE predicates & params for active untagged photos. Returns None if empty."""
+    clauses = [
+        "a.status = 'active'",
+        "a.media_type = 'photo'",
+        "a.primary_asset_id IS NULL",
+        "NOT EXISTS (SELECT 1 FROM vlm_annotations va WHERE va.asset_id = a.id AND va.is_active = 1)",
+    ]
+    params: list[Any] = []
+
+    if year_filter is not None:
+        clauses.append("a.captured_year = ?")
+        params.append(int(year_filter))
+
+    if collection_id is not None:
+        col_row = conn.execute(
+            "SELECT collection_type FROM collections WHERE id = ?",
+            (int(collection_id),),
+        ).fetchone()
+        if col_row is None:
+            return None
+        if str(col_row["collection_type"]) == "smart":
+            from mirrormere.db.queries.collections import get_collection_assets
+
+            page = get_collection_assets(conn, int(collection_id), limit=MAX_BULK_TAG_BATCH_LIMIT)
+            smart_ids = [item.id for item in page.items] if page is not None else []
+            if not smart_ids:
+                return None
+            placeholders = ",".join("?" for _ in smart_ids)
+            clauses.append(f"a.id IN ({placeholders})")
+            params.extend(smart_ids)
+        else:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM collection_assets ca WHERE ca.collection_id = ? AND ca.asset_id = a.id)"
+            )
+            params.append(int(collection_id))
+
+    return " AND ".join(clauses), params
+
+
+def count_untagged_assets(
+    conn: sqlite3.Connection,
+    *,
+    year_filter: int | None = None,
+    collection_id: int | None = None,
+) -> int:
+    """Count active photos without a current active VLM annotation (optionally scoped)."""
+    built = _untagged_asset_where_clause(
+        conn, year_filter=year_filter, collection_id=collection_id
+    )
+    if built is None:
+        return 0
+    where_sql, params = built
+    row = conn.execute(
+        f"SELECT COUNT(*) AS cnt FROM assets a WHERE {where_sql}",
+        params,
+    ).fetchone()
+    return int(row["cnt"]) if row is not None else 0
+
+
+def select_untagged_asset_ids(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = DEFAULT_BULK_TAG_BATCH_LIMIT,
+    year_filter: int | None = None,
+    collection_id: int | None = None,
+) -> tuple[int, list[int]]:
+    """Return (untagged_total, newest untagged active photo IDs[:limit])."""
+    built = _untagged_asset_where_clause(
+        conn, year_filter=year_filter, collection_id=collection_id
+    )
+    if built is None:
+        return 0, []
+    where_sql, params = built
+    clamped_limit = max(1, min(int(limit), MAX_BULK_TAG_BATCH_LIMIT))
+
+    total_row = conn.execute(
+        f"SELECT COUNT(*) AS cnt FROM assets a WHERE {where_sql}",
+        params,
+    ).fetchone()
+    untagged_total = int(total_row["cnt"]) if total_row is not None else 0
+    if untagged_total == 0:
+        return 0, []
+
+    rows = conn.execute(
+        f"""
+        SELECT a.id
+        FROM assets a
+        WHERE {where_sql}
+        ORDER BY a.captured_at_utc DESC, a.id DESC
+        LIMIT ?
+        """,
+        [*params, clamped_limit],
+    ).fetchall()
+    return untagged_total, [int(r["id"]) for r in rows]
 
 
 def _resolve_book_asset_ids(conn: sqlite3.Connection, book_id: int) -> list[int]:
@@ -743,11 +972,35 @@ def estimate_cloud_operation(
     now_utc: datetime | None = None,
 ) -> CloudEstimateResponse:
     """100% local deterministic pre-flight token, payload, budget, and privacy estimator."""
+    provider = _resolve_cloud_provider(conn, req)
+    provider_label = get_cloud_provider_label(conn, provider)
+    untagged_total = 0
+
     raw_ids = list(req.asset_ids)
-    if not raw_ids and req.operation_type == "cloud_book_curate" and req.book_id is not None:
+    if req.operation_type == "cloud_vlm_tag":
+        if not raw_ids:
+            limit = (
+                int(req.batch_limit)
+                if req.batch_limit is not None
+                else DEFAULT_BULK_TAG_BATCH_LIMIT
+            )
+            untagged_total, raw_ids = select_untagged_asset_ids(
+                conn,
+                limit=limit,
+                year_filter=req.year_filter,
+                collection_id=req.collection_id,
+            )
+        else:
+            untagged_total = count_untagged_assets(
+                conn,
+                year_filter=req.year_filter,
+                collection_id=req.collection_id,
+            )
+    elif not raw_ids and req.operation_type == "cloud_book_curate" and req.book_id is not None:
         raw_ids = _resolve_book_asset_ids(conn, req.book_id)
+
     unique_ids = list(dict.fromkeys(int(aid) for aid in raw_ids))
-    if not unique_ids and req.operation_type != "cloud_ask":
+    if not unique_ids and req.operation_type not in ("cloud_ask", "cloud_vlm_tag"):
         raise ValueError("asset_ids must contain at least one asset ID")
 
     if req.operation_type == "cloud_synthesize_best":
@@ -759,7 +1012,7 @@ def estimate_cloud_operation(
         if req.base_asset_id is not None and int(req.base_asset_id) not in unique_ids:
             raise ValueError("base_asset_id must be one of asset_ids")
 
-    model_id, tier, resolution = _resolve_cloud_model_and_tier(conn, req)
+    model_id, tier, resolution = _resolve_cloud_model_and_tier(conn, req, provider)
     max_edge, mb_per_img, img_tokens_per_img = _PROXY_TIER_SPECS[tier]
     if max_edge > MAX_CLOUD_PROXY_LONG_EDGE:
         max_edge = MAX_CLOUD_PROXY_LONG_EDGE
@@ -779,6 +1032,9 @@ def estimate_cloud_operation(
     if req.operation_type == "cloud_ask":
         est_input_tokens = 1200 + instruction_tokens + asset_count * 120
         est_output_tokens = 900
+    elif req.operation_type == "cloud_vlm_tag":
+        est_input_tokens = asset_count * (250 + img_tokens_per_img)
+        est_output_tokens = asset_count * 280
     else:
         prompt_overhead = 350 + instruction_tokens
         est_input_tokens = (
@@ -796,7 +1052,7 @@ def estimate_cloud_operation(
         else:
             est_output_tokens = 650
 
-    in_rate, out_rate = _TEXT_MODEL_PRICING_PER_M.get(model_id, (3.00, 15.00))
+    in_rate, out_rate = resolve_text_pricing_per_m(conn, provider, model_id)
     text_cost = (est_input_tokens / 1_000_000.0) * in_rate + (
         est_output_tokens / 1_000_000.0
     ) * out_rate
@@ -822,10 +1078,18 @@ def estimate_cloud_operation(
         )
     elif req.operation_type == "cloud_ask":
         pricing_note = (
-            f"{model_id} text+metadata only (${in_rate:.2f}/1M input, ${out_rate:.2f}/1M output)"
+            f"{provider_label} · {model_id} text+metadata only "
+            f"(${in_rate:.2f}/1M input, ${out_rate:.2f}/1M output)"
+        )
+    elif req.operation_type == "cloud_vlm_tag":
+        pricing_note = (
+            f"{provider_label} · {model_id} bulk photo tagging "
+            f"(${in_rate:.2f}/1M input, ${out_rate:.2f}/1M output)"
         )
     else:
-        pricing_note = f"{model_id} (${in_rate:.2f}/1M input, ${out_rate:.2f}/1M output)"
+        pricing_note = (
+            f"{provider_label} · {model_id} (${in_rate:.2f}/1M input, ${out_rate:.2f}/1M output)"
+        )
 
     estimated_cost_usd = round(text_cost + image_cost, 6)
     if req.operation_type == "cloud_ask":
@@ -843,13 +1107,19 @@ def estimate_cloud_operation(
     would_exceed = (monthly_spent + estimated_cost_usd) > (monthly_budget + 1e-9)
 
     offline = is_offline_mode(conn)
-    key_status = get_secret_status(GEMINI_API_KEY_NAME, data_dir=data_dir, use_keyring=use_keyring)
+    secret_name = (
+        OPENAI_COMPAT_API_KEY_NAME if provider == "openai_compat" else GEMINI_API_KEY_NAME
+    )
+    key_status = get_secret_status(secret_name, data_dir=data_dir, use_keyring=use_keyring)
 
     return CloudEstimateResponse(
         operation_type=req.operation_type,
+        provider=provider,
+        provider_label=provider_label,
         model_id=model_id,
         asset_count=asset_count,
         asset_ids=unique_ids,
+        untagged_total=untagged_total,
         proxy_tier=tier,
         max_proxy_long_edge=max_edge,
         estimated_payload_mb=estimated_payload_mb,
@@ -887,15 +1157,30 @@ def create_cloud_approval_and_job(
         conn, req, data_dir=data_dir, use_keyring=use_keyring, now_utc=now_utc
     )
 
+    if req.operation_type == "cloud_vlm_tag" and est.asset_count == 0:
+        raise ValueError("No untagged active photos available for cloud tagging")
+
+    if (
+        req.operation_type in ("cloud_cleanup_nano", "cloud_synthesize_best")
+        and est.provider != "gemini"
+    ):
+        raise CloudGuardrailError(
+            "CLOUD_PROVIDER_UNSUPPORTED",
+            "Generative image cleanup and Best Take synthesis require Google Gemini (Nano Banana 3).",
+        )
+
     if est.offline_mode:
         raise CloudGuardrailError(
             "CLOUD_OFFLINE",
             "Global Offline Mode is enabled; all cloud AI operations are blocked.",
         )
     if not est.api_key_configured:
+        missing_label = (
+            "OpenAI-compatible" if est.provider == "openai_compat" else "Gemini"
+        )
         raise CloudGuardrailError(
             "CLOUD_API_KEY_MISSING",
-            "Gemini API key is not configured in Settings -> Cloud AI.",
+            f"{missing_label} API key is not configured in Settings -> Cloud AI.",
         )
     if est.max_proxy_long_edge > MAX_CLOUD_PROXY_LONG_EDGE:
         raise CloudGuardrailError(
@@ -922,7 +1207,12 @@ def create_cloud_approval_and_job(
 
     now = _utc_now(now_utc)
     approved_at = _format_utc(now)
-    expires_at = _format_utc(now + timedelta(minutes=APPROVAL_TTL_MINUTES))
+    ttl = (
+        timedelta(hours=BULK_TAG_APPROVAL_TTL_HOURS)
+        if req.operation_type == "cloud_vlm_tag"
+        else timedelta(minutes=APPROVAL_TTL_MINUTES)
+    )
+    expires_at = _format_utc(now + ttl)
 
     if req.operation_type == "cloud_burst_score":
         scope_type = "burst"
@@ -944,12 +1234,13 @@ def create_cloud_approval_and_job(
             estimated_cost_usd, max_budget_usd,
             status, approved_at, expires_at
         )
-        VALUES (?, ?, 'gemini', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?)
         RETURNING id
         """,
         (
             scope_type,
             req.operation_type,
+            est.provider,
             est.model_id,
             est.proxy_tier,
             est.max_proxy_long_edge,
@@ -965,13 +1256,63 @@ def create_cloud_approval_and_job(
     ).fetchone()
     approval_id = int(approval_row["id"])
 
+    openai_base_url: str | None = None
+    if est.provider == "openai_compat":
+        openai_base_url = (
+            get_setting(conn, "openai_compat_base_url", DEFAULT_OPENAI_COMPAT_BASE_URL)
+            or DEFAULT_OPENAI_COMPAT_BASE_URL
+        ).strip()
+
+    if req.operation_type == "cloud_vlm_tag":
+        enqueued_job_ids: list[int] = []
+        for aid in est.asset_ids:
+            item_payload: dict[str, Any] = {
+                "approval_id": approval_id,
+                "asset_id": aid,
+                "asset_ids": [aid],
+                "provider": est.provider,
+                "model_id": est.model_id,
+                "proxy_tier": est.proxy_tier,
+                "max_proxy_long_edge": est.max_proxy_long_edge,
+            }
+            if openai_base_url is not None:
+                item_payload["base_url"] = openai_base_url
+            jid, _ = enqueue_job(
+                conn,
+                lane="cloud_optin",
+                job_type="cloud_vlm_tag",
+                dedupe_key=f"cloud_vlm_tag:{aid}:approval_{approval_id}",
+                priority=60,
+                asset_id=aid,
+                approval_id=approval_id,
+                payload=item_payload,
+                max_attempts=2,
+            )
+            enqueued_job_ids.append(jid)
+
+        return CloudApprovalOut(
+            approval_id=approval_id,
+            job_id=enqueued_job_ids[0],
+            provider=est.provider,
+            enqueued_count=len(enqueued_job_ids),
+            status="approved",
+            expires_at=expires_at,
+            estimated_cost_usd=est.estimated_cost_usd,
+            model_id=est.model_id,
+            proxy_tier=est.proxy_tier,
+            max_proxy_long_edge=est.max_proxy_long_edge,
+        )
+
     payload: dict[str, Any] = {
         "approval_id": approval_id,
         "asset_ids": est.asset_ids,
+        "provider": est.provider,
         "model_id": est.model_id,
         "proxy_tier": est.proxy_tier,
         "max_proxy_long_edge": est.max_proxy_long_edge,
     }
+    if openai_base_url is not None:
+        payload["base_url"] = openai_base_url
     if req.burst_group_id is not None:
         payload["burst_group_id"] = req.burst_group_id
     if req.book_id is not None:
@@ -1014,6 +1355,8 @@ def create_cloud_approval_and_job(
     return CloudApprovalOut(
         approval_id=approval_id,
         job_id=job_id,
+        provider=est.provider,
+        enqueued_count=1,
         status="approved",
         expires_at=expires_at,
         estimated_cost_usd=est.estimated_cost_usd,
@@ -1071,7 +1414,12 @@ def validate_cloud_approval(
     monthly_spent = _get_monthly_spent_usd(conn, month)
     monthly_budget = _get_monthly_budget_usd(conn)
     est_cost = float(approval["estimated_cost_usd"])
-    if (monthly_spent + est_cost) > (monthly_budget + 1e-9):
+    total_approved_assets = max(1, int(approval["asset_count"]))
+    if approval.get("operation_type") == "cloud_vlm_tag" and total_approved_assets > 1:
+        per_call_cost = est_cost * (len(requested_ids) / total_approved_assets)
+    else:
+        per_call_cost = est_cost
+    if (monthly_spent + per_call_cost) > (monthly_budget + 1e-9):
         return False, "blocked_budget", approval
 
     return True, None, approval

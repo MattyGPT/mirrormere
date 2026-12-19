@@ -1,0 +1,1197 @@
+"""Tests for Provider-Agnostic Cloud AI (Gemini + OpenAI-Compatible) & Bulk Cloud Tagging (cloud_vlm_tag)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import stat
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from mirrormere.api.app import create_app
+from mirrormere.config import BootstrapConfig, get_migrations_dir
+from mirrormere.db.connection import Database
+from mirrormere.db.queries import collections as collections_q
+from mirrormere.db.queries import edits_cloud as edits_q
+from mirrormere.db.queries import jobs as jobs_q
+from mirrormere.db.queries import settings as settings_q
+from mirrormere.models import (
+    AskRequest,
+    CloudApproveRequest,
+    CloudEstimateRequest,
+    CollectionCreate,
+)
+from mirrormere.secrets import (
+    GEMINI_API_KEY_NAME,
+    OPENAI_COMPAT_API_KEY_NAME,
+    set_secret,
+)
+from mirrormere.worker.handlers.ask_agent import run_ask_agent
+from mirrormere.worker.handlers.cloud_gemini import (
+    CloudImageResponse,
+    CloudJsonResponse,
+    GoogleGenAITransport,
+    OpenAICompatCloudTransport,
+    build_cloud_transport,
+)
+from mirrormere.worker.queue import run_worker_once
+
+
+def _make_config(tmp_path: Path) -> BootstrapConfig:
+    cfg = BootstrapConfig(
+        config_dir=tmp_path / "config",
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+    )
+    cfg.ensure_directories()
+    return cfg
+
+
+def _create_jpeg_with_exif(
+    path: Path,
+    *,
+    width: int = 1600,
+    height: int = 1200,
+    color: tuple[int, int, int] = (70, 120, 190),
+    with_gps: bool = True,
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", (width, height), color)
+    img.save(path, format="JPEG", quality=92)
+    exiftool = shutil.which("exiftool")
+    if exiftool is not None:
+        cmd = [
+            exiftool,
+            "-overwrite_original",
+            "-Make=Leica",
+            "-Model=Q3",
+            "-Artist=TestPhotographer",
+            "-DateTimeOriginal=2025:06:15 18:30:00",
+        ]
+        if with_gps:
+            cmd.extend(
+                [
+                    "-GPSLatitude=48.8566",
+                    "-GPSLatitudeRef=N",
+                    "-GPSLongitude=2.3522",
+                    "-GPSLongitudeRef=E",
+                ]
+            )
+        cmd.append(str(path))
+        subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return path
+
+
+def _run_exiftool_json(path: Path) -> dict[str, Any]:
+    exiftool = shutil.which("exiftool")
+    assert exiftool is not None, "exiftool is required for EXIF verification"
+    proc = subprocess.run(
+        [exiftool, "-json", "-G1", "-s", str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    parsed = json.loads(proc.stdout)
+    assert isinstance(parsed, list) and len(parsed) == 1
+    return dict(parsed[0])
+
+
+def _seed_library_and_assets(
+    db: Database,
+    photos_dir: Path,
+    specs: list[dict[str, Any]],
+) -> tuple[int, list[int]]:
+    """Insert a synthetic library + JPEG assets and return (library_id, asset_ids)."""
+    asset_ids: list[int] = []
+    with db.write_tx() as conn:
+        lib_id = int(
+            conn.execute(
+                "INSERT INTO libraries (name, root_path) VALUES (?, ?) RETURNING id",
+                ("Synthetic Cloud Lib", str(photos_dir)),
+            ).fetchone()["id"]
+        )
+        for idx, spec in enumerate(specs):
+            filename = spec.get("filename", f"photo_{idx:03d}.jpg")
+            year = int(spec.get("year", 2025))
+            month = int(spec.get("month", 6))
+            day = int(spec.get("day", min(28, idx + 1)))
+            has_gps = bool(spec.get("has_gps", False))
+            img_path = _create_jpeg_with_exif(
+                photos_dir / filename,
+                width=int(spec.get("width", 1600)),
+                height=int(spec.get("height", 1200)),
+                color=spec.get("color", (60 + idx * 15, 110, 175)),
+                with_gps=has_gps,
+            )
+            st = img_path.stat()
+            captured_utc = f"{year:04d}-{month:02d}-{day:02d}T12:00:00.000Z"
+            aid = int(
+                conn.execute(
+                    """
+                    INSERT INTO assets (
+                        library_id, rel_path, dir_path, filename, stem, ext,
+                        media_type, mime_type,
+                        file_size, mtime_ns, width, height, aspect_ratio,
+                        captured_at_utc, captured_year, captured_month, captured_day,
+                        has_gps, status
+                    )
+                    VALUES (?, ?, '', ?, ?, '.jpg', 'photo', 'image/jpeg', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        lib_id,
+                        filename,
+                        filename,
+                        Path(filename).stem,
+                        st.st_size,
+                        st.st_mtime_ns,
+                        int(spec.get("width", 1600)),
+                        int(spec.get("height", 1200)),
+                        round(int(spec.get("width", 1600)) / int(spec.get("height", 1200)), 4),
+                        captured_utc,
+                        year,
+                        month,
+                        day,
+                        1 if has_gps else 0,
+                        str(spec.get("status", "active")),
+                    ),
+                ).fetchone()["id"]
+            )
+            if has_gps:
+                conn.execute(
+                    """
+                    INSERT INTO asset_locations (
+                        asset_id, country_name, city_name, display_path, source, confidence
+                    )
+                    VALUES (?, 'France', 'Paris', 'France > Paris', 'exif_gps', 1.0)
+                    """,
+                    (aid,),
+                )
+            asset_ids.append(aid)
+    return lib_id, asset_ids
+
+
+def _sample_vlm_payload(
+    *,
+    summary: str = "Golden hour mountain trail overlooking a quiet valley",
+    tags: list[str] | None = None,
+    with_location: bool = True,
+    loc_confidence: float = 0.88,
+) -> dict[str, Any]:
+    return {
+        "scene_summary": summary,
+        "tags": tags or ["mountains", "trail", "valley", "golden hour"],
+        "subjects": ["hiker"],
+        "setting": "outdoor",
+        "lighting": "golden_hour",
+        "mood": ["serene", "warm"],
+        "dominant_colors": ["amber", "slate"],
+        "quality": {
+            "sharpness": "sharp",
+            "exposure": "balanced",
+            "framing": "strong",
+            "is_screenshot_or_doc": False,
+            "aesthetic_tier": 4,
+        },
+        "ocr_text": None,
+        "inferred_location": (
+            {
+                "landmark": "Dolomites Ridge",
+                "city": "Cortina",
+                "region": "Veneto",
+                "country": "Italy",
+                "confidence": loc_confidence,
+                "visual_cues": "Distinctive pale limestone peaks",
+            }
+            if with_location
+            else None
+        ),
+    }
+
+
+class _RecordingCloudTransport:
+    """Mock CloudTransport capturing prompts, uploaded proxy bytes, and returning deterministic JSON."""
+
+    def __init__(
+        self,
+        *,
+        vlm_payload: dict[str, Any] | None = None,
+        input_tokens: int = 1200,
+        output_tokens: int = 260,
+        models: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.vlm_payload = vlm_payload or _sample_vlm_payload()
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.models = models or [
+            {
+                "id": "gpt-4.1-mini",
+                "display_name": "GPT-4.1 Mini",
+                "supports_vision": True,
+                "supports_image_gen": False,
+            },
+            {
+                "id": "text-embedding-3-small",
+                "display_name": "Text Embedding 3 Small",
+                "supports_vision": False,
+                "supports_image_gen": False,
+            },
+        ]
+        self.calls: list[dict[str, Any]] = []
+
+    def generate_json(
+        self,
+        model_id: str,
+        prompt: str,
+        images: list[tuple[bytes, str]],
+        response_schema: dict[str, Any],
+    ) -> CloudJsonResponse:
+        self.calls.append(
+            {
+                "model_id": model_id,
+                "prompt": prompt,
+                "images": list(images),
+                "response_schema": response_schema,
+            }
+        )
+        if "tool_calls" in (response_schema.get("properties") or {}):
+            data: dict[str, Any] = {"answer": "OpenAI-compatible Ask summary."}
+        else:
+            data = dict(self.vlm_payload)
+        return CloudJsonResponse(
+            data=data,
+            input_tokens=self.input_tokens,
+            output_tokens=self.output_tokens,
+            http_status=200,
+        )
+
+    def generate_image_cleanup(
+        self,
+        model_id: str,
+        instruction: str,
+        image_bytes: bytes,
+        mime_type: str,
+        output_resolution: str,
+        reference_images: list[tuple[bytes, str]] | None = None,
+    ) -> CloudImageResponse:
+        raise NotImplementedError
+
+    def generate_image_synthesis(
+        self,
+        *,
+        model_id: str,
+        instruction: str,
+        images: list[tuple[bytes, str]],
+        output_resolution: str = "2K",
+        reference_images: list[tuple[bytes, str]] | None = None,
+    ) -> CloudImageResponse:
+        raise NotImplementedError
+
+    def list_models(self) -> list[dict[str, Any]]:
+        return list(self.models)
+
+    def test_key(self) -> tuple[bool, str]:
+        return True, "Mock cloud endpoint verified"
+
+
+# ============================================================================
+# 1. Migration 0010 Upgrade Test (VACUUM INTO, triggers, rows, settings, lane)
+# ============================================================================
+
+
+def test_migration_0010_upgrade_from_0009(tmp_path: Path) -> None:
+    """Upgrade 0009 -> 0010 creates VACUUM INTO backup, preserves rows/FKs/triggers & expands checks."""
+    real_migs = get_migrations_dir()
+    staged_migs = tmp_path / "migs"
+    staged_migs.mkdir()
+    for mig in sorted(real_migs.glob("000[1-9]_*.sql")):
+        (staged_migs / mig.name).write_text(mig.read_text(encoding="utf-8"), encoding="utf-8")
+
+    db_path = tmp_path / "catalog.db"
+    backups_dir = tmp_path / "backups"
+    db = Database(db_path)
+    try:
+        r1 = db.migrate(migrations_dir=staged_migs, backups_dir=backups_dir)
+        assert r1.current_version == 9
+
+        # Seed pre-0010 data across ai_model_configs, ai_approvals, jobs, ai_usage_ledger
+        with db.write_tx() as conn:
+            lib_id = int(
+                conn.execute(
+                    "INSERT INTO libraries (name, root_path) VALUES ('Pre10', '/tmp/pre10') RETURNING id"
+                ).fetchone()["id"]
+            )
+            asset_id = int(
+                conn.execute(
+                    """
+                    INSERT INTO assets (
+                        library_id, rel_path, dir_path, filename, stem, ext,
+                        media_type, mime_type,
+                        file_size, mtime_ns, captured_at_utc,
+                        captured_year, captured_month, captured_day
+                    )
+                    VALUES (?, 'a.jpg', '', 'a.jpg', 'a', '.jpg', 'photo', 'image/jpeg',
+                            1000, 1, '2025-05-01T10:00:00Z', 2025, 5, 1)
+                    RETURNING id
+                    """,
+                    (lib_id,),
+                ).fetchone()["id"]
+            )
+            conn.execute(
+                """
+                INSERT INTO ai_model_configs (provider, model_id, task_type, prompt_version, schema_version)
+                VALUES ('gemini', 'gemini-4-neon', 'cloud_critique', 'v1', 'v1')
+                """
+            )
+            approval_id = int(
+                conn.execute(
+                    """
+                    INSERT INTO ai_approvals (
+                        scope_type, operation_type, provider, model_id,
+                        proxy_tier, max_proxy_long_edge, asset_count, asset_ids_json,
+                        estimated_cost_usd, max_budget_usd, status
+                    )
+                    VALUES ('asset', 'cloud_edit_propose', 'gemini', 'gemini-4-neon',
+                            'vlm_1024', 1024, 1, ?, 0.01, 0.02, 'consumed')
+                    RETURNING id
+                    """,
+                    (json.dumps([asset_id]),),
+                ).fetchone()["id"]
+            )
+            job_id = int(
+                conn.execute(
+                    """
+                    INSERT INTO jobs (lane, job_type, asset_id, approval_id, dedupe_key, status)
+                    VALUES ('cloud_optin', 'cloud_edit_propose', ?, ?, 'pre_v10:job', 'succeeded')
+                    RETURNING id
+                    """,
+                    (asset_id, approval_id),
+                ).fetchone()["id"]
+            )
+            ledger_id = int(
+                conn.execute(
+                    """
+                    INSERT INTO ai_usage_ledger (
+                        approval_id, asset_id, job_id, provider, model_id,
+                        operation_type, estimated_cost_usd, status
+                    )
+                    VALUES (?, ?, ?, 'gemini', 'gemini-4-neon', 'cloud_edit_propose', 0.01, 'succeeded')
+                    RETURNING id
+                    """,
+                    (approval_id, asset_id, job_id),
+                ).fetchone()["id"]
+            )
+            # Ensure cloud_optin lane starts at 2 before 0010 bump
+            conn.execute(
+                "UPDATE pipeline_lanes SET concurrency_limit = 2 WHERE lane = 'cloud_optin'"
+            )
+
+        # Stage 0010 and upgrade
+        mig10 = real_migs / "0010_cloud_agnostic_and_bulk_tag.sql"
+        (staged_migs / mig10.name).write_text(mig10.read_text(encoding="utf-8"), encoding="utf-8")
+
+        r2 = db.migrate(migrations_dir=staged_migs, backups_dir=backups_dir)
+        assert r2.current_version == 10
+        assert r2.applied_versions == [10]
+        assert r2.backup_path is not None and r2.backup_path.is_file()
+
+        # Idempotent re-run applies nothing
+        r3 = db.migrate(migrations_dir=staged_migs, backups_dir=backups_dir)
+        assert r3.applied_versions == []
+        assert r3.current_version == 10
+
+        with db.read_conn() as conn:
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert conn.execute("SELECT COUNT(*) FROM ai_model_configs").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM ai_approvals").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM ai_usage_ledger").fetchone()[0] == 1
+
+            # Verify cloud_optin bumped to 4 and all 7 new app_settings seeded
+            lane_row = conn.execute(
+                "SELECT concurrency_limit FROM pipeline_lanes WHERE lane = 'cloud_optin'"
+            ).fetchone()
+            assert int(lane_row["concurrency_limit"]) == 4
+
+            all_cfg = settings_q.get_all_settings(conn)
+            assert all_cfg["cloud_provider"] == "gemini"
+            assert all_cfg["openai_compat_base_url"] == "https://api.openai.com/v1"
+            assert all_cfg["openai_compat_model"] == "gpt-4.1-mini"
+            assert all_cfg["openai_compat_input_price_per_m"] == "0.40"
+            assert all_cfg["openai_compat_output_price_per_m"] == "1.60"
+            assert all_cfg["cloud_tag_model"] == "gemini-3.8-flash"
+            assert all_cfg["cloud_concurrency"] == "4"
+
+        # Verify append-only triggers on ai_usage_ledger still abort UPDATE and DELETE
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"), db.write_tx() as conn:
+            conn.execute(
+                "UPDATE ai_usage_ledger SET status = 'failed' WHERE id = ?",
+                (ledger_id,),
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"), db.write_tx() as conn:
+            conn.execute("DELETE FROM ai_usage_ledger WHERE id = ?", (ledger_id,))
+
+        # Verify new CHECK constraints accept cloud_vlm_tag and openai_compat
+        with db.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO ai_model_configs (provider, model_id, task_type, prompt_version, schema_version)
+                VALUES ('openai_compat', 'gpt-4.1-mini', 'vlm_tag', 'v1', 'v1')
+                """
+            )
+            ap2 = int(
+                conn.execute(
+                    """
+                    INSERT INTO ai_approvals (
+                        scope_type, operation_type, provider, model_id,
+                        proxy_tier, max_proxy_long_edge, asset_count, asset_ids_json,
+                        estimated_cost_usd, max_budget_usd, status
+                    )
+                    VALUES ('batch', 'cloud_vlm_tag', 'openai_compat', 'gpt-4.1-mini',
+                            'vlm_1024', 1024, 1, '[1]', 0.001, 0.002, 'approved')
+                    RETURNING id
+                    """
+                ).fetchone()["id"]
+            )
+            conn.execute(
+                """
+                INSERT INTO jobs (lane, job_type, asset_id, approval_id, dedupe_key)
+                VALUES ('cloud_optin', 'cloud_vlm_tag', ?, ?, 'cloud_vlm_tag:test')
+                """,
+                (asset_id, ap2),
+            )
+    finally:
+        db.close()
+
+
+# ============================================================================
+# 2. Write-Only OpenAI-Compatible Secret Storage, Masking & Settings Round-Trip
+# ============================================================================
+
+
+def test_openai_compat_secret_write_only_and_settings_roundtrip(tmp_path: Path) -> None:
+    """openai_compat_api_key is write-only (0600 fallback), masked in GET, excluded in export."""
+    cfg = _make_config(tmp_path)
+    app = create_app(
+        config=cfg,
+        csrf_token="test-csrf-token",
+        use_keyring=False,
+        enable_theme_watcher=False,
+        pipeline_sse_interval_sec=0.0,
+        probe_llama_in_status=False,
+    )
+    headers = {"X-Mirrormere-CSRF": "test-csrf-token"}
+    raw_secret = "sk-proj-supersecret-openai-key-9876"
+
+    with TestClient(app) as client:
+        # Initially unconfigured
+        s0 = client.get("/api/settings")
+        assert s0.status_code == 200
+        d0 = s0.json()
+        assert d0["secrets"]["gemini_api_key"]["configured"] is False
+        assert d0["secrets"]["openai_compat_api_key"]["configured"] is False
+        assert d0["settings"]["cloud_provider"] == "gemini"
+        assert d0["settings"]["cloud_tag_model"] == "gemini-3.8-flash"
+        assert d0["settings"]["cloud_concurrency"] == "4"
+
+        # Save write-only OpenAI-compatible API key
+        put_resp = client.put(
+            "/api/settings/secrets/openai-compat-api-key",
+            json={"api_key": raw_secret},
+            headers=headers,
+        )
+        assert put_resp.status_code == 200
+        assert put_resp.json() == {"configured": True, "hint": "...9876"}
+        assert raw_secret not in put_resp.text
+
+        # Verify 0600 permissions on fallback file
+        fb_mode = stat.S_IMODE(cfg.secrets_fallback_path.stat().st_mode)
+        assert fb_mode == 0o600
+
+        # GET /api/settings returns masked hint only, never raw secret
+        s1 = client.get("/api/settings")
+        assert s1.status_code == 200
+        assert raw_secret not in s1.text
+        assert s1.json()["secrets"]["openai_compat_api_key"] == {
+            "configured": True,
+            "hint": "...9876",
+        }
+
+        # GET /api/settings/export never leaks secret and lists it in excluded_secrets
+        exp = client.get("/api/settings/export")
+        assert exp.status_code == 200
+        assert raw_secret not in exp.text
+        exp_json = exp.json()
+        assert "openai_compat_api_key" in exp_json["excluded_secrets"]
+        assert "openai_compat_api_key" not in exp_json["settings"]
+
+        # PATCH /api/settings updates cloud provider, custom OpenAI settings & cloud_concurrency
+        patch_resp = client.patch(
+            "/api/settings",
+            json={
+                "updates": {
+                    "cloud_provider": "openai_compat",
+                    "openai_compat_base_url": "https://openrouter.ai/api/v1",
+                    "openai_compat_model": "openai/gpt-4.1-mini",
+                    "openai_compat_input_price_per_m": "0.55",
+                    "openai_compat_output_price_per_m": "2.10",
+                    "cloud_tag_model": "gemini-3.8-flash",
+                    "cloud_concurrency": "6",
+                }
+            },
+            headers=headers,
+        )
+        assert patch_resp.status_code == 200
+        patched = patch_resp.json()["settings"]
+        assert patched["cloud_provider"] == "openai_compat"
+        assert patched["openai_compat_base_url"] == "https://openrouter.ai/api/v1"
+        assert patched["openai_compat_model"] == "openai/gpt-4.1-mini"
+        assert patched["cloud_concurrency"] == "6"
+
+        # Verify pipeline_lanes.concurrency_limit for cloud_optin updated to 6!
+        with app.state.db.read_conn() as rconn:
+            lane_row = rconn.execute(
+                "SELECT concurrency_limit FROM pipeline_lanes WHERE lane = 'cloud_optin'"
+            ).fetchone()
+            assert int(lane_row["concurrency_limit"]) == 6
+
+        # DELETE clears key
+        del_resp = client.delete(
+            "/api/settings/secrets/openai-compat-api-key",
+            headers=headers,
+        )
+        assert del_resp.status_code == 200
+        assert del_resp.json() == {"configured": False, "hint": None}
+
+
+# ============================================================================
+# 3. OpenAICompatCloudTransport Mocked HTTP Tests (json_schema + 400 fallback)
+# ============================================================================
+
+
+def test_openai_compat_transport_strict_schema_fallback_and_models() -> None:
+    """Test OpenAICompatCloudTransport: strict json_schema, 400->json_object retry, fences, tokens, /models."""
+    seen_requests: list[dict[str, Any]] = []
+    call_counter = {"chat": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("Authorization") == "Bearer sk-test-1234"
+        if request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "gpt-4.1-mini",
+                            "name": "GPT-4.1 Mini",
+                            "architecture": {"modality": "text+image->text"},
+                        },
+                        {
+                            "id": "custom/open-vision-7b",
+                            "architecture": {"input_modalities": ["text", "image"]},
+                        },
+                        {
+                            "id": "text-embedding-3-large",
+                            "architecture": {"input_modalities": ["text"]},
+                        },
+                    ]
+                },
+            )
+        if request.url.path.endswith("/chat/completions"):
+            body = json.loads(request.content.decode("utf-8"))
+            seen_requests.append(body)
+            call_counter["chat"] += 1
+            # First call on fallback test returns HTTP 400 to force json_object retry
+            if body.get("model") == "fallback-provider-model" and (
+                body.get("response_format", {}).get("type") == "json_schema"
+            ):
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "response_format type json_schema not supported"}},
+                )
+            # Return fenced JSON with exact token accounting
+            content = "```json\n" + json.dumps({"answer": "ok", "score": 9.5}) + "\n```"
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": content}}],
+                    "usage": {"prompt_tokens": 1450, "completion_tokens": 180},
+                },
+            )
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        transport = build_cloud_transport(
+            "openai_compat",
+            "sk-test-1234",
+            base_url="https://api.example.test/v1",
+            http_client=mock_client,
+        )
+        assert isinstance(transport, OpenAICompatCloudTransport)
+        assert isinstance(build_cloud_transport("gemini", "AIzaFakeKey"), GoogleGenAITransport)
+
+        # 1. test_key() & list_models()
+        valid, msg = transport.test_key()
+        assert valid is True
+        assert "3 models" in msg
+
+        models = transport.list_models()
+        by_id = {m["id"]: m for m in models}
+        assert by_id["gpt-4.1-mini"]["supports_vision"] is True
+        assert by_id["custom/open-vision-7b"]["supports_vision"] is True
+        assert by_id["text-embedding-3-large"]["supports_vision"] is False
+        assert len(models) == 3  # All models kept so any model ID can be picked
+
+        # 2. Strict json_schema call with base64 image data URI
+        resp1 = transport.generate_json(
+            "gpt-4.1-mini",
+            "Describe photo",
+            [(b"\xff\xd8\xff\xd9", "image/jpeg")],
+            {"type": "object", "required": ["answer"], "properties": {"answer": {"type": "string"}}},
+        )
+        assert resp1.data == {"answer": "ok", "score": 9.5}
+        assert resp1.input_tokens == 1450
+        assert resp1.output_tokens == 180
+        assert seen_requests[0]["response_format"]["type"] == "json_schema"
+        user_parts = seen_requests[0]["messages"][1]["content"]
+        assert user_parts[1]["type"] == "image_url"
+        assert user_parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+        # 3. Automatic 400 retry falling back from json_schema -> json_object
+        seen_requests.clear()
+        resp2 = transport.generate_json(
+            "fallback-provider-model",
+            "Describe photo",
+            [(b"\xff\xd8\xff\xd9", "image/jpeg")],
+            {"type": "object", "properties": {"answer": {"type": "string"}}},
+        )
+        assert resp2.data["answer"] == "ok"
+        assert len(seen_requests) == 2
+        assert seen_requests[0]["response_format"]["type"] == "json_schema"
+        assert seen_requests[1]["response_format"]["type"] == "json_object"
+    finally:
+        mock_client.close()
+
+
+def test_openai_compat_test_and_models_routes_respect_offline_mode(tmp_path: Path) -> None:
+    """POST /api/settings/secrets/openai-compat-api-key/test & /api/cloud/models/refresh honor offline_mode."""
+    cfg = _make_config(tmp_path)
+    mock_transport = _RecordingCloudTransport()
+    app = create_app(
+        config=cfg,
+        csrf_token="csrf-cloud-routes",
+        use_keyring=False,
+        enable_theme_watcher=False,
+        pipeline_sse_interval_sec=0.0,
+        probe_llama_in_status=False,
+        cloud_transport=mock_transport,
+    )
+    headers = {"X-Mirrormere-CSRF": "csrf-cloud-routes"}
+
+    with TestClient(app) as client:
+        # Missing key -> valid=False
+        r_missing = client.post(
+            "/api/settings/secrets/openai-compat-api-key/test",
+            json={"base_url": "https://openrouter.ai/api/v1"},
+            headers=headers,
+        )
+        assert r_missing.status_code == 200
+        assert r_missing.json()["valid"] is False
+
+        # Save key & test endpoint
+        client.put(
+            "/api/settings/secrets/openai-compat-api-key",
+            json={"api_key": "sk-test-route-9999"},
+            headers=headers,
+        )
+        r_ok = client.post(
+            "/api/settings/secrets/openai-compat-api-key/test",
+            json={"base_url": "https://openrouter.ai/api/v1"},
+            headers=headers,
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["valid"] is True
+
+        # Refresh models with explicit provider="openai_compat"
+        r_models = client.post(
+            "/api/cloud/models/refresh",
+            json={"provider": "openai_compat", "base_url": "https://openrouter.ai/api/v1"},
+            headers=headers,
+        )
+        assert r_models.status_code == 200
+        mdata = r_models.json()
+        assert mdata["provider"] == "openai_compat"
+        assert len(mdata["models"]) == 2
+        assert mdata["models"][0]["id"] == "gpt-4.1-mini"
+
+        # Enable offline_mode -> both routes blocked with HTTP 403
+        client.patch(
+            "/api/settings",
+            json={"updates": {"offline_mode": "true"}},
+            headers=headers,
+        )
+        r_off_test = client.post(
+            "/api/settings/secrets/openai-compat-api-key/test",
+            json={},
+            headers=headers,
+        )
+        assert r_off_test.status_code == 403
+        r_off_models = client.post(
+            "/api/cloud/models/refresh",
+            json={"provider": "openai_compat"},
+            headers=headers,
+        )
+        assert r_off_models.status_code == 403
+
+
+# ============================================================================
+# 4. Bulk Cloud Tagging (cloud_vlm_tag): Estimate, 12h TTL, 0-EXIF, Cancel Local
+# ============================================================================
+
+
+def test_cloud_vlm_tag_bulk_batch_exif_stripped_and_cancels_local_vlm(tmp_path: Path) -> None:
+    """Full cloud_vlm_tag flow: untagged-count, estimate, 12h TTL approval, 0-EXIF, vlm_annotations, local cancel."""
+    cfg = _make_config(tmp_path)
+    photos_dir = tmp_path / "photos"
+    mock_transport = _RecordingCloudTransport()
+    app = create_app(
+        config=cfg,
+        csrf_token="csrf-bulk-tag",
+        use_keyring=False,
+        enable_theme_watcher=False,
+        pipeline_sse_interval_sec=0.0,
+        probe_llama_in_status=False,
+        cloud_transport=mock_transport,
+    )
+    headers = {"X-Mirrormere-CSRF": "csrf-bulk-tag"}
+
+    with TestClient(app) as client:
+        db: Database = app.state.db
+        _, asset_ids = _seed_library_and_assets(
+            db,
+            photos_dir,
+            [
+                {"filename": "old_2023.jpg", "year": 2023, "month": 4, "day": 10, "has_gps": False},
+                {"filename": "mid_2024.jpg", "year": 2024, "month": 8, "day": 12, "has_gps": False},
+                {"filename": "new_2025_a.jpg", "year": 2025, "month": 6, "day": 1, "has_gps": True},
+                {"filename": "new_2025_b.jpg", "year": 2025, "month": 6, "day": 2, "has_gps": False},
+                {"filename": "new_2025_c.jpg", "year": 2025, "month": 6, "day": 3, "has_gps": False},
+            ],
+        )
+        # Put 2 photos in a manual collection for collection_id filter check
+        with db.write_tx() as conn:
+            col = collections_q.create_collection(
+                conn, CollectionCreate(name="Summer 2025", kind="manual")
+            )
+            collections_q.add_collection_items(conn, col.id, [asset_ids[2], asset_ids[3]])
+            # Enqueue pending local vlm_tag jobs for all 5 photos
+            for aid in asset_ids:
+                jobs_q.enqueue_job(
+                    conn,
+                    lane="vlm_local",
+                    job_type="vlm_tag",
+                    dedupe_key=f"vlm_tag:{aid}:v1",
+                    priority=100,
+                    asset_id=aid,
+                )
+
+        # Configure OpenAI-compatible provider + write-only key
+        client.put(
+            "/api/settings/secrets/openai-compat-api-key",
+            json={"api_key": "sk-bulk-tag-key-4321"},
+            headers=headers,
+        )
+        client.patch(
+            "/api/settings",
+            json={
+                "updates": {
+                    "cloud_provider": "openai_compat",
+                    "openai_compat_model": "gpt-4.1-mini",
+                }
+            },
+            headers=headers,
+        )
+
+        # 1. GET /api/cloud/untagged-count (global, year_filter, collection_id)
+        u_all = client.get("/api/cloud/untagged-count")
+        assert u_all.status_code == 200
+        assert u_all.json()["untagged_count"] == 5
+
+        u_2025 = client.get("/api/cloud/untagged-count?year_filter=2025")
+        assert u_2025.status_code == 200
+        assert u_2025.json()["untagged_count"] == 3
+
+        u_col = client.get(f"/api/cloud/untagged-count?collection_id={col.id}")
+        assert u_col.status_code == 200
+        assert u_col.json()["untagged_count"] == 2
+
+        # 2. POST /api/cloud/estimate with empty asset_ids & batch_limit=3 -> newest 3 untagged!
+        est_resp = client.post(
+            "/api/cloud/estimate",
+            json={"operation_type": "cloud_vlm_tag", "batch_limit": 3},
+            headers=headers,
+        )
+        assert est_resp.status_code == 200
+        est = est_resp.json()
+        assert est["provider"] == "openai_compat"
+        assert "OpenAI-Compatible" in est["provider_label"]
+        assert est["model_id"] == "gpt-4.1-mini"
+        assert est["untagged_total"] == 5
+        assert est["asset_count"] == 3
+        # Newest 3 are asset_ids[4], asset_ids[3], asset_ids[2]
+        assert est["asset_ids"] == [asset_ids[4], asset_ids[3], asset_ids[2]]
+        assert est["api_key_configured"] is True
+        assert est["exif_stripped"] is True
+        assert est["estimated_cost_usd"] > 0.0
+
+        # 3. POST /api/cloud/approve (async queue, 12-hour TTL, enqueued_count=3)
+        now_before = datetime.now(UTC)
+        ap_resp = client.post(
+            "/api/cloud/approve",
+            json={
+                "operation_type": "cloud_vlm_tag",
+                "batch_limit": 3,
+                "user_confirmed": True,
+                "sync_execute": False,
+            },
+            headers=headers,
+        )
+        assert ap_resp.status_code == 200
+        ap = ap_resp.json()
+        assert ap["provider"] == "openai_compat"
+        assert ap["enqueued_count"] == 3
+        assert ap["status"] == "approved"
+        expires_dt = datetime.fromisoformat(ap["expires_at"].replace("Z", "+00:00"))
+        ttl_hours = (expires_dt - now_before).total_seconds() / 3600.0
+        assert 11.8 <= ttl_hours <= 12.2
+
+        # Execute 1st cloud_vlm_tag job and verify approval stays 'approved' (NOT consumed early!)
+        processed_one = run_worker_once(
+            db,
+            cfg,
+            lanes=("cloud_optin",),
+            max_jobs=1,
+            cloud_transport=mock_transport,
+        )
+        assert processed_one == 1
+        with db.read_conn() as rconn:
+            ap_mid = rconn.execute(
+                "SELECT status FROM ai_approvals WHERE id = ?", (ap["approval_id"],)
+            ).fetchone()
+            assert ap_mid["status"] == "approved"
+
+        # Execute remaining 2 cloud_vlm_tag jobs
+        processed_rest = run_worker_once(
+            db,
+            cfg,
+            lanes=("cloud_optin",),
+            max_jobs=10,
+            cloud_transport=mock_transport,
+        )
+        assert processed_rest == 2
+        assert len(mock_transport.calls) == 3
+
+        # 4. Verify 0 EXIF / 0 GPS tags on uploaded proxy bytes via real exiftool!
+        uploaded_bytes, uploaded_mime = mock_transport.calls[0]["images"][0]
+        assert uploaded_mime == "image/jpeg"
+        probe_path = tmp_path / "uploaded_proxy.jpg"
+        probe_path.write_bytes(uploaded_bytes)
+        exif_meta = _run_exiftool_json(probe_path)
+        for key in exif_meta:
+            assert not key.startswith("EXIF:"), f"Leaked EXIF tag: {key}"
+            assert not key.startswith("GPS:"), f"Leaked GPS tag: {key}"
+            assert not key.startswith("XMP:"), f"Leaked XMP tag: {key}"
+            assert not key.startswith("IPTC:"), f"Leaked IPTC tag: {key}"
+
+        # 5. Verify DB state: vlm_annotations, GPS precedence, search docs, text_embed, cancelled local jobs!
+        with db.read_conn() as rconn:
+            # Approval now consumed after all 3 jobs completed
+            ap_done = rconn.execute(
+                "SELECT status FROM ai_approvals WHERE id = ?", (ap["approval_id"],)
+            ).fetchone()
+            assert ap_done["status"] == "consumed"
+
+            # Untagged count dropped from 5 -> 2!
+            assert edits_q.count_untagged_assets(rconn) == 2
+
+            # Check vlm_annotations + ai_model_configs provenance
+            ann_rows = rconn.execute(
+                """
+                SELECT va.asset_id, va.scene_summary, mc.provider, mc.model_id
+                FROM vlm_annotations va
+                JOIN ai_model_configs mc ON mc.id = va.model_config_id
+                WHERE va.is_active = 1
+                ORDER BY va.asset_id ASC
+                """
+            ).fetchall()
+            assert len(ann_rows) == 3
+            assert all(r["provider"] == "openai_compat" for r in ann_rows)
+            assert all(r["model_id"] == "gpt-4.1-mini" for r in ann_rows)
+
+            # GPS precedence: asset_ids[2] had exif_gps (Paris) -> MUST NOT be overwritten!
+            gps_loc = rconn.execute(
+                "SELECT source, display_path FROM asset_locations WHERE asset_id = ?",
+                (asset_ids[2],),
+            ).fetchone()
+            assert gps_loc["source"] == "exif_gps"
+            assert gps_loc["display_path"] == "France > Paris"
+
+            # Non-GPS asset_ids[4] -> SHOULD receive vlm_inferred location (confidence 0.88 >= 0.75)
+            inf_loc = rconn.execute(
+                "SELECT source, display_path, confidence FROM asset_locations WHERE asset_id = ?",
+                (asset_ids[4],),
+            ).fetchone()
+            assert inf_loc is not None
+            assert inf_loc["source"] == "vlm_inferred"
+            assert "Italy" in inf_loc["display_path"]
+
+            # Search docs synced & text_embed jobs enqueued
+            for aid in (asset_ids[2], asset_ids[3], asset_ids[4]):
+                sdoc = rconn.execute(
+                    "SELECT vlm_description FROM asset_search_docs WHERE asset_id = ?",
+                    (aid,),
+                ).fetchone()
+                assert sdoc is not None and "mountain trail" in sdoc["vlm_description"]
+                te = rconn.execute(
+                    "SELECT status FROM jobs WHERE asset_id = ? AND job_type = 'text_embed'",
+                    (aid,),
+                ).fetchone()
+                assert te is not None and te["status"] == "queued"
+
+            # Duplicate local queued vlm_tag jobs MUST be cancelled for the 3 cloud-tagged photos,
+            # while the 2 untouched photos remain queued for Local AI!
+            for aid in (asset_ids[2], asset_ids[3], asset_ids[4]):
+                loc_job = rconn.execute(
+                    "SELECT status, error_code FROM jobs WHERE asset_id = ? AND job_type = 'vlm_tag'",
+                    (aid,),
+                ).fetchone()
+                assert loc_job["status"] == "cancelled"
+                assert loc_job["error_code"] == "SUPERSEDED_BY_CLOUD_VLM"
+
+            for aid in (asset_ids[0], asset_ids[1]):
+                loc_job = rconn.execute(
+                    "SELECT status FROM jobs WHERE asset_id = ? AND job_type = 'vlm_tag'",
+                    (aid,),
+                ).fetchone()
+                assert loc_job["status"] == "queued"
+
+            # Append-only usage ledger recorded 3 succeeded rows under openai_compat
+            ledger_rows = rconn.execute(
+                "SELECT provider, model_id, operation_type, status, input_tokens, output_tokens, estimated_cost_usd "
+                "FROM ai_usage_ledger ORDER BY id ASC"
+            ).fetchall()
+            assert len(ledger_rows) == 3
+            assert all(r["provider"] == "openai_compat" for r in ledger_rows)
+            assert all(r["operation_type"] == "cloud_vlm_tag" for r in ledger_rows)
+            assert all(r["status"] == "succeeded" for r in ledger_rows)
+            assert all(r["input_tokens"] == 1200 and r["output_tokens"] == 260 for r in ledger_rows)
+            assert all(r["estimated_cost_usd"] > 0.0 for r in ledger_rows)
+
+
+# ============================================================================
+# 5. Hard Budget Stop Mid-Batch (blocked_budget logged in append-only ledger)
+# ============================================================================
+
+
+def test_cloud_vlm_tag_hard_budget_stop_mid_batch(tmp_path: Path) -> None:
+    """When monthly spend hits the cap mid-batch, remaining jobs stop & log blocked_budget."""
+    cfg = _make_config(tmp_path)
+    db = Database(cfg.catalog_db_path)
+    try:
+        db.migrate(backups_dir=cfg.backups_dir)
+        photos_dir = tmp_path / "photos"
+        _, asset_ids = _seed_library_and_assets(
+            db,
+            photos_dir,
+            [
+                {"filename": "b1.jpg", "year": 2025, "month": 7, "day": 1},
+                {"filename": "b2.jpg", "year": 2025, "month": 7, "day": 2},
+                {"filename": "b3.jpg", "year": 2025, "month": 7, "day": 3},
+            ],
+        )
+        set_secret(
+            GEMINI_API_KEY_NAME,
+            "AIzaSyBudgetTestKey00000000000000001234",
+            data_dir=cfg.data_dir,
+            use_keyring=False,
+        )
+
+        # Estimate batch of 3 with gemini-3.8-flash, then set monthly budget tight enough
+        # for estimate approval, while photo #1's actual token usage consumes the full budget!
+        with db.write_tx() as conn:
+            est = edits_q.estimate_cloud_operation(
+                conn,
+                CloudEstimateRequest(
+                    operation_type="cloud_vlm_tag",
+                    provider="gemini",
+                    batch_limit=3,
+                ),
+                data_dir=cfg.data_dir,
+                use_keyring=False,
+            )
+            assert est.asset_count == 3
+            # Budget comfortably covers the pre-flight estimate (~$0.0062)
+            tight_budget = round(est.estimated_cost_usd * 1.2, 6)
+            settings_q.patch_settings(
+                conn, {"cloud_monthly_budget_usd": str(tight_budget)}
+            )
+            approval = edits_q.create_cloud_approval_and_job(
+                conn,
+                CloudApproveRequest(
+                    operation_type="cloud_vlm_tag",
+                    provider="gemini",
+                    batch_limit=3,
+                    user_confirmed=True,
+                    sync_execute=False,
+                ),
+                data_dir=cfg.data_dir,
+                use_keyring=False,
+            )
+            assert approval.enqueued_count == 3
+
+        # Mock transport reports heavy token usage on photo #1 so actual spend >= tight_budget!
+        expensive_transport = _RecordingCloudTransport(
+            input_tokens=10_000,  # $0.0075 at $0.75/1M > tight_budget
+            output_tokens=2_000,  # $0.0075 at $3.75/1M
+        )
+        run_worker_once(
+            db,
+            cfg,
+            lanes=("cloud_optin",),
+            max_jobs=10,
+            cloud_transport=expensive_transport,
+            retry_delay_ms=60_000,
+        )
+
+        # Transport MUST only have been called ONCE (photo #1); photos #2 & #3 blocked pre-network!
+        assert len(expensive_transport.calls) == 1
+
+        with db.read_conn() as rconn:
+            rows = rconn.execute(
+                "SELECT status, provider, operation_type, estimated_cost_usd "
+                "FROM ai_usage_ledger ORDER BY id ASC"
+            ).fetchall()
+            statuses = [r["status"] for r in rows]
+            assert statuses[0] == "succeeded"
+            assert statuses.count("blocked_budget") == 2
+            assert all(r["provider"] == "gemini" for r in rows)
+            assert all(r["operation_type"] == "cloud_vlm_tag" for r in rows)
+    finally:
+        db.close()
+
+
+# ============================================================================
+# 6. Provider-Aware Pricing, Image Op Defaulting & OpenAI-Compat Cloud Ask
+# ============================================================================
+
+
+def test_provider_pricing_custom_fallback_and_cloud_ask_openai_compat(tmp_path: Path) -> None:
+    """Verify built-in OpenAI pricing, custom rate fallback, Gemini-only image ops & cloud_ask."""
+    cfg = _make_config(tmp_path)
+    db = Database(cfg.catalog_db_path)
+    try:
+        db.migrate(backups_dir=cfg.backups_dir)
+        photos_dir = tmp_path / "photos"
+        _, asset_ids = _seed_library_and_assets(
+            db, photos_dir, [{"filename": "ask_1.jpg", "year": 2025, "month": 8, "day": 5}]
+        )
+        set_secret(
+            OPENAI_COMPAT_API_KEY_NAME,
+            "sk-ask-compat-key-5555",
+            data_dir=cfg.data_dir,
+            use_keyring=False,
+        )
+
+        with db.write_tx() as conn:
+            settings_q.patch_settings(
+                conn,
+                {
+                    "cloud_provider": "openai_compat",
+                    "openai_compat_model": "custom/vision-xl",
+                    "openai_compat_input_price_per_m": "1.25",
+                    "openai_compat_output_price_per_m": "5.00",
+                },
+            )
+            # Built-in gpt-4o pricing ($2.50 / $10.00)
+            assert edits_q.resolve_text_pricing_per_m(conn, "openai_compat", "gpt-4o") == (2.50, 10.00)
+            assert edits_q.resolve_text_pricing_per_m(conn, "openai_compat", "gpt-4.1-mini") == (0.40, 1.60)
+            # Unknown custom model falls back to user-configured rates
+            assert edits_q.resolve_text_pricing_per_m(
+                conn, "openai_compat", "custom/vision-xl"
+            ) == (1.25, 5.00)
+
+            # Image cleanup defaults to Gemini even when active cloud_provider is openai_compat
+            cleanup_est = edits_q.estimate_cloud_operation(
+                conn,
+                CloudEstimateRequest(operation_type="cloud_cleanup_nano", asset_ids=[asset_ids[0]]),
+                data_dir=cfg.data_dir,
+                use_keyring=False,
+            )
+            assert cleanup_est.provider == "gemini"
+            assert cleanup_est.api_key_configured is False
+
+            # Explicit provider="openai_compat" on cloud_cleanup_nano is refused cleanly
+            with pytest.raises(edits_q.CloudGuardrailError) as exc_info:
+                edits_q.create_cloud_approval_and_job(
+                    conn,
+                    CloudApproveRequest(
+                        operation_type="cloud_cleanup_nano",
+                        provider="openai_compat",
+                        asset_ids=[asset_ids[0]],
+                        user_confirmed=True,
+                    ),
+                    data_dir=cfg.data_dir,
+                    use_keyring=False,
+                )
+            assert exc_info.value.code == "CLOUD_PROVIDER_UNSUPPORTED"
+
+            # cloud_ask approves & runs with openai_compat and records provider='openai_compat'
+            ask_approval = edits_q.create_cloud_approval_and_job(
+                conn,
+                CloudApproveRequest(
+                    operation_type="cloud_ask",
+                    instruction="Find my best photos from August 2025",
+                    user_confirmed=True,
+                ),
+                data_dir=cfg.data_dir,
+                use_keyring=False,
+            )
+            assert ask_approval.provider == "openai_compat"
+
+        mock_transport = _RecordingCloudTransport(input_tokens=800, output_tokens=200)
+        ask_resp = run_ask_agent(
+            db,
+            cfg,
+            AskRequest(
+                question="Find my best photos from August 2025",
+                provider="cloud",
+                approval_id=ask_approval.approval_id,
+            ),
+            cloud_transport=mock_transport,
+        )
+        assert "OpenAI-compatible Ask summary" in ask_resp.answer
+
+        with db.read_conn() as rconn:
+            ledger = rconn.execute(
+                "SELECT provider, model_id, operation_type, status, estimated_cost_usd "
+                "FROM ai_usage_ledger WHERE approval_id = ?",
+                (ask_approval.approval_id,),
+            ).fetchone()
+            assert ledger is not None
+            assert ledger["provider"] == "openai_compat"
+            assert ledger["model_id"] == "custom/vision-xl"
+            assert ledger["operation_type"] == "cloud_ask"
+            assert ledger["status"] == "succeeded"
+            # 800 * 1.25 / 1M + 200 * 5.00 / 1M = 0.001 + 0.001 = 0.002
+            assert ledger["estimated_cost_usd"] == pytest.approx(0.002, abs=1e-6)
+    finally:
+        db.close()

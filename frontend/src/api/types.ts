@@ -214,6 +214,7 @@ export interface PipelineLaneStatus {
   circuit_state: 'closed' | 'open' | 'half_open' | string;
   queued: number;
   running: number;
+  succeeded?: number;
   failed: number;
 }
 
@@ -258,6 +259,7 @@ export interface SettingsResponse {
   settings: Record<string, string>;
   secrets: {
     gemini_api_key: SecretStatus;
+    openai_compat_api_key?: SecretStatus;
   };
   hardware_profile: HardwareProfile;
 }
@@ -784,13 +786,16 @@ export interface XmpExportResult {
   skipped_foreign: string[];
 }
 
+export type CloudProvider = 'gemini' | 'openai_compat';
+
 export type CloudOperationType =
   | 'cloud_burst_score'
   | 'cloud_edit_propose'
   | 'cloud_cleanup_nano'
   | 'cloud_book_curate'
   | 'cloud_synthesize_best'
-  | 'cloud_ask';
+  | 'cloud_ask'
+  | 'cloud_vlm_tag';
 
 export type CloudOutputResolution = '1K' | '2K' | '4K';
 
@@ -807,6 +812,10 @@ export interface LikenessReferenceOut {
 export interface CloudEstimateRequest {
   operation_type: CloudOperationType;
   asset_ids: number[];
+  provider?: CloudProvider;
+  batch_limit?: number;
+  year_filter?: number | null;
+  collection_id?: number | null;
   base_asset_id?: number | null;
   burst_group_id?: number;
   book_id?: number;
@@ -822,6 +831,9 @@ export interface CloudEstimateRequest {
 
 export interface CloudEstimateResponse {
   operation_type: CloudOperationType;
+  provider?: CloudProvider;
+  provider_label?: string;
+  untagged_total?: number;
   model_id: string;
   asset_count: number;
   asset_ids: number[];
@@ -857,8 +869,19 @@ export interface CloudApprovalOut {
   model_id: string;
   proxy_tier: string;
   max_proxy_long_edge: number;
+  provider?: CloudProvider;
+  enqueued_count?: number;
   variant_id?: number | null;
   variant_url?: string | null;
+}
+
+export interface CloudModelsRefreshRequest {
+  provider?: CloudProvider;
+  base_url?: string;
+}
+
+export interface CloudUntaggedCountResponse {
+  untagged_count: number;
 }
 
 export interface CloudLedgerEntryOut {

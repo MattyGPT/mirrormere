@@ -886,4 +886,96 @@ describe('PipelineDrawer & ThemeProvider', () => {
       'false',
     );
   });
+
+  it('displays per-lane Done count via FlashNumber and per-lane progress bar when tasks exist', () => {
+    vi.useFakeTimers();
+
+    const statusWithDone: PipelineStatusResponse = {
+      lanes: [
+        {
+          lane: 'face_cpu',
+          state: 'running',
+          concurrency_limit: 4,
+          circuit_state: 'closed',
+          queued: 250,
+          running: 4,
+          succeeded: 746,
+          failed: 0,
+        },
+        {
+          lane: 'ocr_cpu',
+          state: 'running',
+          concurrency_limit: 2,
+          circuit_state: 'closed',
+          queued: 0,
+          running: 0,
+          succeeded: 0,
+          failed: 0,
+        },
+      ],
+      counts: { queued: 250, running: 4, succeeded: 746, failed: 0, dead_letter: 0 },
+      llama_status: {
+        reachable: true,
+        base_url: 'http://127.0.0.1:1234',
+        loaded_models: [],
+        active_model: null,
+      },
+      offline_mode: false,
+    };
+
+    const { rerender } = render(
+      <PipelineDrawer
+        open
+        status={statusWithDone}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+      />,
+    );
+
+    // face_cpu shows Done count (746) and progress bar (746 / 1000 = 74.6%)
+    const faceDone = screen.getByTestId('pipeline-lane-face_cpu-done');
+    expect(faceDone).toHaveTextContent('746');
+    expect(faceDone).toHaveAttribute('data-flashing', 'false');
+    const faceProgress = screen.getByTestId('pipeline-lane-face_cpu-progress');
+    expect(faceProgress).toHaveTextContent('74.6%');
+    expect(
+      within(faceProgress).getByRole('progressbar', { name: 'Face Detection progress' }),
+    ).toHaveAttribute('aria-valuenow', '75');
+
+    // ocr_cpu has 0 total work -> Done shows 0 and no progress bar
+    expect(screen.getByTestId('pipeline-lane-ocr_cpu-done')).toHaveTextContent('0');
+    expect(screen.queryByTestId('pipeline-lane-ocr_cpu-progress')).not.toBeInTheDocument();
+
+    // Increment face_cpu succeeded -> Done flashes green and updates percentage
+    rerender(
+      <PipelineDrawer
+        open
+        status={{
+          ...statusWithDone,
+          lanes: [
+            { ...statusWithDone.lanes[0]!, queued: 240, running: 4, succeeded: 756 },
+            statusWithDone.lanes[1]!,
+          ],
+          counts: { queued: 240, running: 4, succeeded: 756, failed: 0, dead_letter: 0 },
+        }}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('pipeline-lane-face_cpu-done')).toHaveTextContent('756');
+    expect(screen.getByTestId('pipeline-lane-face_cpu-done')).toHaveAttribute(
+      'data-flashing',
+      'true',
+    );
+    expect(screen.getByTestId('pipeline-lane-face_cpu-progress')).toHaveTextContent('75.6%');
+  });
 });
