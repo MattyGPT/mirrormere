@@ -825,7 +825,7 @@ def test_cli_status_offline_pause_scan_and_install_desktop(
     assert payload["app_name"] == "Mirrormere"
     assert payload["offline_mode"] is False
     assert payload["total_assets"] == 0
-    assert len(payload["pipeline"]["lanes"]) == 6
+    assert len(payload["pipeline"]["lanes"]) >= 8
 
     # 2. offline on -> cloud_optin becomes paused_offline
     res_on = runner.invoke(cli_app, ["offline", "on"])

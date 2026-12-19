@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { ArrowLeft, Calendar, Compass, MapPin, RefreshCw } from 'lucide-react';
 import { apiClient } from '../api/client';
-import type { AssetSummary, CollectionOut } from '../api/types';
+import type { AssetSummary, CollectionOut, TripRoutePoint } from '../api/types';
+import { TripRouteMap } from '../components/TripRouteMap';
 
 interface TripsViewProps {
   onOpenLoupeWithAssets: (assets: AssetSummary[], index: number) => void;
@@ -34,6 +35,7 @@ export function TripsView({ onOpenLoupeWithAssets }: TripsViewProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedTrip, setSelectedTrip] = useState<CollectionOut | null>(null);
   const [tripAssets, setTripAssets] = useState<AssetSummary[]>([]);
+  const [tripRoutePoints, setTripRoutePoints] = useState<TripRoutePoint[]>([]);
   const [loadingTripAssets, setLoadingTripAssets] = useState(false);
 
   const loadTrips = async () => {
@@ -69,11 +71,17 @@ export function TripsView({ onOpenLoupeWithAssets }: TripsViewProps) {
   const openTrip = async (trip: CollectionOut) => {
     setSelectedTrip(trip);
     setLoadingTripAssets(true);
+    setTripRoutePoints([]);
     try {
-      const res = await apiClient.getCollectionAssets(trip.id, { limit: 120 });
-      setTripAssets(res.items ?? []);
+      const [assetsRes, routeRes] = await Promise.all([
+        apiClient.getCollectionAssets(trip.id, { limit: 120 }),
+        apiClient.getTripRoute(trip.id).catch(() => null),
+      ]);
+      setTripAssets(assetsRes.items ?? []);
+      setTripRoutePoints(routeRes?.points ?? []);
     } catch {
       setTripAssets([]);
+      setTripRoutePoints([]);
     } finally {
       setLoadingTripAssets(false);
     }
@@ -104,7 +112,19 @@ export function TripsView({ onOpenLoupeWithAssets }: TripsViewProps) {
           </span>
         </header>
 
-        <div className="flex-1 overflow-y-auto p-4">
+        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          {tripRoutePoints.length > 0 && (
+            <TripRouteMap
+              points={tripRoutePoints}
+              onSelectPoint={(pt) => {
+                const idx = tripAssets.findIndex((a) => a.id === pt.asset_id);
+                if (idx >= 0) {
+                  onOpenLoupeWithAssets(tripAssets, idx);
+                }
+              }}
+            />
+          )}
+
           {loadingTripAssets ? (
             <div className="text-xs font-mono-tabular text-[var(--mm-fg-muted)] py-8 text-center">
               Loading trip photos…

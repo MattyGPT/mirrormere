@@ -7,6 +7,7 @@ export type NavView =
   | 'people'
   | 'collections'
   | 'trips'
+  | 'map'
   | 'books'
   | 'on_this_day'
   | 'duplicates';
@@ -32,6 +33,7 @@ export interface VimRouterCallbacks {
   onToggleInspector?: () => void;
   onTogglePlay?: () => void;
   onToggleFaces?: () => void;
+  onToggleFacesZoom?: () => void;
   onToggleEdit?: () => void;
   onToggleCompare?: () => void;
   onUndo?: () => void;
@@ -187,6 +189,11 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
           cb.onNavigateView?.('trips');
           return;
         }
+        if (key === 'm') {
+          event.preventDefault();
+          cb.onNavigateView?.('map');
+          return;
+        }
         if (key === 'b') {
           event.preventDefault();
           cb.onNavigateView?.('books');
@@ -307,6 +314,10 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
           case 'f':
             event.preventDefault();
             cb.onToggleFaces?.();
+            return;
+          case 'z':
+            event.preventDefault();
+            cb.onToggleFacesZoom?.();
             return;
           case 'e':
             event.preventDefault();

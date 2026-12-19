@@ -8,7 +8,9 @@ import {
   Film,
   FolderPlus,
   HelpCircle,
+  Images,
   Layers,
+  MapPin,
   Search,
   Settings,
   Sparkles,
@@ -71,6 +73,7 @@ interface TimelineViewProps {
   onClearHybridSearch?: () => void;
   manualCollections?: CollectionOut[];
   onAddSelectedToCollection?: (collectionId: number, assetId: number) => Promise<void> | void;
+  onFindSimilar?: (asset: AssetSummary) => void;
 }
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -128,6 +131,7 @@ export function TimelineView({
   onClearHybridSearch,
   manualCollections = [],
   onAddSelectedToCollection,
+  onFindSimilar,
 }: TimelineViewProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(1280);
@@ -570,6 +574,30 @@ export function TimelineView({
                 People: {activeSearch.person_ids.length} selected
               </span>
             )}
+            {activeSearch.min_aesthetic !== null && (
+              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
+                Quality {activeSearch.min_aesthetic}+
+              </span>
+            )}
+            {activeSearch.exclude_blinks && (
+              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-warning)]/50 text-[var(--mm-warning)] rounded text-[11px]">
+                Blinks Hidden
+              </span>
+            )}
+            {activeSearch.exclude_clutter && (
+              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
+                Clutter Hidden
+              </span>
+            )}
+            {activeSearch.bbox && (
+              <span
+                data-testid="timeline-map-area-pill"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-accent)]/60 text-[var(--mm-accent)] rounded text-[11px]"
+              >
+                <MapPin className="w-3 h-3" />
+                <span>Map Area</span>
+              </span>
+            )}
             {searchMeta && (
               <span className="inline-flex items-center gap-1 font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
                 <Clock className="w-3 h-3" />
@@ -769,26 +797,43 @@ export function TimelineView({
                               )}
                             </div>
 
-                            {/* Top-right Pick / Reject Badge */}
-                            {asset.flag !== 'none' && (
-                              <div
-                                className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full flex items-center justify-center shadow"
-                                style={{
-                                  backgroundColor:
-                                    asset.flag === 'pick'
-                                      ? 'var(--mm-success)'
-                                      : 'var(--mm-danger)',
-                                  color: '#11121a',
-                                }}
-                                title={asset.flag === 'pick' ? 'Picked' : 'Rejected'}
-                              >
-                                {asset.flag === 'pick' ? (
-                                  <Check className="w-3 h-3 stroke-[3]" />
-                                ) : (
-                                  <X className="w-3 h-3 stroke-[3]" />
-                                )}
-                              </div>
-                            )}
+                            {/* Top-right Quick Hover Find Similar + Pick / Reject Badge */}
+                            <div className="absolute top-1.5 right-1.5 flex items-center gap-1">
+                              {onFindSimilar && asset.media_type !== 'video' && (
+                                <button
+                                  type="button"
+                                  data-testid={`tile-find-similar-${asset.id}`}
+                                  aria-label={`Find similar to ${asset.filename}`}
+                                  title="Find Visually Similar"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onFindSimilar(asset);
+                                  }}
+                                  className="opacity-0 group-hover:opacity-100 focus:opacity-100 w-6 h-6 rounded-full bg-black/75 hover:bg-[var(--mm-accent)] text-white hover:text-[#11121a] border border-white/20 flex items-center justify-center shadow transition-all"
+                                >
+                                  <Images className="w-3 h-3" />
+                                </button>
+                              )}
+                              {asset.flag !== 'none' && (
+                                <div
+                                  className="w-5 h-5 rounded-full flex items-center justify-center shadow"
+                                  style={{
+                                    backgroundColor:
+                                      asset.flag === 'pick'
+                                        ? 'var(--mm-success)'
+                                        : 'var(--mm-danger)',
+                                    color: '#11121a',
+                                  }}
+                                  title={asset.flag === 'pick' ? 'Picked' : 'Rejected'}
+                                >
+                                  {asset.flag === 'pick' ? (
+                                    <Check className="w-3 h-3 stroke-[3]" />
+                                  ) : (
+                                    <X className="w-3 h-3 stroke-[3]" />
+                                  )}
+                                </div>
+                              )}
+                            </div>
 
                             {/* Bottom Metadata / Rating Strip */}
                             <div

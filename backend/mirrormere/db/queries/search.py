@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 
 from mirrormere.db.queries.assets import row_to_summary, sanitize_fts_query
+from mirrormere.db.queries.visual_search import search_visual_embeddings
 from mirrormere.models import (
     SearchFacetsResponse,
     SearchMode,
@@ -365,6 +366,10 @@ def _build_filter_clauses(
     quality_framing: str | None = None,
     tag: str | None = None,
     person_ids: list[int] | None = None,
+    min_aesthetic: float | None = None,
+    exclude_blinks: bool = False,
+    exclude_clutter: bool = False,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> tuple[list[str], list[Any]]:
     where: list[str] = ["a.status = 'active'", "a.primary_asset_id IS NULL"]
     params: list[Any] = []
@@ -457,6 +462,33 @@ def _build_filter_clauses(
         )
         params.append(pid)
 
+    if min_aesthetic is not None:
+        where.append("a.aesthetic_score >= ?")
+        params.append(float(min_aesthetic))
+
+    if exclude_blinks:
+        where.append(
+            "NOT EXISTS (SELECT 1 FROM face_detections fd_b WHERE fd_b.asset_id = a.id AND fd_b.is_blinking = 1)"
+        )
+
+    if exclude_clutter:
+        where.append("a.is_clutter_candidate = 0")
+
+    if bbox is not None:
+        b_min_lat, b_max_lat, b_min_lon, b_max_lon = bbox
+        if b_min_lat > b_max_lat:
+            b_min_lat, b_max_lat = b_max_lat, b_min_lat
+        if b_min_lon > b_max_lon:
+            b_min_lon, b_max_lon = b_max_lon, b_min_lon
+        where.append(
+            """a.id IN (
+                SELECT asset_id FROM rtree_asset_gps
+                WHERE max_lat >= ? AND min_lat <= ?
+                  AND max_lon >= ? AND min_lon <= ?
+            )"""
+        )
+        params.extend([float(b_min_lat), float(b_max_lat), float(b_min_lon), float(b_max_lon)])
+
     return where, params
 
 
@@ -541,6 +573,40 @@ def _build_vec_hits_cte(
     return cte, [query_vector, _RRF_CANDIDATE_LIMIT, *vec_meta_params]
 
 
+def _build_visual_hits_cte(
+    conn: sqlite3.Connection,
+    visual_query_vector: bytes,
+    *,
+    library_id: int | None,
+    year_min: int | None,
+    year_max: int | None,
+    media_type: str | None,
+) -> tuple[str, list[Any]]:
+    """Return (vis_hits_cte_body_sql, params) from vec_image_embeddings (BLAS >5k or vec0 <=5k)."""
+    hits = search_visual_embeddings(
+        conn,
+        visual_query_vector,
+        top_k=_RRF_CANDIDATE_LIMIT,
+        year_min=year_min,
+        year_max=year_max,
+        library_id=library_id,
+        media_type=media_type,
+    )
+    if not hits:
+        return (
+            "vis_hits(asset_id, vis_sim, vis_rnk) AS (SELECT NULL, NULL, NULL WHERE 0)",
+            [],
+        )
+    placeholders = ",".join("(?, ?, ?)" for _ in hits)
+    params: list[Any] = []
+    for rank, (aid, sim) in enumerate(hits, start=1):
+        params.extend([aid, sim, rank])
+    return (
+        f"vis_hits(asset_id, vis_sim, vis_rnk) AS (VALUES {placeholders})",
+        params,
+    )
+
+
 _ASSET_SELECT_COLS = """
     a.id,
     a.library_id,
@@ -558,6 +624,8 @@ _ASSET_SELECT_COLS = """
     COALESCE(bg.frame_count, 1) AS burst_count,
     a.sharpness_score,
     a.file_size,
+    a.aesthetic_score,
+    a.is_clutter_candidate,
     l.city_name,
     l.admin1_name,
     l.country_name,
@@ -569,6 +637,10 @@ _ASSET_SELECT_COLS = """
     d.location_text AS doc_location_text,
     d.tags_text AS doc_tags_text,
     d.ocr_text AS doc_ocr_text,
+    EXISTS (
+        SELECT 1 FROM face_detections fd_b
+        WHERE fd_b.asset_id = a.id AND fd_b.is_blinking = 1
+    ) AS has_blinking_face,
     EXISTS (
         SELECT 1 FROM asset_pairs ap
         WHERE ap.primary_asset_id = a.id
@@ -606,6 +678,7 @@ def hybrid_search(
     q: str | None = None,
     mode: str = "hybrid",
     query_vector: bytes | None = None,
+    visual_query_vector: bytes | None = None,
     year_min: int | None = None,
     year_max: int | None = None,
     camera: str | None = None,
@@ -622,29 +695,35 @@ def hybrid_search(
     tag: str | None = None,
     library_id: int | None = None,
     person_ids: list[int] | None = None,
+    min_aesthetic: float | None = None,
+    exclude_blinks: bool = False,
+    exclude_clutter: bool = False,
+    bbox: tuple[float, float, float, float] | None = None,
     limit: int = 120,
     cursor: str | None = None,
     k_rrf: float = 60.0,
 ) -> SearchResponse:
-    """Execute single-pass Pattern A RRF hybrid search (FTS5 BM25 + vector cosine + SQL filters)."""
+    """Execute single-pass RRF hybrid search (FTS5 BM25 + text vector + 512-d visual vector + SQL filters)."""
     t0 = time.perf_counter()
     clamped_limit = max(1, min(int(limit), 500))
     offset = _decode_offset_cursor(cursor)
 
     fts_expr = sanitize_fts_query(q) if (q and q.strip()) else None
     query_tokens = _QUERY_TOKEN_RE.findall(q.strip()) if (q and q.strip()) else []
-    has_vec = query_vector is not None and len(query_vector) > 0
+    has_text_vec = query_vector is not None and len(query_vector) > 0
+    has_visual_vec = visual_query_vector is not None and len(visual_query_vector) > 0
+    has_any_vec = has_text_vec or has_visual_vec
 
     req_mode = mode if mode in ("hybrid", "keyword", "semantic") else "hybrid"
     effective_mode: SearchMode
     if req_mode == "semantic":
-        effective_mode = "semantic" if has_vec else ("keyword" if fts_expr else "filter")
+        effective_mode = "semantic" if has_any_vec else ("keyword" if fts_expr else "filter")
     elif req_mode == "keyword":
         effective_mode = "keyword" if fts_expr else "filter"
     else:
-        if fts_expr and has_vec:
+        if fts_expr and has_any_vec:
             effective_mode = "hybrid"
-        elif has_vec:
+        elif has_any_vec:
             effective_mode = "semantic"
         elif fts_expr:
             effective_mode = "keyword"
@@ -668,6 +747,10 @@ def hybrid_search(
         quality_framing=quality_framing,
         tag=tag,
         person_ids=person_ids,
+        min_aesthetic=min_aesthetic,
+        exclude_blinks=exclude_blinks,
+        exclude_clutter=exclude_clutter,
+        bbox=bbox,
     )
     where_sql = " AND ".join(filter_where)
 
@@ -690,15 +773,42 @@ def hybrid_search(
     filter_joins_sql = "\n            ".join(filter_joins)
 
     if effective_mode == "hybrid":
-        assert fts_expr is not None and query_vector is not None
-        vec_cte, vec_params = _build_vec_hits_cte(
-            conn,
-            query_vector,
-            library_id=library_id,
-            year_min=year_min,
-            year_max=year_max,
-            media_type=media_type,
-        )
+        assert fts_expr is not None
+        extra_ctes: list[str] = []
+        extra_params: list[Any] = []
+        union_branches: list[str] = [
+            "SELECT asset_id, kw_rnk AS rnk, kw_rnk, NULL AS sem_rnk, NULL AS vis_rnk FROM fts_hits"
+        ]
+        if has_text_vec and query_vector is not None:
+            vec_cte, vec_params = _build_vec_hits_cte(
+                conn,
+                query_vector,
+                library_id=library_id,
+                year_min=year_min,
+                year_max=year_max,
+                media_type=media_type,
+            )
+            extra_ctes.append(vec_cte)
+            extra_params.extend(vec_params)
+            union_branches.append(
+                "SELECT asset_id, sem_rnk AS rnk, NULL AS kw_rnk, sem_rnk, NULL AS vis_rnk FROM vec_hits"
+            )
+        if has_visual_vec and visual_query_vector is not None:
+            vis_cte, vis_params = _build_visual_hits_cte(
+                conn,
+                visual_query_vector,
+                library_id=library_id,
+                year_min=year_min,
+                year_max=year_max,
+                media_type=media_type,
+            )
+            extra_ctes.append(vis_cte)
+            extra_params.extend(vis_params)
+            union_branches.append(
+                "SELECT asset_id, vis_rnk AS rnk, NULL AS kw_rnk, NULL AS sem_rnk, vis_rnk FROM vis_hits"
+            )
+        extra_ctes_sql = ",\n            ".join(extra_ctes)
+        union_sql = "\n                    UNION ALL\n                    ".join(union_branches)
         page_sql = f"""
             WITH fts_raw AS (
                 SELECT
@@ -715,17 +825,16 @@ def hybrid_search(
                     ROW_NUMBER() OVER (ORDER BY bm25_score ASC, asset_id DESC) AS kw_rnk
                 FROM fts_raw
             ),
-            {vec_cte},
+            {extra_ctes_sql},
             fused AS (
                 SELECT
                     asset_id,
                     SUM(1.0 / (? + rnk)) AS rrf_score,
                     MIN(kw_rnk) AS keyword_rank,
-                    MIN(sem_rnk) AS semantic_rank
+                    MIN(sem_rnk) AS semantic_rank,
+                    MIN(vis_rnk) AS visual_rank
                 FROM (
-                    SELECT asset_id, kw_rnk AS rnk, kw_rnk, NULL AS sem_rnk FROM fts_hits
-                    UNION ALL
-                    SELECT asset_id, sem_rnk AS rnk, NULL AS kw_rnk, sem_rnk FROM vec_hits
+                    {union_sql}
                 )
                 GROUP BY asset_id
             ),
@@ -735,6 +844,7 @@ def hybrid_search(
                     f.rrf_score AS score,
                     f.keyword_rank,
                     f.semantic_rank,
+                    f.visual_rank,
                     a.captured_at_utc,
                     COUNT(*) OVER() AS _total_count
                 FROM fused f
@@ -749,6 +859,7 @@ def hybrid_search(
                 ph.score,
                 ph.keyword_rank,
                 ph.semantic_rank,
+                ph.visual_rank,
                 ph._total_count
             FROM page_hits ph
             JOIN assets a ON a.id = ph.asset_id
@@ -757,7 +868,7 @@ def hybrid_search(
         """
         rows = conn.execute(
             page_sql,
-            [fts_expr, *vec_params, float(k_rrf), *filter_params, clamped_limit + 1, offset],
+            [fts_expr, *extra_params, float(k_rrf), *filter_params, clamped_limit + 1, offset],
         ).fetchall()
 
     elif effective_mode == "keyword":
@@ -784,6 +895,7 @@ def hybrid_search(
                     (1.0 / (? + f.kw_rnk)) AS score,
                     f.kw_rnk AS keyword_rank,
                     NULL AS semantic_rank,
+                    NULL AS visual_rank,
                     COUNT(*) OVER() AS _total_count
                 FROM fts_hits f
                 JOIN assets a ON a.id = f.asset_id
@@ -797,6 +909,7 @@ def hybrid_search(
                 ph.score,
                 ph.keyword_rank,
                 ph.semantic_rank,
+                ph.visual_rank,
                 ph._total_count
             FROM page_hits ph
             JOIN assets a ON a.id = ph.asset_id
@@ -809,47 +922,158 @@ def hybrid_search(
         ).fetchall()
 
     elif effective_mode == "semantic":
-        assert query_vector is not None
-        vec_cte, vec_params = _build_vec_hits_cte(
-            conn,
-            query_vector,
-            library_id=library_id,
-            year_min=year_min,
-            year_max=year_max,
-            media_type=media_type,
-        )
-        page_sql = f"""
-            WITH {vec_cte},
-            page_hits AS (
-                SELECT
-                    vh.asset_id,
-                    vh.distance,
-                    MAX(0.0, 1.0 - vh.distance) AS score,
-                    NULL AS keyword_rank,
-                    vh.sem_rnk AS semantic_rank,
-                    COUNT(*) OVER() AS _total_count
-                FROM vec_hits vh
-                JOIN assets a ON a.id = vh.asset_id
-                {filter_joins_sql}
-                WHERE {where_sql}
-                ORDER BY vh.distance ASC, a.captured_at_utc DESC, a.id DESC
-                LIMIT ? OFFSET ?
+        if has_text_vec and has_visual_vec:
+            assert query_vector is not None and visual_query_vector is not None
+            vec_cte, vec_params = _build_vec_hits_cte(
+                conn,
+                query_vector,
+                library_id=library_id,
+                year_min=year_min,
+                year_max=year_max,
+                media_type=media_type,
             )
-            SELECT
-                {_ASSET_SELECT_COLS},
-                ph.score,
-                ph.keyword_rank,
-                ph.semantic_rank,
-                ph._total_count
-            FROM page_hits ph
-            JOIN assets a ON a.id = ph.asset_id
-            {_ASSET_JOINS}
-            ORDER BY ph.distance ASC, a.captured_at_utc DESC, a.id DESC
-        """
-        rows = conn.execute(
-            page_sql,
-            [*vec_params, *filter_params, clamped_limit + 1, offset],
-        ).fetchall()
+            vis_cte, vis_params = _build_visual_hits_cte(
+                conn,
+                visual_query_vector,
+                library_id=library_id,
+                year_min=year_min,
+                year_max=year_max,
+                media_type=media_type,
+            )
+            page_sql = f"""
+                WITH {vec_cte},
+                {vis_cte},
+                fused AS (
+                    SELECT
+                        asset_id,
+                        SUM(1.0 / (? + rnk)) AS rrf_score,
+                        MIN(sem_rnk) AS semantic_rank,
+                        MIN(vis_rnk) AS visual_rank
+                    FROM (
+                        SELECT asset_id, sem_rnk AS rnk, sem_rnk, NULL AS vis_rnk FROM vec_hits
+                        UNION ALL
+                        SELECT asset_id, vis_rnk AS rnk, NULL AS sem_rnk, vis_rnk FROM vis_hits
+                    )
+                    GROUP BY asset_id
+                ),
+                page_hits AS (
+                    SELECT
+                        f.asset_id,
+                        f.rrf_score AS score,
+                        NULL AS keyword_rank,
+                        f.semantic_rank,
+                        f.visual_rank,
+                        COUNT(*) OVER() AS _total_count
+                    FROM fused f
+                    JOIN assets a ON a.id = f.asset_id
+                    {filter_joins_sql}
+                    WHERE {where_sql}
+                    ORDER BY f.rrf_score DESC, a.captured_at_utc DESC, a.id DESC
+                    LIMIT ? OFFSET ?
+                )
+                SELECT
+                    {_ASSET_SELECT_COLS},
+                    ph.score,
+                    ph.keyword_rank,
+                    ph.semantic_rank,
+                    ph.visual_rank,
+                    ph._total_count
+                FROM page_hits ph
+                JOIN assets a ON a.id = ph.asset_id
+                {_ASSET_JOINS}
+                ORDER BY ph.score DESC, a.captured_at_utc DESC, a.id DESC
+            """
+            rows = conn.execute(
+                page_sql,
+                [*vec_params, *vis_params, float(k_rrf), *filter_params, clamped_limit + 1, offset],
+            ).fetchall()
+        elif has_text_vec:
+            assert query_vector is not None
+            vec_cte, vec_params = _build_vec_hits_cte(
+                conn,
+                query_vector,
+                library_id=library_id,
+                year_min=year_min,
+                year_max=year_max,
+                media_type=media_type,
+            )
+            page_sql = f"""
+                WITH {vec_cte},
+                page_hits AS (
+                    SELECT
+                        vh.asset_id,
+                        vh.distance,
+                        MAX(0.0, 1.0 - vh.distance) AS score,
+                        NULL AS keyword_rank,
+                        vh.sem_rnk AS semantic_rank,
+                        NULL AS visual_rank,
+                        COUNT(*) OVER() AS _total_count
+                    FROM vec_hits vh
+                    JOIN assets a ON a.id = vh.asset_id
+                    {filter_joins_sql}
+                    WHERE {where_sql}
+                    ORDER BY vh.distance ASC, a.captured_at_utc DESC, a.id DESC
+                    LIMIT ? OFFSET ?
+                )
+                SELECT
+                    {_ASSET_SELECT_COLS},
+                    ph.score,
+                    ph.keyword_rank,
+                    ph.semantic_rank,
+                    ph.visual_rank,
+                    ph._total_count
+                FROM page_hits ph
+                JOIN assets a ON a.id = ph.asset_id
+                {_ASSET_JOINS}
+                ORDER BY ph.distance ASC, a.captured_at_utc DESC, a.id DESC
+            """
+            rows = conn.execute(
+                page_sql,
+                [*vec_params, *filter_params, clamped_limit + 1, offset],
+            ).fetchall()
+        else:
+            assert visual_query_vector is not None
+            vis_cte, vis_params = _build_visual_hits_cte(
+                conn,
+                visual_query_vector,
+                library_id=library_id,
+                year_min=year_min,
+                year_max=year_max,
+                media_type=media_type,
+            )
+            page_sql = f"""
+                WITH {vis_cte},
+                page_hits AS (
+                    SELECT
+                        vh.asset_id,
+                        vh.vis_sim AS score,
+                        NULL AS keyword_rank,
+                        NULL AS semantic_rank,
+                        vh.vis_rnk AS visual_rank,
+                        COUNT(*) OVER() AS _total_count
+                    FROM vis_hits vh
+                    JOIN assets a ON a.id = vh.asset_id
+                    {filter_joins_sql}
+                    WHERE {where_sql}
+                    ORDER BY vh.vis_rnk ASC, a.captured_at_utc DESC, a.id DESC
+                    LIMIT ? OFFSET ?
+                )
+                SELECT
+                    {_ASSET_SELECT_COLS},
+                    ph.score,
+                    ph.keyword_rank,
+                    ph.semantic_rank,
+                    ph.visual_rank,
+                    ph._total_count
+                FROM page_hits ph
+                JOIN assets a ON a.id = ph.asset_id
+                {_ASSET_JOINS}
+                ORDER BY ph.visual_rank ASC, a.captured_at_utc DESC, a.id DESC
+            """
+            rows = conn.execute(
+                page_sql,
+                [*vis_params, *filter_params, clamped_limit + 1, offset],
+            ).fetchall()
 
     else:
         page_sql = f"""
@@ -858,6 +1082,7 @@ def hybrid_search(
                 1.0 AS score,
                 NULL AS keyword_rank,
                 NULL AS semantic_rank,
+                NULL AS visual_rank,
                 COUNT(*) OVER() AS _total_count
             FROM assets a
             {_ASSET_JOINS}
@@ -882,6 +1107,9 @@ def hybrid_search(
                 keyword_rank=kw_rank,
                 semantic_rank=(
                     int(row["semantic_rank"]) if row["semantic_rank"] is not None else None
+                ),
+                visual_rank=(
+                    int(row["visual_rank"]) if row["visual_rank"] is not None else None
                 ),
                 snippet=_build_snippet(row, query_tokens) if kw_rank is not None else None,
             )

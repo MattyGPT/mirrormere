@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import {
   BookmarkPlus,
   Clock,
+  EyeOff,
   Filter,
+  MapPin,
   Search,
   Sparkles,
   Star,
@@ -36,6 +38,10 @@ export interface ActiveHybridSearch {
   quality_exposure: string | null;
   tag: string | null;
   person_ids: number[];
+  min_aesthetic: number | null;
+  exclude_blinks: boolean;
+  exclude_clutter: boolean;
+  bbox: string | null;
 }
 
 export const EMPTY_HYBRID_SEARCH: ActiveHybridSearch = {
@@ -53,6 +59,10 @@ export const EMPTY_HYBRID_SEARCH: ActiveHybridSearch = {
   quality_exposure: null,
   tag: null,
   person_ids: [],
+  min_aesthetic: null,
+  exclude_blinks: false,
+  exclude_clutter: false,
+  bbox: null,
 };
 
 export function hasActiveHybridCriteria(s: ActiveHybridSearch): boolean {
@@ -69,7 +79,11 @@ export function hasActiveHybridCriteria(s: ActiveHybridSearch): boolean {
       s.quality_sharpness ||
       s.quality_exposure ||
       s.tag ||
-      s.person_ids.length > 0,
+      s.person_ids.length > 0 ||
+      s.min_aesthetic !== null ||
+      s.exclude_blinks ||
+      s.exclude_clutter ||
+      s.bbox,
   );
 }
 
@@ -91,6 +105,12 @@ export function buildSmartAstFromSearch(s: ActiveHybridSearch): SmartQueryAst {
     rules.push({ field: 'quality_exposure', op: 'eq', value: s.quality_exposure });
   }
   if (s.tag) rules.push({ field: 'tag', op: 'eq', value: s.tag });
+  if (s.min_aesthetic !== null) {
+    rules.push({ field: 'aesthetic_score', op: 'gte', value: s.min_aesthetic });
+  }
+  if (s.bbox) {
+    rules.push({ field: 'bbox', op: 'eq', value: s.bbox });
+  }
   for (const pid of s.person_ids) {
     rules.push({ field: 'person', op: 'eq', value: pid });
   }
@@ -181,6 +201,10 @@ export function SearchCommandBar({
         tag: draft.tag,
         library_id: libraryId,
         person_ids: draft.person_ids.length > 0 ? draft.person_ids : undefined,
+        min_aesthetic: draft.min_aesthetic,
+        exclude_blinks: draft.exclude_blinks || undefined,
+        exclude_clutter: draft.exclude_clutter || undefined,
+        bbox: draft.bbox,
         limit: 120,
       };
       apiClient
@@ -495,6 +519,85 @@ export function SearchCommandBar({
                 Well-Exposed
               </button>
             </div>
+          </div>
+
+          {/* Sprint 2A: Aesthetic Quality Score, Blink & Clutter Culling Filters + Map Area Pill */}
+          <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[var(--mm-border)]/50">
+            <div className="flex items-center gap-1" role="group" aria-label="Quality Score">
+              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] mr-1">
+                Quality Score:
+              </span>
+              {(
+                [
+                  { value: null, label: 'Any' },
+                  { value: 7, label: '7+' },
+                  { value: 8, label: '8+' },
+                ] as Array<{ value: number | null; label: string }>
+              ).map((opt) => {
+                const active = draft.min_aesthetic === opt.value;
+                return (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setDraft({ ...draft, min_aesthetic: opt.value })}
+                    className={`px-2 py-0.5 font-mono-tabular text-[11px] border mm-radius transition-colors ${
+                      active
+                        ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] font-medium'
+                        : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              aria-pressed={draft.exclude_blinks}
+              onClick={() => setDraft({ ...draft, exclude_blinks: !draft.exclude_blinks })}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border mm-radius transition-colors ${
+                draft.exclude_blinks
+                  ? 'border-[var(--mm-warning)] bg-[var(--mm-warning)]/18 text-[var(--mm-warning)] font-medium'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <EyeOff className="w-3 h-3" />
+              <span>Hide Blinking Shots</span>
+            </button>
+
+            <button
+              type="button"
+              aria-pressed={draft.exclude_clutter}
+              onClick={() => setDraft({ ...draft, exclude_clutter: !draft.exclude_clutter })}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border mm-radius transition-colors ${
+                draft.exclude_clutter
+                  ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/18 text-[var(--mm-accent)] font-medium'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <Sparkles className="w-3 h-3" />
+              <span>Hide Clutter &amp; Screenshots</span>
+            </button>
+
+            {draft.bbox && (
+              <span
+                data-testid="search-map-area-pill"
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] mm-radius"
+              >
+                <MapPin className="w-3 h-3" />
+                <span>Map Area</span>
+                <button
+                  type="button"
+                  aria-label="Clear Map Area filter"
+                  onClick={() => setDraft({ ...draft, bbox: null })}
+                  className="ml-0.5 hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
           </div>
 
           {/* People Multi-Select Chips (AND filter) */}

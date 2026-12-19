@@ -24,6 +24,7 @@ from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries.assets import sync_asset_search_doc
 from mirrormere.db.queries.jobs import enqueue_job
+from mirrormere.db.queries.map_ocr import delete_asset_gps_rtree, upsert_asset_gps_rtree
 from mirrormere.worker.handlers.scanner import (
     detect_pairs_for_library,
     format_utc_iso,
@@ -991,6 +992,11 @@ def extract_metadata(
             ),
         )
 
+        if norm["gps_lat"] is not None and norm["gps_lon"] is not None:
+            upsert_asset_gps_rtree(wconn, asset_id, norm["gps_lat"], norm["gps_lon"])
+        else:
+            delete_asset_gps_rtree(wconn, asset_id)
+
         if norm["apple_content_id"]:
             detect_pairs_for_library(wconn, int(row["library_id"]))
 
@@ -1066,3 +1072,6 @@ def extract_metadata(
                 )
 
     return norm
+
+
+extract_metadata_for_asset = extract_metadata

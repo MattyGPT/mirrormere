@@ -59,6 +59,16 @@ const CANONICAL_LANES: Array<{ lane: LaneName; label: string; desc: string }> = 
     desc: 'Finds and groups faces privately on your processor (no GPU memory used)',
   },
   {
+    lane: 'visual_embed_cpu',
+    label: 'Visual Search Index',
+    desc: 'Enables instant visual search & similar photos',
+  },
+  {
+    lane: 'ocr_cpu',
+    label: 'Text Recognition (OCR)',
+    desc: 'Reads text inside signs, menus & screenshots',
+  },
+  {
     lane: 'vlm_local',
     label: 'Local AI Tagging',
     desc: 'Describes scenes and adds searchable tags using your local AI model',

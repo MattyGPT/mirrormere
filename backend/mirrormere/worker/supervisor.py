@@ -37,12 +37,20 @@ SUPERVISOR_DEFAULT_LANES: tuple[str, ...] = (
     "ui_urgent",
     "ingest_fast",
     "thumbs",
+    "visual_embed_cpu",
     "face_cpu",
+    "ocr_cpu",
     "vlm_local",
     "cloud_optin",
 )
 
-BATTERY_GOVERNED_LANES: tuple[str, ...] = ("face_cpu", "vlm_local")
+BATTERY_GOVERNED_LANES: tuple[str, ...] = (
+    "visual_embed_cpu",
+    "face_cpu",
+    "ocr_cpu",
+    "vlm_local",
+)
+_BATTERY_PAUSED_LANES: tuple[str, ...] = BATTERY_GOVERNED_LANES
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +158,9 @@ class WorkerSupervisor:
         http_client: httpx.Client | None = None,
         geonames_db_path: Path | None = None,
         embedder: Callable[[str], Any] | None = None,
+        visual_image_embedder: Callable[[Path], Any] | None = None,
+        visual_text_embedder: Callable[[str], Any] | None = None,
+        ocr_engine: Callable[[Any], Any] | None = None,
         face_engine: FaceEngine | None = None,
         cloud_transport: CloudTransport | None = None,
         health_provider: Callable[[], SystemHealthOut] | None = None,
@@ -169,6 +180,9 @@ class WorkerSupervisor:
         self._http_client = http_client
         self._geonames_db_path = geonames_db_path
         self._embedder = embedder
+        self._visual_image_embedder = visual_image_embedder
+        self._visual_text_embedder = visual_text_embedder
+        self._ocr_engine = ocr_engine
         self._face_engine = face_engine
         self._cloud_transport = cloud_transport
         self._health_provider: Callable[[], SystemHealthOut] = (
@@ -516,6 +530,9 @@ class WorkerSupervisor:
                 http_client=self._http_client,
                 geonames_db_path=self._geonames_db_path,
                 embedder=self._embedder,
+                visual_image_embedder=self._visual_image_embedder,
+                visual_text_embedder=self._visual_text_embedder,
+                ocr_engine=self._ocr_engine,
                 face_engine=self._face_engine,
                 cloud_transport=self._cloud_transport,
             )

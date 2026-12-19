@@ -68,6 +68,9 @@ export interface AssetSummary {
   burst_group_id?: number | null;
   burst_count?: number;
   sharpness_score?: number | null;
+  aesthetic_score?: number | null;
+  is_clutter_candidate?: boolean;
+  has_blinking_face?: boolean;
 }
 
 export interface AssetListResponse {
@@ -91,6 +94,10 @@ export interface AssetQueryParams {
   month?: number | null;
   collapse_bursts?: boolean;
   person_ids?: number[] | null;
+  min_aesthetic?: number | null;
+  exclude_blinks?: boolean;
+  exclude_clutter?: boolean;
+  bbox?: string | null;
 }
 
 export interface TimelineBucket {
@@ -163,6 +170,8 @@ export interface AssetDetail extends AssetSummary {
   active_edit_stack?: EditStackOut | null;
   variants?: AssetVariantOut[];
   edit_proposals?: EditProposalOut[];
+  ocr_full_text?: string | null;
+  ocr_blocks?: OcrBlockOut[];
 }
 
 export interface AssetPatchRequest {
@@ -177,6 +186,8 @@ export type LaneName =
   | 'ingest_fast'
   | 'thumbs'
   | 'face_cpu'
+  | 'visual_embed_cpu'
+  | 'ocr_cpu'
   | 'vlm_local'
   | 'cloud_optin';
 
@@ -299,6 +310,10 @@ export interface SearchQueryParams {
   tag?: string | null;
   library_id?: number | null;
   person_ids?: number[] | null;
+  min_aesthetic?: number | null;
+  exclude_blinks?: boolean;
+  exclude_clutter?: boolean;
+  bbox?: string | null;
   limit?: number;
   cursor?: string | null;
 }
@@ -307,6 +322,7 @@ export interface SearchResultItem extends AssetSummary {
   score?: number;
   keyword_rank?: number | null;
   semantic_rank?: number | null;
+  visual_rank?: number | null;
   snippet?: string | null;
 }
 
@@ -430,7 +446,9 @@ export type SmartRuleField =
   | 'quality_framing'
   | 'has_vlm'
   | 'person'
-  | 'text';
+  | 'text'
+  | 'bbox'
+  | 'aesthetic_score';
 
 export type SmartRuleOp = 'eq' | 'neq' | 'gte' | 'lte' | 'contains' | 'in';
 
@@ -530,6 +548,10 @@ export interface FaceDetectionOut {
   cluster_id: number | null;
   crop_url: string | null;
   is_exemplar: boolean;
+  ear_min?: number | null;
+  eye_sharpness?: number | null;
+  smile_score?: number | null;
+  is_blinking?: boolean;
 }
 
 export interface PersonPrototypeOut {
@@ -1063,4 +1085,75 @@ export interface BrowseDirectoryResponse {
   quick_links: FsQuickLink[];
   entries: FsDirectoryEntry[];
   native_picker_available: boolean;
+}
+
+// ============================================================================
+// Sprint 2A: Visual Similarity, Offline Map, Trip Routes & On-Demand OCR
+// ============================================================================
+
+export interface SimilarAssetItem extends AssetSummary {
+  similarity: number;
+}
+
+export interface SimilarPhotosResponse {
+  source_asset_id: number;
+  items: SimilarAssetItem[];
+  query_ms: number;
+}
+
+export interface MapClusterOut {
+  id: string;
+  lat: number;
+  lon: number;
+  count: number;
+  is_cluster: boolean;
+  asset_id: number | null;
+  cover_micro_url: string | null;
+  bbox: [number, number, number, number];
+  place_label: string | null;
+}
+
+export interface MapClustersResponse {
+  clusters: MapClusterOut[];
+  total_in_viewport: number;
+  total_geotagged: number;
+}
+
+export interface MapClustersQueryParams {
+  min_lat?: number;
+  max_lat?: number;
+  min_lon?: number;
+  max_lon?: number;
+  zoom?: number;
+  library_id?: number | null;
+  year_min?: number | null;
+  year_max?: number | null;
+}
+
+export interface TripRoutePoint {
+  asset_id: number;
+  lat: number;
+  lon: number;
+  captured_at: string | null;
+  place_label: string | null;
+  micro_url: string;
+}
+
+export interface TripRouteResponse {
+  collection_id: number;
+  points: TripRoutePoint[];
+}
+
+export interface OcrBlockOut {
+  text: string;
+  confidence: number;
+  box?: number[][];
+}
+
+export interface AssetOcrResponse {
+  asset_id: number;
+  full_text: string;
+  blocks: OcrBlockOut[];
+  model_version: string;
+  updated_at: string;
 }

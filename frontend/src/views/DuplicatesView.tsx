@@ -12,6 +12,7 @@ import {
   Sparkles,
   Users,
   Wand2,
+  ZoomIn,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type {
@@ -22,12 +23,14 @@ import type {
   DuplicateGroupOut,
   DuplicateGroupType,
   DuplicateResolveAction,
+  FaceDetectionOut,
 } from '../api/types';
 import { BeforeAfterSlider } from '../components/BeforeAfterSlider';
 import {
   type CloudApprovalLaunch,
   CloudApprovalModal,
 } from '../components/CloudApprovalModal';
+import { FacesZoomStrip } from '../components/FacesZoomStrip';
 import { formatCloudModelName } from '../utils/labels';
 
 interface DuplicatesViewProps {
@@ -103,6 +106,9 @@ export function DuplicatesView({
   const [selectedByGroup, setSelectedByGroup] = useState<Record<string, number[]>>({});
   const [baseByGroup, setBaseByGroup] = useState<Record<string, number>>({});
   const [guidanceByGroup, setGuidanceByGroup] = useState<Record<string, string>>({});
+  const [facesStripOpenByGroup, setFacesStripOpenByGroup] = useState<Record<string, boolean>>({});
+  const [facesByAsset, setFacesByAsset] = useState<Record<number, FaceDetectionOut[]>>({});
+  const [loadingFacesAssetIds, setLoadingFacesAssetIds] = useState<Record<number, boolean>>({});
 
   // Standalone fallback modal when rendered without App-level onOpenCloudApproval
   const [localCloudLaunch, setLocalCloudLaunch] = useState<CloudApprovalLaunch | null>(null);
@@ -178,6 +184,37 @@ export function DuplicatesView({
         : [...current, memberId];
       return { ...prev, [group.group_key]: nextIds };
     });
+  };
+
+  const toggleGroupFacesStrip = (group: DuplicateGroupOut) => {
+    const nextOpen = !facesStripOpenByGroup[group.group_key];
+    setFacesStripOpenByGroup((prev) => ({ ...prev, [group.group_key]: nextOpen }));
+    if (!nextOpen) return;
+
+    const toFetch = group.members.filter(
+      (m) => m.face_count > 0 && facesByAsset[m.id] === undefined && !loadingFacesAssetIds[m.id],
+    );
+    if (toFetch.length === 0) return;
+
+    setLoadingFacesAssetIds((prev) => {
+      const next = { ...prev };
+      for (const m of toFetch) next[m.id] = true;
+      return next;
+    });
+
+    for (const member of toFetch) {
+      apiClient
+        .getAssetFaces(member.id)
+        .then((res) => {
+          setFacesByAsset((prev) => ({ ...prev, [member.id]: res.faces ?? [] }));
+        })
+        .catch(() => {
+          setFacesByAsset((prev) => ({ ...prev, [member.id]: [] }));
+        })
+        .finally(() => {
+          setLoadingFacesAssetIds((prev) => ({ ...prev, [member.id]: false }));
+        });
+    }
   };
 
   const handlePickBest = async (
@@ -472,6 +509,21 @@ export function DuplicatesView({
                   </div>
 
                   <div className="flex items-center gap-1.5">
+                    {group.members.some((m) => m.face_count > 0) && (
+                      <button
+                        type="button"
+                        aria-pressed={Boolean(facesStripOpenByGroup[group.group_key])}
+                        onClick={() => toggleGroupFacesStrip(group)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] border mm-radius transition-colors ${
+                          facesStripOpenByGroup[group.group_key]
+                            ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                            : 'border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)]'
+                        }`}
+                      >
+                        <ZoomIn className="w-3 h-3" />
+                        <span>Faces Close-Up</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={isBusy}
@@ -618,6 +670,15 @@ export function DuplicatesView({
                             <span>Keep This One</span>
                           </button>
                         </div>
+
+                        {facesStripOpenByGroup[group.group_key] && member.face_count > 0 && (
+                          <FacesZoomStrip
+                            compact
+                            faces={facesByAsset[member.id] ?? []}
+                            loading={Boolean(loadingFacesAssetIds[member.id])}
+                            onSelectFace={() => onOpenLoupeWithAssets?.(group.members, memberIdx)}
+                          />
+                        )}
                       </div>
                     );
                   })}

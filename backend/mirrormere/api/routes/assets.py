@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -10,12 +11,14 @@ from mirrormere.api.events import EventHub
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import assets as assets_q
 from mirrormere.db.queries import jobs as jobs_q
+from mirrormere.db.queries import visual_search as visual_q
 from mirrormere.models import (
     AssetDetail,
     AssetListResponse,
     AssetUpdateRequest,
     FlagValue,
     MediaType,
+    SimilarAssetsResponse,
     TimelineBucketsResponse,
 )
 
@@ -48,6 +51,53 @@ def parse_person_ids_param(raw: str | None) -> list[int] | None:
     return parsed or None
 
 
+def parse_bbox_param(raw: str | None) -> tuple[float, float, float, float] | None:
+    """Parse a 'min_lat,max_lat,min_lon,max_lon' query string into a validated 4-float tuple."""
+    if raw is None or not raw.strip():
+        return None
+    parts = [token.strip() for token in raw.split(",")]
+    if len(parts) != 4 or any(not p for p in parts):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Invalid bbox parameter: {raw!r} "
+                "(expected 4 comma-separated floats: min_lat,max_lat,min_lon,max_lon)"
+            ),
+        )
+    try:
+        min_lat, max_lat, min_lon, max_lon = (float(p) for p in parts)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Invalid bbox parameter: {raw!r} "
+                "(expected 4 comma-separated floats: min_lat,max_lat,min_lon,max_lon)"
+            ),
+        ) from exc
+
+    coords = (min_lat, max_lat, min_lon, max_lon)
+    if not all(math.isfinite(v) for v in coords):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid bbox parameter: {raw!r} (coordinates must be finite numbers)",
+        )
+    if not (-90.0 <= min_lat <= 90.0 and -90.0 <= max_lat <= 90.0):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid bbox parameter: {raw!r} (latitudes must be within [-90, 90])",
+        )
+    if not (-180.0 <= min_lon <= 180.0 and -180.0 <= max_lon <= 180.0):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid bbox parameter: {raw!r} (longitudes must be within [-180, 180])",
+        )
+    if min_lat > max_lat:
+        min_lat, max_lat = max_lat, min_lat
+    if min_lon > max_lon:
+        min_lon, max_lon = max_lon, min_lon
+    return (min_lat, max_lat, min_lon, max_lon)
+
+
 @router.get("", response_model=AssetListResponse)
 def list_assets_endpoint(
     request: Request,
@@ -66,9 +116,14 @@ def list_assets_endpoint(
     include_hidden: Annotated[bool, Query()] = False,
     collapse_bursts: Annotated[bool, Query()] = False,
     person_ids: Annotated[str | None, Query()] = None,
+    min_aesthetic: Annotated[float | None, Query(ge=0.0, le=10.0)] = None,
+    exclude_blinks: Annotated[bool, Query()] = False,
+    exclude_clutter: Annotated[bool, Query()] = False,
+    bbox: Annotated[str | None, Query()] = None,
 ) -> AssetListResponse:
     """Return keyset-paginated timeline assets ordered newest-first."""
     parsed_person_ids = parse_person_ids_param(person_ids)
+    parsed_bbox = parse_bbox_param(bbox)
     db: Database = request.app.state.db
     try:
         with db.read_conn() as conn:
@@ -89,6 +144,10 @@ def list_assets_endpoint(
                 include_hidden=include_hidden,
                 collapse_bursts=collapse_bursts,
                 person_ids=parsed_person_ids,
+                min_aesthetic=min_aesthetic,
+                exclude_blinks=exclude_blinks,
+                exclude_clutter=exclude_clutter,
+                bbox=parsed_bbox,
             )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -104,6 +163,29 @@ def timeline_buckets_endpoint(
     with db.read_conn() as conn:
         buckets = assets_q.get_timeline_buckets(conn, library_id=library_id)
     return TimelineBucketsResponse(buckets=buckets)
+
+
+@router.get("/{asset_id}/similar", response_model=SimilarAssetsResponse)
+def similar_assets_endpoint(
+    request: Request,
+    asset_id: int,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    exclude_same_day: Annotated[bool, Query()] = False,
+    library_id: Annotated[int | None, Query()] = None,
+) -> SimilarAssetsResponse:
+    """Return visually similar active assets via 512-d cosine similarity."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        exists = conn.execute("SELECT id FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        if exists is None:
+            raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+        return visual_q.find_visually_similar(
+            conn,
+            asset_id,
+            limit=limit,
+            exclude_same_day=exclude_same_day,
+            library_id=library_id,
+        )
 
 
 @router.get("/{asset_id}", response_model=AssetDetail)

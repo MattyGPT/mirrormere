@@ -237,17 +237,102 @@ def _recompute_near_duplicates(
     return linked
 
 
+_PRIMARY_FACE_AREA_RATIO = 0.35
+
+
+def _load_burst_face_metrics(
+    conn: sqlite3.Connection,
+    asset_ids: list[int],
+) -> dict[int, dict[str, Any]]:
+    """Load per-asset primary-face blink & eye-sharpness stats from face_detections."""
+    if not asset_ids:
+        return {}
+
+    unique_ids = list(dict.fromkeys(int(aid) for aid in asset_ids))
+    faces_by_asset: dict[int, list[dict[str, Any]]] = {}
+    chunk_size = 500
+    for start in range(0, len(unique_ids), chunk_size):
+        chunk = unique_ids[start : start + chunk_size]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT asset_id, bbox_w, bbox_h, is_blinking, eye_sharpness, smile_score
+            FROM face_detections
+            WHERE asset_id IN ({placeholders})
+              AND assignment_state != 'ignored_non_face'
+            """,
+            chunk,
+        ).fetchall()
+        for r in rows:
+            aid = int(r["asset_id"])
+            faces_by_asset.setdefault(aid, []).append(
+                {
+                    "area": max(0.0, float(r["bbox_w"]) * float(r["bbox_h"])),
+                    "is_blinking": bool(r["is_blinking"]),
+                    "eye_sharpness": (
+                        float(r["eye_sharpness"]) if r["eye_sharpness"] is not None else None
+                    ),
+                    "smile_score": (
+                        float(r["smile_score"]) if r["smile_score"] is not None else None
+                    ),
+                }
+            )
+
+    summary: dict[int, dict[str, Any]] = {}
+    for aid, flist in faces_by_asset.items():
+        max_area = max((f["area"] for f in flist), default=0.0)
+        area_floor = max_area * _PRIMARY_FACE_AREA_RATIO
+        primary = [f for f in flist if f["area"] >= area_floor] if max_area > 0.0 else flist
+        if not primary:
+            primary = flist
+        has_primary_blink = any(f["is_blinking"] for f in primary)
+        eye_vals = [f["eye_sharpness"] for f in primary if f["eye_sharpness"] is not None]
+        avg_eye_sharpness = (sum(eye_vals) / len(eye_vals)) if eye_vals else None
+        summary[aid] = {
+            "face_count": len(primary),
+            "has_primary_blink": has_primary_blink,
+            "avg_eye_sharpness": avg_eye_sharpness,
+        }
+    return summary
+
+
 def _pick_auto_best(frames: list[dict[str, Any]]) -> int:
-    """Pick the sharpest frame (highest sharpness_score, breaking ties by rating/time/id)."""
-    best = max(
-        frames,
-        key=lambda f: (
-            1 if f["sharpness_score"] is not None else 0,
-            float(f["sharpness_score"]) if f["sharpness_score"] is not None else -1.0,
+    """Pick best burst keeper: penalize blinking primary faces and factor avg(eye_sharpness)."""
+
+    def _frame_score_key(f: dict[str, Any]) -> tuple[int, int, float, float, int, int]:
+        has_blink = bool(f.get("has_primary_blink", False))
+        not_blinking = 0 if has_blink else 1
+
+        frame_sharp = (
+            float(f["sharpness_score"]) if f.get("sharpness_score") is not None else None
+        )
+        eye_sharp = (
+            float(f["avg_eye_sharpness"]) if f.get("avg_eye_sharpness") is not None else None
+        )
+        has_sharp = 1 if (eye_sharp is not None or frame_sharp is not None) else 0
+
+        if eye_sharp is not None and frame_sharp is not None:
+            composite_sharp = 0.75 * eye_sharp + 0.25 * frame_sharp
+        elif eye_sharp is not None:
+            composite_sharp = eye_sharp
+        elif frame_sharp is not None:
+            composite_sharp = frame_sharp
+        else:
+            composite_sharp = -1.0
+
+        if has_blink and composite_sharp > 0.0:
+            composite_sharp *= 0.25
+
+        return (
+            not_blinking,
+            has_sharp,
+            composite_sharp,
+            frame_sharp if frame_sharp is not None else -1.0,
             int(f["rating"] or 0),
             -int(f["id"]),
-        ),
-    )
+        )
+
+    best = max(frames, key=_frame_score_key)
     return int(best["id"])
 
 
@@ -358,11 +443,26 @@ def _recompute_burst_groups(
     active_group_ids: set[int] = set()
     grouped_asset_ids: set[int] = set()
 
+    # Preload primary-face blink & eye-sharpness metrics for all assets inside burst runs
+    run_asset_ids = [int(f["id"]) for run in burst_runs for f in run]
+    face_metrics_by_asset = _load_burst_face_metrics(conn, run_asset_ids)
+
     for run in burst_runs:
         lib_id = int(run[0]["library_id"])
         run_ids = {int(f["id"]) for f in run}
         started_at = str(run[0]["captured_at_utc"])
         ended_at = str(run[-1]["captured_at_utc"])
+
+        for f in run:
+            fm = face_metrics_by_asset.get(int(f["id"]))
+            if fm is not None:
+                f["face_count"] = fm["face_count"]
+                f["has_primary_blink"] = fm["has_primary_blink"]
+                f["avg_eye_sharpness"] = fm["avg_eye_sharpness"]
+            else:
+                f["face_count"] = 0
+                f["has_primary_blink"] = False
+                f["avg_eye_sharpness"] = None
 
         # Reuse an existing burst_group_id if one of the members already belongs to it
         reused_bg_id: int | None = None

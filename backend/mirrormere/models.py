@@ -8,7 +8,16 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 MediaType = Literal["photo", "video", "live_photo_motion", "animated"]
 FlagValue = Literal["none", "pick", "reject"]
-LaneName = Literal["ui_urgent", "ingest_fast", "thumbs", "face_cpu", "vlm_local", "cloud_optin"]
+LaneName = Literal[
+    "ui_urgent",
+    "ingest_fast",
+    "thumbs",
+    "visual_embed_cpu",
+    "face_cpu",
+    "ocr_cpu",
+    "vlm_local",
+    "cloud_optin",
+]
 LaneStateValue = Literal["running", "paused_user", "paused_circuit_breaker", "paused_offline"]
 CircuitStateValue = Literal["closed", "open", "half_open"]
 LocationSource = Literal["exif_gps", "vlm_inferred", "user_override"]
@@ -131,6 +140,9 @@ class AssetSummary(BaseModel):
     burst_count: int = 1
     sharpness_score: float | None = None
     byte_size: int | None = None
+    aesthetic_score: float | None = None
+    is_clutter_candidate: bool = False
+    has_blinking_face: bool = False
 
 
 class AssetListResponse(BaseModel):
@@ -219,6 +231,10 @@ class FaceDetectionOut(BaseModel):
     cluster_id: int | None = None
     crop_url: str
     is_exemplar: bool = False
+    ear_min: float | None = None
+    eye_sharpness: float | None = None
+    smile_score: float | None = None
+    is_blinking: bool = False
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -350,6 +366,8 @@ class AssetDetail(AssetSummary):
     edit_proposals: list[EditProposalOut] = Field(default_factory=list)
     user_caption: str | None = None
     status: str = "active"
+    ocr_full_text: str | None = None
+    ocr_blocks: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class AssetUpdateRequest(BaseModel):
@@ -459,6 +477,8 @@ SmartRuleField = Literal[
     "has_vlm",
     "person",
     "text",
+    "bbox",
+    "aesthetic_score",
 ]
 SmartRuleOp = Literal["eq", "neq", "gt", "gte", "lt", "lte", "contains", "in"]
 
@@ -467,6 +487,7 @@ class SearchResultItem(AssetSummary):
     score: float = 0.0
     keyword_rank: int | None = None
     semantic_rank: int | None = None
+    visual_rank: int | None = None
     snippet: str | None = None
 
 
@@ -1089,6 +1110,61 @@ class SettingsImportRequest(BaseModel):
 class SettingsImportResponse(BaseModel):
     imported_count: int
     settings_version: int
+
+
+# ============================================================================
+# Sprint 2A DTOs: Visual Similarity, Offline Map, Trip Routes & Local CPU OCR
+# ============================================================================
+
+
+class SimilarAssetOut(AssetSummary):
+    similarity: float
+
+
+class SimilarAssetsResponse(BaseModel):
+    source_asset_id: int
+    items: list[SimilarAssetOut] = Field(default_factory=list)
+    query_ms: float
+
+
+class MapClusterOut(BaseModel):
+    id: str
+    lat: float
+    lon: float
+    count: int
+    is_cluster: bool
+    asset_id: int | None = None
+    cover_micro_url: str | None = None
+    bbox: list[float] = Field(default_factory=list)
+    place_label: str | None = None
+
+
+class MapClustersResponse(BaseModel):
+    clusters: list[MapClusterOut] = Field(default_factory=list)
+    total_in_viewport: int = 0
+    total_geotagged: int = 0
+
+
+class TripRoutePointOut(BaseModel):
+    asset_id: int
+    lat: float
+    lon: float
+    captured_at: str | None = None
+    place_label: str | None = None
+    micro_url: str
+
+
+class TripRouteResponse(BaseModel):
+    collection_id: int
+    points: list[TripRoutePointOut] = Field(default_factory=list)
+
+
+class AssetOcrResponse(BaseModel):
+    asset_id: int
+    full_text: str = ""
+    blocks: list[dict[str, Any]] = Field(default_factory=list)
+    model_version: str
+    updated_at: str
 
 
 # ============================================================================

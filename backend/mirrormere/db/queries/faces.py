@@ -129,6 +129,10 @@ def upsert_face_detection(
     pitch_deg: float | None = None,
     roll_deg: float | None = None,
     face_crop_rel_path: str | None = None,
+    ear_min: float | None = None,
+    eye_sharpness: float | None = None,
+    smile_score: float | None = None,
+    is_blinking: bool = False,
     model_id: str = "insightface/buffalo_l",
     model_config_id: int | None = None,
 ) -> int:
@@ -150,9 +154,10 @@ def upsert_face_detection(
             bbox_x, bbox_y, bbox_w, bbox_h, landmarks_5pt_json,
             det_score, quality_score, cluster_eligible,
             face_pixel_size, yaw_deg, pitch_deg, roll_deg,
-            face_crop_rel_path, embedding_f32
+            face_crop_rel_path, embedding_f32,
+            ear_min, eye_sharpness, smile_score, is_blinking
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING id
         """,
         (
@@ -172,6 +177,10 @@ def upsert_face_detection(
             roll_deg,
             face_crop_rel_path,
             norm_bytes,
+            float(ear_min) if ear_min is not None else None,
+            float(eye_sharpness) if eye_sharpness is not None else None,
+            float(smile_score) if smile_score is not None else None,
+            1 if is_blinking else 0,
         ),
     )
     face_id = int(cur.fetchone()["id"])
@@ -188,8 +197,44 @@ def upsert_face_detection(
     return face_id
 
 
+def update_face_culling_metrics(
+    conn: sqlite3.Connection,
+    face_id: int,
+    *,
+    ear_min: float | None = None,
+    eye_sharpness: float | None = None,
+    smile_score: float | None = None,
+    is_blinking: bool = False,
+) -> bool:
+    """Update T1.1 eye-open/blink, eye sharpness, and smile culling metrics on a face detection."""
+    cur = conn.execute(
+        """
+        UPDATE face_detections
+        SET ear_min = ?,
+            eye_sharpness = ?,
+            smile_score = ?,
+            is_blinking = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?
+        """,
+        (
+            float(ear_min) if ear_min is not None else None,
+            float(eye_sharpness) if eye_sharpness is not None else None,
+            float(smile_score) if smile_score is not None else None,
+            1 if is_blinking else 0,
+            int(face_id),
+        ),
+    )
+    return cur.rowcount > 0
+
+
 def _row_to_face_out(row: sqlite3.Row) -> FaceDetectionOut:
     fid = int(row["id"])
+    keys = set(row.keys())
+    ear_min = row["ear_min"] if "ear_min" in keys else None
+    eye_sharpness = row["eye_sharpness"] if "eye_sharpness" in keys else None
+    smile_score = row["smile_score"] if "smile_score" in keys else None
+    is_blinking = bool(row["is_blinking"]) if "is_blinking" in keys else False
     return FaceDetectionOut(
         id=fid,
         asset_id=int(row["asset_id"]),
@@ -217,6 +262,10 @@ def _row_to_face_out(row: sqlite3.Row) -> FaceDetectionOut:
         cluster_id=int(row["cluster_id"]) if row["cluster_id"] is not None else None,
         crop_url=f"/media/face/{fid}",
         is_exemplar=bool(row["is_exemplar"]),
+        ear_min=float(ear_min) if ear_min is not None else None,
+        eye_sharpness=float(eye_sharpness) if eye_sharpness is not None else None,
+        smile_score=float(smile_score) if smile_score is not None else None,
+        is_blinking=is_blinking,
     )
 
 
@@ -238,7 +287,11 @@ _FACE_SELECT_SQL = """
         sp.display_name AS suggested_person_name,
         fd.suggestion_confidence,
         fd.cluster_id,
-        fd.is_exemplar
+        fd.is_exemplar,
+        fd.ear_min,
+        fd.eye_sharpness,
+        fd.smile_score,
+        fd.is_blinking
     FROM face_detections fd
     LEFT JOIN people p ON p.id = fd.person_id
     LEFT JOIN people sp ON sp.id = fd.suggested_person_id

@@ -452,6 +452,47 @@ def ensure_proxy(
         return target_path
 
 
+_SCREENSHOT_RESOLUTIONS: frozenset[tuple[int, int]] = frozenset(
+    {
+        (1280, 720),
+        (1280, 800),
+        (1366, 768),
+        (1440, 900),
+        (1680, 1050),
+        (1920, 1080),
+        (1920, 1200),
+        (2560, 1440),
+        (2560, 1600),
+        (2880, 1800),
+        (3024, 1964),
+        (3440, 1440),
+        (3456, 2234),
+        (3840, 2160),
+    }
+)
+
+
+def _is_screenshot_or_png(
+    filename: str | None,
+    width: int | None,
+    height: int | None,
+) -> bool:
+    """Return True if an asset is a PNG or has common desktop/phone screenshot dimensions/naming."""
+    fn = (filename or "").strip().lower()
+    if fn.endswith(".png"):
+        return True
+    if any(tok in fn for tok in ("screenshot", "screen_shot", "screen shot", "snip")):
+        return True
+    if width and height and width > 0 and height > 0:
+        w, h = int(width), int(height)
+        if (w, h) in _SCREENSHOT_RESOLUTIONS:
+            return True
+        # Tall modern mobile phone screenshots (19:9 - 21:9 portrait, >= 320px wide)
+        if h > w >= 320 and (float(h) / float(w)) >= 1.90:
+            return True
+    return False
+
+
 def generate_proxies_for_asset(
     db: Database,
     config: BootstrapConfig,
@@ -460,6 +501,8 @@ def generate_proxies_for_asset(
     tiers: tuple[str, ...] = ("micro_320", "grid_640"),
     enqueue_burst_group: bool = True,
     enqueue_face_detect: bool = True,
+    enqueue_visual_embed: bool = True,
+    enqueue_ocr_extract: bool = True,
 ) -> dict[str, Path]:
     """Generate one or more proxy tiers for an asset (thumb_gen handler)."""
     results: dict[str, Path] = {}
@@ -467,12 +510,24 @@ def generate_proxies_for_asset(
         if tier in PROXY_TIERS:
             results[tier] = ensure_proxy(db, config, asset_id, tier)
 
-    if (enqueue_burst_group or enqueue_face_detect) and results:
+    if (
+        enqueue_burst_group
+        or enqueue_face_detect
+        or enqueue_visual_embed
+        or enqueue_ocr_extract
+    ) and results:
         with db.read_conn() as rconn:
             row = rconn.execute(
-                "SELECT library_id, media_type, primary_asset_id FROM assets WHERE id = ?",
+                """
+                SELECT library_id, media_type, primary_asset_id, filename, width, height
+                FROM assets
+                WHERE id = ?
+                """,
                 (asset_id,),
             ).fetchone()
+            ocr_enabled = (
+                (get_setting(rconn, "ocr_enabled", "true") or "true").strip().lower() == "true"
+            )
         if row is not None:
             lib_id = int(row["library_id"])
             is_top_level_photo = (
@@ -488,6 +543,15 @@ def generate_proxies_for_asset(
                         priority=250,
                         payload={"library_id": lib_id},
                     )
+                if enqueue_visual_embed and is_top_level_photo:
+                    enqueue_job(
+                        wconn,
+                        lane="visual_embed_cpu",
+                        job_type="visual_embed",
+                        dedupe_key=f"visual_embed:{asset_id}",
+                        priority=120,
+                        asset_id=asset_id,
+                    )
                 if enqueue_face_detect and is_top_level_photo:
                     enqueue_job(
                         wconn,
@@ -496,6 +560,21 @@ def generate_proxies_for_asset(
                         dedupe_key=f"face_detect:{asset_id}",
                         priority=150,
                         asset_id=asset_id,
+                    )
+                if (
+                    enqueue_ocr_extract
+                    and is_top_level_photo
+                    and ocr_enabled
+                    and _is_screenshot_or_png(row["filename"], row["width"], row["height"])
+                ):
+                    enqueue_job(
+                        wconn,
+                        lane="ocr_cpu",
+                        job_type="ocr_extract",
+                        dedupe_key=f"ocr_extract:{asset_id}",
+                        priority=130,
+                        asset_id=asset_id,
+                        payload={"reason": "screenshot_heuristic"},
                     )
     return results
 

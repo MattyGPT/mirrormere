@@ -268,6 +268,10 @@ export function formatLaneLabel(lane: string): string {
       return 'Thumbnails';
     case 'face_cpu':
       return 'Face Detection';
+    case 'visual_embed_cpu':
+      return 'Visual Search Index';
+    case 'ocr_cpu':
+      return 'Text Recognition (OCR)';
     case 'vlm_local':
       return 'Local AI Tagging';
     case 'cloud_optin':
@@ -287,6 +291,10 @@ export function formatJobType(jobType: string): string {
     case 'face_detect':
     case 'face_embed':
       return 'Face Detection';
+    case 'visual_embed':
+      return 'Visual Search Index';
+    case 'ocr_extract':
+      return 'Text Recognition (OCR)';
     case 'ingest':
     case 'scan_file':
       return 'Photo Import';

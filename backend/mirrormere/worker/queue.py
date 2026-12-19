@@ -24,12 +24,14 @@ from mirrormere.worker.handlers.embeddings import process_text_embed
 from mirrormere.worker.handlers.faces import FaceEngine, process_face_detect, run_face_clustering
 from mirrormere.worker.handlers.geonames import resolve_asset_location
 from mirrormere.worker.handlers.metadata import ExifToolPool, extract_metadata
+from mirrormere.worker.handlers.ocr import process_asset_ocr
 from mirrormere.worker.handlers.proxies import generate_proxies_for_asset
 from mirrormere.worker.handlers.scanner import (
     compute_sha256,
     ingest_single_path,
     reconcile_library,
 )
+from mirrormere.worker.handlers.visual_embed import process_visual_embed
 from mirrormere.worker.handlers.vlm_local import VlmTransientError, process_vlm_tag
 from mirrormere.worker.handlers.xmp_exporter import export_xmp_assets, write_shadow_xmp
 
@@ -41,7 +43,9 @@ LEASE_TTL_MS_BY_LANE: dict[str, int] = {
     "ui_urgent": 60_000,
     "ingest_fast": 60_000,
     "thumbs": 60_000,
+    "visual_embed_cpu": 60_000,
     "face_cpu": 60_000,
+    "ocr_cpu": 60_000,
     "vlm_local": 150_000,
     "cloud_optin": 150_000,
 }
@@ -57,6 +61,9 @@ class JobExecutionContext:
     http_client: httpx.Client | None = None
     geonames_db_path: Path | None = None
     embedder: Callable[[str], Any] | None = None
+    visual_image_embedder: Callable[[Path], Any] | None = None
+    visual_text_embedder: Callable[[str], Any] | None = None
+    ocr_engine: Callable[[Any], Any] | None = None
     face_engine: FaceEngine | None = None
     cloud_transport: CloudTransport | None = None
 
@@ -213,6 +220,35 @@ def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
         run_face_clustering(ctx.db)
         return
 
+    if job_type == "visual_embed":
+        if asset_id is None:
+            raise ValueError("visual_embed job missing asset_id")
+        model_id = payload.get("model_id")
+        text_model_id = payload.get("text_model_id")
+        process_visual_embed(
+            ctx.db,
+            ctx.config,
+            asset_id,
+            image_embedder=ctx.visual_image_embedder,
+            text_embedder=ctx.visual_text_embedder,
+            model_id=str(model_id) if model_id else None,
+            text_model_id=str(text_model_id) if text_model_id else None,
+            enqueue_downstream=bool(payload.get("enqueue_downstream", True)),
+        )
+        return
+
+    if job_type == "ocr_extract":
+        if asset_id is None:
+            raise ValueError("ocr_extract job missing asset_id")
+        process_asset_ocr(
+            ctx.db,
+            ctx.config,
+            asset_id,
+            ocr_engine=ctx.ocr_engine,
+            enqueue_downstream=bool(payload.get("enqueue_downstream", True)),
+        )
+        return
+
     if job_type == "xmp_export":
         if payload.get("asset_ids"):
             req = XmpExportRequest.model_validate(payload)
@@ -367,6 +403,9 @@ def run_worker_once(
     exiftool_pool: ExifToolPool | None = None,
     geonames_db_path: Path | None = None,
     embedder: Callable[[str], Any] | None = None,
+    visual_image_embedder: Callable[[Path], Any] | None = None,
+    visual_text_embedder: Callable[[str], Any] | None = None,
+    ocr_engine: Callable[[Any], Any] | None = None,
     face_engine: FaceEngine | None = None,
     cloud_transport: CloudTransport | None = None,
     retry_delay_ms: int = 5_000,
@@ -394,6 +433,9 @@ def run_worker_once(
         http_client=http_client,
         geonames_db_path=geonames_db_path,
         embedder=embedder,
+        visual_image_embedder=visual_image_embedder,
+        visual_text_embedder=visual_text_embedder,
+        ocr_engine=ocr_engine,
         face_engine=face_engine,
         cloud_transport=cloud_transport,
     )

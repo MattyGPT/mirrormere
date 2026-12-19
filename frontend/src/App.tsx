@@ -26,12 +26,14 @@ import {
   hasActiveHybridCriteria,
   SearchCommandBar,
 } from './components/SearchCommandBar';
+import { SimilarPhotosModal } from './components/SimilarPhotosModal';
 import { ShortcutOverlay } from './keyboard/ShortcutOverlay';
 import { type NavView, type RouterMode, useVimRouter } from './keyboard/useVimRouter';
 import { ThemeProvider, useTheme } from './theme/ThemeProvider';
 import { CollectionsView } from './views/CollectionsView';
 import { DuplicatesView } from './views/DuplicatesView';
 import { LoupeView } from './views/LoupeView';
+import { MapView } from './views/MapView';
 import { OnThisDayView } from './views/OnThisDayView';
 import { PeopleView } from './views/PeopleView';
 import { PhotoBookView } from './views/PhotoBookView';
@@ -89,6 +91,7 @@ function MirrormereShell() {
   const [peopleUndoSignal, setPeopleUndoSignal] = useState(0);
   const [collectionsRefreshSeq, setCollectionsRefreshSeq] = useState(0);
   const [offlineMode, setOfflineMode] = useState(false);
+  const [mapOnlineTiles, setMapOnlineTiles] = useState(false);
   const [assets, setAssets] = useState<AssetSummary[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -123,6 +126,8 @@ function MirrormereShell() {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [facesOverlayOpen, setFacesOverlayOpen] = useState(false);
+  const [facesZoomToggleSeq, setFacesZoomToggleSeq] = useState(0);
+  const [similarTargetAsset, setSimilarTargetAsset] = useState<AssetSummary | null>(null);
   const [editModeOpen, setEditModeOpen] = useState(false);
   const [compareMode, setCompareMode] = useState<'original' | 'variant' | 'split'>('original');
   const [cloudApprovalLaunch, setCloudApprovalLaunch] = useState<CloudApprovalLaunch | null>(null);
@@ -227,6 +232,10 @@ function MirrormereShell() {
             tag: activeHybrid.tag,
             library_id: activeFilters.libraryId,
             person_ids: activeHybrid.person_ids.length > 0 ? activeHybrid.person_ids : undefined,
+            min_aesthetic: activeHybrid.min_aesthetic,
+            exclude_blinks: activeHybrid.exclude_blinks || undefined,
+            exclude_clutter: activeHybrid.exclude_clutter || undefined,
+            bbox: activeHybrid.bbox,
             limit: 120,
           });
           if (reqId !== assetReqIdRef.current) return;
@@ -287,6 +296,10 @@ function MirrormereShell() {
             tag: hybridSearch.tag,
             library_id: effectiveFilters.libraryId,
             person_ids: hybridSearch.person_ids.length > 0 ? hybridSearch.person_ids : undefined,
+            min_aesthetic: hybridSearch.min_aesthetic,
+            exclude_blinks: hybridSearch.exclude_blinks || undefined,
+            exclude_clutter: hybridSearch.exclude_clutter || undefined,
+            bbox: hybridSearch.bbox,
             limit: 120,
             cursor: nextCursor,
           })
@@ -341,6 +354,15 @@ function MirrormereShell() {
           void refreshPipeline();
           void refreshManualCollections();
           void refreshPeopleList();
+          void apiClient
+            .getSettings()
+            .then((s) => {
+              if (!cancelled) {
+                const raw = s.settings?.map_online_tiles;
+                setMapOnlineTiles(raw === 'true' || raw === '1');
+              }
+            })
+            .catch(() => {});
         }
       });
 
@@ -434,12 +456,18 @@ function MirrormereShell() {
       void refreshLibraries();
     });
 
-    const unsubSettings = bus.on<{ offline_mode?: boolean }>('settings_updated', (payload) => {
-      if (payload && typeof payload.offline_mode === 'boolean') {
-        setOfflineMode(payload.offline_mode);
-      }
-      void refreshPipeline();
-    });
+    const unsubSettings = bus.on<{ offline_mode?: boolean; map_online_tiles?: boolean }>(
+      'settings_updated',
+      (payload) => {
+        if (payload && typeof payload.offline_mode === 'boolean') {
+          setOfflineMode(payload.offline_mode);
+        }
+        if (payload && typeof payload.map_online_tiles === 'boolean') {
+          setMapOnlineTiles(payload.map_online_tiles);
+        }
+        void refreshPipeline();
+      },
+    );
 
     return () => {
       unsubTheme();
@@ -499,7 +527,7 @@ function MirrormereShell() {
   // Router Mode Resolution
   const routerMode: RouterMode = helpOpen
     ? 'help'
-    : commandSearchOpen
+    : commandSearchOpen || similarTargetAsset !== null
       ? 'search'
       : settingsOpen || cloudApprovalLaunch !== null
         ? 'settings'
@@ -604,6 +632,9 @@ function MirrormereShell() {
     onToggleFaces: () => {
       setFacesOverlayOpen((prev) => !prev);
     },
+    onToggleFacesZoom: () => {
+      setFacesZoomToggleSeq((s) => s + 1);
+    },
     onToggleEdit: () => {
       setEditModeOpen((prev) => !prev);
     },
@@ -630,6 +661,8 @@ function MirrormereShell() {
     onEscape: () => {
       if (helpOpen) {
         setHelpOpen(false);
+      } else if (similarTargetAsset !== null) {
+        setSimilarTargetAsset(null);
       } else if (cloudApprovalLaunch !== null) {
         setCloudApprovalLaunch(null);
       } else if (commandSearchOpen) {
@@ -748,6 +781,7 @@ function MirrormereShell() {
             }}
             manualCollections={manualCollections}
             onAddSelectedToCollection={handleAddToCollection}
+            onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
           />
         )}
 
@@ -770,6 +804,20 @@ function MirrormereShell() {
 
         {activeView === 'trips' && (
           <TripsView onOpenLoupeWithAssets={handleOpenLoupeWithAssets} />
+        )}
+
+        {activeView === 'map' && (
+          <MapView
+            libraries={libraries}
+            offlineMode={offlineMode}
+            mapOnlineTiles={mapOnlineTiles}
+            onFilterByBbox={(bbox) => {
+              setHybridSearch({ ...EMPTY_HYBRID_SEARCH, bbox });
+              setActiveView('timeline');
+            }}
+            onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+            onSavedSmartCollection={() => setCollectionsRefreshSeq((s) => s + 1)}
+          />
         )}
 
         {activeView === 'books' && (
@@ -848,6 +896,9 @@ function MirrormereShell() {
             libraries.find((l) => l.id === activeLoupeSummary.library_id)?.allow_in_place_xmp,
           )}
           onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+          facesZoomToggleSeq={facesZoomToggleSeq}
+          onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
+          onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
           onBurstUpdated={() => {
             if (collapseBursts) {
               void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
@@ -905,6 +956,11 @@ function MirrormereShell() {
           if (updated.offline_mode !== undefined) {
             setOfflineMode(updated.offline_mode === 'true' || updated.offline_mode === '1');
           }
+          if (updated.map_online_tiles !== undefined) {
+            setMapOnlineTiles(
+              updated.map_online_tiles === 'true' || updated.map_online_tiles === '1',
+            );
+          }
           void refreshPipeline();
         }}
       />
@@ -916,6 +972,15 @@ function MirrormereShell() {
         onClose={() => setCloudApprovalLaunch(null)}
         onApproved={() => {
           void refreshPipeline();
+        }}
+      />
+
+      <SimilarPhotosModal
+        open={similarTargetAsset !== null}
+        sourceAsset={similarTargetAsset}
+        onClose={() => setSimilarTargetAsset(null)}
+        onOpenAsset={(list, idx) => {
+          handleOpenLoupeWithAssets(list, idx);
         }}
       />
     </div>

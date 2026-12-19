@@ -9,6 +9,7 @@ import math
 import os
 import threading
 import zipfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -39,6 +40,8 @@ BUFFALO_L_DOWNLOAD_URL = (
 )
 DET_MODEL_FILENAME = "det_10g.onnx"
 REC_MODEL_FILENAME = "w600k_r50.onnx"
+LANDMARK_106_FILENAME = "2d106det.onnx"
+BLINK_EAR_THRESHOLD = 0.20
 
 FACE_CROP_SIZE = 160
 FACE_CROP_MARGIN_SCALE = 1.5  # ~25% padding on each side around the face bounding box
@@ -62,6 +65,8 @@ ARCFACE_REF_LMK_112 = np.array(
 
 _ENGINE_LOCK = threading.Lock()
 _ENGINE_CACHE: dict[tuple[str, int], ONNXFaceEngine] = {}
+_LMK106_LOCK = threading.Lock()
+_LMK106_CACHE: dict[str, ort.InferenceSession] = {}
 _CROP_LOCKS_GUARD = threading.Lock()
 _CROP_LOCKS: dict[int, threading.Lock] = {}
 
@@ -504,6 +509,248 @@ def _compute_crop_laplacian_var(rgb_image: np.ndarray, face: DetectedFace) -> fl
     return float(np.var(lap))
 
 
+def _to_gray_f32(image: np.ndarray) -> np.ndarray:
+    """Convert RGB or grayscale image slice into float32 Rec.601 luminance."""
+    if image.ndim == 2:
+        return image.astype(np.float32, copy=False)
+    return (
+        0.299 * image[:, :, 0].astype(np.float32)
+        + 0.587 * image[:, :, 1].astype(np.float32)
+        + 0.114 * image[:, :, 2].astype(np.float32)
+    )
+
+
+def _laplacian_var_gray(gray: np.ndarray) -> float:
+    if gray.shape[0] < 3 or gray.shape[1] < 3:
+        return 0.0
+    arr = gray
+    if max(arr.shape[0], arr.shape[1]) > 64:
+        scale = 64.0 / float(max(arr.shape[0], arr.shape[1]))
+        new_w = max(3, int(round(arr.shape[1] * scale)))
+        new_h = max(3, int(round(arr.shape[0] * scale)))
+        arr = cv2.resize(arr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    lap = (
+        -4.0 * arr[1:-1, 1:-1]
+        + arr[:-2, 1:-1]
+        + arr[2:, 1:-1]
+        + arr[1:-1, :-2]
+        + arr[1:-1, 2:]
+    )
+    return float(np.var(lap))
+
+
+def _estimate_eye_crop_ear(eye_gray: np.ndarray) -> float:
+    """Deterministic <1ms CPU-only Eye Aspect Ratio proxy from an eye crop's vertical-edge/opening contrast.
+
+    Open eyes exhibit strong vertical edges (iris/pupil boundaries against sclera) and horizontal
+    column intensity variation relative to horizontal eyelid edges; closed/blinking eyes are either
+    uniform skin or a thin horizontal crease with minimal vertical-edge ratio -> EAR < 0.20.
+    """
+    if eye_gray.shape[0] < 4 or eye_gray.shape[1] < 4:
+        return 0.25
+
+    norm = cv2.resize(eye_gray, (32, 20), interpolation=cv2.INTER_AREA).astype(np.float32)
+    # Focus on central eye aperture region (excludes eyebrow at top and cheek at bottom)
+    gx = np.abs(norm[4:16, 7:27] - norm[4:16, 5:25]) * 0.5  # vertical edges (iris/sclera)
+    gy = np.abs(norm[5:17, 6:26] - norm[3:15, 6:26]) * 0.5  # horizontal edges (eyelid crease)
+
+    vx = float(np.mean(gx))
+    vy = float(np.mean(gy))
+
+    mid_band = norm[6:14, 6:26]
+    col_profile = np.mean(mid_band, axis=0)
+    col_std = float(np.std(col_profile))
+
+    # Ratio of vertical-edge energy (iris/sclera) to horizontal-edge energy (eyelid crease)
+    edge_ratio = vx / (vy + 1.0)
+    # Contrast gate: smooth/uniform closed eyelid has near-zero vx and col_std
+    contrast_factor = min(1.0, (vx + col_std) / 14.0)
+    openness = min(1.0, edge_ratio / 1.05) * contrast_factor
+
+    ear = 0.04 + 0.34 * openness
+    return round(float(max(0.02, min(0.45, ear))), 4)
+
+
+def _get_optional_106_session(models_dir: Path | None) -> ort.InferenceSession | None:
+    if models_dir is None:
+        return None
+    model_path = models_dir / LANDMARK_106_FILENAME
+    if not model_path.is_file() or model_path.stat().st_size == 0:
+        return None
+    key = str(model_path.resolve())
+    with _LMK106_LOCK:
+        cached = _LMK106_CACHE.get(key)
+        if cached is not None:
+            return cached
+        opts, providers = build_cpu_session_options(intra_op_threads=2)
+        sess = ort.InferenceSession(str(model_path), sess_options=opts, providers=providers)
+        _LMK106_CACHE[key] = sess
+        return sess
+
+
+def _compute_ear_from_106_landmarks(
+    rgb_image: np.ndarray,
+    x1: float,
+    y1: float,
+    bw: float,
+    bh: float,
+    sess: ort.InferenceSession,
+) -> float | None:
+    """Compute exact 6-point Soukupova-Cech EAR via optional buffalo_l 2d106det.onnx (0 MiB VRAM)."""
+    in_meta = sess.get_inputs()[0]
+    in_shape = in_meta.shape
+    in_size = int(in_shape[2]) if len(in_shape) >= 4 and isinstance(in_shape[2], int) else 192
+
+    cx = x1 + bw * 0.5
+    cy = y1 + bh * 0.5
+    scale = float(in_size) / max(max(bw, bh) * 1.5, 1.0)
+    mat = np.array(
+        [
+            [scale, 0.0, float(in_size) * 0.5 - cx * scale],
+            [0.0, scale, float(in_size) * 0.5 - cy * scale],
+        ],
+        dtype=np.float32,
+    )
+    warped = cv2.warpAffine(
+        rgb_image,
+        mat,
+        (in_size, in_size),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(0, 0, 0),
+    )
+    blob = np.transpose(warped.astype(np.float32), (2, 0, 1))[np.newaxis, ...]
+    out = sess.run(None, {in_meta.name: blob})[0].reshape(-1)
+    if out.size < 212:
+        return None
+    pts = out[:212].reshape(106, 2)
+    pts = (pts + 1.0) * (float(in_size) * 0.5)
+
+    def _ear6(p1: int, p2: int, p3: int, p4: int, p5: int, p6: int) -> float | None:
+        horiz = float(np.linalg.norm(pts[p1] - pts[p4]))
+        if horiz < 1e-4:
+            return None
+        v1 = float(np.linalg.norm(pts[p2] - pts[p6]))
+        v2 = float(np.linalg.norm(pts[p3] - pts[p5]))
+        return (v1 + v2) / (2.0 * horiz)
+
+    # InsightFace 2d106det canonical eye landmark indices (left eye 35..42, right eye 89..96)
+    ear_l = _ear6(35, 36, 38, 39, 41, 42)
+    ear_r = _ear6(89, 90, 92, 93, 95, 96)
+    valid = [e for e in (ear_l, ear_r) if e is not None and math.isfinite(e)]
+    if not valid:
+        return None
+    return round(float(max(0.0, min(1.0, min(valid)))), 4)
+
+
+def compute_face_culling_metrics(
+    rgb_image: np.ndarray,
+    bbox: Sequence[float],
+    keypoints_5: Sequence[Sequence[float]] | np.ndarray | None = None,
+    *,
+    models_dir: Path | None = None,
+) -> tuple[float | None, float | None, float | None, bool]:
+    """Compute deterministic CPU-only (ear_min, eye_sharpness, smile_score, is_blinking).
+
+    - `eye_sharpness`: Laplacian variance strictly over left/right eye crops around the 5-pt
+      SCRFD eye keypoints (or upper-third bbox fallback).
+    - `ear_min` / `is_blinking`: uses optional `2d106det.onnx` if present in `models_dir`,
+      otherwise a deterministic <1ms eye-crop vertical-edge/contrast ratio heuristic
+      (`is_blinking = True` when `ear_min < 0.20`).
+    - `smile_score`: normalized [0.0, 1.0] ratio of mouth-corner width to inter-ocular width.
+    """
+    if rgb_image.ndim < 2 or rgb_image.shape[0] < 8 or rgb_image.shape[1] < 8 or len(bbox) < 4:
+        return None, None, None, False
+
+    img_h, img_w = int(rgb_image.shape[0]), int(rgb_image.shape[1])
+    bx, by, bw_raw, bh_raw = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+
+    # Accept either normalized [0..1] bbox or pixel-space [x, y, w, h] bbox
+    is_norm_bbox = max(abs(bx), abs(by), abs(bw_raw), abs(bh_raw)) <= 1.05
+    if is_norm_bbox:
+        x1 = bx * float(img_w)
+        y1 = by * float(img_h)
+        bw = bw_raw * float(img_w)
+        bh = bh_raw * float(img_h)
+    else:
+        x1, y1, bw, bh = bx, by, bw_raw, bh_raw
+
+    if bw < 4.0 or bh < 4.0:
+        return None, None, None, False
+
+    pts_px: list[tuple[float, float]] = []
+    if keypoints_5 is not None and len(keypoints_5) >= 2:
+        raw_pts = [(float(pt[0]), float(pt[1])) for pt in keypoints_5 if len(pt) >= 2]
+        if raw_pts:
+            max_kp = max(max(abs(px), abs(py)) for px, py in raw_pts)
+            is_norm_kp = max_kp <= 1.05
+            if is_norm_kp:
+                pts_px = [(px * float(img_w), py * float(img_h)) for px, py in raw_pts]
+            else:
+                pts_px = raw_pts
+
+    # Eye centers + crop radii (5-point keypoints or upper-third bbox fallback)
+    iod: float | None = None
+    if len(pts_px) >= 2:
+        le_x, le_y = pts_px[0]
+        re_x, re_y = pts_px[1]
+        iod = math.hypot(re_x - le_x, re_y - le_y)
+
+    if iod is not None and iod >= 4.0:
+        eye_centers = [pts_px[0], pts_px[1]]
+        rx = max(6, int(round(iod * 0.28)))
+        ry = max(5, int(round(iod * 0.18)))
+    else:
+        eye_centers = [
+            (x1 + bw * 0.30, y1 + bh * 0.33),
+            (x1 + bw * 0.70, y1 + bh * 0.33),
+        ]
+        rx = max(6, int(round(bw * 0.14)))
+        ry = max(5, int(round(bh * 0.10)))
+
+    eye_sharp_vals: list[float] = []
+    eye_ear_vals: list[float] = []
+    for cx, cy in eye_centers:
+        ex1 = max(0, int(math.floor(cx - rx)))
+        ey1 = max(0, int(math.floor(cy - ry)))
+        ex2 = min(img_w, int(math.ceil(cx + rx)))
+        ey2 = min(img_h, int(math.ceil(cy + ry)))
+        if ex2 - ex1 < 4 or ey2 - ey1 < 4:
+            continue
+        eye_gray = _to_gray_f32(rgb_image[ey1:ey2, ex1:ex2])
+        eye_sharp_vals.append(_laplacian_var_gray(eye_gray))
+        eye_ear_vals.append(_estimate_eye_crop_ear(eye_gray))
+
+    eye_sharpness = (
+        round(float(sum(eye_sharp_vals) / len(eye_sharp_vals)), 4) if eye_sharp_vals else None
+    )
+
+    ear_min: float | None = None
+    sess_106 = _get_optional_106_session(models_dir)
+    if sess_106 is not None:
+        try:
+            ear_min = _compute_ear_from_106_landmarks(rgb_image, x1, y1, bw, bh, sess_106)
+        except Exception as exc:
+            logger.debug("Optional 2d106det.onnx landmark pass skipped: %s", exc)
+            ear_min = None
+
+    if ear_min is None and eye_ear_vals:
+        ear_min = round(float(min(eye_ear_vals)), 4)
+
+    is_blinking = bool(ear_min is not None and ear_min < BLINK_EAR_THRESHOLD)
+
+    smile_score: float | None = None
+    if len(pts_px) >= 5 and iod is not None and iod > 1e-3:
+        lm_x, lm_y = pts_px[3]
+        rm_x, rm_y = pts_px[4]
+        mouth_w = math.hypot(rm_x - lm_x, rm_y - lm_y)
+        ratio = mouth_w / iod
+        # Neutral faces sit around ~0.68-0.82; wide smiles sit around ~0.95-1.15+
+        smile_score = round(max(0.0, min(1.0, (ratio - 0.65) / 0.45)), 4)
+
+    return ear_min, eye_sharpness, smile_score, is_blinking
+
+
 def evaluate_face_quality(
     rgb_image: np.ndarray,
     face: DetectedFace,
@@ -850,11 +1097,18 @@ def process_face_detect(
     unassigned_eligible = 0
     changed_assets: set[int] = set()
 
+    models_dir = config.data_dir / "models" / "buffalo_l"
     for det in detections:
         metrics = evaluate_face_quality(
             rgb_np,
             det,
             det_min_score=thresholds["det_min_score"],
+        )
+        ear_min, eye_sharpness, smile_score, is_blinking = compute_face_culling_metrics(
+            rgb_np,
+            (det.bbox_x, det.bbox_y, det.bbox_w, det.bbox_h),
+            det.landmarks_5pt,
+            models_dir=models_dir,
         )
         emb = np.asarray(det.embedding_f32, dtype=np.float32).reshape(-1)
         if emb.size != FACE_EMBEDDING_DIM:
@@ -880,6 +1134,10 @@ def process_face_detect(
                 yaw_deg=metrics["yaw_deg"],
                 pitch_deg=metrics["pitch_deg"],
                 roll_deg=metrics["roll_deg"],
+                ear_min=ear_min,
+                eye_sharpness=eye_sharpness,
+                smile_score=smile_score,
+                is_blinking=is_blinking,
                 model_id=getattr(engine, "model_id", BUFFALO_L_MODEL_ID),
             )
             match_res = match_face_to_people(

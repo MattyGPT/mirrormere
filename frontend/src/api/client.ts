@@ -2,6 +2,7 @@ import type {
   AssetDetail,
   AssetEditsResponse,
   AssetListResponse,
+  AssetOcrResponse,
   AssetPatchRequest,
   AssetQueryParams,
   BackupResultOut,
@@ -38,6 +39,8 @@ import type {
   GeoNamesStatusResponse,
   Library,
   LocalAiProbeResponse,
+  MapClustersQueryParams,
+  MapClustersResponse,
   OnThisDayResponse,
   ParametricRecipe,
   PeopleOverviewResponse,
@@ -60,12 +63,14 @@ import type {
   SettingsImportResult,
   SettingsPatchResponse,
   SettingsResponse,
+  SimilarPhotosResponse,
   SlotAssignRequest,
   SpreadCreateRequest,
   SpreadUpdateRequest,
   ThemeResponse,
   TimelineBucketsResponse,
   TripDetectResponse,
+  TripRouteResponse,
   UndoFaceActionResponse,
   VerifyHealthOut,
   XmpExportRequest,
@@ -202,6 +207,10 @@ export const apiClient = {
         params.person_ids && params.person_ids.length > 0
           ? params.person_ids.join(',')
           : undefined,
+      min_aesthetic: params.min_aesthetic,
+      exclude_blinks: params.exclude_blinks ? true : undefined,
+      exclude_clutter: params.exclude_clutter ? true : undefined,
+      bbox: params.bbox,
     });
     return request<AssetListResponse>(`/api/assets${qs}`);
   },
@@ -350,6 +359,10 @@ export const apiClient = {
         params.person_ids && params.person_ids.length > 0
           ? params.person_ids.join(',')
           : undefined,
+      min_aesthetic: params.min_aesthetic,
+      exclude_blinks: params.exclude_blinks ? true : undefined,
+      exclude_clutter: params.exclude_clutter ? true : undefined,
+      bbox: params.bbox,
       limit: params.limit ?? 120,
       cursor: params.cursor,
     });
@@ -934,5 +947,55 @@ export const apiClient = {
       show_hidden: showHidden,
     });
     return request<BrowseDirectoryResponse>(`/api/fs/browse${qs}`);
+  },
+
+  // --------------------------------------------------------------------------
+  // Sprint 2A: Visual Similarity, Offline Map, Trip Routes & On-Demand OCR
+  // --------------------------------------------------------------------------
+
+  async getSimilarAssets(
+    assetId: number,
+    params: { limit?: number; exclude_same_day?: boolean } = {},
+  ): Promise<SimilarPhotosResponse> {
+    const qs = buildQuery({
+      limit: params.limit ?? 50,
+      exclude_same_day: params.exclude_same_day ?? false,
+    });
+    return request<SimilarPhotosResponse>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/similar${qs}`,
+    );
+  },
+
+  async getMapClusters(params: MapClustersQueryParams = {}): Promise<MapClustersResponse> {
+    const qs = buildQuery({
+      min_lat: params.min_lat,
+      max_lat: params.max_lat,
+      min_lon: params.min_lon,
+      max_lon: params.max_lon,
+      zoom: params.zoom ?? 4,
+      library_id: params.library_id,
+      year_min: params.year_min,
+      year_max: params.year_max,
+    });
+    return request<MapClustersResponse>(`/api/map/clusters${qs}`);
+  },
+
+  async getTripRoute(collectionId: number): Promise<TripRouteResponse> {
+    return request<TripRouteResponse>(
+      `/api/trips/${encodeURIComponent(String(collectionId))}/route`,
+    );
+  },
+
+  async getAssetOcr(assetId: number): Promise<AssetOcrResponse> {
+    return request<AssetOcrResponse>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/ocr`,
+    );
+  },
+
+  async scanAssetOcr(assetId: number): Promise<AssetOcrResponse> {
+    return request<AssetOcrResponse>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/ocr`,
+      { method: 'POST' },
+    );
   },
 };

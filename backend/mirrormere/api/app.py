@@ -24,6 +24,7 @@ from mirrormere.api.routes import (
     edits_xmp,
     fs,
     libraries,
+    map_ocr,
     media,
     ops,
     people_faces,
@@ -71,6 +72,8 @@ def create_app(
     probe_llama_in_status: bool = True,
     sse_keepalive_sec: float = 15.0,
     query_embedder: Callable[[str], Any] | None = None,
+    visual_query_embedder: Callable[[str], Any] | None = None,
+    ocr_engine: Any | None = None,
     cloud_transport: Any | None = None,
     native_folder_picker: Callable[..., Any] | None = None,
 ) -> FastAPI:
@@ -122,6 +125,8 @@ def create_app(
     app.state.probe_llama_in_status = probe_llama_in_status
     app.state.sse_keepalive_sec = sse_keepalive_sec
     app.state.query_embedder = query_embedder
+    app.state.visual_query_embedder = visual_query_embedder
+    app.state.ocr_engine = ocr_engine
     app.state.cloud_transport = cloud_transport
     app.state.native_folder_picker = native_folder_picker
     app.state.llama_status_cache = {}
@@ -161,6 +166,7 @@ def create_app(
     app.include_router(events_router)
     app.include_router(assets.router)
     app.include_router(search.router)
+    app.include_router(map_ocr.router)
     app.include_router(bursts_duplicates.router)
     app.include_router(collections_memories.router)
     app.include_router(people_faces.router)

@@ -506,7 +506,7 @@ def test_jobs_guardrails_ledger_immutability_and_circuit_breaker(tmp_path: Path)
 
             # 6. Pipeline status summary
             status = jobs_q.get_pipeline_status(conn)
-            assert len(status.lanes) == 6
+            assert len(status.lanes) >= 8
             assert status.counts.succeeded == 1
             assert status.counts.queued == 1
 

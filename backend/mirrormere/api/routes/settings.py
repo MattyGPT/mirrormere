@@ -105,6 +105,13 @@ def expand_setting_aliases(updates: dict[str, str]) -> dict[str, str]:
             "true" if expanded["theme_mode"].strip().lower() == "omarchy" else "false"
         )
 
+    # Normalize Sprint 2A boolean toggles cleanly
+    for bool_key in ("ocr_enabled", "map_online_tiles"):
+        if bool_key in expanded:
+            expanded[bool_key] = (
+                "true" if expanded[bool_key].strip().lower() in ("true", "1", "yes") else "false"
+            )
+
     return expanded
 
 
@@ -124,6 +131,12 @@ def mirror_setting_aliases(raw_settings: dict[str, str]) -> dict[str, str]:
     if "omarchy_theme_sync" not in mirrored:
         theme_mode = mirrored.get("theme_mode", "omarchy").strip().lower()
         mirrored["omarchy_theme_sync"] = "true" if theme_mode == "omarchy" else "false"
+
+    # Sprint 2A defaults when absent from older snapshots
+    mirrored.setdefault("ocr_enabled", "true")
+    mirrored.setdefault("map_online_tiles", "false")
+    mirrored.setdefault("visual_embed_model", "Qdrant/clip-ViT-B-32-vision")
+    mirrored.setdefault("visual_text_model", "Qdrant/clip-ViT-B-32-text")
 
     return mirrored
 
@@ -312,6 +325,7 @@ def patch_settings_endpoint(request: Request, body: SettingsPatch) -> SettingsPa
 
     mirrored = mirror_setting_aliases(raw)
     offline_mode = mirrored.get("offline_mode", "false").strip().lower() == "true"
+    map_online_tiles = mirrored.get("map_online_tiles", "false").strip().lower() == "true"
 
     # Invalidate cached llama status whenever Local AI / llama-server settings change
     if touched_vlm:
@@ -322,6 +336,7 @@ def patch_settings_endpoint(request: Request, body: SettingsPatch) -> SettingsPa
         {
             "settings_version": new_version,
             "offline_mode": offline_mode,
+            "map_online_tiles": map_online_tiles,
             "updated_keys": sorted(expanded.keys()),
         },
     )
@@ -408,7 +423,9 @@ def import_settings_endpoint(
         if touched_vlm:
             _reset_vlm_circuit_breaker(conn)
 
-    offline_mode = updated.get("offline_mode", "false").strip().lower() == "true"
+    mirrored = mirror_setting_aliases(updated)
+    offline_mode = mirrored.get("offline_mode", "false").strip().lower() == "true"
+    map_online_tiles = mirrored.get("map_online_tiles", "false").strip().lower() == "true"
     if touched_vlm:
         request.app.state.llama_status_cache = {}
 
@@ -417,6 +434,7 @@ def import_settings_endpoint(
         {
             "settings_version": new_version,
             "offline_mode": offline_mode,
+            "map_online_tiles": map_online_tiles,
             "updated_keys": sorted(expanded.keys()),
         },
     )

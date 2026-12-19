@@ -109,6 +109,9 @@ def row_to_summary(row: sqlite3.Row) -> AssetSummary:
         if "file_size" in keys
         else (row["byte_size"] if "byte_size" in keys else None)
     )
+    raw_aesthetic = row["aesthetic_score"] if "aesthetic_score" in keys else None
+    is_clutter = bool(row["is_clutter_candidate"]) if "is_clutter_candidate" in keys else False
+    has_blinking = bool(row["has_blinking_face"]) if "has_blinking_face" in keys else False
     return AssetSummary(
         id=asset_id,
         library_id=int(row["library_id"]),
@@ -141,6 +144,9 @@ def row_to_summary(row: sqlite3.Row) -> AssetSummary:
         burst_count=burst_count,
         sharpness_score=float(sharpness_score) if sharpness_score is not None else None,
         byte_size=int(raw_size) if raw_size is not None else None,
+        aesthetic_score=float(raw_aesthetic) if raw_aesthetic is not None else None,
+        is_clutter_candidate=is_clutter,
+        has_blinking_face=has_blinking,
     )
 
 
@@ -165,6 +171,10 @@ def list_assets(
     include_hidden: bool = False,
     collapse_bursts: bool = False,
     person_ids: list[int] | None = None,
+    min_aesthetic: float | None = None,
+    exclude_blinks: bool = False,
+    exclude_clutter: bool = False,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> AssetListResponse:
     """Return keyset-paginated timeline assets ordered by (captured_at_utc DESC, id DESC)."""
     clamped_limit = max(1, min(int(limit), 500))
@@ -242,6 +252,33 @@ def list_assets(
             base_where.append("a.filename LIKE ?")
             base_params.append(f"%{q.strip()}%")
 
+    if min_aesthetic is not None:
+        base_where.append("a.aesthetic_score >= ?")
+        base_params.append(float(min_aesthetic))
+
+    if exclude_blinks:
+        base_where.append(
+            "NOT EXISTS (SELECT 1 FROM face_detections fd_b WHERE fd_b.asset_id = a.id AND fd_b.is_blinking = 1)"
+        )
+
+    if exclude_clutter:
+        base_where.append("a.is_clutter_candidate = 0")
+
+    if bbox is not None:
+        b_min_lat, b_max_lat, b_min_lon, b_max_lon = bbox
+        if b_min_lat > b_max_lat:
+            b_min_lat, b_max_lat = b_max_lat, b_min_lat
+        if b_min_lon > b_max_lon:
+            b_min_lon, b_max_lon = b_max_lon, b_min_lon
+        base_where.append(
+            """a.id IN (
+                SELECT asset_id FROM rtree_asset_gps
+                WHERE max_lat >= ? AND min_lat <= ?
+                  AND max_lon >= ? AND min_lon <= ?
+            )"""
+        )
+        base_params.extend([float(b_min_lat), float(b_max_lat), float(b_min_lon), float(b_max_lon)])
+
     cursor_ts: str | None = None
     cursor_id: int | None = None
     cached_total_count: int | None = None
@@ -263,6 +300,10 @@ def list_assets(
             and month is None
             and not need_location_join
             and not (q is not None and q.strip())
+            and min_aesthetic is None
+            and not exclude_blinks
+            and not exclude_clutter
+            and bbox is None
         )
         if is_unfiltered_active:
             count_sql = (
@@ -305,12 +346,18 @@ def list_assets(
             COALESCE(bg.frame_count, 1) AS burst_count,
             a.sharpness_score,
             a.file_size,
+            a.aesthetic_score,
+            a.is_clutter_candidate,
             l.city_name,
             l.admin1_name,
             l.country_name,
             l.display_path,
             v.scene_summary,
             v.dominant_colors_json,
+            EXISTS (
+                SELECT 1 FROM face_detections fd_b
+                WHERE fd_b.asset_id = a.id AND fd_b.is_blinking = 1
+            ) AS has_blinking_face,
             EXISTS (
                 SELECT 1 FROM asset_pairs ap
                 WHERE ap.primary_asset_id = a.id
@@ -410,6 +457,8 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
             COALESCE(bg.frame_count, 1) AS burst_count,
             a.sharpness_score,
             a.file_size,
+            a.aesthetic_score,
+            a.is_clutter_candidate,
             a.user_caption,
             a.status,
             l.city_name,
@@ -578,6 +627,23 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
     variants = list_asset_variants(conn, asset_id)
     edit_proposals = list_edit_proposals(conn, asset_id)
 
+    ocr_row = conn.execute(
+        "SELECT full_text, blocks_json FROM asset_ocr WHERE asset_id = ?",
+        (asset_id,),
+    ).fetchone()
+    ocr_full_text: str | None = None
+    ocr_blocks: list[dict[str, Any]] = []
+    if ocr_row is not None:
+        ocr_full_text = str(ocr_row["full_text"])
+        try:
+            parsed_blocks = json.loads(ocr_row["blocks_json"] or "[]")
+            if isinstance(parsed_blocks, list):
+                ocr_blocks = [b for b in parsed_blocks if isinstance(b, dict)]
+        except json.JSONDecodeError:
+            ocr_blocks = []
+
+    has_blinking_face = any(f.is_blinking for f in asset_faces)
+
     return AssetDetail(
         id=asset_id,
         library_id=int(row["library_id"]),
@@ -613,6 +679,11 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
         sharpness_score=(
             float(row["sharpness_score"]) if row["sharpness_score"] is not None else None
         ),
+        aesthetic_score=(
+            float(row["aesthetic_score"]) if row["aesthetic_score"] is not None else None
+        ),
+        is_clutter_candidate=bool(row["is_clutter_candidate"]),
+        has_blinking_face=has_blinking_face,
         loupe_url=f"/media/proxy/{asset_id}/loupe_2560",
         original_url=f"/media/original/{asset_id}",
         live_video_url=live_video_url,
@@ -627,6 +698,8 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
         edit_proposals=edit_proposals,
         user_caption=row["user_caption"],
         status=str(row["status"]),
+        ocr_full_text=ocr_full_text,
+        ocr_blocks=ocr_blocks,
     )
 
 
@@ -739,7 +812,18 @@ def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> bool:
     camera_text = " ".join(dict.fromkeys(cam_parts))
 
     path_text = f"{asset['rel_path']} {asset['filename']}".strip()
-    ocr_text = str(vlm["ocr_text"]).strip() if vlm and vlm["ocr_text"] else ""
+    ocr_row = conn.execute(
+        "SELECT full_text FROM asset_ocr WHERE asset_id = ?",
+        (asset_id,),
+    ).fetchone()
+    ocr_parts: list[str] = []
+    if ocr_row and ocr_row["full_text"] and str(ocr_row["full_text"]).strip():
+        ocr_parts.append(str(ocr_row["full_text"]).strip())
+    if vlm and vlm["ocr_text"] and str(vlm["ocr_text"]).strip():
+        vlm_ocr = str(vlm["ocr_text"]).strip()
+        if vlm_ocr not in ocr_parts:
+            ocr_parts.append(vlm_ocr)
+    ocr_text = "\n".join(ocr_parts)
 
     composed = "\n".join(
         (

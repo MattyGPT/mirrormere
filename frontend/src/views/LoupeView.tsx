@@ -7,13 +7,16 @@ import {
   ChevronRight,
   Cloud,
   Columns2,
+  Copy,
   Crop,
   Crown,
   EyeOff,
   FileCode2,
+  FileText,
   FlipHorizontal2,
   FlipVertical2,
   FolderPlus,
+  Images,
   Info,
   Layers,
   MapPin,
@@ -30,12 +33,14 @@ import {
   UserCheck,
   Wand2,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import {
   type AssetDetail,
   type AssetEditsResponse,
   type AssetFlag,
+  type AssetOcrResponse,
   type AssetSummary,
   type AssetVariantOut,
   type BurstFrameItem,
@@ -51,7 +56,10 @@ import {
 } from '../api/types';
 import { BeforeAfterSlider } from '../components/BeforeAfterSlider';
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
+import { FacesZoomStrip } from '../components/FacesZoomStrip';
+import { SimilarPhotosModal } from '../components/SimilarPhotosModal';
 import { XmpExportModal } from '../components/XmpExportModal';
+import { isEditableElement } from '../keyboard/useVimRouter';
 import {
   formatCloudModelName,
   formatMediaType,
@@ -97,6 +105,9 @@ interface LoupeViewProps {
   onSetCompareMode?: (mode: 'original' | 'variant' | 'split') => void;
   allowInPlaceXmp?: boolean;
   onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
+  facesZoomToggleSeq?: number;
+  onFindSimilar?: (asset: AssetSummary) => void;
+  onOpenLoupeWithAssets?: (assets: AssetSummary[], index: number) => void;
 }
 
 const ASPECT_PRESETS: Array<{ label: string; ratio: number | null }> = [
@@ -214,6 +225,9 @@ export function LoupeView({
   onSetCompareMode,
   allowInPlaceXmp = false,
   onOpenCloudApproval,
+  facesZoomToggleSeq,
+  onFindSimilar,
+  onOpenLoupeWithAssets,
 }: LoupeViewProps) {
   const baseAsset = detail ?? summary;
   const burstGroupId = baseAsset.burst_group_id ?? null;
@@ -265,9 +279,20 @@ export function LoupeView({
     }
   };
   const [faces, setFaces] = useState<FaceDetectionOut[]>(detail?.faces ?? []);
+  const [loadingFaces, setLoadingFaces] = useState(false);
   const [activeFaceId, setActiveFaceId] = useState<number | null>(null);
   const [assignNameDraft, setAssignNameDraft] = useState('');
   const [faceActionBusy, setFaceActionBusy] = useState(false);
+
+  // Sprint 2A: Faces Close-Up Strip (z), Find Similar modal fallback, On-Demand OCR
+  const [facesZoomOpen, setFacesZoomOpen] = useState<boolean>(
+    Boolean(burstGroupId || externalBurstDetail),
+  );
+  const [localSimilarOpen, setLocalSimilarOpen] = useState(false);
+  const [ocrOverride, setOcrOverride] = useState<AssetOcrResponse | null>(null);
+  const [scanningOcr, setScanningOcr] = useState(false);
+  const [ocrError, setOcrError] = useState<string | null>(null);
+  const [copiedOcr, setCopiedOcr] = useState(false);
 
   const activeBurst = externalBurstDetail ?? fetchedBurst;
   const activeBurstFrame: BurstFrameItem | null =
@@ -291,6 +316,7 @@ export function LoupeView({
   const lastPlaySeqRef = useRef<number>(playToggleSeq);
   const lastBurstStepSeqRef = useRef<number>(burstStepSignal?.seq ?? 0);
   const lastBurstPickSeqRef = useRef<number>(burstPickSignal);
+  const lastFacesZoomSeqRef = useRef<number>(facesZoomToggleSeq ?? 0);
 
   // Load burst filmstrip when asset belongs to a burst group
   useEffect(() => {
@@ -351,28 +377,64 @@ export function LoupeView({
     }
   }, [burstPickSignal]);
 
-  // Sync draft caption & reset live state on asset change
+  // Sync draft caption, OCR state & reset live state on asset change
   useEffect(() => {
     setPlayingLive(false);
     setRetagQueued(false);
     setCaptionSaved(false);
     setCaptionDraft(detail?.user_caption ?? '');
+    setOcrOverride(null);
+    setOcrError(null);
+    setCopiedOcr(false);
   }, [summary.id, detail?.user_caption]);
 
-  // Sync faces from AssetDetail or fetch on demand when overlay is toggled
+  // Auto-open Faces Close-Up strip when viewing a Burst
+  useEffect(() => {
+    if (burstGroupId || externalBurstDetail) {
+      setFacesZoomOpen(true);
+    }
+  }, [summary.id, burstGroupId, externalBurstDetail]);
+
+  // Handle 'z' toggle from App-level vim router
+  useEffect(() => {
+    if (facesZoomToggleSeq === undefined || facesZoomToggleSeq === lastFacesZoomSeqRef.current) {
+      return;
+    }
+    lastFacesZoomSeqRef.current = facesZoomToggleSeq;
+    setFacesZoomOpen((v) => !v);
+  }, [facesZoomToggleSeq]);
+
+  // Standalone 'z' shortcut fallback when LoupeView is mounted without App-level vim router
+  useEffect(() => {
+    if (facesZoomToggleSeq !== undefined) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+      if (e.key === 'z') {
+        e.preventDefault();
+        setFacesZoomOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [facesZoomToggleSeq]);
+
+  // Sync faces from AssetDetail or fetch on demand when overlay or Faces Close-Up strip is open
   useEffect(() => {
     setActiveFaceId(null);
     setAssignNameDraft('');
-    if (detail?.faces) {
+    if (asset.id === summary.id && detail?.faces) {
       setFaces(detail.faces);
     } else {
       setFaces([]);
     }
-  }, [summary.id, detail?.faces]);
+  }, [asset.id, summary.id, detail?.faces]);
 
   useEffect(() => {
-    if (!showFacesOverlay || detail?.faces) return;
+    if (!showFacesOverlay && !facesZoomOpen) return;
+    if (asset.id === summary.id && detail?.faces) return;
     let cancelled = false;
+    setLoadingFaces(true);
     apiClient
       .getAssetFaces(asset.id)
       .then((res) => {
@@ -380,11 +442,14 @@ export function LoupeView({
       })
       .catch(() => {
         // ignore if faces endpoint unavailable
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingFaces(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [showFacesOverlay, asset.id, detail?.faces]);
+  }, [showFacesOverlay, facesZoomOpen, asset.id, summary.id, detail?.faces]);
 
   const updateLocalFace = (updated: FaceDetectionOut) => {
     setFaces((prev) => prev.map((f) => (f.id === updated.id ? updated : f)));
@@ -628,6 +693,44 @@ export function LoupeView({
     }
   };
 
+  const detectedOcrText =
+    ocrOverride?.full_text ?? detail?.ocr_full_text ?? detail?.vlm?.ocr_text ?? '';
+
+  const handleScanOcr = async () => {
+    setScanningOcr(true);
+    setOcrError(null);
+    try {
+      const res = await apiClient.scanAssetOcr(asset.id);
+      setOcrOverride(res);
+    } catch (err) {
+      setOcrError(`Could not scan text: ${String(err)}`);
+    } finally {
+      setScanningOcr(false);
+    }
+  };
+
+  const handleCopyOcrText = async () => {
+    if (!detectedOcrText) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(detectedOcrText);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = detectedOcrText;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedOcr(true);
+      setTimeout(() => setCopiedOcr(false), 1800);
+    } catch {
+      setOcrError('Could not copy to clipboard');
+    }
+  };
+
   const imageUrl = activeBurstFrame
     ? activeBurstFrame.grid_url || activeBurstFrame.micro_url
     : detail?.loupe_url || detail?.original_url || summary.grid_url || summary.micro_url;
@@ -822,6 +925,43 @@ export function LoupeView({
                   {visibleFaces.length}
                 </span>
               )}
+            </button>
+          )}
+
+          {!isVideo && (
+            <button
+              type="button"
+              onClick={() => setFacesZoomOpen((v) => !v)}
+              aria-label="Faces Close-Up"
+              aria-pressed={facesZoomOpen}
+              title="Toggle Faces Close-Up strip (z)"
+              className={`flex items-center gap-1 px-2 py-1 text-xs border mm-radius transition-colors ${
+                facesZoomOpen
+                  ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+              <span>Faces Close-Up</span>
+            </button>
+          )}
+
+          {!isVideo && (
+            <button
+              type="button"
+              onClick={() => {
+                if (onFindSimilar) {
+                  onFindSimilar(asset);
+                } else {
+                  setLocalSimilarOpen(true);
+                }
+              }}
+              aria-label="Find Similar"
+              title="Find Visually Similar Photos"
+              className="flex items-center gap-1 px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius transition-colors"
+            >
+              <Images className="w-3.5 h-3.5" />
+              <span>Find Similar</span>
             </button>
           )}
 
@@ -1146,6 +1286,23 @@ export function LoupeView({
               <ChevronRight className="w-5 h-5" />
             </button>
           </div>
+
+          {/* Collapsible Faces Close-Up Culling Strip (z / auto-visible on Bursts) */}
+          {!isVideo && facesZoomOpen && (
+            <FacesZoomStrip
+              faces={visibleFaces}
+              activeFaceId={activeFaceId}
+              loading={loadingFaces}
+              onSelectFace={(face) => {
+                setActiveFaceId(face.id);
+                setAssignNameDraft(face.person_name ?? face.suggested_person_name ?? '');
+                if (!showFacesOverlay) {
+                  handleToggleFaces();
+                }
+              }}
+              onClose={() => setFacesZoomOpen(false)}
+            />
+          )}
 
           {/* Bottom Burst Filmstrip */}
           {activeBurst && activeBurst.frames.length > 0 && (
@@ -1850,17 +2007,6 @@ export function LoupeView({
                           Screenshot / Document
                         </div>
                       )}
-
-                      {detail.vlm.ocr_text && (
-                        <div className="pt-1 border-t border-[var(--mm-border)]/60">
-                          <div className="text-[10px] uppercase text-[var(--mm-fg-muted)] mb-1">
-                            Detected Text
-                          </div>
-                          <p className="font-mono-tabular text-[11px] text-[var(--mm-fg)]/85 whitespace-pre-wrap">
-                            {detail.vlm.ocr_text}
-                          </p>
-                        </div>
-                      )}
                     </div>
                   ) : (
                     <p className="text-[11px] text-[var(--mm-fg-muted)]">
@@ -1868,6 +2014,71 @@ export function LoupeView({
                     </p>
                   )}
                 </section>
+
+                {/* Detected Text (OCR) Section */}
+                {!isVideo && (
+                  <section
+                    data-testid="loupe-ocr-section"
+                    className="space-y-2 pt-3 border-t border-[var(--mm-border)]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                        <FileText className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                        <span>Detected Text</span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {detectedOcrText && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyOcrText()}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius"
+                          >
+                            {copiedOcr ? (
+                              <>
+                                <Check className="w-3 h-3 text-[var(--mm-success)]" />
+                                <span className="text-[var(--mm-success)]">Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                <span>Copy Text</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={scanningOcr}
+                          onClick={() => void handleScanOcr()}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${scanningOcr ? 'animate-spin' : ''}`} />
+                          <span>{scanningOcr ? 'Scanning…' : 'Scan Text Now'}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {ocrError && (
+                      <div className="text-[11px] text-[var(--mm-danger)]">{ocrError}</div>
+                    )}
+
+                    {detectedOcrText ? (
+                      <div className="bg-[var(--mm-bg)]/70 border border-[var(--mm-border)]/70 p-2.5 mm-radius">
+                        <p
+                          data-testid="loupe-ocr-text"
+                          className="font-mono-tabular text-[11px] text-[var(--mm-fg)]/90 whitespace-pre-wrap select-text"
+                        >
+                          {detectedOcrText}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[var(--mm-fg-muted)]">
+                        No text detected yet. Click &ldquo;Scan Text Now&rdquo; to read signs,
+                        menus, or screenshots.
+                      </p>
+                    )}
+                  </section>
+                )}
               </>
             )}
           </aside>
@@ -1879,6 +2090,16 @@ export function LoupeView({
         allowInPlaceXmp={allowInPlaceXmp}
         onClose={() => setXmpModalOpen(false)}
       />
+      {!onFindSimilar && (
+        <SimilarPhotosModal
+          open={localSimilarOpen}
+          sourceAsset={asset}
+          onClose={() => setLocalSimilarOpen(false)}
+          onOpenAsset={(list, idx) => {
+            onOpenLoupeWithAssets?.(list, idx);
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -404,6 +404,8 @@ export function SettingsView({
   const faceMinMargin = Number(strSetting(settings, 'face_min_margin', '0.06')) || 0.06;
   const faceDetMinScore = Number(strSetting(settings, 'face_det_min_score', '0.60')) || 0.6;
   const vlmMissingGps = boolSetting(settings, 'vlm_infer_missing_gps', true);
+  const ocrEnabled = boolSetting(settings, 'ocr_enabled', true);
+  const mapOnlineTiles = boolSetting(settings, 'map_online_tiles', false);
   const perfProfile = strSetting(settings, 'performance_profile', 'auto');
   const pauseOnBattery = boolSetting(settings, 'pause_on_battery', true);
   const omarchySync = boolSetting(settings, 'omarchy_theme_sync', true);
@@ -1689,6 +1691,51 @@ export function SettingsView({
                           )
                         }
                         className="w-4 h-4 accent-[var(--mm-accent)]"
+                      />
+                    </label>
+
+                    <label className="flex items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius cursor-pointer">
+                      <div>
+                        <div className="font-medium">Automatic Text Recognition (OCR)</div>
+                        <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                          Automatically reads text inside signs, menus, receipts, and screenshots
+                          privately on your processor so you can search and copy it.
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        aria-label="Automatic Text Recognition (OCR)"
+                        checked={ocrEnabled}
+                        onChange={(e) =>
+                          void patchSettings(
+                            { ocr_enabled: String(e.target.checked) },
+                            `Automatic text recognition ${e.target.checked ? 'enabled' : 'disabled'}`,
+                          )
+                        }
+                        className="w-4 h-4 accent-[var(--mm-accent)]"
+                      />
+                    </label>
+
+                    <label className="flex items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius cursor-pointer">
+                      <div>
+                        <div className="font-medium">Online Map Background Tiles</div>
+                        <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                          Off by default for 100% offline privacy. Enable to load street-level map
+                          background tiles from OpenStreetMap when Offline Mode is off.
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        aria-label="Online Map Background Tiles"
+                        checked={mapOnlineTiles}
+                        disabled={offlineMode}
+                        onChange={(e) =>
+                          void patchSettings(
+                            { map_online_tiles: String(e.target.checked) },
+                            `Online map background tiles ${e.target.checked ? 'enabled' : 'disabled'}`,
+                          )
+                        }
+                        className="w-4 h-4 accent-[var(--mm-accent)] disabled:opacity-50"
                       />
                     </label>
                   </div>

@@ -9,8 +9,10 @@ from mirrormere.db.queries import (
     faces,
     jobs,
     libraries,
+    map_ocr,
     search,
     settings,
+    visual_search,
 )
 
 __all__ = [
@@ -22,6 +24,8 @@ __all__ = [
     "faces",
     "jobs",
     "libraries",
+    "map_ocr",
     "search",
     "settings",
+    "visual_search",
 ]

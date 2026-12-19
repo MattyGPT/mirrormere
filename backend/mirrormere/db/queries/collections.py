@@ -62,12 +62,18 @@ _SMART_ASSET_SELECT = """
     COALESCE(bg.frame_count, 1) AS burst_count,
     a.sharpness_score,
     a.file_size,
+    a.aesthetic_score,
+    a.is_clutter_candidate,
     l.city_name,
     l.admin1_name,
     l.country_name,
     l.display_path,
     v.scene_summary,
     v.dominant_colors_json,
+    EXISTS (
+        SELECT 1 FROM face_detections fd_b
+        WHERE fd_b.asset_id = a.id AND fd_b.is_blinking = 1
+    ) AS has_blinking_face,
     EXISTS (
         SELECT 1 FROM asset_pairs ap
         WHERE ap.primary_asset_id = a.id
@@ -350,6 +356,48 @@ def _compile_smart_rule(rule: SmartRule) -> tuple[str, list[Any]]:
               AND LOWER(p.display_name) = ?
         ))"""
         return (f"(NOT {exists_name_sql})" if op == "neq" else exists_name_sql), [sval]
+
+    if field == "aesthetic_score":
+        if op not in _NUMERIC_OPS:
+            raise ValueError(
+                f"Operator {op!r} is not supported for numeric field 'aesthetic_score'"
+            )
+        if op == "in":
+            if not isinstance(val, list) or not val:
+                raise ValueError("Field 'aesthetic_score' with op 'in' requires a non-empty list")
+            floats = [float(x) for x in val]
+            placeholders = ",".join("?" for _ in floats)
+            return f"(a.aesthetic_score IN ({placeholders}))", floats
+        return f"(a.aesthetic_score {_OP_SQL[op]} ?)", [float(val)]
+
+    if field == "bbox":
+        if op not in ("eq", "neq"):
+            raise ValueError(f"Operator {op!r} is not supported for field 'bbox'")
+        if isinstance(val, str):
+            parts = [p.strip() for p in val.split(",") if p.strip()]
+        elif isinstance(val, (list, tuple)):
+            parts = list(val)
+        else:
+            raise ValueError("Field 'bbox' requires 'min_lat,max_lat,min_lon,max_lon' or 4 floats")
+        if len(parts) != 4:
+            raise ValueError("Field 'bbox' must have exactly 4 coordinates: min_lat,max_lat,min_lon,max_lon")
+        b_min_lat, b_max_lat, b_min_lon, b_max_lon = (float(x) for x in parts)
+        if b_min_lat > b_max_lat:
+            b_min_lat, b_max_lat = b_max_lat, b_min_lat
+        if b_min_lon > b_max_lon:
+            b_min_lon, b_max_lon = b_max_lon, b_min_lon
+        if not (-90.0 <= b_min_lat <= 90.0 and -90.0 <= b_max_lat <= 90.0):
+            raise ValueError("Field 'bbox' latitudes must be within [-90, 90]")
+        if not (-180.0 <= b_min_lon <= 180.0 and -180.0 <= b_max_lon <= 180.0):
+            raise ValueError("Field 'bbox' longitudes must be within [-180, 180]")
+        predicate = """(a.id IN (
+            SELECT asset_id FROM rtree_asset_gps
+            WHERE max_lat >= ? AND min_lat <= ?
+              AND max_lon >= ? AND min_lon <= ?
+        ))"""
+        if op == "neq":
+            return f"(NOT {predicate})", [b_min_lat, b_max_lat, b_min_lon, b_max_lon]
+        return predicate, [b_min_lat, b_max_lat, b_min_lon, b_max_lon]
 
     if field == "text":
         if op not in ("eq", "contains"):
