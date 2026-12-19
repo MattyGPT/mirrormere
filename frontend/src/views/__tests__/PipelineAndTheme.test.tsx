@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../App';
 import { apiClient } from '../../api/client';
 import type { PipelineStatusResponse } from '../../api/types';
+import { FlashNumber } from '../../components/FlashNumber';
 import { ThemeProvider, useTheme } from '../../theme/ThemeProvider';
 import { PipelineDrawer } from '../PipelineDrawer';
 
@@ -184,6 +185,7 @@ describe('PipelineDrawer & ThemeProvider', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -545,5 +547,343 @@ describe('PipelineDrawer & ThemeProvider', () => {
 
     fireEvent.click(errorBtn);
     expect(errorBtn).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('hides Resume All when all lanes are running, shows Working badges on active lanes, and adapts controls across idle, partial, and all-paused states', async () => {
+    const onPauseAll = vi.fn().mockResolvedValue(undefined);
+    const onResumeAll = vi.fn().mockResolvedValue(undefined);
+
+    const allRunningActive: PipelineStatusResponse = {
+      lanes: [
+        {
+          lane: 'ui_urgent',
+          state: 'running',
+          concurrency_limit: 2,
+          circuit_state: 'closed',
+          queued: 0,
+          running: 0,
+          failed: 0,
+        },
+        {
+          lane: 'ingest_fast',
+          state: 'running',
+          concurrency_limit: 5,
+          circuit_state: 'closed',
+          queued: 500,
+          running: 5,
+          failed: 0,
+        },
+        {
+          lane: 'thumbs',
+          state: 'running',
+          concurrency_limit: 4,
+          circuit_state: 'closed',
+          queued: 200,
+          running: 4,
+          failed: 0,
+        },
+        {
+          lane: 'face_cpu',
+          state: 'running',
+          concurrency_limit: 2,
+          circuit_state: 'closed',
+          queued: 100,
+          running: 2,
+          failed: 0,
+        },
+        {
+          lane: 'visual_embed_cpu',
+          state: 'running',
+          concurrency_limit: 2,
+          circuit_state: 'closed',
+          queued: 10,
+          running: 2,
+          failed: 0,
+        },
+        {
+          lane: 'ocr_cpu',
+          state: 'running',
+          concurrency_limit: 2,
+          circuit_state: 'closed',
+          queued: 0,
+          running: 0,
+          failed: 0,
+        },
+        {
+          lane: 'audio_cpu',
+          state: 'running',
+          concurrency_limit: 1,
+          circuit_state: 'closed',
+          queued: 0,
+          running: 0,
+          failed: 0,
+        },
+        {
+          lane: 'vlm_local',
+          state: 'running',
+          concurrency_limit: 1,
+          circuit_state: 'closed',
+          queued: 400,
+          running: 1,
+          failed: 0,
+        },
+        {
+          lane: 'cloud_optin',
+          state: 'running',
+          concurrency_limit: 2,
+          circuit_state: 'closed',
+          queued: 0,
+          running: 0,
+          failed: 0,
+        },
+      ],
+      counts: {
+        queued: 1210,
+        running: 14,
+        succeeded: 264976,
+        failed: 0,
+        dead_letter: 0,
+      },
+      llama_status: {
+        reachable: true,
+        base_url: 'http://127.0.0.1:1234',
+        loaded_models: ['qwen/qwen3.5-4b'],
+        active_model: 'qwen/qwen3.5-4b',
+      },
+      offline_mode: false,
+    };
+
+    const { rerender } = render(
+      <PipelineDrawer
+        open
+        status={allRunningActive}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={onPauseAll}
+        onResumeAll={onResumeAll}
+      />,
+    );
+
+    // 1. All running & active work: Working banner, Pause All only, NO Resume All
+    const banner = screen.getByTestId('pipeline-state-banner');
+    expect(banner).toHaveTextContent('Working · 14 active');
+    expect(screen.getByRole('progressbar', { name: 'Background tasks completion' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Pause All' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Resume/i })).not.toBeInTheDocument();
+
+    // Active lanes show Working pill + active pulsing dot; idle lanes stay Ready without dot
+    const ingestCard = screen.getByTestId('pipeline-lane-ingest_fast');
+    expect(within(ingestCard).getByText('Working')).toBeInTheDocument();
+    expect(within(ingestCard).getByTestId('pipeline-lane-ingest_fast-active-dot')).toBeInTheDocument();
+
+    const ocrCard = screen.getByTestId('pipeline-lane-ocr_cpu');
+    expect(within(ocrCard).getByText('Ready')).toBeInTheDocument();
+    expect(within(ocrCard).queryByTestId('pipeline-lane-ocr_cpu-active-dot')).not.toBeInTheDocument();
+
+    // 2. All running & idle: calm All caught up · Idle + Pause All, NO Resume All
+    const allRunningIdle: PipelineStatusResponse = {
+      ...allRunningActive,
+      lanes: allRunningActive.lanes.map((l) => ({ ...l, queued: 0, running: 0 })),
+      counts: { queued: 0, running: 0, succeeded: 266200, failed: 0, dead_letter: 0 },
+    };
+    rerender(
+      <PipelineDrawer
+        open
+        status={allRunningIdle}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={onPauseAll}
+        onResumeAll={onResumeAll}
+      />,
+    );
+
+    expect(screen.getByTestId('pipeline-state-banner')).toHaveTextContent('All caught up · Idle');
+    expect(screen.getByRole('button', { name: 'Pause All' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Resume/i })).not.toBeInTheDocument();
+
+    // 3. Partially paused: Pause All + Resume N Paused
+    const partiallyPaused: PipelineStatusResponse = {
+      ...allRunningActive,
+      lanes: allRunningActive.lanes.map((l) =>
+        l.lane === 'face_cpu' || l.lane === 'vlm_local'
+          ? { ...l, state: 'paused_user', running: 0 }
+          : l,
+      ),
+    };
+    rerender(
+      <PipelineDrawer
+        open
+        status={partiallyPaused}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={onPauseAll}
+        onResumeAll={onResumeAll}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: 'Pause All' })).toBeInTheDocument();
+    const resumePartialBtn = screen.getByRole('button', { name: 'Resume 2 Paused' });
+    fireEvent.click(resumePartialBtn);
+    await waitFor(() => {
+      expect(onResumeAll).toHaveBeenCalledTimes(1);
+    });
+
+    // 4. All paused: Paused banner + prominent Resume All, NO Pause All
+    const allPaused: PipelineStatusResponse = {
+      ...allRunningActive,
+      lanes: allRunningActive.lanes.map((l) => ({ ...l, state: 'paused_user', running: 0 })),
+      counts: { ...allRunningActive.counts, running: 0 },
+    };
+    rerender(
+      <PipelineDrawer
+        open
+        status={allPaused}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={onPauseAll}
+        onResumeAll={onResumeAll}
+      />,
+    );
+
+    expect(screen.getByTestId('pipeline-state-banner')).toHaveTextContent('Paused');
+    expect(screen.queryByRole('button', { name: 'Pause All' })).not.toBeInTheDocument();
+    const resumeAllBtn = screen.getByRole('button', { name: 'Resume All' });
+    fireEvent.click(resumeAllBtn);
+    await waitFor(() => {
+      expect(onResumeAll).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('FlashNumber skips initial mount, flashes on numeric change, and clears cleanly after duration', () => {
+    vi.useFakeTimers();
+
+    const { rerender } = render(
+      <FlashNumber value={100} tone="success" onlyOnIncrease data-testid="flash-num" />,
+    );
+
+    const el = screen.getByTestId('flash-num');
+    expect(el).toHaveTextContent('100');
+    expect(el).toHaveAttribute('data-flashing', 'false');
+    expect(el.className).not.toContain('mm-num-flash--success');
+
+    // Decreasing value with onlyOnIncrease does not trigger flash
+    rerender(<FlashNumber value={90} tone="success" onlyOnIncrease data-testid="flash-num" />);
+    expect(el).toHaveTextContent('90');
+    expect(el).toHaveAttribute('data-flashing', 'false');
+
+    // Increasing value triggers emerald flash
+    rerender(<FlashNumber value={125} tone="success" onlyOnIncrease data-testid="flash-num" />);
+    expect(el).toHaveTextContent('125');
+    expect(el).toHaveAttribute('data-flashing', 'true');
+    expect(el.className).toContain('mm-num-flash');
+    expect(el.className).toContain('mm-num-flash--success');
+
+    // Clears cleanly after 700ms
+    act(() => {
+      vi.advanceTimersByTime(700);
+    });
+    expect(el).toHaveAttribute('data-flashing', 'false');
+    expect(el.className).not.toContain('mm-num-flash--success');
+  });
+
+  it('flashes DONE, QUEUED, and per-lane counts and computes rolling throughput on live updates', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-19T22:00:00Z'));
+
+    const ingestLane = {
+      lane: 'ingest_fast',
+      state: 'running',
+      concurrency_limit: 5,
+      circuit_state: 'closed',
+      queued: 1000,
+      running: 5,
+      failed: 0,
+    };
+
+    const base: PipelineStatusResponse = {
+      lanes: [ingestLane],
+      counts: { queued: 1000, running: 5, succeeded: 5000, failed: 0, dead_letter: 0 },
+      llama_status: {
+        reachable: true,
+        base_url: 'http://127.0.0.1:1234',
+        loaded_models: ['qwen/qwen3.5-4b'],
+        active_model: 'qwen/qwen3.5-4b',
+      },
+      offline_mode: false,
+    };
+
+    const { rerender } = render(
+      <PipelineDrawer
+        open
+        status={base}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+      />,
+    );
+
+    // Initial mount: no flash
+    expect(screen.getByTestId('pipeline-count-done')).toHaveAttribute('data-flashing', 'false');
+    expect(screen.getByTestId('pipeline-lane-ingest_fast-queued')).toHaveAttribute(
+      'data-flashing',
+      'false',
+    );
+    expect(screen.queryByTestId('pipeline-throughput')).not.toBeInTheDocument();
+
+    // Advance 10 seconds and deliver 20 more completed tasks -> ~120/min
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+
+    rerender(
+      <PipelineDrawer
+        open
+        status={{
+          ...base,
+          lanes: [{ ...ingestLane, queued: 980, running: 4 }],
+          counts: { queued: 980, running: 4, succeeded: 5020, failed: 0, dead_letter: 0 },
+        }}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('pipeline-count-done')).toHaveAttribute('data-flashing', 'true');
+    expect(screen.getByTestId('pipeline-count-queued')).toHaveAttribute('data-flashing', 'true');
+    expect(screen.getByTestId('pipeline-count-active')).toHaveAttribute('data-flashing', 'true');
+    expect(screen.getByTestId('pipeline-lane-ingest_fast-queued')).toHaveAttribute(
+      'data-flashing',
+      'true',
+    );
+    expect(screen.getByTestId('pipeline-lane-ingest_fast-active')).toHaveAttribute(
+      'data-flashing',
+      'true',
+    );
+    expect(screen.getByTestId('pipeline-throughput')).toHaveTextContent('~120/min');
+
+    // Flash clears after 700ms
+    act(() => {
+      vi.advanceTimersByTime(700);
+    });
+    expect(screen.getByTestId('pipeline-count-done')).toHaveAttribute('data-flashing', 'false');
+    expect(screen.getByTestId('pipeline-lane-ingest_fast-queued')).toHaveAttribute(
+      'data-flashing',
+      'false',
+    );
   });
 });

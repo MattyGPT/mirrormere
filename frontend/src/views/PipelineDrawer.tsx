@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   BatteryCharging,
   BatteryWarning,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -24,6 +25,7 @@ import type {
   PipelineLaneStatus,
   PipelineStatusResponse,
 } from '../api/types';
+import { FlashNumber } from '../components/FlashNumber';
 import { formatErrorCode, formatJobType, formatLaneLabel } from '../utils/labels';
 
 interface PipelineDrawerProps {
@@ -97,7 +99,12 @@ function pausedBadgeLabel(state: string, lane: string): string {
   return 'Paused';
 }
 
-function circuitBadge(circuitState: string, lane: string): { label: string; cls: string } {
+function circuitBadge(
+  circuitState: string,
+  lane: string,
+  running: number,
+  paused: boolean,
+): { label: string; cls: string; working?: boolean } {
   const s = circuitState.toLowerCase();
   if (s === 'open') {
     return {
@@ -111,9 +118,16 @@ function circuitBadge(circuitState: string, lane: string): { label: string; cls:
       cls: 'border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]',
     };
   }
+  if (!paused && running > 0) {
+    return {
+      label: 'Working',
+      cls: 'border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]',
+      working: true,
+    };
+  }
   return {
     label: 'Ready',
-    cls: 'border-[var(--mm-success)]/40 bg-[var(--mm-success)]/10 text-[var(--mm-success)]',
+    cls: 'border-[var(--mm-success)]/35 bg-[var(--mm-success)]/10 text-[var(--mm-success)]',
   };
 }
 
@@ -132,8 +146,51 @@ export function PipelineDrawer({
   const [deadLetterJobs, setDeadLetterJobs] = useState<DeadLetterJobOut[]>([]);
   const [loadingDeadLetter, setLoadingDeadLetter] = useState(false);
   const [expandedErrorIds, setExpandedErrorIds] = useState<Record<number, boolean>>({});
+  const doneSamplesRef = useRef<Array<{ ts: number; done: number }>>([]);
+  const [throughputPerMin, setThroughputPerMin] = useState<number | null>(null);
 
   const deadLetterCount = status?.counts.dead_letter ?? 0;
+  const succeededCount = status?.counts.succeeded;
+
+  useEffect(() => {
+    if (!open || succeededCount === undefined) {
+      doneSamplesRef.current = [];
+      setThroughputPerMin(null);
+      return;
+    }
+
+    const now = Date.now();
+    const samples = doneSamplesRef.current;
+    const last = samples[samples.length - 1];
+
+    if (last && succeededCount < last.done) {
+      doneSamplesRef.current = [{ ts: now, done: succeededCount }];
+      setThroughputPerMin(null);
+      return;
+    }
+
+    if (!last || last.done !== succeededCount) {
+      samples.push({ ts: now, done: succeededCount });
+    }
+
+    const cutoff = now - 60_000;
+    while (samples.length > 2) {
+      const oldest = samples[0];
+      if (!oldest || oldest.ts >= cutoff) break;
+      samples.shift();
+    }
+
+    const first = samples[0];
+    const newest = samples[samples.length - 1];
+    if (samples.length >= 2 && first && newest) {
+      const deltaDone = newest.done - first.done;
+      const deltaMs = newest.ts - first.ts;
+      if (deltaDone > 0 && deltaMs >= 500) {
+        const rate = Math.round((deltaDone / deltaMs) * 60_000);
+        setThroughputPerMin(rate > 0 ? rate : null);
+      }
+    }
+  }, [open, succeededCount]);
 
   useEffect(() => {
     if (!open) return;
@@ -182,6 +239,32 @@ export function PipelineDrawer({
       })),
   ];
 
+  const evaluatedLanes =
+    status && status.lanes.length > 0
+      ? status.lanes
+      : displayLanes.map((meta) => ({
+          lane: meta.lane,
+          state: 'running',
+          concurrency_limit: 1,
+          circuit_state: 'closed',
+          queued: 0,
+          running: 0,
+          failed: 0,
+        }));
+  const pausedCount = evaluatedLanes.filter((l) => isLanePaused(l.state)).length;
+  const totalLanes = evaluatedLanes.length;
+  const allPaused = totalLanes > 0 && pausedCount === totalLanes;
+  const somePaused = pausedCount > 0 && pausedCount < totalLanes;
+  const allRunning = pausedCount === 0;
+
+  const queuedTotal = status?.counts.queued ?? 0;
+  const runningTotal = status?.counts.running ?? 0;
+  const doneTotal = status?.counts.succeeded ?? 0;
+  const totalWork = doneTotal + queuedTotal + runningTotal;
+  const hasActiveWork = runningTotal > 0 || queuedTotal > 0;
+  const progressPct =
+    totalWork > 0 ? Math.min(100, Math.max(0, (doneTotal / totalWork) * 100)) : 0;
+
   const runAction = async (key: string, fn: () => Promise<void> | void) => {
     setBusyKey(key);
     try {
@@ -214,7 +297,7 @@ export function PipelineDrawer({
               className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-success)]/40 bg-[var(--mm-success)]/10 text-[var(--mm-success)]"
             >
               <span className="relative flex h-1.5 w-1.5">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--mm-success)] opacity-75" />
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--mm-success)] opacity-75 motion-reduce:hidden" />
                 <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-[var(--mm-success)]" />
               </span>
               <span>Live</span>
@@ -249,42 +332,229 @@ export function PipelineDrawer({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
-          {/* Global Controls */}
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={busyKey !== null}
-              onClick={() => void runAction('pause-all', onPauseAll)}
-              className="flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-warning)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+          {/* Stateful Global Control & Progress Banner */}
+          {allRunning && hasActiveWork && (
+            <div
+              data-testid="pipeline-state-banner"
+              className="border border-[var(--mm-success)]/40 bg-[var(--mm-success)]/10 p-3 mm-radius space-y-2.5"
             >
-              <Pause className="w-3.5 h-3.5 text-[var(--mm-warning)]" />
-              <span>Pause All</span>
-            </button>
-            <button
-              type="button"
-              disabled={busyKey !== null}
-              onClick={() => void runAction('resume-all', onResumeAll)}
-              className="flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-success)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-2 font-semibold text-[var(--mm-success)]">
+                  <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--mm-success)] opacity-75 motion-reduce:hidden" />
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-[var(--mm-success)]" />
+                  </span>
+                  <span>Working · {runningTotal.toLocaleString()} active</span>
+                </span>
+                <span className="inline-flex items-center gap-2 font-mono-tabular tabular-nums text-[11px] text-[var(--mm-fg-muted)]">
+                  {throughputPerMin !== null && (
+                    <span data-testid="pipeline-throughput" className="text-[var(--mm-success)]">
+                      ~{throughputPerMin.toLocaleString()}/min
+                    </span>
+                  )}
+                  {totalWork > 0 && <span>{progressPct.toFixed(1)}%</span>}
+                </span>
+              </div>
+
+              {totalWork > 0 && (
+                <div
+                  role="progressbar"
+                  aria-label="Background tasks completion"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(progressPct)}
+                  className="h-1.5 w-full rounded-full bg-[var(--mm-bg)]/80 overflow-hidden"
+                >
+                  <div
+                    className="h-full rounded-full bg-[var(--mm-success)] transition-[width] duration-500 ease-out"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => void runAction('pause-all', onPauseAll)}
+                className="w-full flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-warning)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius transition-colors disabled:opacity-50"
+              >
+                <Pause className="w-3.5 h-3.5 text-[var(--mm-warning)]" />
+                <span>Pause All</span>
+              </button>
+            </div>
+          )}
+
+          {allRunning && !hasActiveWork && (
+            <div
+              data-testid="pipeline-state-banner"
+              className="border border-[var(--mm-border)] bg-[var(--mm-bg)]/80 px-3 py-2.5 mm-radius flex items-center justify-between gap-2"
             >
-              <Play className="w-3.5 h-3.5 text-[var(--mm-success)]" />
-              <span>Resume All</span>
-            </button>
-          </div>
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--mm-fg)]">
+                <CheckCircle2 className="w-3.5 h-3.5 text-[var(--mm-success)] shrink-0" />
+                <span>All caught up · Idle</span>
+              </span>
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => void runAction('pause-all', onPauseAll)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-warning)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius transition-colors disabled:opacity-50"
+              >
+                <Pause className="w-3 h-3 text-[var(--mm-warning)]" />
+                <span>Pause All</span>
+              </button>
+            </div>
+          )}
+
+          {somePaused && (
+            <div
+              data-testid="pipeline-state-banner"
+              className="border border-[var(--mm-warning)]/40 bg-[var(--mm-warning)]/10 p-3 mm-radius space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--mm-fg)]">
+                  {runningTotal > 0 ? (
+                    <>
+                      <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--mm-success)] opacity-75 motion-reduce:hidden" />
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-[var(--mm-success)]" />
+                      </span>
+                      <span>
+                        Working · {runningTotal.toLocaleString()} active · {pausedCount} paused
+                      </span>
+                    </>
+                  ) : (
+                    <span>
+                      {pausedCount} of {totalLanes} paused
+                    </span>
+                  )}
+                </span>
+                {throughputPerMin !== null && hasActiveWork && (
+                  <span
+                    data-testid="pipeline-throughput"
+                    className="font-mono-tabular tabular-nums text-[11px] text-[var(--mm-success)]"
+                  >
+                    ~{throughputPerMin.toLocaleString()}/min
+                  </span>
+                )}
+              </div>
+
+              {hasActiveWork && totalWork > 0 && (
+                <div
+                  role="progressbar"
+                  aria-label="Background tasks completion"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(progressPct)}
+                  className="h-1.5 w-full rounded-full bg-[var(--mm-bg)]/80 overflow-hidden"
+                >
+                  <div
+                    className="h-full rounded-full bg-[var(--mm-success)] transition-[width] duration-500 ease-out"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+              )}
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => void runAction('pause-all', onPauseAll)}
+                  className="flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-warning)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius transition-colors disabled:opacity-50"
+                >
+                  <Pause className="w-3.5 h-3.5 text-[var(--mm-warning)]" />
+                  <span>Pause All</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => void runAction('resume-all', onResumeAll)}
+                  className="flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-semibold border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 hover:bg-[var(--mm-accent)]/25 text-[var(--mm-accent)] mm-radius transition-colors disabled:opacity-50"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>Resume {pausedCount} Paused</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {allPaused && (
+            <div
+              data-testid="pipeline-state-banner"
+              className="border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/10 p-3 mm-radius space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--mm-accent)]">
+                  <Pause className="w-3.5 h-3.5 shrink-0" />
+                  <span>Paused</span>
+                </span>
+                {queuedTotal > 0 && (
+                  <span className="font-mono-tabular tabular-nums text-[11px] text-[var(--mm-fg-muted)]">
+                    {queuedTotal.toLocaleString()} waiting
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => void runAction('resume-all', onResumeAll)}
+                className="w-full flex items-center justify-center gap-1.5 py-1.5 text-xs font-semibold border border-[var(--mm-accent)] bg-[var(--mm-accent)] text-[var(--mm-bg)] hover:opacity-90 mm-radius transition-opacity disabled:opacity-50"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>Resume All</span>
+              </button>
+            </div>
+          )}
 
           {/* Global Counts Summary */}
           {status && (
             <div className="grid grid-cols-5 gap-1.5 font-mono-tabular tabular-nums text-center">
               {[
-                { label: 'QUEUED', val: status.counts.queued, color: 'var(--mm-fg)', title: 'Tasks waiting to run' },
-                { label: 'ACTIVE', val: status.counts.running, color: 'var(--mm-accent)', title: 'Tasks running right now' },
-                { label: 'DONE', val: status.counts.succeeded, color: 'var(--mm-success)', title: 'Completed tasks' },
-                { label: 'RETRYING', val: status.counts.failed, color: 'var(--mm-warning)', title: 'Temporary failures waiting to retry' },
+                {
+                  label: 'QUEUED',
+                  val: status.counts.queued,
+                  color: 'var(--mm-fg)',
+                  title: 'Tasks waiting to run',
+                  flashTone: 'accent' as const,
+                  onlyOnIncrease: false,
+                  testId: 'pipeline-count-queued',
+                },
+                {
+                  label: 'ACTIVE',
+                  val: status.counts.running,
+                  color: 'var(--mm-accent)',
+                  title: 'Tasks running right now',
+                  flashTone: 'accent' as const,
+                  onlyOnIncrease: false,
+                  testId: 'pipeline-count-active',
+                },
+                {
+                  label: 'DONE',
+                  val: status.counts.succeeded,
+                  color: 'var(--mm-success)',
+                  title: 'Completed tasks',
+                  flashTone: 'success' as const,
+                  onlyOnIncrease: true,
+                  testId: 'pipeline-count-done',
+                },
+                {
+                  label: 'RETRYING',
+                  val: status.counts.failed,
+                  color: 'var(--mm-warning)',
+                  title: 'Temporary failures waiting to retry',
+                  flashTone: null,
+                  onlyOnIncrease: false,
+                  testId: undefined,
+                },
                 {
                   label: 'FAILED',
                   val: status.counts.dead_letter,
                   color: 'var(--mm-danger)',
                   title:
                     "Tasks that failed multiple times and were set aside so they don't block the queue. You can retry or dismiss them anytime.",
+                  flashTone: null,
+                  onlyOnIncrease: false,
+                  testId: undefined,
                 },
               ].map((stat) => (
                 <div
@@ -294,7 +564,16 @@ export function PipelineDrawer({
                 >
                   <div className="text-[9px] text-[var(--mm-fg-muted)]">{stat.label}</div>
                   <div className="text-xs font-semibold tabular-nums" style={{ color: stat.color }}>
-                    {stat.val.toLocaleString()}
+                    {stat.flashTone ? (
+                      <FlashNumber
+                        value={stat.val}
+                        tone={stat.flashTone}
+                        onlyOnIncrease={stat.onlyOnIncrease}
+                        data-testid={stat.testId}
+                      />
+                    ) : (
+                      stat.val.toLocaleString()
+                    )}
                   </div>
                 </div>
               ))}
@@ -399,7 +678,7 @@ export function PipelineDrawer({
                 failed: 0,
               };
               const paused = isLanePaused(data.state);
-              const circuit = circuitBadge(data.circuit_state, meta.lane);
+              const circuit = circuitBadge(data.circuit_state, meta.lane, data.running, paused);
               const circuitOpenPaused =
                 data.state === 'paused_circuit_breaker' && data.circuit_state === 'open';
 
@@ -444,15 +723,35 @@ export function PipelineDrawer({
                       <span>
                         Queued:{' '}
                         <strong className="text-[var(--mm-fg)] tabular-nums">
-                          {data.queued.toLocaleString()}
+                          <FlashNumber
+                            value={data.queued}
+                            tone="accent"
+                            data-testid={`pipeline-lane-${meta.lane}-queued`}
+                          />
                         </strong>
                       </span>
-                      <span>
-                        Active:{' '}
-                        <strong className="text-[var(--mm-accent)] tabular-nums">
-                          {data.running.toLocaleString()}
-                        </strong>
-                        /{data.concurrency_limit.toLocaleString()}
+                      <span className="inline-flex items-center gap-1">
+                        {data.running > 0 && (
+                          <span
+                            data-testid={`pipeline-lane-${meta.lane}-active-dot`}
+                            className="relative flex h-1.5 w-1.5 shrink-0"
+                            aria-hidden="true"
+                          >
+                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--mm-success)] opacity-75 motion-reduce:hidden" />
+                            <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-[var(--mm-success)]" />
+                          </span>
+                        )}
+                        <span>
+                          Active:{' '}
+                          <strong className="text-[var(--mm-accent)] tabular-nums">
+                            <FlashNumber
+                              value={data.running}
+                              tone="accent"
+                              data-testid={`pipeline-lane-${meta.lane}-active`}
+                            />
+                          </strong>
+                          /{data.concurrency_limit.toLocaleString()}
+                        </span>
                       </span>
                       <span>
                         Failed:{' '}
