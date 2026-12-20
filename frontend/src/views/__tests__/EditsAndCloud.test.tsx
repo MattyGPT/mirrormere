@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { apiClient } from '../../api/client';
+import { ApiError, apiClient } from '../../api/client';
 import {
   type AssetDetail,
   type AssetSummary,
@@ -293,6 +293,74 @@ describe('Milestone 4 Parametric Edits, XMP Export & Opt-In Cloud UI', () => {
     expect(await screen.findByTestId('xmp-export-success')).toHaveTextContent(
       /Exported 1 \.xmp sidecar file/i,
     );
+  });
+
+  it('Loupe Edit Panel shows visible error banner when saveAssetEdits or revertAssetEdits fails, then clears on success', async () => {
+    vi.spyOn(apiClient, 'getAssetEdits').mockResolvedValue({
+      asset_id: 701,
+      active_stack: null,
+      stack_history: [],
+      proposals: [],
+      variants: [],
+      shadow_xmp_exists: false,
+    });
+    vi.spyOn(apiClient, 'getLuts').mockResolvedValue({ items: [] });
+    vi.spyOn(apiClient, 'getTasteProfile').mockResolvedValue({
+      edit_count: 0,
+      ready: false,
+      min_edits_recommended: 5,
+      median_recipe: null,
+      style_summary: '',
+      top_luts: [],
+    });
+
+    const saveSpy = vi
+      .spyOn(apiClient, 'saveAssetEdits')
+      .mockRejectedValueOnce(new ApiError(403, 'Invalid or missing CSRF token'))
+      .mockResolvedValueOnce({
+        id: 2,
+        asset_id: 701,
+        version: 1,
+        recipe: { ...DEFAULT_PARAMETRIC_RECIPE, exposure_ev: 0.5 },
+        source: 'user',
+        is_active: true,
+        created_at: '2026-12-20T01:05:00Z',
+      });
+
+    vi.spyOn(apiClient, 'revertAssetEdits').mockRejectedValueOnce(
+      new ApiError(500, 'Catalog database is locked'),
+    );
+
+    render(<LoupeEditAndCompareHarness />);
+
+    fireEvent.keyDown(window, { key: 'e' });
+    expect(await screen.findByTestId('loupe-edit-panel')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Exposure'), { target: { value: '0.5' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save Edit/i }));
+
+    const saveErrBanner = await screen.findByTestId('loupe-edit-error');
+    expect(saveErrBanner).toHaveAttribute('role', 'alert');
+    expect(saveErrBanner).toHaveTextContent(
+      /Could not save edits: Invalid or missing CSRF token/i,
+    );
+    expect(screen.getByRole('button', { name: /Save Edit/i })).not.toBeDisabled();
+
+    // Revert failure also renders visible error
+    fireEvent.click(screen.getByRole('button', { name: /Revert/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('loupe-edit-error')).toHaveTextContent(
+        /Could not revert edits: Catalog database is locked/i,
+      );
+    });
+
+    // Subsequent successful save clears error banner and shows notice
+    fireEvent.click(screen.getByRole('button', { name: /Save Edit/i }));
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledTimes(2);
+      expect(screen.queryByTestId('loupe-edit-error')).not.toBeInTheDocument();
+      expect(screen.getByText('Saved edit v1')).toBeInTheDocument();
+    });
   });
 
   it('Loupe \\ shortcut toggles BeforeAfterSlider comparing Original vs Nano Banana 3 variant', async () => {

@@ -248,6 +248,13 @@ function buildParametricPreviewStyle(
   };
 }
 
+function formatErrorMessage(err: unknown): string {
+  if (err instanceof Error && err.message.trim()) {
+    return err.message.trim();
+  }
+  return String(err);
+}
+
 function formatBytes(bytes: number | null): string {
   if (bytes === null || !Number.isFinite(bytes)) return '—';
   if (bytes < 1024) return `${bytes} B`;
@@ -367,6 +374,7 @@ export function LoupeView({
   );
   const [savingEdit, setSavingEdit] = useState(false);
   const [editNotice, setEditNotice] = useState<string | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
   const [xmpModalOpen, setXmpModalOpen] = useState(false);
   const [saveVersionModalOpen, setSaveVersionModalOpen] = useState(false);
   const [saveVersionDefaultLabel, setSaveVersionDefaultLabel] = useState('Edited Version');
@@ -664,6 +672,7 @@ export function LoupeView({
   // Sync edit stack / variants / proposals from AssetDetail or fetch when Edit Panel opens
   useEffect(() => {
     setEditNotice(null);
+    setEditError(null);
     setSelectedLookChip(null);
     setGuidedLookPrompt('');
     setCleanupPrompt('');
@@ -872,6 +881,7 @@ export function LoupeView({
             active_cloud_jobs: activeCloudJobs,
           },
     );
+    setEditError(null);
     setEditNotice(`Saved new version: ${res.filename}`);
     void apiClient
       .getAssetEdits(summary.id)
@@ -1055,9 +1065,10 @@ export function LoupeView({
     }
   };
 
-  const handleSaveEdit = async () => {
+  const saveCurrentEdits = async (): Promise<void> => {
     setSavingEdit(true);
     setEditNotice(null);
+    setEditError(null);
     try {
       const saved = await apiClient.saveAssetEdits(summary.id, { recipe: recipeDraft });
       setEditsData((prev) =>
@@ -1077,19 +1088,33 @@ export function LoupeView({
             },
       );
       setEditNotice(`Saved edit v${saved.version}`);
+    } catch (err) {
+      setEditError(`Could not save edits: ${formatErrorMessage(err)}`);
+      throw err;
     } finally {
       setSavingEdit(false);
+    }
+  };
+
+  const handleSaveEdit = async () => {
+    try {
+      await saveCurrentEdits();
+    } catch {
+      // editError banner displays the failure in the Edit panel
     }
   };
 
   const handleRevertEdit = async () => {
     setSavingEdit(true);
     setEditNotice(null);
+    setEditError(null);
     try {
       const res = await apiClient.revertAssetEdits(summary.id, null);
       setRecipeDraft(res.active_stack?.recipe ?? DEFAULT_PARAMETRIC_RECIPE);
       setEditsData((prev) => (prev ? { ...prev, active_stack: res.active_stack } : prev));
       setEditNotice('Reverted to original');
+    } catch (err) {
+      setEditError(`Could not revert edits: ${formatErrorMessage(err)}`);
     } finally {
       setSavingEdit(false);
     }
@@ -1097,6 +1122,8 @@ export function LoupeView({
 
   const handleProposalAction = async (proposal: EditProposalOut, action: 'accept' | 'reject') => {
     setSavingEdit(true);
+    setEditNotice(null);
+    setEditError(null);
     try {
       if (action === 'accept') {
         const res = await apiClient.acceptEditProposal(proposal.id);
@@ -1129,6 +1156,12 @@ export function LoupeView({
             : prev,
         );
       }
+    } catch (err) {
+      setEditError(
+        action === 'accept'
+          ? `Could not apply edit suggestion: ${formatErrorMessage(err)}`
+          : `Could not dismiss edit suggestion: ${formatErrorMessage(err)}`,
+      );
     } finally {
       setSavingEdit(false);
     }
@@ -2172,6 +2205,16 @@ export function LoupeView({
             {editNotice && (
               <div className="px-2.5 py-1.5 text-[11px] border border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)] mm-radius">
                 {editNotice}
+              </div>
+            )}
+
+            {editError && (
+              <div
+                role="alert"
+                data-testid="loupe-edit-error"
+                className="px-2.5 py-1.5 text-[11px] border border-[var(--mm-danger)]/50 bg-[var(--mm-danger)]/12 text-[var(--mm-danger)] mm-radius"
+              >
+                {editError}
               </div>
             )}
 
@@ -3625,7 +3668,7 @@ export function LoupeView({
         assetFilename={asset.filename}
         defaultLabel={saveVersionDefaultLabel}
         hasUnsavedEdits={isRecipeDirty}
-        onEnsureEditsSaved={handleSaveEdit}
+        onEnsureEditsSaved={saveCurrentEdits}
         onSaved={handleVersionSaved}
         onClose={() => setSaveVersionModalOpen(false)}
       />

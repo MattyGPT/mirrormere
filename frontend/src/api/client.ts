@@ -116,6 +116,7 @@ export class ApiError extends Error {
 }
 
 let cachedCsrfToken: string | null = null;
+let csrfRefreshInFlight: Promise<string | null> | null = null;
 
 export function setCsrfToken(token: string | null): void {
   cachedCsrfToken = token;
@@ -125,7 +126,50 @@ export function getCsrfToken(): string | null {
   return cachedCsrfToken;
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+function isCsrfForbidden(status: number, message: string, detail: unknown): boolean {
+  if (status !== 403) return false;
+  let detailText = '';
+  if (typeof detail === 'string') {
+    detailText = detail;
+  } else if (typeof detail === 'object' && detail !== null && 'detail' in detail) {
+    const inner = (detail as { detail: unknown }).detail;
+    detailText = typeof inner === 'string' ? inner : JSON.stringify(inner);
+  }
+  const combined = `${message} ${detailText}`.toLowerCase();
+  if (combined.includes('offline_mode') || combined.includes('offline mode')) {
+    return false;
+  }
+  return combined.includes('csrf');
+}
+
+async function refreshCsrfToken(): Promise<string | null> {
+  if (csrfRefreshInFlight) {
+    return csrfRefreshInFlight;
+  }
+  csrfRefreshInFlight = (async () => {
+    try {
+      const response = await fetch('/api/bootstrap', {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        credentials: 'same-origin',
+      });
+      if (!response.ok) return null;
+      const data = (await response.json()) as Partial<BootstrapResponse>;
+      if (typeof data.csrf_token === 'string' && data.csrf_token.trim().length > 0) {
+        cachedCsrfToken = data.csrf_token;
+        return cachedCsrfToken;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      csrfRefreshInFlight = null;
+    }
+  })();
+  return csrfRefreshInFlight;
+}
+
+async function request<T>(path: string, init: RequestInit = {}, isRetry = false): Promise<T> {
   const method = (init.method ?? 'GET').toUpperCase();
   const headers = new Headers(init.headers);
 
@@ -173,6 +217,14 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     } catch {
       // ignore body read errors
     }
+
+    if (!isRetry && MUTATING_METHODS.has(method) && isCsrfForbidden(response.status, message, detail)) {
+      const refreshed = await refreshCsrfToken();
+      if (refreshed) {
+        return request<T>(path, init, true);
+      }
+    }
+
     throw new ApiError(response.status, message, detail);
   }
 
