@@ -8,9 +8,11 @@ import os
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
+import cv2
 import httpx
 import numpy as np
 import pytest
@@ -24,7 +26,7 @@ from mirrormere.db.connection import Database
 from mirrormere.db.queries import edits_cloud as edits_q
 from mirrormere.db.queries import libraries as libs_q
 from mirrormere.db.queries import settings as settings_q
-from mirrormere.models import CloudApproveRequest, LibraryCreate
+from mirrormere.models import CloudApproveRequest, LibraryCreate, ParametricRecipe
 from mirrormere.secrets import (
     GEMINI_API_KEY_NAME,
     OPENAI_COMPAT_API_KEY_NAME,
@@ -39,7 +41,9 @@ from mirrormere.worker.handlers.cloud_gemini import (
 from mirrormere.worker.handlers.edit_renderer import (
     append_mirrormere_software,
     apply_exif_and_software_tag,
+    apply_parametric_recipe_fullres,
 )
+from mirrormere.worker.handlers.luts import apply_lut_to_rgb
 from mirrormere.worker.handlers.masking import generate_asset_mask
 from mirrormere.worker.handlers.scanner import reconcile_library
 
@@ -948,3 +952,225 @@ def test_render_version_all_destinations_exif_preservation_and_download(tmp_path
             assert os.path.exists(orig_path)
     finally:
         db.close()
+
+
+def _reference_apply_parametric_recipe_float32(
+    rgb_u8: np.ndarray,
+    recipe: ParametricRecipe,
+) -> np.ndarray:
+    """Naive full-frame float32 reference implementation for strip-chunk equivalence testing."""
+
+    def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+        t = np.clip((x - np.float32(edge0)) / np.float32(max(edge1 - edge0, 1e-6)), 0.0, 1.0)
+        return t * t * (np.float32(3.0) - np.float32(2.0) * t)
+
+    work = rgb_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+    if abs(recipe.exposure_ev) > 1e-4:
+        gain = np.float32(max(0.0625, min(16.0, 2.0 ** float(recipe.exposure_ev))))
+        work = np.clip(work * gain, 0.0, 1.0)
+
+    warm_shift = float(recipe.temp_shift) / 100.0
+    if abs(warm_shift) < 1e-4 and recipe.temperature_k is not None:
+        warm_shift = max(-1.0, min(1.0, (float(recipe.temperature_k) - 5500.0) / 4500.0))
+    tint_shift = float(recipe.tint) / 100.0
+    if abs(warm_shift) > 1e-4 or abs(tint_shift) > 1e-4:
+        r_gain = np.float32(max(0.5, 1.0 + 0.16 * warm_shift + 0.07 * tint_shift))
+        g_gain = np.float32(max(0.5, 1.0 + 0.02 * warm_shift - 0.14 * tint_shift))
+        b_gain = np.float32(max(0.5, 1.0 - 0.16 * warm_shift + 0.07 * tint_shift))
+        work[..., 0] = work[..., 0] * r_gain
+        work[..., 1] = work[..., 1] * g_gain
+        work[..., 2] = work[..., 2] * b_gain
+        work = np.clip(work, 0.0, 1.0)
+
+    if abs(recipe.highlights) > 1e-3 or abs(recipe.shadows) > 1e-3:
+        luma = (
+            np.float32(0.299) * work[..., 0]
+            + np.float32(0.587) * work[..., 1]
+            + np.float32(0.114) * work[..., 2]
+        )
+        if abs(recipe.highlights) > 1e-3:
+            hi_mask = _smoothstep(0.45, 1.0, luma)[..., None]
+            delta_hi = np.float32((float(recipe.highlights) / 100.0) * 0.28) * hi_mask
+            work = np.clip(work + delta_hi * (np.float32(1.0) - work * np.float32(0.35)), 0.0, 1.0)
+        if abs(recipe.shadows) > 1e-3:
+            sh_mask = (np.float32(1.0) - _smoothstep(0.0, 0.55, luma))[..., None]
+            delta_sh = np.float32((float(recipe.shadows) / 100.0) * 0.28) * sh_mask
+            work = np.clip(
+                work + delta_sh * (np.float32(0.25) + np.float32(0.75) * (np.float32(1.0) - luma[..., None])),
+                0.0,
+                1.0,
+            )
+
+    if abs(recipe.whites) > 1e-3 or abs(recipe.blacks) > 1e-3:
+        black_pt = np.float32(-(float(recipe.blacks) / 100.0) * 0.12)
+        white_pt = np.float32(1.0 - (float(recipe.whites) / 100.0) * 0.12)
+        span = np.float32(max(0.15, float(white_pt - black_pt)))
+        work = np.clip((work - black_pt) / span, 0.0, 1.0)
+
+    if abs(recipe.contrast) > 1e-3:
+        c_factor = np.float32(max(0.2, min(2.2, 1.0 + float(recipe.contrast) / 100.0)))
+        work = np.clip((work - np.float32(0.5)) * c_factor + np.float32(0.5), 0.0, 1.0)
+
+    if abs(recipe.vibrance) > 1e-3:
+        v_amt = np.float32(float(recipe.vibrance) / 100.0)
+        sat = np.max(work, axis=2, keepdims=True) - np.min(work, axis=2, keepdims=True)
+        luma = (
+            np.float32(0.299) * work[..., 0:1]
+            + np.float32(0.587) * work[..., 1:2]
+            + np.float32(0.114) * work[..., 2:3]
+        )
+        boost = np.float32(1.0) + v_amt * (np.float32(1.0) - np.clip(sat, 0.0, 1.0))
+        work = np.clip(luma + (work - luma) * boost, 0.0, 1.0)
+
+    if abs(recipe.saturation) > 1e-3:
+        s_factor = np.float32(max(0.0, 1.0 + float(recipe.saturation) / 100.0))
+        luma = (
+            np.float32(0.299) * work[..., 0:1]
+            + np.float32(0.587) * work[..., 1:2]
+            + np.float32(0.114) * work[..., 2:3]
+        )
+        work = np.clip(luma + (work - luma) * s_factor, 0.0, 1.0)
+
+    if recipe.rotation_90 == 90:
+        work = cv2.rotate(work, cv2.ROTATE_90_CLOCKWISE)
+    elif recipe.rotation_90 == 180:
+        work = cv2.rotate(work, cv2.ROTATE_180)
+    elif recipe.rotation_90 == 270:
+        work = cv2.rotate(work, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+    if recipe.flip_h:
+        work = np.ascontiguousarray(work[:, ::-1, :])
+    if recipe.flip_v:
+        work = np.ascontiguousarray(work[::-1, :, :])
+
+    if (
+        recipe.crop_x > 1e-5
+        or recipe.crop_y > 1e-5
+        or recipe.crop_w < (1.0 - 1e-5)
+        or recipe.crop_h < (1.0 - 1e-5)
+    ):
+        h, w = work.shape[:2]
+        x1 = max(0, min(w - 1, int(round(float(recipe.crop_x) * w))))
+        y1 = max(0, min(h - 1, int(round(float(recipe.crop_y) * h))))
+        x2 = max(x1 + 1, min(w, int(round(float(recipe.crop_x + recipe.crop_w) * w))))
+        y2 = max(y1 + 1, min(h, int(round(float(recipe.crop_y + recipe.crop_h) * h))))
+        work = np.ascontiguousarray(work[y1:y2, x1:x2, :])
+
+    if abs(recipe.clarity) > 1e-4:
+        h, w = work.shape[:2]
+        sigma = max(2.0, min(h, w) / 40.0)
+        blurred = cv2.GaussianBlur(work, (0, 0), sigmaX=sigma)
+        luma = (
+            np.float32(0.299) * work[..., 0:1]
+            + np.float32(0.587) * work[..., 1:2]
+            + np.float32(0.114) * work[..., 2:3]
+        )
+        mid_weight = np.clip(np.float32(4.0) * luma * (np.float32(1.0) - luma), 0.0, 1.0)
+        c_amt = np.float32((float(recipe.clarity) / 100.0) * 0.45)
+        work = np.clip(work + (work - blurred) * c_amt * mid_weight, 0.0, 1.0)
+
+    if recipe.lut_id and recipe.lut_strength > 1e-4:
+        work = apply_lut_to_rgb(work, recipe.lut_id, recipe.lut_strength)
+
+    return np.clip(np.rint(work * np.float32(255.0)), 0.0, 255.0).astype(np.uint8)
+
+
+def test_strip_chunked_fullres_render_matches_reference_and_stays_fast() -> None:
+    """Verify geometry-first strip-chunked renderer matches full-frame reference (tone+color+crop+LUT) & is fast."""
+    rng = np.random.default_rng(12345)
+
+    # 1. Exact equivalence for tone + color + rotation + flip + crop (and input immutability)
+    src_small = rng.integers(0, 256, size=(320, 480, 3), dtype=np.uint8)
+    src_snapshot = src_small.copy()
+    recipe_tone_crop = ParametricRecipe(
+        exposure_ev=0.45,
+        contrast=14.0,
+        highlights=-15.0,
+        shadows=22.0,
+        whites=6.0,
+        blacks=-4.0,
+        temp_shift=12.0,
+        tint=3.0,
+        vibrance=15.0,
+        saturation=5.0,
+        rotation_90=90,
+        flip_h=True,
+        crop_x=0.10,
+        crop_y=0.15,
+        crop_w=0.75,
+        crop_h=0.70,
+    )
+    ref_tone = _reference_apply_parametric_recipe_float32(src_small, recipe_tone_crop)
+    got_tone = apply_parametric_recipe_fullres(src_small, recipe_tone_crop)
+    assert np.array_equal(src_small, src_snapshot)  # Never mutates caller buffer
+    assert got_tone.shape == ref_tone.shape and got_tone.dtype == np.uint8
+    assert got_tone.flags.c_contiguous
+    assert int(np.max(np.abs(ref_tone.astype(np.int16) - got_tone.astype(np.int16)))) == 0
+
+    # 2. Equivalence with built-in 3D LUT + crop + tone + color + temperature_k fallback
+    recipe_lut = ParametricRecipe(
+        exposure_ev=-0.25,
+        contrast=12.0,
+        highlights=-18.0,
+        shadows=24.0,
+        whites=8.0,
+        blacks=-6.0,
+        temperature_k=6700,
+        tint=-5.0,
+        vibrance=18.0,
+        saturation=-8.0,
+        crop_x=0.08,
+        crop_y=0.12,
+        crop_w=0.80,
+        crop_h=0.76,
+        lut_id="film_portra_subtle",
+        lut_strength=0.65,
+    )
+    ref_lut = _reference_apply_parametric_recipe_float32(src_small, recipe_lut)
+    got_lut = apply_parametric_recipe_fullres(src_small, recipe_lut)
+    assert got_lut.shape == ref_lut.shape
+    diff_lut = np.abs(ref_lut.astype(np.int16) - got_lut.astype(np.int16))
+    assert int(diff_lut.max()) <= 1
+    assert float(diff_lut.mean()) < 0.25
+
+    # 3. Clarity equivalence + tiny clarity (<= 1e-4) skipped cleanly
+    recipe_clarity = recipe_lut.model_copy(update={"clarity": 18.0})
+    ref_cl = _reference_apply_parametric_recipe_float32(src_small, recipe_clarity)
+    got_cl = apply_parametric_recipe_fullres(src_small, recipe_clarity)
+    diff_cl = np.abs(ref_cl.astype(np.int16) - got_cl.astype(np.int16))
+    assert int(diff_cl.max()) <= 2
+    assert float(diff_cl.mean()) < 0.5
+
+    got_no_cl = apply_parametric_recipe_fullres(src_small, ParametricRecipe(clarity=0.0))
+    got_eps_cl = apply_parametric_recipe_fullres(src_small, ParametricRecipe(clarity=5e-5))
+    assert np.array_equal(got_no_cl, src_small)
+    assert np.array_equal(got_eps_cl, src_small)
+
+    # 4. Multi-strip parallel path (> 1 MP) matches reference and stays fast
+    src_large = rng.integers(0, 256, size=(1200, 1600, 3), dtype=np.uint8)
+    recipe_multi = ParametricRecipe(
+        exposure_ev=0.35,
+        contrast=10.0,
+        highlights=-12.0,
+        shadows=18.0,
+        whites=5.0,
+        blacks=-5.0,
+        temp_shift=10.0,
+        tint=4.0,
+        vibrance=14.0,
+        saturation=6.0,
+        crop_x=0.05,
+        crop_y=0.05,
+        crop_w=0.90,
+        crop_h=0.90,
+        lut_id="film_classic_chrome",
+        lut_strength=0.70,
+    )
+    t0 = time.perf_counter()
+    got_large = apply_parametric_recipe_fullres(src_large, recipe_multi)
+    elapsed_sec = time.perf_counter() - t0
+    ref_large = _reference_apply_parametric_recipe_float32(src_large, recipe_multi)
+    diff_large = np.abs(ref_large.astype(np.int16) - got_large.astype(np.int16))
+    assert got_large.shape == ref_large.shape
+    assert int(diff_large.max()) <= 1
+    assert elapsed_sec < 2.5  # Generous CI guard; typical is <0.10s for ~1.9MP

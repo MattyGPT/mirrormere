@@ -9,10 +9,12 @@ import math
 import os
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from PIL import Image, ImageFilter
 
 from mirrormere.models import LutInfoOut
 
@@ -381,7 +383,10 @@ def save_custom_lut(data_dir: Path, name: str, cube_text: str) -> LutInfoOut:
     with _LUT_CACHE_LOCK:
         stale_keys = [k for k in _CUSTOM_LUT_CACHE if k[0] == str(cube_path)]
         for k in stale_keys:
-            _CUSTOM_LUT_CACHE.pop(k, None)
+            evicted = _CUSTOM_LUT_CACHE.pop(k, None)
+            if evicted is not None:
+                for pk in [pk for pk in _LUT_PIL_CACHE if pk[0] == id(evicted)]:
+                    _LUT_PIL_CACHE.pop(pk, None)
 
     return info
 
@@ -457,69 +462,231 @@ def _load_lut(lut_id: str, data_dir: Path | None) -> ParsedCubeLut:
     return parsed
 
 
-def _apply_parsed_lut(rgb_array: np.ndarray, lut: ParsedCubeLut, strength: float) -> np.ndarray:
-    """Fast vectorized trilinear interpolation on (H, W, 3) uint8 or float32 RGB arrays."""
-    is_uint8 = rgb_array.dtype == np.uint8
-    if is_uint8:
-        rgb_f = rgb_array.astype(np.float32) * (1.0 / 255.0)
+_LUT_STRIP_TARGET_PIXELS = 1_500_000
+_LUT_PARALLEL_MIN_PIXELS = 1_000_000
+_LUT_PIL_CACHE: dict[tuple[int, int], tuple[ParsedCubeLut, ImageFilter.Color3DLUT]] = {}
+
+
+def _can_use_pil_color3dlut(lut: ParsedCubeLut) -> bool:
+    if not (2 <= lut.size <= _MAX_CUBE_SIZE):
+        return False
+    if not (
+        np.allclose(lut.domain_min, 0.0, atol=1e-6)
+        and np.allclose(lut.domain_max, 1.0, atol=1e-6)
+    ):
+        return False
+    t_min = float(np.min(lut.table))
+    t_max = float(np.max(lut.table))
+    return t_min >= -1e-6 and t_max <= 1.0 + 1e-6
+
+
+def _get_pil_color3dlut(lut: ParsedCubeLut, strength: float) -> ImageFilter.Color3DLUT:
+    """Build (and cache) a Pillow C Color3DLUT pre-blended with identity for exact strength."""
+    s_q = int(round(strength * 10_000))
+    cache_key = (id(lut), s_q)
+    with _LUT_CACHE_LOCK:
+        cached = _LUT_PIL_CACHE.get(cache_key)
+        if cached is not None and cached[0] is lut:
+            return cached[1]
+
+    s = float(max(0.0, min(1.0, strength)))
+    if s < 1.0:
+        ident = _make_identity_grid(lut.size)
+        blended = np.clip(ident + (lut.table - ident) * np.float32(s), 0.0, 1.0)
     else:
-        rgb_f = np.asarray(rgb_array, dtype=np.float32)
+        blended = np.clip(lut.table, 0.0, 1.0)
 
-    orig_shape = rgb_f.shape
-    pixels = rgb_f.reshape(-1, 3)
+    # Pillow Color3DLUT expects R varying fastest, then G, then B -> transpose (R,G,B,3) to (B,G,R,3)
+    pil_table = np.ascontiguousarray(np.transpose(blended, (2, 1, 0, 3)), dtype=np.float32).reshape(-1)
+    pil_lut = ImageFilter.Color3DLUT(lut.size, pil_table, channels=3)
 
-    scale_inv = 1.0 / np.maximum(lut.domain_max - lut.domain_min, np.float32(1e-6))
-    norm = np.clip((pixels - lut.domain_min) * scale_inv, 0.0, 1.0)
+    with _LUT_CACHE_LOCK:
+        if len(_LUT_PIL_CACHE) >= 64:
+            _LUT_PIL_CACHE.clear()
+        _LUT_PIL_CACHE[cache_key] = (lut, pil_lut)
+    return pil_lut
 
+
+def _apply_parsed_lut_float_strip_inplace(
+    work: np.ndarray,
+    lut: ParsedCubeLut,
+    strength: float,
+) -> np.ndarray:
+    """In-place cache-friendly vectorized trilinear 3D LUT on a contiguous (H, W, 3) float32 strip."""
+    pixels = work.reshape(-1, 3)
     n = lut.size
     n2 = n * n
-    coords = norm * np.float32(n - 1)
+    ft = lut.flat_table
 
-    r0 = np.floor(coords[:, 0]).astype(np.int32)
-    g0 = np.floor(coords[:, 1]).astype(np.int32)
-    b0 = np.floor(coords[:, 2]).astype(np.int32)
+    dmin = lut.domain_min
+    dmax = lut.domain_max
+    is_unit = (
+        float(dmin[0]) == 0.0
+        and float(dmin[1]) == 0.0
+        and float(dmin[2]) == 0.0
+        and float(dmax[0]) == 1.0
+        and float(dmax[1]) == 1.0
+        and float(dmax[2]) == 1.0
+    )
+    if is_unit:
+        coords = np.clip(pixels, np.float32(0.0), np.float32(1.0))
+        coords *= np.float32(n - 1)
+    else:
+        scale_inv = np.float32(1.0) / np.maximum(dmax - dmin, np.float32(1e-6))
+        coords = np.subtract(pixels, dmin)
+        coords *= scale_inv
+        np.clip(coords, np.float32(0.0), np.float32(1.0), out=coords)
+        coords *= np.float32(n - 1)
 
-    r1 = np.minimum(r0 + 1, n - 1)
-    g1 = np.minimum(g0 + 1, n - 1)
-    b1 = np.minimum(b0 + 1, n - 1)
+    r0 = coords[:, 0].astype(np.int32)
+    g0 = coords[:, 1].astype(np.int32)
+    b0 = coords[:, 2].astype(np.int32)
 
     fr = (coords[:, 0] - r0)[:, None]
     fg = (coords[:, 1] - g0)[:, None]
     fb = (coords[:, 2] - b0)[:, None]
 
-    ft = lut.flat_table
+    dr = (r0 < (n - 1)).astype(np.int32) * n2
+    dg = (g0 < (n - 1)).astype(np.int32) * n
+    db = (b0 < (n - 1)).astype(np.int32)
 
-    r0_n2 = r0 * n2
-    r1_n2 = r1 * n2
-    g0_n = g0 * n
-    g1_n = g1 * n
+    idx = r0 * n2 + g0 * n + b0
 
-    c000 = ft[r0_n2 + g0_n + b0]
-    c001 = ft[r0_n2 + g0_n + b1]
-    c010 = ft[r0_n2 + g1_n + b0]
-    c011 = ft[r0_n2 + g1_n + b1]
-    c100 = ft[r1_n2 + g0_n + b0]
-    c101 = ft[r1_n2 + g0_n + b1]
-    c110 = ft[r1_n2 + g1_n + b0]
-    c111 = ft[r1_n2 + g1_n + b1]
+    c00 = ft[idx]
+    tmp = ft[idx + db]
+    tmp -= c00
+    tmp *= fb
+    c00 += tmp
 
-    c00 = c000 + (c001 - c000) * fb
-    c01 = c010 + (c011 - c010) * fb
-    c10 = c100 + (c101 - c100) * fb
-    c11 = c110 + (c111 - c110) * fb
+    idx_g = idx + dg
+    c01 = ft[idx_g]
+    tmp = ft[idx_g + db]
+    tmp -= c01
+    tmp *= fb
+    c01 += tmp
 
-    c0 = c00 + (c01 - c00) * fg
-    c1 = c10 + (c11 - c10) * fg
+    c01 -= c00
+    c01 *= fg
+    c00 += c01
 
-    mapped = c0 + (c1 - c0) * fr
+    idx_r = idx + dr
+    c10 = ft[idx_r]
+    tmp = ft[idx_r + db]
+    tmp -= c10
+    tmp *= fb
+    c10 += tmp
+
+    idx_rg = idx_r + dg
+    c11 = ft[idx_rg]
+    tmp = ft[idx_rg + db]
+    tmp -= c11
+    tmp *= fb
+    c11 += tmp
+
+    c11 -= c10
+    c11 *= fg
+    c10 += c11
+
+    c10 -= c00
+    c10 *= fr
+    c00 += c10
 
     s = float(max(0.0, min(1.0, strength)))
-    blended = pixels + (mapped - pixels) * np.float32(s) if s < 1.0 else mapped
+    if s < 1.0:
+        c00 -= pixels
+        c00 *= np.float32(s)
+        pixels += c00
+    else:
+        np.copyto(pixels, c00)
+    np.clip(pixels, np.float32(0.0), np.float32(1.0), out=pixels)
+    return work
 
-    blended = np.clip(blended, 0.0, 1.0).reshape(orig_shape)
+
+def _apply_parsed_lut(
+    rgb_array: np.ndarray,
+    lut: ParsedCubeLut,
+    strength: float,
+    *,
+    inplace_u8: bool = False,
+) -> np.ndarray:
+    """Fast strip-chunked trilinear 3D LUT on (H, W, 3) uint8 or float32 RGB arrays."""
+    h, w = int(rgb_array.shape[0]), int(rgb_array.shape[1])
+    total_px = h * w
+    is_uint8 = rgb_array.dtype == np.uint8
+
+    if is_uint8 and _can_use_pil_color3dlut(lut):
+        pil_lut = _get_pil_color3dlut(lut, strength)
+        out_u8 = rgb_array if (inplace_u8 and rgb_array.flags.c_contiguous) else np.empty((h, w, 3), dtype=np.uint8)
+        if total_px < _LUT_PARALLEL_MIN_PIXELS:
+            src_c = np.ascontiguousarray(rgb_array)
+            res = np.asarray(Image.fromarray(src_c, mode="RGB").filter(pil_lut), dtype=np.uint8)
+            if out_u8 is rgb_array:
+                np.copyto(out_u8, res)
+                return out_u8
+            return np.ascontiguousarray(res)
+
+        strip_rows = max(64, min(512, _LUT_STRIP_TARGET_PIXELS // max(w, 1)))
+        slices = [(y, min(y + strip_rows, h)) for y in range(0, h, strip_rows)]
+        workers = min(8, os.cpu_count() or 1, len(slices))
+
+        def _pil_strip(y0: int, y1: int) -> None:
+            src_strip = np.ascontiguousarray(rgb_array[y0:y1])
+            mapped_im = Image.fromarray(src_strip, mode="RGB").filter(pil_lut)
+            out_u8[y0:y1] = np.asarray(mapped_im, dtype=np.uint8)
+
+        if workers <= 1:
+            for y0, y1 in slices:
+                _pil_strip(y0, y1)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_pil_strip, y0, y1) for y0, y1 in slices]
+                for fut in futs:
+                    fut.result()
+        return out_u8
+
+    strip_rows = max(32, min(256, (_LUT_STRIP_TARGET_PIXELS // 2) // max(w, 1)))
+    slices = [(y, min(y + strip_rows, h)) for y in range(0, h, strip_rows)]
+
     if is_uint8:
-        return np.clip(np.rint(blended * 255.0), 0.0, 255.0).astype(np.uint8)
-    return blended.astype(np.float32, copy=False)
+        out_u8 = rgb_array if (inplace_u8 and rgb_array.flags.c_contiguous) else np.empty((h, w, 3), dtype=np.uint8)
+
+        def _u8_strip(y0: int, y1: int) -> None:
+            work_f = np.empty((y1 - y0, w, 3), dtype=np.float32)
+            np.multiply(rgb_array[y0:y1], np.float32(1.0 / 255.0), out=work_f, casting="unsafe")
+            _apply_parsed_lut_float_strip_inplace(work_f, lut, strength)
+            work_f *= np.float32(255.0)
+            np.rint(work_f, out=work_f)
+            np.clip(work_f, np.float32(0.0), np.float32(255.0), out=work_f)
+            np.copyto(out_u8[y0:y1], work_f, casting="unsafe")
+
+        workers = min(4, os.cpu_count() or 1, len(slices)) if total_px >= _LUT_PARALLEL_MIN_PIXELS else 1
+        if workers <= 1:
+            for y0, y1 in slices:
+                _u8_strip(y0, y1)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_u8_strip, y0, y1) for y0, y1 in slices]
+                for fut in futs:
+                    fut.result()
+        return out_u8
+
+    out_f = np.empty((h, w, 3), dtype=np.float32)
+
+    def _f32_strip(y0: int, y1: int) -> None:
+        strip_f = np.ascontiguousarray(rgb_array[y0:y1], dtype=np.float32).copy()
+        _apply_parsed_lut_float_strip_inplace(strip_f, lut, strength)
+        out_f[y0:y1] = strip_f
+
+    workers = min(4, os.cpu_count() or 1, len(slices)) if total_px >= _LUT_PARALLEL_MIN_PIXELS else 1
+    if workers <= 1:
+        for y0, y1 in slices:
+            _f32_strip(y0, y1)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_f32_strip, y0, y1) for y0, y1 in slices]
+            for fut in futs:
+                fut.result()
+    return out_f
 
 
 def apply_lut_to_rgb(
@@ -527,11 +694,13 @@ def apply_lut_to_rgb(
     lut_id: str | None,
     strength: float = 1.0,
     data_dir: Path | None = None,
+    *,
+    inplace_u8: bool = False,
 ) -> np.ndarray:
     """Apply a built-in or custom `.cube` 3D LUT to an (H, W, 3) RGB numpy array."""
     if not lut_id or strength <= 0.0:
-        return rgb_array.copy()
+        return rgb_array if inplace_u8 else rgb_array.copy()
     if rgb_array.ndim != 3 or rgb_array.shape[2] != 3:
         raise ValueError(f"Expected (H, W, 3) RGB array, got shape {rgb_array.shape}")
     lut = _load_lut(str(lut_id).strip(), data_dir)
-    return _apply_parsed_lut(rgb_array, lut, float(strength))
+    return _apply_parsed_lut(rgb_array, lut, float(strength), inplace_u8=inplace_u8)
