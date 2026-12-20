@@ -2049,7 +2049,7 @@ def execute_cloud_job(
             )
             latency_ms = int((time.monotonic() - t0) * 1000)
 
-            analysis = VlmPhotoAnalysis.model_validate(resp.data)
+            analysis = VlmPhotoAnalysis.from_vlm_payload(resp.data)
             inferred_loc = None if gps_known else analysis.inferred_location
             inferred_loc_json = (
                 inferred_loc.model_dump_json() if inferred_loc is not None else None

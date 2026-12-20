@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import math
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MediaType = Literal["photo", "video", "live_photo_motion", "animated"]
 FlagValue = Literal["none", "pick", "reject"]
@@ -1452,6 +1454,244 @@ class StaticGalleryExportResult(BaseModel):
 # Local VLM structured output contract (photo_analysis_v1)
 # ============================================================================
 
+_VLM_SCENE_SUMMARY_MAX_LEN = 600
+_VLM_OCR_TEXT_MAX_LEN = 2000
+_VLM_VISUAL_CUES_MAX_LEN = 320
+_VLM_LANDMARK_MAX_LEN = 200
+_VLM_PLACE_MAX_LEN = 120
+
+_VLM_VALID_SETTINGS: frozenset[str] = frozenset(
+    {"indoor", "outdoor", "studio", "vehicle", "underwater", "other"}
+)
+_VLM_SETTING_ALIASES: dict[str, str] = {
+    "indoors": "indoor",
+    "interior": "indoor",
+    "inside": "indoor",
+    "outdoors": "outdoor",
+    "exterior": "outdoor",
+    "outside": "outdoor",
+    "nature": "outdoor",
+    "street": "outdoor",
+    "landscape": "outdoor",
+    "car": "vehicle",
+    "train": "vehicle",
+    "plane": "vehicle",
+    "airplane": "vehicle",
+    "boat": "vehicle",
+    "bus": "vehicle",
+    "cabin": "vehicle",
+    "unknown": "other",
+    "mixed": "other",
+    "n/a": "other",
+    "none": "other",
+}
+
+_VLM_VALID_LIGHTINGS: frozenset[str] = frozenset(
+    {
+        "golden_hour",
+        "daylight",
+        "harsh_sun",
+        "overcast",
+        "blue_hour",
+        "night",
+        "artificial",
+        "backlit",
+        "low_light",
+    }
+)
+_VLM_LIGHTING_ALIASES: dict[str, str] = {
+    "natural": "daylight",
+    "natural_light": "daylight",
+    "sunlight": "daylight",
+    "sunny": "daylight",
+    "bright": "daylight",
+    "day": "daylight",
+    "daytime": "daylight",
+    "ambient": "daylight",
+    "window_light": "daylight",
+    "diffused": "daylight",
+    "soft": "daylight",
+    "soft_light": "daylight",
+    "sunset": "golden_hour",
+    "sunrise": "golden_hour",
+    "warm": "golden_hour",
+    "golden": "golden_hour",
+    "harsh": "harsh_sun",
+    "direct_sun": "harsh_sun",
+    "direct_sunlight": "harsh_sun",
+    "bright_sun": "harsh_sun",
+    "midday": "harsh_sun",
+    "noon": "harsh_sun",
+    "cloudy": "overcast",
+    "shade": "overcast",
+    "shaded": "overcast",
+    "flat": "overcast",
+    "twilight": "blue_hour",
+    "dusk": "blue_hour",
+    "dawn": "blue_hour",
+    "nighttime": "night",
+    "dark": "night",
+    "evening": "night",
+    "indoor": "artificial",
+    "fluorescent": "artificial",
+    "incandescent": "artificial",
+    "led": "artificial",
+    "flash": "artificial",
+    "studio": "artificial",
+    "neon": "artificial",
+    "warm_artificial": "artificial",
+    "mixed": "artificial",
+    "tungsten": "artificial",
+    "lamp": "artificial",
+    "backlight": "backlit",
+    "silhouette": "backlit",
+    "rim_light": "backlit",
+    "contra_jour": "backlit",
+    "dim": "low_light",
+    "low": "low_light",
+    "candlelight": "low_light",
+    "moody": "low_light",
+}
+
+_VLM_VALID_SHARPNESS: frozenset[str] = frozenset(
+    {"sharp", "slightly_soft", "motion_blur", "out_of_focus"}
+)
+_VLM_SHARPNESS_ALIASES: dict[str, str] = {
+    "crisp": "sharp",
+    "clear": "sharp",
+    "focused": "sharp",
+    "in_focus": "sharp",
+    "high": "sharp",
+    "very_sharp": "sharp",
+    "soft": "slightly_soft",
+    "moderate": "slightly_soft",
+    "medium": "slightly_soft",
+    "slightly_blurry": "slightly_soft",
+    "fair": "slightly_soft",
+    "blur": "motion_blur",
+    "blurry": "motion_blur",
+    "blurred": "motion_blur",
+    "shaky": "motion_blur",
+    "camera_shake": "motion_blur",
+    "unfocused": "out_of_focus",
+    "defocused": "out_of_focus",
+    "soft_focus": "out_of_focus",
+    "very_blurry": "out_of_focus",
+}
+
+_VLM_VALID_EXPOSURE: frozenset[str] = frozenset(
+    {"balanced", "underexposed", "overexposed", "high_contrast"}
+)
+_VLM_EXPOSURE_ALIASES: dict[str, str] = {
+    "well_exposed": "balanced",
+    "good": "balanced",
+    "normal": "balanced",
+    "even": "balanced",
+    "proper": "balanced",
+    "natural": "balanced",
+    "neutral": "balanced",
+    "dark": "underexposed",
+    "under": "underexposed",
+    "low": "underexposed",
+    "under_exposed": "underexposed",
+    "bright": "overexposed",
+    "over": "overexposed",
+    "blown_out": "overexposed",
+    "over_exposed": "overexposed",
+    "washed_out": "overexposed",
+    "contrasty": "high_contrast",
+    "dramatic": "high_contrast",
+    "mixed": "high_contrast",
+}
+
+_VLM_VALID_FRAMING: frozenset[str] = frozenset(
+    {"strong", "adequate", "clipped_subject", "tilted_horizon", "cluttered"}
+)
+_VLM_FRAMING_ALIASES: dict[str, str] = {
+    "good": "strong",
+    "great": "strong",
+    "excellent": "strong",
+    "well_composed": "strong",
+    "balanced": "strong",
+    "centered": "strong",
+    "clean": "strong",
+    "okay": "adequate",
+    "ok": "adequate",
+    "acceptable": "adequate",
+    "average": "adequate",
+    "decent": "adequate",
+    "moderate": "adequate",
+    "fair": "adequate",
+    "standard": "adequate",
+    "clipped": "clipped_subject",
+    "cropped": "clipped_subject",
+    "cut_off": "clipped_subject",
+    "tight": "clipped_subject",
+    "tilted": "tilted_horizon",
+    "crooked": "tilted_horizon",
+    "slanted": "tilted_horizon",
+    "uneven_horizon": "tilted_horizon",
+    "busy": "cluttered",
+    "messy": "cluttered",
+    "crowded": "cluttered",
+    "distracting": "cluttered",
+    "poor": "cluttered",
+}
+
+
+def _truncate_clean(text: str, max_len: int) -> str:
+    """Strip outer whitespace and truncate to max_len without trailing spaces."""
+    s = text.strip()
+    if len(s) <= max_len:
+        return s
+    return s[:max_len].rstrip()
+
+
+def _normalize_vlm_enum(
+    value: Any,
+    valid: frozenset[str],
+    aliases: dict[str, str],
+    *,
+    default: str | None = None,
+) -> Any:
+    if not isinstance(value, str):
+        return default if default is not None else value
+    norm = "_".join(value.strip().lower().replace("-", "_").split())
+    if norm in valid:
+        return norm
+    mapped = aliases.get(norm)
+    if mapped is not None:
+        return mapped
+    return default if default is not None else norm
+
+
+def _clean_vlm_str_list(value: Any, max_items: int) -> Any:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        items: list[Any] = [part for part in value.split(",")]
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        return value
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cleaned)
+        if len(out) >= max_items:
+            break
+    return out
+
 
 class VlmQuality(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -1462,16 +1702,78 @@ class VlmQuality(BaseModel):
     is_screenshot_or_doc: bool
     aesthetic_tier: int = Field(ge=1, le=5)
 
+    @field_validator("sharpness", mode="before")
+    @classmethod
+    def _norm_sharpness(cls, v: Any) -> Any:
+        return _normalize_vlm_enum(v, _VLM_VALID_SHARPNESS, _VLM_SHARPNESS_ALIASES)
+
+    @field_validator("exposure", mode="before")
+    @classmethod
+    def _norm_exposure(cls, v: Any) -> Any:
+        return _normalize_vlm_enum(v, _VLM_VALID_EXPOSURE, _VLM_EXPOSURE_ALIASES)
+
+    @field_validator("framing", mode="before")
+    @classmethod
+    def _norm_framing(cls, v: Any) -> Any:
+        return _normalize_vlm_enum(v, _VLM_VALID_FRAMING, _VLM_FRAMING_ALIASES)
+
 
 class VlmInferredLocation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    landmark: str | None = None
-    city: str | None = None
-    region: str | None = None
-    country: str | None = None
+    landmark: str | None = Field(default=None, max_length=_VLM_LANDMARK_MAX_LEN)
+    city: str | None = Field(default=None, max_length=_VLM_PLACE_MAX_LEN)
+    region: str | None = Field(default=None, max_length=_VLM_PLACE_MAX_LEN)
+    country: str | None = Field(default=None, max_length=_VLM_PLACE_MAX_LEN)
     confidence: float = Field(ge=0.0, le=1.0)
-    visual_cues: str = Field(max_length=160)
+    visual_cues: str = Field(default="", max_length=_VLM_VISUAL_CUES_MAX_LEN)
+
+    @field_validator("landmark", mode="before")
+    @classmethod
+    def _norm_landmark(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            cleaned = _truncate_clean(v, _VLM_LANDMARK_MAX_LEN)
+            return cleaned or None
+        return v
+
+    @field_validator("city", "region", "country", mode="before")
+    @classmethod
+    def _norm_place(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            cleaned = _truncate_clean(v, _VLM_PLACE_MAX_LEN)
+            return cleaned or None
+        return v
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _clamp_confidence(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, (int, float)):
+            f = float(v)
+        elif isinstance(v, str):
+            try:
+                f = float(v.strip())
+            except ValueError:
+                return v
+        else:
+            return v
+        if math.isnan(f) or math.isinf(f):
+            return 0.0
+        return max(0.0, min(1.0, f))
+
+    @field_validator("visual_cues", mode="before")
+    @classmethod
+    def _norm_visual_cues(cls, v: Any) -> Any:
+        if v is None:
+            return ""
+        if isinstance(v, str):
+            return _truncate_clean(v, _VLM_VISUAL_CUES_MAX_LEN)
+        return v
 
 
 class VlmPhotoAnalysis(BaseModel):
@@ -1479,7 +1781,7 @@ class VlmPhotoAnalysis(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    scene_summary: str = Field(max_length=320)
+    scene_summary: str = Field(max_length=_VLM_SCENE_SUMMARY_MAX_LEN)
     tags: list[str] = Field(min_length=1, max_length=15)
     subjects: list[str] = Field(default_factory=list, max_length=10)
     setting: VlmSetting
@@ -1487,8 +1789,164 @@ class VlmPhotoAnalysis(BaseModel):
     mood: list[str] = Field(default_factory=list, max_length=4)
     dominant_colors: list[str] = Field(default_factory=list, max_length=4)
     quality: VlmQuality
-    ocr_text: str | None = Field(default=None, max_length=200)
+    ocr_text: str | None = Field(default=None, max_length=_VLM_OCR_TEXT_MAX_LEN)
     inferred_location: VlmInferredLocation | None = None
+
+    @field_validator("scene_summary", mode="before")
+    @classmethod
+    def _norm_scene_summary(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return _truncate_clean(v, _VLM_SCENE_SUMMARY_MAX_LEN)
+        return v
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _norm_tags(cls, v: Any) -> Any:
+        return _clean_vlm_str_list(v, 15)
+
+    @field_validator("subjects", mode="before")
+    @classmethod
+    def _norm_subjects(cls, v: Any) -> Any:
+        return _clean_vlm_str_list(v, 10)
+
+    @field_validator("mood", mode="before")
+    @classmethod
+    def _norm_mood(cls, v: Any) -> Any:
+        return _clean_vlm_str_list(v, 4)
+
+    @field_validator("dominant_colors", mode="before")
+    @classmethod
+    def _norm_dominant_colors(cls, v: Any) -> Any:
+        return _clean_vlm_str_list(v, 4)
+
+    @field_validator("setting", mode="before")
+    @classmethod
+    def _norm_setting(cls, v: Any) -> Any:
+        return _normalize_vlm_enum(v, _VLM_VALID_SETTINGS, _VLM_SETTING_ALIASES)
+
+    @field_validator("lighting", mode="before")
+    @classmethod
+    def _norm_lighting(cls, v: Any) -> Any:
+        return _normalize_vlm_enum(v, _VLM_VALID_LIGHTINGS, _VLM_LIGHTING_ALIASES)
+
+    @field_validator("ocr_text", mode="before")
+    @classmethod
+    def _norm_ocr_text(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, list):
+            parts = [str(item).strip() for item in v if item is not None and str(item).strip()]
+            v = "\n".join(parts)
+        if isinstance(v, str):
+            cleaned = _truncate_clean(v, _VLM_OCR_TEXT_MAX_LEN)
+            return cleaned or None
+        return v
+
+    @field_validator("inferred_location", mode="before")
+    @classmethod
+    def _norm_inferred_location(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            return None if not v.strip() else v
+        if isinstance(v, dict):
+            if not v:
+                return None
+            place_keys = ("landmark", "city", "region", "country")
+            has_place = any(
+                isinstance(v.get(k), str) and bool(v[k].strip()) for k in place_keys
+            )
+            cues = v.get("visual_cues")
+            has_cues = isinstance(cues, str) and bool(cues.strip())
+            if not has_place and not has_cues:
+                return None
+            if not has_place:
+                raw_conf = v.get("confidence")
+                try:
+                    conf_val = 0.0 if raw_conf is None else float(raw_conf)
+                except (TypeError, ValueError):
+                    conf_val = 0.0
+                if conf_val <= 0.0:
+                    return None
+        return v
+
+    @classmethod
+    def from_vlm_payload(cls, raw: dict[str, Any] | str | bytes | bytearray) -> VlmPhotoAnalysis:
+        """Parse and harden a raw cloud/local VLM JSON payload without discarding valid results.
+
+        Strips unexpected extra keys (while keeping strict extra='forbid' on direct model_validate),
+        normalizes case/aliases/lengths/clamping, and applies safe fallbacks for minor LLM quirks.
+        """
+        parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+        if not isinstance(parsed, dict):
+            raise ValueError("VLM analysis payload must be a JSON object")
+
+        allowed_top = set(cls.model_fields.keys())
+        data: dict[str, Any] = {k: v for k, v in parsed.items() if k in allowed_top}
+
+        if data.get("scene_summary") is None:
+            data["scene_summary"] = ""
+
+        cleaned_tags = _clean_vlm_str_list(data.get("tags"), 15)
+        if not isinstance(cleaned_tags, list) or not cleaned_tags:
+            data["tags"] = ["photo"]
+        else:
+            data["tags"] = cleaned_tags
+
+        if "setting" in data:
+            data["setting"] = _normalize_vlm_enum(
+                data["setting"], _VLM_VALID_SETTINGS, _VLM_SETTING_ALIASES, default="other"
+            )
+        if "lighting" in data:
+            data["lighting"] = _normalize_vlm_enum(
+                data["lighting"], _VLM_VALID_LIGHTINGS, _VLM_LIGHTING_ALIASES, default="daylight"
+            )
+
+        raw_quality = data.get("quality")
+        if isinstance(raw_quality, dict):
+            allowed_q = set(VlmQuality.model_fields.keys())
+            q: dict[str, Any] = {k: v for k, v in raw_quality.items() if k in allowed_q}
+            q["sharpness"] = _normalize_vlm_enum(
+                q.get("sharpness"),
+                _VLM_VALID_SHARPNESS,
+                _VLM_SHARPNESS_ALIASES,
+                default="sharp",
+            )
+            q["exposure"] = _normalize_vlm_enum(
+                q.get("exposure"),
+                _VLM_VALID_EXPOSURE,
+                _VLM_EXPOSURE_ALIASES,
+                default="balanced",
+            )
+            q["framing"] = _normalize_vlm_enum(
+                q.get("framing"),
+                _VLM_VALID_FRAMING,
+                _VLM_FRAMING_ALIASES,
+                default="adequate",
+            )
+            if q.get("is_screenshot_or_doc") is None:
+                q["is_screenshot_or_doc"] = False
+            tier = q.get("aesthetic_tier")
+            if isinstance(tier, bool) or tier is None:
+                q["aesthetic_tier"] = 3
+            elif isinstance(tier, (int, float)):
+                q["aesthetic_tier"] = max(1, min(5, round(float(tier))))
+            elif isinstance(tier, str):
+                try:
+                    q["aesthetic_tier"] = max(1, min(5, round(float(tier.strip()))))
+                except ValueError:
+                    q["aesthetic_tier"] = 3
+            data["quality"] = q
+
+        raw_loc = data.get("inferred_location")
+        if isinstance(raw_loc, dict):
+            allowed_loc = set(VlmInferredLocation.model_fields.keys())
+            loc: dict[str, Any] = {k: v for k, v in raw_loc.items() if k in allowed_loc}
+            if loc and loc.get("confidence") is None:
+                loc["confidence"] = 0.0
+            data["inferred_location"] = loc
+
+        return cls.model_validate(data)
 
     @classmethod
     def response_format_for_llama(cls) -> dict[str, Any]:
@@ -1514,7 +1972,10 @@ class VlmPhotoAnalysis(BaseModel):
                         "inferred_location",
                     ],
                     "properties": {
-                        "scene_summary": {"type": "string", "maxLength": 320},
+                        "scene_summary": {
+                            "type": "string",
+                            "maxLength": _VLM_SCENE_SUMMARY_MAX_LEN,
+                        },
                         "tags": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -1608,7 +2069,10 @@ class VlmPhotoAnalysis(BaseModel):
                                 },
                             },
                         },
-                        "ocr_text": {"type": ["string", "null"], "maxLength": 200},
+                        "ocr_text": {
+                            "type": ["string", "null"],
+                            "maxLength": _VLM_OCR_TEXT_MAX_LEN,
+                        },
                         "inferred_location": {
                             "type": ["object", "null"],
                             "additionalProperties": False,
@@ -1630,7 +2094,10 @@ class VlmPhotoAnalysis(BaseModel):
                                     "minimum": 0,
                                     "maximum": 1,
                                 },
-                                "visual_cues": {"type": "string", "maxLength": 160},
+                                "visual_cues": {
+                                    "type": "string",
+                                    "maxLength": _VLM_VISUAL_CUES_MAX_LEN,
+                                },
                             },
                         },
                     },

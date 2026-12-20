@@ -560,7 +560,7 @@ def process_vlm_tag(
         raise ValueError("llama-server response missing choices[0]")
     raw_content = choices[0].get("message", {}).get("content")
     json_str = _extract_json_content(raw_content)
-    analysis = VlmPhotoAnalysis.model_validate_json(json_str)
+    analysis = VlmPhotoAnalysis.from_vlm_payload(json_str)
 
     usage = resp_json.get("usage") if isinstance(resp_json.get("usage"), dict) else {}
     prompt_tokens = usage.get("prompt_tokens")
