@@ -533,6 +533,10 @@ def test_cloud_approve_propagates_likeness_refs_to_queued_job(tmp_path: Path) ->
         assert payload["attach_likeness_refs"] is True
         assert payload["reference_face_ids"] == [fid]
 
+    # Mark the first queued job complete so the duplicate-request 409 guard permits the sync test
+    with db.write_tx() as conn:
+        conn.execute("UPDATE jobs SET status = 'succeeded' WHERE id = ?", (job_id,))
+
     # Also verify sync_execute=True propagates attach_likeness_refs & reference_face_ids to execute_cloud_job
     captured_sync: dict[str, Any] = {}
 

@@ -220,6 +220,19 @@ export function formatProposalTrack(track: string): string {
   }
 }
 
+export function formatVariantType(variantType: string): string {
+  switch (variantType.toLowerCase()) {
+    case 'rendered_export':
+      return 'Edited Version';
+    case 'generative_cleanup':
+      return 'AI Cleanup';
+    case 'best_take_synthesis':
+      return 'Best Take';
+    default:
+      return titleCaseFallback(variantType);
+  }
+}
+
 export function formatProposalStatus(status: string): string {
   switch (status.toLowerCase()) {
     case 'proposed':

@@ -28,6 +28,11 @@ from mirrormere.worker.handlers.cloud_gemini import (
     test_cloud_api_key,
     test_gemini_api_key,
 )
+from mirrormere.worker.handlers.edit_renderer import (
+    append_mirrormere_software,
+    apply_parametric_recipe_fullres,
+    render_and_save_version,
+)
 from mirrormere.worker.handlers.embeddings import (
     DEFAULT_TEXT_EMBED_MODEL,
     EMBEDDING_DIM,
@@ -128,8 +133,10 @@ __all__ = [
     "PetEngine",
     "ScanSummary",
     "VlmTransientError",
+    "append_mirrormere_software",
     "apply_local_masks_to_rgb",
     "apply_lut_to_rgb",
+    "apply_parametric_recipe_fullres",
     "apply_text_replacements",
     "build_cpu_session_options",
     "build_pseudonym_maps",
@@ -172,6 +179,7 @@ __all__ = [
     "process_vlm_tag",
     "recompute_duplicates_and_bursts",
     "reconcile_library",
+    "render_and_save_version",
     "render_xmp_xml",
     "resolve_asset_location",
     "run_ask_agent",

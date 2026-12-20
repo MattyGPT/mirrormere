@@ -81,6 +81,18 @@ async def approve_cloud_endpoint(request: Request, body: CloudApproveRequest) ->
     sync_jobs: list[tuple[int, dict[str, Any]]] = []
     try:
         with db.write_tx() as conn:
+            if body.user_confirmed:
+                dup = edits_q.find_duplicate_active_cloud_job(
+                    conn,
+                    operation_type=body.operation_type,
+                    asset_ids=list(body.asset_ids),
+                    instruction_prompt=body.instruction_prompt,
+                )
+                if dup is not None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="A cloud edit request is already running for this photo.",
+                    )
             approval = edits_q.create_cloud_approval_and_job(
                 conn,
                 body,

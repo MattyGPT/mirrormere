@@ -6,6 +6,7 @@ import asyncio
 import logging
 import mimetypes
 import os
+import re
 import sqlite3
 import stat
 from collections.abc import Iterator
@@ -22,6 +23,17 @@ from mirrormere.models import MaskType
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/media", tags=["media"])
+api_router = APIRouter(tags=["media"])
+
+_SAFE_DOWNLOAD_STEM_RE = re.compile(r"[^A-Za-z0-9._ -]+")
+_FORMAT_EXT = {
+    "jpeg": "jpg",
+    "jpg": "jpg",
+    "png": "png",
+    "webp": "webp",
+    "tiff": "tif",
+    "tif": "tif",
+}
 
 VALID_PROXY_TIERS = frozenset({"micro_320", "grid_640", "loupe_2560", "vlm_1024"})
 PROXY_CACHE_CONTROL = "public, max-age=31536000, immutable"
@@ -279,6 +291,59 @@ def get_media_variant(request: Request, variant_id: int) -> FileResponse:
         path=variant_path,
         media_type=media_type,
         headers={"Cache-Control": PROXY_CACHE_CONTROL},
+    )
+
+
+@api_router.get("/api/variants/{variant_id}/download")
+def download_variant_endpoint(request: Request, variant_id: int) -> FileResponse:
+    """Download a rendered or AI variant file as an attachment with a clean filename."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+
+    with db.read_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT v.id, v.rel_path, v.format, v.variant_type, a.stem AS asset_stem
+            FROM asset_variants v
+            JOIN assets a ON a.id = v.asset_id
+            WHERE v.id = ? AND v.status != 'deleted'
+            """,
+            (variant_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Variant {variant_id} not found")
+
+    rel_str = str(row["rel_path"]).lstrip("/")
+    if rel_str.startswith("variants/"):
+        rel_str = rel_str[len("variants/") :]
+
+    variant_path = _resolve_safe_path(config.variants_dir, rel_str)
+    if not variant_path.is_file():
+        raise HTTPException(status_code=404, detail="Variant file not found on disk")
+
+    fmt = str(row["format"] or variant_path.suffix.lstrip(".")).lower()
+    media_type = _FORMAT_MIME.get(fmt, "application/octet-stream")
+    ext = _FORMAT_EXT.get(fmt, variant_path.suffix.lstrip(".").lower() or "jpg")
+
+    raw_stem = str(row["asset_stem"] or f"variant_{variant_id}")
+    safe_stem = _SAFE_DOWNLOAD_STEM_RE.sub("_", raw_stem.strip()).strip(" ._")[:120] or f"photo_{variant_id}"
+    vtype = str(row["variant_type"] or "rendered_export")
+    if vtype == "generative_cleanup":
+        suffix = "_Mirrormere_Cleanup"
+    elif vtype == "best_take_synthesis":
+        suffix = "_Mirrormere_BestTake"
+    else:
+        suffix = "_Mirrormere"
+    clean_name = f"{safe_stem}{suffix}.{ext}"
+
+    return FileResponse(
+        path=variant_path,
+        media_type=media_type,
+        filename=clean_name,
+        headers={
+            "Content-Disposition": f'attachment; filename="{clean_name}"',
+            "Cache-Control": "private, no-cache",
+        },
     )
 
 

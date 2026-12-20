@@ -16,6 +16,7 @@ from mirrormere.db.queries.faces import (
 from mirrormere.db.queries.jobs import enqueue_job
 from mirrormere.db.queries.settings import get_setting, is_offline_mode
 from mirrormere.models import (
+    ActiveCloudJobOut,
     AssetEditsResponse,
     AssetVariantOut,
     CloudApprovalOut,
@@ -262,13 +263,144 @@ def get_asset_variant(conn: sqlite3.Connection, variant_id: int) -> AssetVariant
     return _row_to_variant(row) if row is not None else None
 
 
+def _ai_approvals_has_instruction_prompt(conn: sqlite3.Connection) -> bool:
+    cols = conn.execute("PRAGMA table_info(ai_approvals)").fetchall()
+    return any(str(row["name"]) == "instruction_prompt" for row in cols)
+
+
+def normalize_instruction_prompt(text: str | None) -> str:
+    """Normalize a cloud edit prompt for duplicate-guard comparison."""
+    return " ".join((text or "").strip().lower().split())
+
+
+def list_active_cloud_jobs_for_asset(
+    conn: sqlite3.Connection,
+    asset_id: int,
+) -> list[ActiveCloudJobOut]:
+    """Return active (queued/leased/running) cloud_optin jobs targeting a given photo."""
+    has_prompt_col = _ai_approvals_has_instruction_prompt(conn)
+    prompt_select = "a.instruction_prompt AS approval_instruction_prompt" if has_prompt_col else "NULL AS approval_instruction_prompt"
+    rows = conn.execute(
+        f"""
+        SELECT
+            j.id AS job_id,
+            j.job_type,
+            j.status,
+            j.payload_json,
+            j.created_at,
+            j.leased_at,
+            a.provider AS approval_provider,
+            a.model_id AS approval_model_id,
+            {prompt_select}
+        FROM jobs j
+        LEFT JOIN ai_approvals a ON a.id = j.approval_id
+        WHERE j.lane = 'cloud_optin'
+          AND j.status IN ('queued', 'leased', 'running')
+          AND (
+              j.asset_id = ?
+              OR CAST(json_extract(j.payload_json, '$.asset_id') AS INTEGER) = ?
+              OR (
+                  j.job_type IN (
+                      'cloud_edit_propose',
+                      'cloud_cleanup_nano',
+                      'cloud_burst_score',
+                      'cloud_synthesize_best'
+                  )
+                  AND EXISTS (
+                      SELECT 1
+                      FROM json_each(COALESCE(a.asset_ids_json, '[]')) je
+                      WHERE CAST(je.value AS INTEGER) = ?
+                  )
+              )
+          )
+        ORDER BY j.created_at ASC, j.id ASC
+        """,
+        (int(asset_id), int(asset_id), int(asset_id)),
+    ).fetchall()
+
+    results: list[ActiveCloudJobOut] = []
+    for row in rows:
+        payload: dict[str, Any] = {}
+        raw_payload = row["payload_json"]
+        if raw_payload:
+            try:
+                parsed = json.loads(str(raw_payload))
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except json.JSONDecodeError:
+                payload = {}
+
+        provider = normalize_cloud_provider(
+            str(row["approval_provider"] or payload.get("provider") or "gemini")
+        )
+        raw_model = row["approval_model_id"] or payload.get("model_id")
+        model_id = str(raw_model).strip() if raw_model else None
+
+        raw_prompt = (
+            row["approval_instruction_prompt"]
+            or payload.get("instruction_prompt")
+            or payload.get("instruction")
+        )
+        instruction_prompt = str(raw_prompt).strip() if raw_prompt and str(raw_prompt).strip() else None
+
+        started_at: str | None = None
+        if row["leased_at"] is not None:
+            try:
+                started_at = _format_utc(datetime.fromtimestamp(int(row["leased_at"]), tz=UTC))
+            except (ValueError, TypeError, OSError):
+                started_at = None
+
+        results.append(
+            ActiveCloudJobOut(
+                job_id=int(row["job_id"]),
+                job_type=str(row["job_type"]),
+                status=str(row["status"]),
+                provider=provider,
+                model_id=model_id,
+                instruction_prompt=instruction_prompt,
+                created_at=str(row["created_at"]),
+                started_at=started_at,
+            )
+        )
+    return results
+
+
+def find_duplicate_active_cloud_job(
+    conn: sqlite3.Connection,
+    *,
+    operation_type: str,
+    asset_ids: list[int],
+    instruction_prompt: str | None = None,
+) -> ActiveCloudJobOut | None:
+    """Return an existing in-flight duplicate cloud edit job for single-photo operations, if any."""
+    if operation_type not in ("cloud_edit_propose", "cloud_cleanup_nano"):
+        return None
+    unique_ids = list(dict.fromkeys(int(aid) for aid in asset_ids))
+    if len(unique_ids) != 1:
+        return None
+
+    active_jobs = list_active_cloud_jobs_for_asset(conn, unique_ids[0])
+    target_norm = normalize_instruction_prompt(instruction_prompt)
+    for job in active_jobs:
+        if job.job_type != operation_type:
+            continue
+        if operation_type == "cloud_edit_propose":
+            return job
+        if (
+            operation_type == "cloud_cleanup_nano"
+            and normalize_instruction_prompt(job.instruction_prompt) == target_norm
+        ):
+            return job
+    return None
+
+
 def get_asset_edits(
     conn: sqlite3.Connection,
     asset_id: int,
     *,
     sidecars_dir: Path | None = None,
 ) -> AssetEditsResponse:
-    """Return active parametric stack, version history, AI proposals, and generative variants."""
+    """Return active parametric stack, version history, AI proposals, variants, and active cloud jobs."""
     stack_rows = conn.execute(
         """
         SELECT * FROM asset_edit_stacks
@@ -281,6 +413,7 @@ def get_asset_edits(
     active_stack = next((s for s in history if s.is_active), None)
     proposals = list_edit_proposals(conn, asset_id)
     variants = list_asset_variants(conn, asset_id)
+    active_cloud_jobs = list_active_cloud_jobs_for_asset(conn, asset_id)
 
     shadow_exists = False
     if active_stack is not None and active_stack.shadow_xmp_rel_path:
@@ -296,6 +429,7 @@ def get_asset_edits(
         proposals=proposals,
         variants=variants,
         shadow_xmp_exists=shadow_exists,
+        active_cloud_jobs=active_cloud_jobs,
     )
 
 
@@ -1225,35 +1359,69 @@ def create_cloud_approval_and_job(
     else:
         scope_type = "batch"
 
-    approval_row = conn.execute(
-        """
-        INSERT INTO ai_approvals (
-            scope_type, operation_type, provider, model_id,
-            proxy_tier, max_proxy_long_edge, asset_count, asset_ids_json,
-            estimated_input_tokens, estimated_output_tokens,
-            estimated_cost_usd, max_budget_usd,
-            status, approved_at, expires_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?)
-        RETURNING id
-        """,
-        (
-            scope_type,
-            req.operation_type,
-            est.provider,
-            est.model_id,
-            est.proxy_tier,
-            est.max_proxy_long_edge,
-            est.asset_count,
-            json.dumps(est.asset_ids, separators=(",", ":")),
-            est.estimated_input_tokens,
-            est.estimated_output_tokens,
-            est.estimated_cost_usd,
-            max_budget,
-            approved_at,
-            expires_at,
-        ),
-    ).fetchone()
+    effective_instruction = (req.instruction_prompt or req.instruction or "").strip() or None
+    if _ai_approvals_has_instruction_prompt(conn):
+        approval_row = conn.execute(
+            """
+            INSERT INTO ai_approvals (
+                scope_type, operation_type, provider, model_id,
+                proxy_tier, max_proxy_long_edge, asset_count, asset_ids_json,
+                estimated_input_tokens, estimated_output_tokens,
+                estimated_cost_usd, max_budget_usd,
+                instruction_prompt,
+                status, approved_at, expires_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?)
+            RETURNING id
+            """,
+            (
+                scope_type,
+                req.operation_type,
+                est.provider,
+                est.model_id,
+                est.proxy_tier,
+                est.max_proxy_long_edge,
+                est.asset_count,
+                json.dumps(est.asset_ids, separators=(",", ":")),
+                est.estimated_input_tokens,
+                est.estimated_output_tokens,
+                est.estimated_cost_usd,
+                max_budget,
+                effective_instruction,
+                approved_at,
+                expires_at,
+            ),
+        ).fetchone()
+    else:
+        approval_row = conn.execute(
+            """
+            INSERT INTO ai_approvals (
+                scope_type, operation_type, provider, model_id,
+                proxy_tier, max_proxy_long_edge, asset_count, asset_ids_json,
+                estimated_input_tokens, estimated_output_tokens,
+                estimated_cost_usd, max_budget_usd,
+                status, approved_at, expires_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?)
+            RETURNING id
+            """,
+            (
+                scope_type,
+                req.operation_type,
+                est.provider,
+                est.model_id,
+                est.proxy_tier,
+                est.max_proxy_long_edge,
+                est.asset_count,
+                json.dumps(est.asset_ids, separators=(",", ":")),
+                est.estimated_input_tokens,
+                est.estimated_output_tokens,
+                est.estimated_cost_usd,
+                max_budget,
+                approved_at,
+                expires_at,
+            ),
+        ).fetchone()
     approval_id = int(approval_row["id"])
 
     openai_base_url: str | None = None
@@ -1324,8 +1492,9 @@ def create_cloud_approval_and_job(
         payload["output_resolution"] = req.output_resolution or "2K"
     elif req.output_resolution is not None:
         payload["output_resolution"] = req.output_resolution
-    if req.instruction:
-        payload["instruction"] = req.instruction
+    if effective_instruction:
+        payload["instruction"] = effective_instruction
+        payload["instruction_prompt"] = effective_instruction
     if req.proposal_id is not None:
         payload["proposal_id"] = req.proposal_id
     if req.operation_type in ("cloud_cleanup_nano", "cloud_synthesize_best"):

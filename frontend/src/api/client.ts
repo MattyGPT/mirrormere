@@ -1,4 +1,5 @@
 import type {
+  ActiveCloudJobOut,
   AskRequest,
   AskResponse,
   AssetDetail,
@@ -67,6 +68,8 @@ import type {
   PickDirectoryRequest,
   PickDirectoryResponse,
   PipelineStatusResponse,
+  RenderVersionRequest,
+  RenderVersionResponse,
   SearchFacetsResponse,
   SearchQueryParams,
   SearchResponse,
@@ -750,6 +753,29 @@ export const apiClient = {
     return request<AssetEditsResponse>(
       `/api/assets/${encodeURIComponent(String(assetId))}/edits`,
     );
+  },
+
+  async getAssetCloudJobs(assetId: number): Promise<ActiveCloudJobOut[]> {
+    return request<ActiveCloudJobOut[]>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/cloud-jobs`,
+    );
+  },
+
+  async renderAssetVersion(
+    assetId: number,
+    payload: RenderVersionRequest,
+  ): Promise<RenderVersionResponse> {
+    return request<RenderVersionResponse>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/render-version`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  getVariantDownloadUrl(variantId: number): string {
+    return `/api/variants/${encodeURIComponent(String(variantId))}/download`;
   },
 
   async saveAssetEdits(

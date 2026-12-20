@@ -10,6 +10,7 @@ import {
   Copy,
   Crop,
   Crown,
+  Download,
   Eye,
   EyeOff,
   FileCode2,
@@ -18,6 +19,7 @@ import {
   FlipHorizontal2,
   FlipVertical2,
   FolderPlus,
+  ImageDown,
   Images,
   Info,
   Layers,
@@ -45,6 +47,7 @@ import {
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import {
+  type ActiveCloudJobOut,
   type AssetDetail,
   type AssetEditsResponse,
   type AssetFlag,
@@ -54,6 +57,7 @@ import {
   type AssetVariantOut,
   type BurstFrameItem,
   type BurstGroupDetail,
+  type CloudProvider,
   type CollectionOut,
   DEFAULT_PARAMETRIC_RECIPE,
   type EditProposalOut,
@@ -65,17 +69,23 @@ import {
   type MaskType,
   type ParametricRecipe,
   type PersonSummaryOut,
+  type RenderVersionResponse,
   type TasteProfileResponse,
   type VideoTranscriptSegmentOut,
 } from '../api/types';
 import { BeforeAfterSlider } from '../components/BeforeAfterSlider';
-import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
+import type {
+  CloudApprovalLaunch,
+  CloudApprovalResult,
+} from '../components/CloudApprovalModal';
 import { FacesZoomStrip } from '../components/FacesZoomStrip';
+import { SaveVersionModal } from '../components/SaveVersionModal';
 import { SimilarPhotosModal } from '../components/SimilarPhotosModal';
 import { XmpExportModal } from '../components/XmpExportModal';
 import { isEditableElement } from '../keyboard/useVimRouter';
 import {
   formatCloudModelName,
+  formatCloudProvider,
   formatMaskType,
   formatMediaType,
   formatProposalStatus,
@@ -84,6 +94,7 @@ import {
   formatQualityFraming,
   formatQualitySharpness,
   formatTimestampMmSs,
+  formatVariantType,
 } from '../utils/labels';
 
 interface LoupeViewProps {
@@ -120,11 +131,29 @@ interface LoupeViewProps {
   compareMode?: 'original' | 'variant' | 'split';
   onSetCompareMode?: (mode: 'original' | 'variant' | 'split') => void;
   allowInPlaceXmp?: boolean;
+  cloudProvider?: CloudProvider;
+  lastCloudApproval?: CloudApprovalResult | null;
   onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
   facesZoomToggleSeq?: number;
   onFindSimilar?: (asset: AssetSummary) => void;
   onOpenLoupeWithAssets?: (assets: AssetSummary[], index: number) => void;
 }
+
+const GUIDED_LOOK_CHIPS = [
+  'Auto Enhance',
+  'Fix Indoor Lighting',
+  'Warm Portrait',
+  'Moody Cinematic',
+  'Bright & Airy',
+  'Crisp B&W',
+] as const;
+
+const CLEANUP_QUICK_CHIPS = [
+  'Remove distractions',
+  'Clean background',
+  'Soften harsh glare',
+  'Subtle relighting',
+] as const;
 
 const ASPECT_PRESETS: Array<{ label: string; ratio: number | null }> = [
   { label: 'Free', ratio: null },
@@ -295,6 +324,8 @@ export function LoupeView({
   compareMode: externalCompareMode,
   onSetCompareMode,
   allowInPlaceXmp = false,
+  cloudProvider = 'gemini',
+  lastCloudApproval = null,
   onOpenCloudApproval,
   facesZoomToggleSeq,
   onFindSimilar,
@@ -337,7 +368,13 @@ export function LoupeView({
   const [savingEdit, setSavingEdit] = useState(false);
   const [editNotice, setEditNotice] = useState<string | null>(null);
   const [xmpModalOpen, setXmpModalOpen] = useState(false);
+  const [saveVersionModalOpen, setSaveVersionModalOpen] = useState(false);
+  const [saveVersionDefaultLabel, setSaveVersionDefaultLabel] = useState('Edited Version');
+  const [lastAppliedProposalTitle, setLastAppliedProposalTitle] = useState<string | null>(null);
+  const [selectedLookChip, setSelectedLookChip] = useState<string | null>(null);
+  const [guidedLookPrompt, setGuidedLookPrompt] = useState('');
   const [cleanupPrompt, setCleanupPrompt] = useState('');
+  const [activeCloudJobs, setActiveCloudJobs] = useState<ActiveCloudJobOut[]>([]);
   const [selectedVariantId, setSelectedVariantId] = useState<number | null>(null);
 
   // Face Overlay & Popover State
@@ -627,7 +664,12 @@ export function LoupeView({
   // Sync edit stack / variants / proposals from AssetDetail or fetch when Edit Panel opens
   useEffect(() => {
     setEditNotice(null);
+    setSelectedLookChip(null);
+    setGuidedLookPrompt('');
     setCleanupPrompt('');
+    setActiveCloudJobs([]);
+    setLastAppliedProposalTitle(null);
+    setSaveVersionModalOpen(false);
     setEditsData(null);
     setTasteExplanation(null);
     setTasteConfidence(null);
@@ -645,6 +687,7 @@ export function LoupeView({
       .then((res) => {
         if (cancelled) return;
         setEditsData(res);
+        setActiveCloudJobs(res.active_cloud_jobs ?? []);
         if (res.active_stack?.recipe) {
           setRecipeDraft({ ...DEFAULT_PARAMETRIC_RECIPE, ...res.active_stack.recipe });
         }
@@ -676,12 +719,168 @@ export function LoupeView({
     };
   }, [showEditPanel, summary.id]);
 
+  const recordApprovedCloudJob = (approval: CloudApprovalResult) => {
+    if (!approval.asset_ids.includes(summary.id)) return;
+    if (
+      approval.operation_type !== 'cloud_edit_propose' &&
+      approval.operation_type !== 'cloud_cleanup_nano'
+    ) {
+      return;
+    }
+    const statusLower = (approval.status || '').toLowerCase();
+    if (statusLower === 'succeeded' || statusLower === 'failed') {
+      void apiClient
+        .getAssetEdits(summary.id)
+        .then((res) => {
+          setEditsData(res);
+          setActiveCloudJobs(res.active_cloud_jobs ?? []);
+          if (res.variants.length > 0) {
+            setSelectedVariantId((prev) => prev ?? res.variants[0]!.id);
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+    const optimistic: ActiveCloudJobOut = {
+      job_id: approval.job_id ?? -Date.now(),
+      job_type: approval.operation_type,
+      status: approval.status || 'queued',
+      provider: approval.provider ?? cloudProvider,
+      model_id: approval.model_id || null,
+      instruction_prompt: approval.instruction_prompt ?? null,
+      created_at: new Date().toISOString(),
+      started_at: null,
+    };
+    setActiveCloudJobs((prev) => {
+      const filtered = prev.filter(
+        (j) =>
+          (optimistic.job_id > 0 ? j.job_id !== optimistic.job_id : true) &&
+          j.job_type !== optimistic.job_type,
+      );
+      return [optimistic, ...filtered];
+    });
+  };
+
+  useEffect(() => {
+    if (!lastCloudApproval) return;
+    recordApprovedCloudJob(lastCloudApproval);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastCloudApproval]);
+
+  const hasActiveCloudJobs = activeCloudJobs.length > 0;
+
+  useEffect(() => {
+    if (!showEditPanel || !hasActiveCloudJobs) return;
+    let cancelled = false;
+    let inFlight = false;
+    const assetId = summary.id;
+
+    const poll = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const jobs = await apiClient.getAssetCloudJobs(assetId);
+        if (cancelled) return;
+        setActiveCloudJobs(jobs);
+        if (jobs.length === 0) {
+          const refreshed = await apiClient.getAssetEdits(assetId);
+          if (cancelled) return;
+          setEditsData(refreshed);
+          setActiveCloudJobs(refreshed.active_cloud_jobs ?? []);
+          if (refreshed.variants.length > 0) {
+            setSelectedVariantId((prev) => prev ?? refreshed.variants[0]!.id);
+          }
+          setEditNotice('Cloud AI finished — suggestions and versions updated');
+        }
+      } catch {
+        // ignore transient polling errors
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = setInterval(() => {
+      void poll();
+    }, 2500);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [showEditPanel, summary.id, hasActiveCloudJobs]);
+
   const activeStack: EditStackOut | null =
     editsData?.active_stack ?? detail?.active_edit_stack ?? null;
   const variants: AssetVariantOut[] = editsData?.variants ?? detail?.variants ?? [];
   const proposals: EditProposalOut[] = editsData?.proposals ?? detail?.edit_proposals ?? [];
   const activeVariant: AssetVariantOut | null =
     variants.find((v) => v.id === selectedVariantId) ?? variants[0] ?? null;
+
+  const providerDisplayName = formatCloudProvider(cloudProvider);
+  const activeProposeJob =
+    activeCloudJobs.find((j) => j.job_type === 'cloud_edit_propose') ?? null;
+  const activeCleanupJob =
+    activeCloudJobs.find((j) => j.job_type === 'cloud_cleanup_nano') ?? null;
+
+  const savedRecipeBaseline = useMemo(
+    () => ({
+      ...DEFAULT_PARAMETRIC_RECIPE,
+      ...(activeStack?.recipe ?? {}),
+    }),
+    [activeStack?.recipe],
+  );
+  const isRecipeDirty = useMemo(
+    () => JSON.stringify(recipeDraft) !== JSON.stringify(savedRecipeBaseline),
+    [recipeDraft, savedRecipeBaseline],
+  );
+
+  const effectiveGuidedPrompt = useMemo(() => {
+    const trimmed = guidedLookPrompt.trim();
+    if (selectedLookChip && trimmed) {
+      return trimmed.toLowerCase().includes(selectedLookChip.toLowerCase())
+        ? trimmed
+        : `${selectedLookChip}: ${trimmed}`;
+    }
+    return selectedLookChip || trimmed || undefined;
+  }, [selectedLookChip, guidedLookPrompt]);
+
+  const openSaveVersionModal = (preferredLabel?: string) => {
+    const acceptedTitle =
+      preferredLabel?.trim() ||
+      lastAppliedProposalTitle?.trim() ||
+      proposals.find((p) => p.status === 'accepted' && p.title)?.title?.trim() ||
+      'Edited Version';
+    setSaveVersionDefaultLabel(acceptedTitle);
+    setSaveVersionModalOpen(true);
+  };
+
+  const handleVersionSaved = (res: RenderVersionResponse) => {
+    setSelectedVariantId(res.variant.id);
+    setEditsData((prev) =>
+      prev
+        ? {
+            ...prev,
+            variants: [res.variant, ...prev.variants.filter((v) => v.id !== res.variant.id)],
+          }
+        : {
+            asset_id: summary.id,
+            active_stack: activeStack,
+            stack_history: activeStack ? [activeStack] : [],
+            proposals,
+            variants: [res.variant, ...variants.filter((v) => v.id !== res.variant.id)],
+            shadow_xmp_exists: true,
+            active_cloud_jobs: activeCloudJobs,
+          },
+    );
+    setEditNotice(`Saved new version: ${res.filename}`);
+    void apiClient
+      .getAssetEdits(summary.id)
+      .then((refreshed) => {
+        setEditsData(refreshed);
+        setActiveCloudJobs(refreshed.active_cloud_jobs ?? []);
+      })
+      .catch(() => {});
+  };
 
   const selectedLut = useMemo(
     () => luts.find((l) => l.id === recipeDraft.lut_id) ?? null,
@@ -913,7 +1112,12 @@ export function LoupeView({
               }
             : prev,
         );
-        setEditNotice('Applied proposed edit');
+        if (proposal.title) {
+          setLastAppliedProposalTitle(proposal.title);
+        }
+        setEditNotice(
+          proposal.title ? `Applied "${proposal.title}"` : 'Applied proposed edit',
+        );
       } else {
         const res = await apiClient.rejectEditProposal(proposal.id);
         setEditsData((prev) =>
@@ -1060,6 +1264,10 @@ export function LoupeView({
   ]);
 
   const variantSelected = Boolean(activeVariant && activeCompareMode === 'variant');
+  const isViewingRenderedExport = Boolean(
+    variantSelected && activeVariant?.variant_type === 'rendered_export',
+  );
+  const stageImageStyle = isViewingRenderedExport ? undefined : previewStyle;
   const displayCandidates = useMemo(() => {
     if (!variantSelected || !activeVariant?.variant_url) {
       return imageCandidates;
@@ -1306,7 +1514,9 @@ export function LoupeView({
                     label:
                       activeVariant.variant_type === 'best_take_synthesis'
                         ? 'Best Take'
-                        : 'Cleaned',
+                        : activeVariant.variant_type === 'rendered_export'
+                          ? 'Edited'
+                          : 'Cleaned',
                   },
                   { id: 'split', label: 'Compare (\\)' },
                 ] as const
@@ -1519,11 +1729,17 @@ export function LoupeView({
                   variantLabel={
                     activeVariant.variant_type === 'best_take_synthesis'
                       ? 'Synthesized Best Photo'
-                      : activeVariant.model_id
-                        ? formatCloudModelName(activeVariant.model_id)
-                        : 'Cleaned'
+                      : activeVariant.variant_type === 'rendered_export'
+                        ? activeVariant.prompt_text ||
+                          activeVariant.instruction_prompt ||
+                          'Edited Version'
+                        : activeVariant.model_id
+                          ? formatCloudModelName(activeVariant.model_id)
+                          : 'Cleaned'
                   }
-                  imageStyle={previewStyle}
+                  imageStyle={
+                    activeVariant.variant_type === 'rendered_export' ? undefined : previewStyle
+                  }
                 />
               ) : displayImageUrl ? (
                 <div
@@ -1537,7 +1753,7 @@ export function LoupeView({
                       alt=""
                       aria-hidden="true"
                       data-testid="loupe-preview-underlay"
-                      style={previewStyle}
+                      style={stageImageStyle}
                       onError={() => markImageFailed(progressiveUnderlayUrl)}
                       className="max-w-full max-h-[calc(100vh-110px)] object-contain select-none block"
                     />
@@ -1546,7 +1762,7 @@ export function LoupeView({
                     key={`primary-${asset.id}`}
                     src={displayImageUrl}
                     alt={asset.filename}
-                    style={previewStyle}
+                    style={stageImageStyle}
                     onLoad={() => markImageLoaded(displayImageUrl)}
                     onError={() => markImageFailed(displayImageUrl)}
                     className={
@@ -1575,7 +1791,8 @@ export function LoupeView({
                   )}
 
                   {/* Visual Crop Frame Indicator when cropped in Edit mode */}
-                  {showEditPanel &&
+                  {!isViewingRenderedExport &&
+                    showEditPanel &&
                     (recipeDraft.crop_w < 0.999 || recipeDraft.crop_h < 0.999) && (
                       <div
                         data-testid="loupe-crop-overlay"
@@ -1868,7 +2085,7 @@ export function LoupeView({
                     className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 mm-radius"
                   >
                     <Cloud className="w-3.5 h-3.5" />
-                    <span>Pick Best Shot with Gemini</span>
+                    <span>Pick Best Shot with {providerDisplayName}</span>
                   </button>
                 )}
 
@@ -1958,26 +2175,38 @@ export function LoupeView({
               </div>
             )}
 
-            {/* Stack Save / Revert Actions */}
-            <div className="flex items-center gap-2">
+            {/* Primary Save New Version + Stack Save / Revert Actions */}
+            <div className="space-y-2">
               <button
                 type="button"
+                data-testid="save-new-version-btn"
                 disabled={savingEdit}
-                onClick={() => void handleSaveEdit()}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
+                onClick={() => openSaveVersionModal()}
+                className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 font-semibold bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius shadow-xs"
               >
-                <Save className="w-3.5 h-3.5" />
-                <span>Save Edit</span>
+                <ImageDown className="w-4 h-4" />
+                <span>Save New Version…</span>
               </button>
-              <button
-                type="button"
-                disabled={savingEdit}
-                onClick={() => void handleRevertEdit()}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-warning)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Revert</span>
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingEdit}
+                  onClick={() => void handleSaveEdit()}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 disabled:opacity-50 mm-radius"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Save Edit</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={savingEdit}
+                  onClick={() => void handleRevertEdit()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-warning)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Revert</span>
+                </button>
+              </div>
             </div>
 
             {/* Crop & Rotate */}
@@ -2540,52 +2769,197 @@ export function LoupeView({
                   <span>Cloud AI Tools (Opt-In)</span>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    onOpenCloudApproval({
-                      operationType: 'cloud_edit_propose',
-                      assets: [summary],
-                    })
-                  }
-                  className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 font-medium mm-radius"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>Suggest Edits with Gemini</span>
-                </button>
+                {/* Live Per-Photo Status Banner for Edit Proposals */}
+                {activeProposeJob && (
+                  <div
+                    data-testid="cloud-propose-active-banner"
+                    role="status"
+                    className="p-2.5 border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/12 text-[var(--mm-fg)] mm-radius space-y-1"
+                  >
+                    <div className="flex items-start gap-2">
+                      <span className="mt-1 w-2 h-2 rounded-full bg-[var(--mm-accent)] animate-pulse shrink-0" />
+                      <span className="text-[11px] leading-snug">
+                        {formatCloudProvider(activeProposeJob.provider || cloudProvider)} is
+                        analyzing this photo and will return with edit suggestions shortly…
+                      </span>
+                    </div>
+                    {activeProposeJob.instruction_prompt && (
+                      <div className="pl-4 text-[10px] text-[var(--mm-fg-muted)] truncate">
+                        Direction: &ldquo;{activeProposeJob.instruction_prompt}&rdquo;
+                      </div>
+                    )}
+                  </div>
+                )}
 
-                {/* Custom Nano Banana 3 Cleanup */}
+                {/* Guided Look (Optional) Quick Chips + Freeform Prompt */}
+                <div
+                  data-testid="guided-look-section"
+                  className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] uppercase tracking-wider font-semibold text-[var(--mm-fg-muted)]">
+                      Guided Look (Optional)
+                    </span>
+                    {(selectedLookChip || guidedLookPrompt.trim()) && !activeProposeJob && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedLookChip(null);
+                          setGuidedLookPrompt('');
+                        }}
+                        className="text-[10px] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap gap-1">
+                    {GUIDED_LOOK_CHIPS.map((chip) => {
+                      const active = selectedLookChip === chip;
+                      const chipSlug = chip.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+                      return (
+                        <button
+                          key={chip}
+                          type="button"
+                          disabled={Boolean(activeProposeJob)}
+                          aria-pressed={active}
+                          data-testid={`guided-look-chip-${chipSlug}`}
+                          onClick={() => setSelectedLookChip((prev) => (prev === chip ? null : chip))}
+                          className={`px-2 py-0.5 text-[10px] border rounded transition-colors disabled:opacity-45 ${
+                            active
+                              ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] font-medium'
+                              : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/60'
+                          }`}
+                        >
+                          {chip}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <input
+                    type="text"
+                    value={guidedLookPrompt}
+                    disabled={Boolean(activeProposeJob)}
+                    onChange={(e) => setGuidedLookPrompt(e.target.value)}
+                    placeholder="Optional: ask for a look (e.g. warmer skin tones, lift shadows, tighter crop)"
+                    aria-label="Guided look prompt"
+                    data-testid="guided-look-input"
+                    className="w-full h-7 px-2 text-[11px] bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none disabled:opacity-50 mm-radius"
+                  />
+
+                  <button
+                    type="button"
+                    data-testid="suggest-edits-btn"
+                    disabled={Boolean(activeProposeJob)}
+                    onClick={() =>
+                      onOpenCloudApproval({
+                        operationType: 'cloud_edit_propose',
+                        assets: [summary],
+                        provider: cloudProvider,
+                        instructionPrompt: effectiveGuidedPrompt,
+                        instruction: effectiveGuidedPrompt,
+                        onCompleted: (res) => recordApprovedCloudJob(res),
+                      })
+                    }
+                    className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 disabled:opacity-50 disabled:cursor-not-allowed font-medium mm-radius"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>
+                      {activeProposeJob
+                        ? 'Analyzing photo…'
+                        : `Suggest Edits with ${providerDisplayName}`}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Live Per-Photo Status Banner for Nano Banana 3 Generative Edit */}
+                {activeCleanupJob && (
+                  <div
+                    data-testid="cloud-cleanup-active-banner"
+                    role="status"
+                    className="p-2.5 border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/12 text-[var(--mm-fg)] mm-radius space-y-1"
+                  >
+                    <div className="flex items-start gap-2">
+                      <span className="mt-1 w-2 h-2 rounded-full bg-[var(--mm-accent)] animate-pulse shrink-0" />
+                      <span className="text-[11px] leading-snug">
+                        Nano Banana 3 is creating your edited version…
+                      </span>
+                    </div>
+                    {activeCleanupJob.instruction_prompt && (
+                      <div className="pl-4 text-[10px] text-[var(--mm-fg-muted)] truncate">
+                        Prompt: &ldquo;{activeCleanupJob.instruction_prompt}&rdquo;
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Generative Edit / Cleanup (Nano Banana 3) */}
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    if (!cleanupPrompt.trim()) return;
+                    if (!cleanupPrompt.trim() || activeCleanupJob) return;
+                    const prompt = cleanupPrompt.trim();
                     onOpenCloudApproval({
                       operationType: 'cloud_cleanup_nano',
                       assets: [summary],
-                      instruction: cleanupPrompt.trim(),
+                      instructionPrompt: prompt,
+                      instruction: prompt,
+                      onCompleted: (res) => recordApprovedCloudJob(res),
                     });
                   }}
-                  className="space-y-1.5"
+                  className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2"
                 >
-                  <label className="text-[11px] text-[var(--mm-fg-muted)] block">
-                    Remove Distraction (Nano Banana 3)
+                  <label className="text-[11px] font-medium text-[var(--mm-fg)] block">
+                    Generative Edit / Cleanup (Nano Banana 3)
                   </label>
+                  <div className="flex flex-wrap gap-1">
+                    {CLEANUP_QUICK_CHIPS.map((chip) => {
+                      const active = cleanupPrompt.trim().toLowerCase() === chip.toLowerCase();
+                      const chipSlug = chip.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+                      return (
+                        <button
+                          key={chip}
+                          type="button"
+                          disabled={Boolean(activeCleanupJob)}
+                          aria-pressed={active}
+                          data-testid={`cleanup-chip-${chipSlug}`}
+                          onClick={() =>
+                            setCleanupPrompt((prev) =>
+                              prev.trim().toLowerCase() === chip.toLowerCase() ? '' : chip,
+                            )
+                          }
+                          className={`px-2 py-0.5 text-[10px] border rounded transition-colors disabled:opacity-45 ${
+                            active
+                              ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] font-medium'
+                              : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/60'
+                          }`}
+                        >
+                          {chip}
+                        </button>
+                      );
+                    })}
+                  </div>
                   <div className="flex gap-1.5">
                     <input
                       type="text"
                       value={cleanupPrompt}
+                      disabled={Boolean(activeCleanupJob)}
                       onChange={(e) => setCleanupPrompt(e.target.value)}
-                      placeholder="e.g. remove power lines on top left"
-                      aria-label="Distraction cleanup instruction"
-                      className="flex-1 h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                      placeholder="Describe an edit or distraction to remove…"
+                      aria-label="Generative edit or distraction cleanup instruction"
+                      data-testid="cleanup-prompt-input"
+                      className="flex-1 h-7 px-2 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none disabled:opacity-50 mm-radius"
                     />
                     <button
                       type="submit"
-                      disabled={!cleanupPrompt.trim()}
-                      className="inline-flex items-center gap-1 px-2.5 h-7 bg-[var(--mm-accent)] text-[#11121a] font-medium disabled:opacity-40 mm-radius"
+                      data-testid="cleanup-submit-btn"
+                      disabled={!cleanupPrompt.trim() || Boolean(activeCleanupJob)}
+                      className="inline-flex items-center gap-1 px-2.5 h-7 bg-[var(--mm-accent)] text-[#11121a] font-medium disabled:opacity-40 mm-radius shrink-0"
                     >
                       <Wand2 className="w-3 h-3" />
-                      <span>Clean</span>
+                      <span>{activeCleanupJob ? 'Creating…' : 'Edit'}</span>
                     </button>
                   </div>
                 </form>
@@ -2624,17 +2998,23 @@ export function LoupeView({
                             {prop.track === 'generative_cleanup' ? (
                               <button
                                 type="button"
-                                onClick={() =>
+                                disabled={Boolean(activeCleanupJob)}
+                                onClick={() => {
+                                  const inst = prop.cleanup_instruction ?? prop.rationale ?? '';
                                   onOpenCloudApproval({
                                     operationType: 'cloud_cleanup_nano',
                                     assets: [summary],
-                                    instruction: prop.cleanup_instruction ?? prop.rationale ?? '',
+                                    instructionPrompt: inst,
+                                    instruction: inst,
                                     proposalId: prop.id,
-                                  })
-                                }
-                                className="flex-1 py-1 bg-[var(--mm-accent)] text-[#11121a] font-medium rounded"
+                                    onCompleted: (res) => recordApprovedCloudJob(res),
+                                  });
+                                }}
+                                className="flex-1 py-1 bg-[var(--mm-accent)] text-[#11121a] font-medium disabled:opacity-45 rounded"
                               >
-                                Run AI Distraction Cleanup
+                                {activeCleanupJob
+                                  ? 'Creating edited version…'
+                                  : 'Run AI Distraction Cleanup'}
                               </button>
                             ) : (
                               <button
@@ -2654,10 +3034,129 @@ export function LoupeView({
                             </button>
                           </div>
                         )}
+                        {prop.status === 'accepted' && prop.track === 'parametric' && (
+                          <div className="pt-1 flex items-center justify-end">
+                            <button
+                              type="button"
+                              data-testid={`proposal-save-version-${prop.id}`}
+                              onClick={() => openSaveVersionModal(prop.title ?? undefined)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 rounded"
+                            >
+                              <ImageDown className="w-3 h-3" />
+                              <span>Save New Version…</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
                 )}
+              </section>
+            )}
+
+            {/* Saved Versions Strip (Edited Versions & AI Cleanups) */}
+            {variants.length > 0 && (
+              <section
+                data-testid="saved-versions-list"
+                className="space-y-2 pt-3 border-t border-[var(--mm-border)]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                    <Layers className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                    <span>Saved Versions ({variants.length})</span>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  {variants.map((v) => {
+                    const isSelected = activeVariant?.id === v.id;
+                    const isViewing = isSelected && activeCompareMode === 'variant';
+                    const isComparing = isSelected && activeCompareMode === 'split';
+                    const isRendered = v.variant_type === 'rendered_export';
+                    const badgeLabel = formatVariantType(v.variant_type);
+                    const versionTitle =
+                      v.prompt_text || v.instruction_prompt || badgeLabel;
+
+                    return (
+                      <div
+                        key={v.id}
+                        data-testid={`saved-version-${v.id}`}
+                        className={`p-2 border mm-radius space-y-1.5 transition-colors ${
+                          isSelected && activeCompareMode !== 'original'
+                            ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/10'
+                            : 'border-[var(--mm-border)] bg-[var(--mm-bg)]/65'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span
+                                className={`px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider rounded border ${
+                                  isRendered
+                                    ? 'border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]'
+                                    : 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                                }`}
+                              >
+                                {badgeLabel}
+                              </span>
+                              <span
+                                className="text-[11px] font-medium text-[var(--mm-fg)] truncate"
+                                title={versionTitle}
+                              >
+                                {versionTitle}
+                              </span>
+                            </div>
+                            <div className="text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                              {v.width && v.height ? `${v.width} × ${v.height}` : 'Full resolution'}
+                              {v.byte_size ? ` · ${formatBytes(v.byte_size)}` : ''}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedVariantId(v.id);
+                              setCompareMode(isViewing ? 'original' : 'variant');
+                            }}
+                            className={`px-2 py-0.5 text-[10px] border rounded transition-colors ${
+                              isViewing
+                                ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)] text-[#11121a] font-medium'
+                                : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] hover:border-[var(--mm-accent)]'
+                            }`}
+                          >
+                            {isViewing ? 'Viewing' : 'View'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedVariantId(v.id);
+                              setCompareMode(isComparing ? 'original' : 'split');
+                            }}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 text-[10px] border rounded transition-colors ${
+                              isComparing
+                                ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)] text-[#11121a] font-medium'
+                                : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] hover:border-[var(--mm-accent)]'
+                            }`}
+                          >
+                            <Columns2 className="w-2.5 h-2.5" />
+                            <span>Compare (\)</span>
+                          </button>
+                          <a
+                            href={apiClient.getVariantDownloadUrl(v.id)}
+                            download
+                            data-testid={`download-variant-${v.id}`}
+                            className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 text-[10px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] rounded"
+                          >
+                            <Download className="w-2.5 h-2.5 text-[var(--mm-accent)]" />
+                            <span>Download</span>
+                          </a>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </section>
             )}
           </aside>
@@ -3119,6 +3618,16 @@ export function LoupeView({
         assetIds={[summary.id]}
         allowInPlaceXmp={allowInPlaceXmp}
         onClose={() => setXmpModalOpen(false)}
+      />
+      <SaveVersionModal
+        open={saveVersionModalOpen}
+        assetId={summary.id}
+        assetFilename={asset.filename}
+        defaultLabel={saveVersionDefaultLabel}
+        hasUnsavedEdits={isRecipeDirty}
+        onEnsureEditsSaved={handleSaveEdit}
+        onSaved={handleVersionSaved}
+        onClose={() => setSaveVersionModalOpen(false)}
       />
       {!onFindSimilar && (
         <SimilarPhotosModal

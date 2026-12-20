@@ -746,16 +746,29 @@ export interface AssetVariantOut {
   variant_type: string;
   model_id?: string | null;
   prompt_text?: string | null;
+  instruction_prompt?: string | null;
   proposal_id?: number | null;
   source_asset_ids?: number[];
   reference_face_ids?: number[];
   is_ai_generated?: boolean;
+  format?: string | null;
   width?: number | null;
   height?: number | null;
   byte_size?: number | null;
   is_active: boolean;
   variant_url: string;
   created_at: string;
+}
+
+export interface ActiveCloudJobOut {
+  job_id: number;
+  job_type: string;
+  status: string;
+  provider: CloudProvider | string;
+  model_id?: string | null;
+  instruction_prompt?: string | null;
+  created_at: string;
+  started_at?: string | null;
 }
 
 export interface AssetEditsResponse {
@@ -765,6 +778,35 @@ export interface AssetEditsResponse {
   proposals: EditProposalOut[];
   variants: AssetVariantOut[];
   shadow_xmp_exists: boolean;
+  active_cloud_jobs?: ActiveCloudJobOut[];
+}
+
+export type RenderVersionDestination =
+  | 'managed_variant'
+  | 'alongside_original'
+  | 'custom_folder';
+
+export type RenderVersionFormat = 'jpeg' | 'png' | 'webp';
+
+export interface RenderVersionRequest {
+  destination: RenderVersionDestination;
+  format: RenderVersionFormat;
+  quality?: number;
+  label?: string | null;
+  export_dir?: string | null;
+  append_mirrormere_exif?: boolean;
+}
+
+export interface RenderVersionResponse {
+  variant: AssetVariantOut;
+  saved_path: string;
+  filename: string;
+  destination: string;
+  format: string;
+  width: number;
+  height: number;
+  byte_size: number;
+  software_tag?: string | null;
 }
 
 export type XmpExportMode = 'export_bundle' | 'sidecar_tree' | 'in_place';
@@ -823,6 +865,7 @@ export interface CloudEstimateRequest {
   model_id?: string;
   proxy_tier?: string;
   instruction?: string;
+  instruction_prompt?: string | null;
   proposal_id?: number;
   output_resolution?: CloudOutputResolution;
   attach_likeness_refs?: boolean;

@@ -204,6 +204,7 @@ def create_app(
     app.include_router(books.router)
     app.include_router(ops.router)
     app.include_router(media.router)
+    app.include_router(media.api_router)
     app.include_router(fs.router)
     app.include_router(libraries.router)
     app.include_router(pipeline.router)

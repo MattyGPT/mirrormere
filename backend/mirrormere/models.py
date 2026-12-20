@@ -904,6 +904,42 @@ class EditProposalActionRequest(BaseModel):
     action: Literal["accept", "reject"]
 
 
+class ActiveCloudJobOut(BaseModel):
+    job_id: int
+    job_type: str
+    status: str
+    provider: str
+    model_id: str | None = None
+    instruction_prompt: str | None = None
+    created_at: str
+    started_at: str | None = None
+
+
+RenderDestination = Literal["managed_variant", "alongside_original", "custom_folder"]
+RenderFormat = Literal["jpeg", "png", "webp"]
+
+
+class RenderVersionRequest(BaseModel):
+    destination: RenderDestination = "managed_variant"
+    format: RenderFormat = "jpeg"
+    quality: int = Field(default=95, ge=60, le=100)
+    label: str | None = Field(default=None, max_length=200)
+    export_dir: str | None = Field(default=None, max_length=1000)
+    append_mirrormere_exif: bool = True
+
+
+class RenderVersionResponse(BaseModel):
+    variant: AssetVariantOut
+    saved_path: str
+    filename: str
+    destination: RenderDestination
+    format: RenderFormat
+    width: int
+    height: int
+    byte_size: int
+    software_tag: str | None = None
+
+
 class AssetEditsResponse(BaseModel):
     asset_id: int
     active_stack: EditStackOut | None = None
@@ -911,6 +947,7 @@ class AssetEditsResponse(BaseModel):
     proposals: list[EditProposalOut] = Field(default_factory=list)
     variants: list[AssetVariantOut] = Field(default_factory=list)
     shadow_xmp_exists: bool = False
+    active_cloud_jobs: list[ActiveCloudJobOut] = Field(default_factory=list)
 
 
 class XmpExportRequest(BaseModel):
@@ -950,6 +987,7 @@ class CloudEstimateRequest(BaseModel):
     model_id: str | None = None
     proxy_tier: Literal["micro_320", "grid_640", "vlm_1024", "loupe_2560"] | None = None
     instruction: str | None = Field(default=None, max_length=1000)
+    instruction_prompt: str | None = Field(default=None, max_length=1000)
     proposal_id: int | None = None
     output_resolution: CloudOutputResolution | None = None
     attach_likeness_refs: bool = True
@@ -957,6 +995,15 @@ class CloudEstimateRequest(BaseModel):
     batch_limit: int | None = Field(default=None, ge=1, le=10000)
     year_filter: int | None = None
     collection_id: int | None = None
+
+    @model_validator(mode="after")
+    def _sync_instruction_fields(self) -> CloudEstimateRequest:
+        prompt = (self.instruction_prompt or "").strip() or None
+        instr = (self.instruction or "").strip() or None
+        effective = prompt if prompt is not None else instr
+        self.instruction_prompt = effective
+        self.instruction = effective
+        return self
 
 
 class CloudEstimateResponse(BaseModel):

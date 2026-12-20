@@ -1,0 +1,774 @@
+"""Full-resolution CPU-only parametric edit renderer with EXIF preservation & Mirrormere Software tag."""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import hashlib
+import io
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import subprocess
+import threading
+import uuid
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pyvips
+from PIL import Image, ImageOps
+
+from mirrormere.config import BootstrapConfig
+from mirrormere.db.connection import Database
+from mirrormere.db.queries.edits_cloud import (
+    create_asset_variant,
+    get_active_edit_stack,
+)
+from mirrormere.db.queries.jobs import enqueue_job
+from mirrormere.models import (
+    ParametricRecipe,
+    RenderFormat,
+    RenderVersionRequest,
+    RenderVersionResponse,
+)
+from mirrormere.worker.handlers.luts import apply_lut_to_rgb
+from mirrormere.worker.handlers.masking import apply_local_masks_to_rgb
+from mirrormere.worker.handlers.proxies import _RAW_SEMAPHORE, ensure_proxy
+
+logger = logging.getLogger(__name__)
+
+_FORMAT_EXT: dict[RenderFormat, str] = {
+    "jpeg": "jpg",
+    "png": "png",
+    "webp": "webp",
+}
+
+_MIRRORMERE_TOKEN_RE = re.compile(r"(?<![a-z0-9])mirrormere(?![a-z0-9])", re.IGNORECASE)
+_UNSAFE_FILENAME_RE = re.compile(r'[^A-Za-z0-9._ -]+')
+_READ_BUFFER_LIMIT_BYTES = 128 * 1024 * 1024  # 128 MiB threshold for in-memory O_RDONLY read
+
+
+def append_mirrormere_software(existing: str | None) -> str:
+    """Append 'Mirrormere' to an existing EXIF:Software / XMP:CreatorTool string idempotently."""
+    cleaned = (existing or "").strip()
+    if not cleaned:
+        return "Mirrormere"
+    if _MIRRORMERE_TOKEN_RE.search(cleaned):
+        return cleaned
+    return f"{cleaned}; Mirrormere"
+
+
+def sanitize_filename_stem(stem: str) -> str:
+    """Return a clean, filesystem-safe filename stem without path separators or control chars."""
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", (stem or "").strip()).strip(" ._")
+    return cleaned[:140] or "photo"
+
+
+def _read_bytes_readonly(path: Path) -> bytes:
+    """Read a file strictly using O_RDONLY (never opens original with any write flag)."""
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, open_flags)
+    try:
+        chunks: list[bytes] = []
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            while True:
+                buf = fh.read(512 * 1024)
+                if not buf:
+                    break
+                chunks.append(buf)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _vips_to_rgb_u8(vimg: pyvips.Image) -> np.ndarray:
+    """Convert any oriented pyvips image to a contiguous (H, W, 3) uint8 sRGB NumPy array."""
+    img = vimg
+    try:
+        if img.get_typeof("icc-profile-data") != 0:
+            img = img.icc_transform("srgb", embedded=True)
+        elif img.interpretation not in ("srgb", "b-w"):
+            img = img.colourspace("srgb")
+    except Exception as exc:
+        logger.debug("ICC/colourspace transform skipped, falling back to srgb: %s", exc)
+        with contextlib.suppress(Exception):
+            if img.interpretation != "srgb":
+                img = img.colourspace("srgb")
+
+    if img.bands == 1:
+        img = img.colourspace("srgb")
+    elif img.bands == 2:
+        img = img.extract_band(0).colourspace("srgb")
+    elif img.bands == 4:
+        img = img.flatten(background=[0, 0, 0])
+    elif img.bands > 4:
+        img = img.extract_band(0, n=3)
+
+    if img.format != "uchar":
+        img = img.cast("uchar")
+
+    raw = img.write_to_memory()
+    arr = np.frombuffer(raw, dtype=np.uint8).reshape((int(img.height), int(img.width), int(img.bands)))
+    if arr.shape[2] == 1:
+        arr = np.repeat(arr, 3, axis=2)
+    return np.ascontiguousarray(arr[:, :, :3])
+
+
+def _load_fullres_rgb_readonly(
+    db: Database,
+    config: BootstrapConfig,
+    *,
+    asset_id: int,
+    src_path: Path,
+    media_type: str,
+    is_raw: bool,
+) -> np.ndarray:
+    """Decode full-resolution EXIF-oriented sRGB uint8 pixels strictly read-only (0 MiB VRAM)."""
+    if media_type != "photo":
+        proxy_path = ensure_proxy(db, config, asset_id, "loupe_2560")
+        raw_bytes = _read_bytes_readonly(proxy_path)
+        vimg = pyvips.Image.new_from_buffer(raw_bytes, "").autorot()
+        return _vips_to_rgb_u8(vimg)
+
+    if is_raw:
+        # 1. Full RAW demosaic via pyvips/libraw under RAM-bounded semaphore
+        try:
+            with _RAW_SEMAPHORE:
+                vimg = pyvips.Image.new_from_file(str(src_path), access="sequential").autorot()
+                return _vips_to_rgb_u8(vimg)
+        except Exception as exc:
+            logger.debug("pyvips RAW decode failed for %s: %s", src_path.name, exc)
+
+        # 2. Optional rawpy fallback if installed
+        try:
+            import rawpy  # type: ignore[import-not-found]
+
+            with _RAW_SEMAPHORE, rawpy.imread(str(src_path)) as raw:
+                rgb = raw.postprocess(use_camera_wb=True, output_bps=8)
+                return np.ascontiguousarray(rgb[:, :, :3], dtype=np.uint8)
+        except Exception as exc:
+            logger.debug("rawpy fallback unavailable/failed for %s: %s", src_path.name, exc)
+
+        # 3. Best available high-resolution proxy fallback
+        proxy_path = ensure_proxy(db, config, asset_id, "loupe_2560")
+        raw_bytes = _read_bytes_readonly(proxy_path)
+        vimg = pyvips.Image.new_from_buffer(raw_bytes, "").autorot()
+        return _vips_to_rgb_u8(vimg)
+
+    # Standard photo: prefer O_RDONLY buffer decode so original is never opened with any write mode
+    file_size = src_path.stat().st_size
+    raw_bytes: bytes | None = None
+    if file_size <= _READ_BUFFER_LIMIT_BYTES:
+        raw_bytes = _read_bytes_readonly(src_path)
+        try:
+            vimg = pyvips.Image.new_from_buffer(raw_bytes, "").autorot()
+            return _vips_to_rgb_u8(vimg)
+        except Exception as exc:
+            logger.debug("pyvips buffer decode failed for %s, trying Pillow: %s", src_path.name, exc)
+    else:
+        try:
+            vimg = pyvips.Image.new_from_file(str(src_path), access="sequential").autorot()
+            return _vips_to_rgb_u8(vimg)
+        except Exception as exc:
+            logger.debug("pyvips file decode failed for %s, trying Pillow: %s", src_path.name, exc)
+
+    # Pillow fallback strictly O_RDONLY
+    prev_max = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = max(prev_max or 0, 250_000_000)
+    try:
+        if raw_bytes is not None:
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                oriented = ImageOps.exif_transpose(im).convert("RGB")
+                return np.ascontiguousarray(np.asarray(oriented, dtype=np.uint8))
+        open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(src_path, open_flags)
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as im:
+                oriented = ImageOps.exif_transpose(im).convert("RGB")
+                return np.ascontiguousarray(np.asarray(oriented, dtype=np.uint8))
+        finally:
+            os.close(fd)
+    finally:
+        Image.MAX_IMAGE_PIXELS = prev_max
+
+
+def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - np.float32(edge0)) / np.float32(max(edge1 - edge0, 1e-6)), 0.0, 1.0)
+    return t * t * (np.float32(3.0) - np.float32(2.0) * t)
+
+
+def _largest_rotated_inscribed_rect(w: int, h: int, angle_rad: float) -> tuple[int, int]:
+    """Compute the largest axis-aligned rectangle (w, h) inscribed inside a rotated rectangle."""
+    if w <= 0 or h <= 0:
+        return max(1, w), max(1, h)
+    theta = abs(angle_rad) % (math.pi / 2.0)
+    if theta < 1e-6:
+        return w, h
+
+    width_is_longer = w >= h
+    side_long, side_short = (w, h) if width_is_longer else (h, w)
+    sin_a = math.sin(theta)
+    cos_a = math.cos(theta)
+
+    if side_short <= 2.0 * sin_a * cos_a * side_long or abs(sin_a - cos_a) < 1e-10:
+        x = 0.5 * side_short
+        if width_is_longer:
+            wr, hr = x / sin_a, x / cos_a
+        else:
+            wr, hr = x / cos_a, x / sin_a
+    else:
+        cos_2a = cos_a * cos_a - sin_a * sin_a
+        wr = (w * cos_a - h * sin_a) / cos_2a
+        hr = (h * cos_a - w * sin_a) / cos_2a
+
+    return max(1, min(w, int(math.floor(wr)))), max(1, min(h, int(math.floor(hr))))
+
+
+def apply_parametric_recipe_fullres(
+    rgb_u8: np.ndarray,
+    recipe: ParametricRecipe | None,
+    *,
+    asset_id: int | None = None,
+    config: BootstrapConfig | None = None,
+) -> np.ndarray:
+    """Apply full-resolution CPU-only ParametricRecipe (tone, color, masks, geometry, clarity, LUT)."""
+    if recipe is None:
+        return np.ascontiguousarray(rgb_u8, dtype=np.uint8)
+
+    work = rgb_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+
+    # 1. Exposure (EV stops)
+    if abs(recipe.exposure_ev) > 1e-4:
+        gain = np.float32(max(0.0625, min(16.0, 2.0 ** float(recipe.exposure_ev))))
+        work = np.clip(work * gain, 0.0, 1.0)
+
+    # 2. White Balance (temperature_k / temp_shift) & Tint
+    warm_shift = float(recipe.temp_shift) / 100.0
+    if abs(warm_shift) < 1e-4 and recipe.temperature_k is not None:
+        warm_shift = max(-1.0, min(1.0, (float(recipe.temperature_k) - 5500.0) / 4500.0))
+    tint_shift = float(recipe.tint) / 100.0
+    if abs(warm_shift) > 1e-4 or abs(tint_shift) > 1e-4:
+        r_gain = np.float32(max(0.5, 1.0 + 0.16 * warm_shift + 0.07 * tint_shift))
+        g_gain = np.float32(max(0.5, 1.0 + 0.02 * warm_shift - 0.14 * tint_shift))
+        b_gain = np.float32(max(0.5, 1.0 - 0.16 * warm_shift + 0.07 * tint_shift))
+        work[..., 0] = work[..., 0] * r_gain
+        work[..., 1] = work[..., 1] * g_gain
+        work[..., 2] = work[..., 2] * b_gain
+        work = np.clip(work, 0.0, 1.0)
+
+    # 3. Highlights & Shadows recovery/lift
+    if abs(recipe.highlights) > 1e-3 or abs(recipe.shadows) > 1e-3:
+        luma = (
+            np.float32(0.299) * work[..., 0]
+            + np.float32(0.587) * work[..., 1]
+            + np.float32(0.114) * work[..., 2]
+        )
+        if abs(recipe.highlights) > 1e-3:
+            hi_mask = _smoothstep(0.45, 1.0, luma)[..., None]
+            delta_hi = np.float32((float(recipe.highlights) / 100.0) * 0.28) * hi_mask
+            work = np.clip(work + delta_hi * (np.float32(1.0) - work * np.float32(0.35)), 0.0, 1.0)
+        if abs(recipe.shadows) > 1e-3:
+            sh_mask = (np.float32(1.0) - _smoothstep(0.0, 0.55, luma))[..., None]
+            delta_sh = np.float32((float(recipe.shadows) / 100.0) * 0.28) * sh_mask
+            work = np.clip(
+                work + delta_sh * (np.float32(0.25) + np.float32(0.75) * (np.float32(1.0) - luma[..., None])),
+                0.0,
+                1.0,
+            )
+
+    # 4. Whites & Blacks endpoints
+    if abs(recipe.whites) > 1e-3 or abs(recipe.blacks) > 1e-3:
+        black_pt = np.float32(-(float(recipe.blacks) / 100.0) * 0.12)
+        white_pt = np.float32(1.0 - (float(recipe.whites) / 100.0) * 0.12)
+        span = np.float32(max(0.15, float(white_pt - black_pt)))
+        work = np.clip((work - black_pt) / span, 0.0, 1.0)
+
+    # 5. Contrast
+    if abs(recipe.contrast) > 1e-3:
+        c_factor = np.float32(max(0.2, min(2.2, 1.0 + float(recipe.contrast) / 100.0)))
+        work = np.clip((work - np.float32(0.5)) * c_factor + np.float32(0.5), 0.0, 1.0)
+
+    # 6. Vibrance & Saturation
+    if abs(recipe.vibrance) > 1e-3:
+        v_amt = np.float32(float(recipe.vibrance) / 100.0)
+        c_max = np.max(work, axis=2, keepdims=True)
+        c_min = np.min(work, axis=2, keepdims=True)
+        sat = c_max - c_min
+        luma = (
+            np.float32(0.299) * work[..., 0:1]
+            + np.float32(0.587) * work[..., 1:2]
+            + np.float32(0.114) * work[..., 2:3]
+        )
+        boost = np.float32(1.0) + v_amt * (np.float32(1.0) - np.clip(sat, 0.0, 1.0))
+        work = np.clip(luma + (work - luma) * boost, 0.0, 1.0)
+
+    if abs(recipe.saturation) > 1e-3:
+        s_factor = np.float32(max(0.0, 1.0 + float(recipe.saturation) / 100.0))
+        luma = (
+            np.float32(0.299) * work[..., 0:1]
+            + np.float32(0.587) * work[..., 1:2]
+            + np.float32(0.114) * work[..., 2:3]
+        )
+        work = np.clip(luma + (work - luma) * s_factor, 0.0, 1.0)
+
+    # 7. Selective Local AI Masks (applied in oriented original coordinate space before geometry!)
+    if recipe.masks and asset_id is not None and config is not None:
+        try:
+            work = apply_local_masks_to_rgb(work, recipe.masks, asset_id, config.cache_dir)
+        except Exception as exc:
+            logger.warning("Local mask compositing skipped for asset %d: %s", asset_id, exc)
+
+    # 8. Geometry: 90-degree rotation, flips, straighten with inscribed crop, normalized crop
+    if recipe.rotation_90 == 90:
+        work = cv2.rotate(work, cv2.ROTATE_90_CLOCKWISE)
+    elif recipe.rotation_90 == 180:
+        work = cv2.rotate(work, cv2.ROTATE_180)
+    elif recipe.rotation_90 == 270:
+        work = cv2.rotate(work, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+    if recipe.flip_h:
+        work = np.ascontiguousarray(work[:, ::-1, :])
+    if recipe.flip_v:
+        work = np.ascontiguousarray(work[::-1, :, :])
+
+    if abs(recipe.straighten_deg) > 1e-3:
+        h, w = work.shape[:2]
+        center = (w * 0.5, h * 0.5)
+        # OpenCV positive angle is CCW; Mirrormere straighten_deg is CW -> negate angle
+        mat = cv2.getRotationMatrix2D(center, -float(recipe.straighten_deg), 1.0)
+        rotated = cv2.warpAffine(
+            work,
+            mat,
+            (w, h),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REFLECT_101,
+        )
+        inscribed_w, inscribed_h = _largest_rotated_inscribed_rect(
+            w, h, math.radians(float(recipe.straighten_deg))
+        )
+        x0 = max(0, (w - inscribed_w) // 2)
+        y0 = max(0, (h - inscribed_h) // 2)
+        work = np.ascontiguousarray(rotated[y0 : y0 + inscribed_h, x0 : x0 + inscribed_w, :])
+
+    if (
+        recipe.crop_x > 1e-5
+        or recipe.crop_y > 1e-5
+        or recipe.crop_w < (1.0 - 1e-5)
+        or recipe.crop_h < (1.0 - 1e-5)
+    ):
+        h, w = work.shape[:2]
+        x1 = max(0, min(w - 1, int(round(float(recipe.crop_x) * w))))
+        y1 = max(0, min(h - 1, int(round(float(recipe.crop_y) * h))))
+        x2 = max(x1 + 1, min(w, int(round(float(recipe.crop_x + recipe.crop_w) * w))))
+        y2 = max(y1 + 1, min(h, int(round(float(recipe.crop_y + recipe.crop_h) * h))))
+        work = np.ascontiguousarray(work[y1:y2, x1:x2, :])
+
+    # 9. Clarity (midtone local micro-contrast after crop)
+    if abs(recipe.clarity) > 1e-3:
+        h, w = work.shape[:2]
+        sigma = max(2.0, min(h, w) / 40.0)
+        blurred = cv2.GaussianBlur(work, (0, 0), sigmaX=sigma)
+        luma = (
+            np.float32(0.299) * work[..., 0:1]
+            + np.float32(0.587) * work[..., 1:2]
+            + np.float32(0.114) * work[..., 2:3]
+        )
+        mid_weight = np.clip(np.float32(4.0) * luma * (np.float32(1.0) - luma), 0.0, 1.0)
+        c_amt = np.float32((float(recipe.clarity) / 100.0) * 0.45)
+        work = np.clip(work + (work - blurred) * c_amt * mid_weight, 0.0, 1.0)
+
+    # 10. Film 3D LUT (.cube)
+    if recipe.lut_id and recipe.lut_strength > 1e-4:
+        try:
+            work = apply_lut_to_rgb(
+                work,
+                recipe.lut_id,
+                recipe.lut_strength,
+                config.data_dir if config is not None else None,
+            )
+        except Exception as exc:
+            logger.warning("LUT %r skipped during render for asset %s: %s", recipe.lut_id, asset_id, exc)
+
+    out_u8 = np.clip(np.rint(work * np.float32(255.0)), 0.0, 255.0).astype(np.uint8)
+    return np.ascontiguousarray(out_u8)
+
+
+def _encode_rgb_image(rgb_u8: np.ndarray, fmt: RenderFormat, quality: int) -> bytes:
+    """Encode (H, W, 3) uint8 sRGB array to JPEG, PNG, or WebP bytes via pyvips."""
+    arr = np.ascontiguousarray(rgb_u8, dtype=np.uint8)
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    q = max(60, min(100, int(quality)))
+    vimg = pyvips.Image.new_from_memory(arr.tobytes(), w, h, 3, "uchar")
+
+    if fmt == "jpeg":
+        subsample = (
+            pyvips.enums.ForeignSubsample.OFF if q >= 90 else pyvips.enums.ForeignSubsample.AUTO
+        )
+        return bytes(
+            vimg.write_to_buffer(".jpg", Q=q, subsample_mode=subsample, optimize_coding=True)
+        )
+    if fmt == "png":
+        return bytes(vimg.write_to_buffer(".png", compression=6))
+    if fmt == "webp":
+        return bytes(vimg.write_to_buffer(".webp", Q=q))
+    raise ValueError(f"Unsupported render format: {fmt!r}")
+
+
+def _read_original_software_tags(original_path: Path, exiftool_bin: str) -> tuple[str | None, str | None]:
+    """Read EXIF:Software and XMP:CreatorTool strictly read-only from original file via exiftool."""
+    try:
+        proc = subprocess.run(
+            [
+                exiftool_bin,
+                "-json",
+                "-G1",
+                "-s",
+                "-EXIF:Software",
+                "-XMP:CreatorTool",
+                str(original_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None, None
+        parsed = json.loads(proc.stdout)
+        if not isinstance(parsed, list) or not parsed or not isinstance(parsed[0], dict):
+            return None, None
+        row = parsed[0]
+        software = (
+            row.get("IFD0:Software")
+            or row.get("EXIF:Software")
+            or row.get("ExifIFD:Software")
+        )
+        creator_tool = (
+            row.get("XMP-xmp:CreatorTool")
+            or row.get("XMP:CreatorTool")
+        )
+        sw_str = str(software).strip() if software is not None and str(software).strip() else None
+        ct_str = str(creator_tool).strip() if creator_tool is not None and str(creator_tool).strip() else None
+        return sw_str, ct_str
+    except Exception as exc:
+        logger.debug("Failed reading original Software/CreatorTool via exiftool: %s", exc)
+        return None, None
+
+
+def apply_exif_and_software_tag(
+    *,
+    original_path: Path,
+    rendered_path: Path,
+    width: int,
+    height: int,
+    append_mirrormere_exif: bool = True,
+) -> str | None:
+    """Copy full metadata from original to rendered_path (NEVER mutating original) & append Software tag."""
+    orig_resolved = original_path.expanduser().resolve()
+    out_resolved = rendered_path.expanduser().resolve()
+    if out_resolved == orig_resolved:
+        raise RuntimeError("Refusing to write EXIF metadata onto original file!")
+
+    exiftool_bin = shutil.which("exiftool")
+    if not exiftool_bin:
+        logger.warning("exiftool not found in PATH; skipping EXIF preservation on %s", rendered_path.name)
+        return "Mirrormere" if append_mirrormere_exif else None
+
+    orig_software, orig_creator_tool = _read_original_software_tags(orig_resolved, exiftool_bin)
+
+    cmd = [
+        exiftool_bin,
+        "-m",
+        "-overwrite_original",
+        "-TagsFromFile",
+        str(orig_resolved),
+        "-all:all",
+        "-icc_profile",
+        "--ThumbnailImage",
+        "-Orientation#=1",
+        f"-ExifImageWidth={int(width)}",
+        f"-ExifImageHeight={int(height)}",
+    ]
+
+    result_software_tag: str | None
+    if append_mirrormere_exif:
+        new_software = append_mirrormere_software(orig_software or orig_creator_tool)
+        new_creator_tool = append_mirrormere_software(orig_creator_tool or orig_software)
+        cmd.append(f"-EXIF:Software={new_software}")
+        cmd.append(f"-XMP:CreatorTool={new_creator_tool}")
+        result_software_tag = new_software
+    else:
+        result_software_tag = orig_software or orig_creator_tool
+
+    cmd.append(str(out_resolved))
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30.0, check=False)
+    if proc.returncode != 0:
+        logger.warning(
+            "exiftool metadata copy exited with code %d for %s: %s",
+            proc.returncode,
+            rendered_path.name,
+            proc.stderr.strip()[:300],
+        )
+    return result_software_tag
+
+
+def _write_non_colliding_copy(
+    *,
+    data: bytes,
+    dest_dir: Path,
+    stem: str,
+    ext: str,
+    original_path: Path,
+) -> Path:
+    """Atomically create a brand-new non-colliding <stem>_Mirrormere[_N].<ext> without ever overwriting."""
+    resolved_orig = original_path.expanduser().resolve()
+    resolved_dir = dest_dir.expanduser().resolve()
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_stem = sanitize_filename_stem(stem)
+    tmp_name = f".tmp.mirrormere.{uuid.uuid4().hex[:12]}.{os.getpid()}.{threading.get_ident()}.{ext}"
+    tmp_path = resolved_dir / tmp_name
+
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        for idx in range(1, 10_000):
+            fname = (
+                f"{safe_stem}_Mirrormere.{ext}"
+                if idx == 1
+                else f"{safe_stem}_Mirrormere_{idx}.{ext}"
+            )
+            candidate = (resolved_dir / fname).resolve()
+            if candidate == resolved_orig:
+                continue
+            if not candidate.is_relative_to(resolved_dir):
+                raise ValueError("Resolved export path escapes target directory")
+            try:
+                os.link(tmp_path, candidate)
+                return candidate
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                # Filesystems without hardlink support (FAT32/exFAT/SMB) -> fall back to O_CREAT|O_EXCL
+                if exc.errno in (errno.EPERM, errno.EXDEV, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS):
+                    try:
+                        fd = os.open(
+                            candidate,
+                            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                            0o644,
+                        )
+                    except FileExistsError:
+                        continue
+                    try:
+                        with os.fdopen(fd, "wb") as out_fh:
+                            out_fh.write(data)
+                            out_fh.flush()
+                            os.fsync(out_fh.fileno())
+                        return candidate
+                    except Exception:
+                        with contextlib.suppress(OSError):
+                            candidate.unlink()
+                        raise
+                raise
+        raise RuntimeError("Unable to allocate a unique output filename after 10,000 attempts")
+    finally:
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+
+
+def _validate_custom_export_dir(export_dir: str | None) -> Path:
+    if not export_dir or not export_dir.strip():
+        raise ValueError("export_dir is required when destination is 'custom_folder'")
+    if "\x00" in export_dir:
+        raise ValueError("Invalid export_dir path")
+    target = Path(export_dir.strip()).expanduser().resolve()
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"export_dir is not a directory: {target}")
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except PermissionError as exc:
+        raise PermissionError(f"Cannot create or write to export_dir: {target}") from exc
+    except OSError as exc:
+        raise ValueError(f"Invalid export_dir {target}: {exc}") from exc
+    if not os.access(target, os.W_OK):
+        raise PermissionError(f"Export directory is not writable: {target}")
+    return target
+
+
+def render_and_save_version(
+    db: Database,
+    config: BootstrapConfig,
+    asset_id: int,
+    req: RenderVersionRequest,
+) -> RenderVersionResponse:
+    """Render full-res edited copy (0 MiB VRAM), preserve EXIF + append Software tag, and save."""
+    with db.read_conn() as rconn:
+        row = rconn.execute(
+            """
+            SELECT a.id, a.library_id, a.rel_path, a.filename, a.stem, a.media_type, a.is_raw,
+                   l.root_path
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.id = ?
+            """,
+            (int(asset_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Asset {asset_id} not found")
+        active_stack = get_active_edit_stack(rconn, int(asset_id))
+
+    library_id = int(row["library_id"])
+    root_path = Path(str(row["root_path"])).expanduser().resolve()
+    orig_path = (root_path / str(row["rel_path"])).resolve()
+    if not orig_path.is_relative_to(root_path) or not orig_path.is_file():
+        raise FileNotFoundError(f"Original file not found on disk for asset {asset_id}")
+
+    orig_stem = str(row["stem"] or orig_path.stem)
+    media_type = str(row["media_type"] or "photo")
+    is_raw = bool(row["is_raw"])
+
+    # Pre-validate destination permissions before doing heavy full-resolution rendering
+    custom_dir: Path | None = None
+    if req.destination == "custom_folder":
+        custom_dir = _validate_custom_export_dir(req.export_dir)
+    elif req.destination == "alongside_original" and not os.access(orig_path.parent, os.W_OK):
+        raise PermissionError(
+            f"Original photo folder is read-only ({orig_path.parent}); choose 'Save inside Mirrormere' or another folder."
+        )
+
+    # 1. Decode full-res strictly read-only & apply saved parametric recipe
+    rgb_u8 = _load_fullres_rgb_readonly(
+        db,
+        config,
+        asset_id=int(asset_id),
+        src_path=orig_path,
+        media_type=media_type,
+        is_raw=is_raw,
+    )
+    recipe = active_stack.recipe if active_stack is not None else None
+    rendered_u8 = apply_parametric_recipe_fullres(
+        rgb_u8,
+        recipe,
+        asset_id=int(asset_id),
+        config=config,
+    )
+    out_h, out_w = int(rendered_u8.shape[0]), int(rendered_u8.shape[1])
+    encoded_bytes = _encode_rgb_image(rendered_u8, req.format, req.quality)
+
+    # 2. Always write managed copy under <data_dir>/variants/<asset_id>/ and apply EXIF on temp file
+    ext = _FORMAT_EXT[req.format]
+    safe_stem = sanitize_filename_stem(orig_stem)
+    short_uid = uuid.uuid4().hex[:10]
+    managed_filename = f"{safe_stem}_Mirrormere_{short_uid}.{ext}"
+    rel_path = f"{int(asset_id)}/{managed_filename}"
+    managed_path = (config.variants_dir / rel_path).resolve()
+    managed_path.parent.mkdir(parents=True, exist_ok=True)
+    if managed_path == orig_path:
+        raise RuntimeError("Managed variant path collided with original path")
+
+    tmp_managed = (
+        managed_path.parent
+        / f".tmp.{short_uid}.{os.getpid()}.{threading.get_ident()}.{ext}"
+    )
+    software_tag: str | None = None
+    try:
+        with open(tmp_managed, "wb") as fh:
+            fh.write(encoded_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        software_tag = apply_exif_and_software_tag(
+            original_path=orig_path,
+            rendered_path=tmp_managed,
+            width=out_w,
+            height=out_h,
+            append_mirrormere_exif=bool(req.append_mirrormere_exif),
+        )
+        final_bytes = _read_bytes_readonly(tmp_managed)
+        os.replace(tmp_managed, managed_path)
+    except Exception:
+        if tmp_managed.exists():
+            with contextlib.suppress(OSError):
+                tmp_managed.unlink()
+        raise
+
+    byte_size = len(final_bytes)
+    sha256_hex = hashlib.sha256(final_bytes).hexdigest()
+
+    # 3. Optional secondary destination write (never overwrites original or existing sibling files)
+    saved_path = managed_path
+    display_filename = f"{safe_stem}_Mirrormere.{ext}"
+    sibling_to_ingest: Path | None = None
+
+    if req.destination == "alongside_original":
+        saved_path = _write_non_colliding_copy(
+            data=final_bytes,
+            dest_dir=orig_path.parent,
+            stem=orig_stem,
+            ext=ext,
+            original_path=orig_path,
+        )
+        display_filename = saved_path.name
+        sibling_to_ingest = saved_path
+    elif req.destination == "custom_folder":
+        assert custom_dir is not None
+        saved_path = _write_non_colliding_copy(
+            data=final_bytes,
+            dest_dir=custom_dir,
+            stem=orig_stem,
+            ext=ext,
+            original_path=orig_path,
+        )
+        display_filename = saved_path.name
+
+    # 4. Record managed variant in asset_variants (+ enqueue single-file ingest if sibling created)
+    clean_label = (req.label or "").strip() or (
+        active_stack.note.strip() if active_stack is not None and active_stack.note else None
+    ) or "Edited Version"
+
+    with db.write_tx() as wconn:
+        variant = create_asset_variant(
+            wconn,
+            asset_id=int(asset_id),
+            variant_type="rendered_export",
+            rel_path=rel_path,
+            width=out_w,
+            height=out_h,
+            byte_size=byte_size,
+            sha256=sha256_hex,
+            fmt=req.format,
+            model_id="mirrormere-darkroom",
+            prompt_text=clean_label,
+            is_ai_generated=False,
+            status="accepted",
+            is_active=True,
+        )
+        if sibling_to_ingest is not None:
+            enqueue_job(
+                wconn,
+                lane="ingest_fast",
+                job_type="ingest_asset",
+                dedupe_key=f"ingest_asset:{library_id}:{sibling_to_ingest.as_posix()}",
+                priority=50,
+                payload={"library_id": library_id, "path": str(sibling_to_ingest)},
+            )
+
+    return RenderVersionResponse(
+        variant=variant,
+        saved_path=str(saved_path),
+        filename=display_filename,
+        destination=req.destination,
+        format=req.format,
+        width=out_w,
+        height=out_h,
+        byte_size=byte_size,
+        software_tag=software_tag,
+    )

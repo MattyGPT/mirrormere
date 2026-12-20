@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Cloud,
   DollarSign,
+  Info,
   KeyRound,
   ScanFace,
   ShieldCheck,
@@ -11,7 +12,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { apiClient } from '../api/client';
+import { ApiError, apiClient } from '../api/client';
 import type {
   AssetSummary,
   CloudApprovalOut,
@@ -27,6 +28,12 @@ import {
   formatCloudStatus,
 } from '../utils/labels';
 
+export interface CloudApprovalResult extends CloudApprovalOut {
+  operation_type: CloudOperationType;
+  asset_ids: number[];
+  instruction_prompt?: string | null;
+}
+
 export interface CloudApprovalLaunch {
   operationType: CloudOperationType;
   assets: AssetSummary[];
@@ -40,9 +47,10 @@ export interface CloudApprovalLaunch {
   pseudonymizePeople?: boolean;
   attachLikenessRefs?: boolean;
   instruction?: string;
+  instructionPrompt?: string;
   proposalId?: number;
   syncExecute?: boolean;
-  onCompleted?: (approval: CloudApprovalOut) => void;
+  onCompleted?: (approval: CloudApprovalResult) => void;
 }
 
 interface CloudApprovalModalProps {
@@ -56,7 +64,7 @@ interface CloudApprovalModalProps {
   openAiCompatModel?: string;
   availableYears?: number[];
   onClose: () => void;
-  onApproved?: (approval: CloudApprovalOut) => void;
+  onApproved?: (approval: CloudApprovalResult) => void;
 }
 
 const REASONING_MODELS = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-3.8-flash'];
@@ -82,10 +90,10 @@ function operationTitle(op: CloudOperationType, provider: CloudProvider): string
         : 'Pick Best Burst Shot (Gemini)';
     case 'cloud_edit_propose':
       return provider === 'openai_compat'
-        ? 'Suggest Photo Edits (Cloud AI)'
-        : 'Suggest Photo Edits (Gemini)';
+        ? 'Suggest Photo Edits (OpenAI-Compatible)'
+        : 'Suggest Photo Edits (Google Gemini)';
     case 'cloud_cleanup_nano':
-      return 'Remove Distraction (Nano Banana 3)';
+      return 'Generative Edit / Cleanup (Nano Banana 3)';
     case 'cloud_book_curate':
       return provider === 'openai_compat'
         ? 'Curate Photo Book (Cloud AI)'
@@ -95,6 +103,18 @@ function operationTitle(op: CloudOperationType, provider: CloudProvider): string
     case 'cloud_ask':
       return 'Ask Mirrormere (Cloud AI)';
   }
+}
+
+function formatEstimateFooterNote(providerDisplay: string, pricingNote: string): string {
+  const prov = providerDisplay.trim();
+  let note = pricingNote.trim();
+  if (!prov) return note;
+  if (!note) return prov;
+  const escaped = prov.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const dupPrefix = new RegExp(`^(?:${escaped}\\s*[·•\\-|:]\\s*)+`, 'i');
+  note = note.replace(dupPrefix, '').trim();
+  if (!note || note.toLowerCase() === prov.toLowerCase()) return prov;
+  return `${prov} · ${note}`;
 }
 
 function resolveDefaultModel(
@@ -136,6 +156,10 @@ export function CloudApprovalModal({
     launch?.operationType === 'cloud_synthesize_best';
   const isBookOp = launch?.operationType === 'cloud_book_curate';
 
+  const isEditProposeOp = launch?.operationType === 'cloud_edit_propose';
+  const launchInstruction =
+    (launch?.instructionPrompt ?? launch?.instruction ?? '').trim() || undefined;
+
   const initialProvider: CloudProvider = isImageOp
     ? 'gemini'
     : (launch?.provider ?? defaultCloudProvider);
@@ -156,7 +180,7 @@ export function CloudApprovalModal({
   const [baseAssetId, setBaseAssetId] = useState<number | null>(
     launch?.baseAssetId ?? launch?.assets[0]?.id ?? null,
   );
-  const [guidancePrompt, setGuidancePrompt] = useState<string>(launch?.instruction ?? '');
+  const [guidancePrompt, setGuidancePrompt] = useState<string>(launchInstruction ?? '');
   const [pseudonymizePeople, setPseudonymizePeople] = useState<boolean>(
     launch?.pseudonymizePeople ?? true,
   );
@@ -169,6 +193,7 @@ export function CloudApprovalModal({
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [conflictNotice, setConflictNotice] = useState<string | null>(null);
   const [approval, setApproval] = useState<CloudApprovalOut | null>(null);
 
   useEffect(() => {
@@ -193,13 +218,14 @@ export function CloudApprovalModal({
     setYearFilter(launch.yearFilter ?? null);
     setResolution('2K');
     setBaseAssetId(launch.baseAssetId ?? launch.assets[0]?.id ?? null);
-    setGuidancePrompt(launch.instruction ?? '');
+    setGuidancePrompt((launch.instructionPrompt ?? launch.instruction ?? '').trim());
     setPseudonymizePeople(launch.pseudonymizePeople ?? true);
     setAttachLikenessRefs(launch.attachLikenessRefs ?? defaultAttachLikenessRefs);
     setDiscoveredRefs([]);
     setSelectedRefFaceIds([]);
     setApproval(null);
     setError(null);
+    setConflictNotice(null);
   }, [
     launch,
     defaultAttachLikenessRefs,
@@ -237,7 +263,8 @@ export function CloudApprovalModal({
         pseudonymize_people: isBookOp ? pseudonymizePeople : undefined,
         attach_likeness_refs: isImageOp ? attachLikenessRefs : undefined,
         model_id: effectiveModelId,
-        instruction: launch.instruction,
+        instruction: launchInstruction,
+        instruction_prompt: launchInstruction,
         proposal_id: launch.proposalId,
         output_resolution: isImageOp ? resolution : undefined,
       })
@@ -320,17 +347,24 @@ export function CloudApprovalModal({
     : null;
 
   const canConfirm = Boolean(
-    estimate && !blockedReason && !noUntaggedMatch && !loading && !submitting && !approval,
+    estimate &&
+      !blockedReason &&
+      !noUntaggedMatch &&
+      !loading &&
+      !submitting &&
+      !approval &&
+      !conflictNotice,
   );
 
   const handleConfirm = async () => {
     if (!estimate || blockedReason || noUntaggedMatch) return;
     setSubmitting(true);
     setError(null);
+    setConflictNotice(null);
     try {
       const effectiveInstruction = isSynthesizeOp
         ? guidancePrompt.trim() || undefined
-        : launch.instruction;
+        : launchInstruction;
       const effectiveBaseId = isSynthesizeOp
         ? (baseAssetId ?? launch.baseAssetId ?? launch.assets[0]?.id)
         : undefined;
@@ -365,17 +399,42 @@ export function CloudApprovalModal({
         model_id: effectiveModelId,
         proxy_tier: estimate.proxy_tier,
         instruction: effectiveInstruction,
+        instruction_prompt: effectiveInstruction,
         proposal_id: launch.proposalId,
         output_resolution: isImageOp ? resolution : undefined,
         user_confirmed: true,
         max_budget_usd: Math.max(0.05, Number((estimate.estimated_cost_usd * 1.5).toFixed(4))),
         sync_execute: isBulkTagOp ? false : isSynthesizeOp || launch.syncExecute ? true : undefined,
       });
+      const enriched: CloudApprovalResult = {
+        ...res,
+        operation_type: launch.operationType,
+        asset_ids: launch.assets.map((a) => a.id),
+        provider: res.provider ?? activeProvider,
+        model_id: res.model_id || effectiveModelId || '',
+        instruction_prompt: effectiveInstruction ?? null,
+      };
       setApproval(res);
-      onApproved?.(res);
-      launch.onCompleted?.(res);
+      onApproved?.(enriched);
+      launch.onCompleted?.(enriched);
     } catch (err) {
-      setError(`Approval failed: ${String(err)}`);
+      const status =
+        err instanceof ApiError
+          ? err.status
+          : typeof err === 'object' && err !== null && 'status' in err
+            ? Number((err as { status: unknown }).status)
+            : null;
+      if (status === 409) {
+        const msg =
+          err instanceof Error && err.message && !err.message.startsWith('HTTP ')
+            ? err.message
+            : 'A cloud edit request is already running for this photo.';
+        setConflictNotice(
+          `${msg} Close this dialog to watch live progress in the Edit panel.`,
+        );
+      } else {
+        setError(`Approval failed: ${String(err)}`);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -669,12 +728,17 @@ export function CloudApprovalModal({
               />
             </label>
           ) : (
-            launch.instruction && (
-              <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius">
-                <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block mb-0.5">
-                  Instruction
+            launchInstruction && (
+              <div
+                data-testid={
+                  isEditProposeOp ? 'cloud-requested-look-preview' : 'cloud-instruction-preview'
+                }
+                className="p-2.5 border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/8 mm-radius"
+              >
+                <span className="text-[10px] uppercase tracking-wider text-[var(--mm-accent)] font-semibold block mb-0.5">
+                  {isEditProposeOp ? 'Requested Look / Direction' : 'Instruction'}
                 </span>
-                <p className="text-xs text-[var(--mm-fg)]">{launch.instruction}</p>
+                <p className="text-xs text-[var(--mm-fg)] leading-snug">{launchInstruction}</p>
               </div>
             )
           )}
@@ -906,8 +970,8 @@ export function CloudApprovalModal({
                   />
                 </div>
                 <div className="flex items-center justify-between text-[10px] text-[var(--mm-fg-muted)] gap-2">
-                  <span className="truncate">
-                    {providerDisplay} · {estimate.pricing_note}
+                  <span data-testid="cloud-estimate-pricing-note" className="truncate">
+                    {formatEstimateFooterNote(providerDisplay, estimate.pricing_note)}
                   </span>
                   <span className="font-mono-tabular shrink-0">
                     Remaining: ${estimate.remaining_budget_usd.toFixed(2)}
@@ -937,6 +1001,16 @@ export function CloudApprovalModal({
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               )}
               <span>{blockedReason}</span>
+            </div>
+          )}
+
+          {conflictNotice && (
+            <div
+              data-testid="cloud-conflict-notice"
+              className="flex items-start gap-2 p-3 border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)] mm-radius"
+            >
+              <Info className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{conflictNotice}</span>
             </div>
           )}
 

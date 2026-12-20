@@ -57,6 +57,7 @@ from mirrormere.secrets import (
     get_secret,
 )
 from mirrormere.worker.handlers.faces import ensure_face_crop
+from mirrormere.worker.handlers.luts import list_available_luts
 from mirrormere.worker.handlers.pets import is_pet_tag_list
 from mirrormere.worker.handlers.proxies import ensure_proxy
 from mirrormere.worker.handlers.taste_profile import compute_taste_profile
@@ -971,31 +972,46 @@ _BURST_SCORE_SCHEMA: dict[str, Any] = {
     },
 }
 
+_EDIT_RECIPE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "crop_x": {"type": "number"},
+        "crop_y": {"type": "number"},
+        "crop_w": {"type": "number"},
+        "crop_h": {"type": "number"},
+        "straighten_deg": {"type": "number"},
+        "exposure_ev": {"type": "number"},
+        "contrast": {"type": "number"},
+        "highlights": {"type": "number"},
+        "shadows": {"type": "number"},
+        "whites": {"type": "number"},
+        "blacks": {"type": "number"},
+        "temp_shift": {"type": "number"},
+        "tint": {"type": "number"},
+        "vibrance": {"type": "number"},
+        "saturation": {"type": "number"},
+        "clarity": {"type": "number"},
+        "lut_id": {"type": ["string", "null"]},
+        "lut_strength": {"type": "number"},
+    },
+}
+
 _EDIT_PROPOSE_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "required": ["title", "rationale", "recipe"],
+    "required": ["options"],
     "properties": {
-        "title": {"type": "string"},
-        "rationale": {"type": "string"},
-        "recipe": {
-            "type": "object",
-            "properties": {
-                "crop_x": {"type": "number"},
-                "crop_y": {"type": "number"},
-                "crop_w": {"type": "number"},
-                "crop_h": {"type": "number"},
-                "straighten_deg": {"type": "number"},
-                "exposure_ev": {"type": "number"},
-                "contrast": {"type": "number"},
-                "highlights": {"type": "number"},
-                "shadows": {"type": "number"},
-                "whites": {"type": "number"},
-                "blacks": {"type": "number"},
-                "temp_shift": {"type": "number"},
-                "tint": {"type": "number"},
-                "vibrance": {"type": "number"},
-                "saturation": {"type": "number"},
-                "clarity": {"type": "number"},
+        "options": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 3,
+            "items": {
+                "type": "object",
+                "required": ["title", "rationale", "recipe"],
+                "properties": {
+                    "title": {"type": "string"},
+                    "rationale": {"type": "string"},
+                    "recipe": _EDIT_RECIPE_SCHEMA,
+                },
             },
         },
         "cleanup_suggestions": {
@@ -1369,23 +1385,53 @@ def execute_cloud_job(
 
         if job_type == "cloud_edit_propose":
             target_asset_id = asset_ids[0]
-            user_hint = str(payload.get("instruction") or "").strip()
-            prompt = (
-                "You are a restrained editorial photo finisher. Propose tasteful, subtle parametric adjustments "
-                "(exposure_ev within [-1.5, 1.5], contrast/vibrance/saturation within [-35, 35], "
-                "highlights/shadows within [-50, 50], straighten_deg within [-10, 10]) and optional "
-                "distraction cleanup suggestions (e.g., power lines, trash bin). Never over-process."
-            )
+            user_hint = str(
+                payload.get("instruction_prompt")
+                or payload.get("instruction")
+                or approval.get("instruction_prompt")
+                or ""
+            ).strip()
+
+            available_luts = list_available_luts(config.data_dir)
+            valid_lut_ids = {lut.id for lut in available_luts}
+            builtin_lut_ids = [lut.id for lut in available_luts if lut.is_builtin]
+
+            prompt_parts = [
+                "You are a restrained editorial photo finisher.",
+                "Propose 2 to 3 distinct, tasteful, subtle parametric edit options in the `options` array "
+                "(exposure_ev within [-1.5, 1.5], contrast/vibrance/saturation/whites/blacks/temp_shift within [-35, 35], "
+                "tint/clarity within [-25, 25], highlights/shadows within [-50, 50], straighten_deg within [-10, 10], "
+                "and normalized crop_x/crop_y/crop_w/crop_h in [0, 1]). Never over-process.",
+                f"Optional film look lut_id values (use null unless a film/monochrome look fits): {', '.join(builtin_lut_ids)} "
+                "(with lut_strength in [0.0, 1.0]).",
+            ]
             if user_hint:
-                prompt += f" User note: {user_hint}"
+                prompt_parts.append(
+                    f"User requested direction: {user_hint!r}. Honor this requested look thoughtfully across 2 to 3 distinct options: "
+                    "(1) a faithful realization of the requested look, "
+                    "(2) a subtler, more natural variation, and "
+                    "(3) a complementary framing or lighting refinement."
+                )
+            else:
+                prompt_parts.append(
+                    "Return 2 to 3 thoughtful, distinct parametric options: "
+                    "(1) balanced natural editorial enhancement, "
+                    "(2) subtle tonal/color mood polish, and "
+                    "(3) optional framing/lighting refinement."
+                )
+            prompt_parts.append(
+                "Also include optional distraction `cleanup_suggestions` (e.g., power lines, trash bin, stray clutter) "
+                "only if noticeable distractions exist."
+            )
 
             taste_profile = compute_taste_profile(db)
             if taste_profile.ready and taste_profile.style_summary:
-                prompt += (
-                    f" User's established personal taste profile ({taste_profile.edit_count} accepted edits): "
+                prompt_parts.append(
+                    f"User's established personal taste profile ({taste_profile.edit_count} accepted edits): "
                     f"{taste_profile.style_summary}. Respect this restrained personal aesthetic."
                 )
 
+            prompt = " ".join(prompt_parts)
             resp = active_transport.generate_json(
                 model_id,
                 prompt,
@@ -1394,27 +1440,51 @@ def execute_cloud_job(
             )
             latency_ms = int((time.monotonic() - t0) * 1000)
 
-            raw_recipe = resp.data.get("recipe")
-            recipe_dict = raw_recipe if isinstance(raw_recipe, dict) else {}
-            # Sanitize numeric values into ParametricRecipe bounds, then apply strict AI clamping!
-            clamped_recipe = _parse_and_clamp_recipe(recipe_dict)
+            raw_options = resp.data.get("options")
+            parsed_options: list[tuple[str, str | None, ParametricRecipe]] = []
+            if isinstance(raw_options, list):
+                for idx, opt in enumerate(raw_options[:3], start=1):
+                    if not isinstance(opt, dict):
+                        continue
+                    raw_recipe = opt.get("recipe")
+                    recipe_dict = raw_recipe if isinstance(raw_recipe, dict) else {}
+                    clamped_recipe = _parse_and_clamp_recipe(
+                        recipe_dict, valid_lut_ids=valid_lut_ids
+                    )
+                    opt_title = str(
+                        opt.get("title") or f"Editorial Option {idx}"
+                    ).strip()[:120] or f"Editorial Option {idx}"
+                    opt_rationale = str(opt.get("rationale") or "").strip()[:1000] or None
+                    parsed_options.append((opt_title, opt_rationale, clamped_recipe))
 
-            title = str(resp.data.get("title") or "Tasteful Editorial Balance")[:120]
-            rationale = str(resp.data.get("rationale") or "")[:1000] or None
+            if not parsed_options:
+                # Backward-compatible single-option response format ({title, rationale, recipe})
+                raw_recipe = resp.data.get("recipe")
+                recipe_dict = raw_recipe if isinstance(raw_recipe, dict) else {}
+                clamped_recipe = _parse_and_clamp_recipe(
+                    recipe_dict, valid_lut_ids=valid_lut_ids
+                )
+                title = (
+                    str(resp.data.get("title") or "Tasteful Editorial Balance").strip()[:120]
+                    or "Tasteful Editorial Balance"
+                )
+                rationale = str(resp.data.get("rationale") or "").strip()[:1000] or None
+                parsed_options.append((title, rationale, clamped_recipe))
 
             proposal_ids: list[int] = []
             with db.write_tx() as wconn:
-                p1 = create_edit_proposal(
-                    wconn,
-                    asset_id=target_asset_id,
-                    track="parametric",
-                    source="gemini",
-                    title=title,
-                    rationale=rationale,
-                    approval_id=approval_id,
-                    recipe=clamped_recipe,
-                )
-                proposal_ids.append(p1.id)
+                for opt_title, opt_rationale, opt_recipe in parsed_options:
+                    p1 = create_edit_proposal(
+                        wconn,
+                        asset_id=target_asset_id,
+                        track="parametric",
+                        source="gemini",
+                        title=opt_title,
+                        rationale=opt_rationale,
+                        approval_id=approval_id,
+                        recipe=opt_recipe,
+                    )
+                    proposal_ids.append(p1.id)
 
                 raw_cleanups = resp.data.get("cleanup_suggestions")
                 if isinstance(raw_cleanups, list):
@@ -2283,7 +2353,11 @@ def execute_cloud_job(
         raise
 
 
-def _parse_and_clamp_recipe(raw: dict[str, Any]) -> ParametricRecipe:
+def _parse_and_clamp_recipe(
+    raw: dict[str, Any],
+    *,
+    valid_lut_ids: set[str] | None = None,
+) -> ParametricRecipe:
     """Safely parse potentially out-of-range LLM numbers and apply restrained AI clamping."""
 
     def _f(key: str, lo: float, hi: float, default: float = 0.0) -> float:
@@ -2294,16 +2368,54 @@ def _parse_and_clamp_recipe(raw: dict[str, Any]) -> ParametricRecipe:
             f = default
         return max(lo, min(hi, f))
 
-    cx = _f("crop_x", 0.0, 0.9, 0.0)
-    cy = _f("crop_y", 0.0, 0.9, 0.0)
-    cw = _f("crop_w", 0.1, 1.0 - cx, 1.0 - cx)
-    ch = _f("crop_h", 0.1, 1.0 - cy, 1.0 - cy)
+    nested_crop = raw.get("crop")
+    if isinstance(nested_crop, dict):
+        raw_cx = nested_crop.get("x", nested_crop.get("crop_x", raw.get("crop_x", 0.0)))
+        raw_cy = nested_crop.get("y", nested_crop.get("crop_y", raw.get("crop_y", 0.0)))
+        raw_cw = nested_crop.get("w", nested_crop.get("crop_w", raw.get("crop_w", 1.0)))
+        raw_ch = nested_crop.get("h", nested_crop.get("crop_h", raw.get("crop_h", 1.0)))
+    else:
+        raw_cx = raw.get("crop_x", 0.0)
+        raw_cy = raw.get("crop_y", 0.0)
+        raw_cw = raw.get("crop_w", 1.0)
+        raw_ch = raw.get("crop_h", 1.0)
+
+    def _f_val(val: Any, lo: float, hi: float, default: float) -> float:
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            f = default
+        return max(lo, min(hi, f))
+
+    cx = _f_val(raw_cx, 0.0, 0.9, 0.0)
+    cy = _f_val(raw_cy, 0.0, 0.9, 0.0)
+    cw = _f_val(raw_cw, 0.1, 1.0 - cx, 1.0 - cx)
+    ch = _f_val(raw_ch, 0.1, 1.0 - cy, 1.0 - cy)
 
     temp_k_raw = raw.get("temperature_k")
     temp_k: int | None = None
     if temp_k_raw is not None:
         with contextlib.suppress(TypeError, ValueError):
             temp_k = max(2000, min(12000, int(round(float(temp_k_raw)))))
+
+    temp_shift_val = raw.get("temp_shift")
+    if temp_shift_val is None and raw.get("temperature") is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            t_alias = float(raw["temperature"])
+            if 2000.0 <= t_alias <= 12000.0 and temp_k is None:
+                temp_k = int(round(t_alias))
+            else:
+                temp_shift_val = t_alias
+
+    lut_id: str | None = None
+    raw_lut = raw.get("lut_id")
+    if isinstance(raw_lut, str) and raw_lut.strip():
+        cand_lut = raw_lut.strip()
+        if valid_lut_ids is None or cand_lut in valid_lut_ids:
+            lut_id = cand_lut
+
+    raw_lut_strength = raw.get("lut_strength", raw.get("lut_intensity", 0.5))
+    lut_strength = _f_val(raw_lut_strength, 0.0, 1.0, 0.5)
 
     base = ParametricRecipe(
         crop_x=cx,
@@ -2318,10 +2430,12 @@ def _parse_and_clamp_recipe(raw: dict[str, Any]) -> ParametricRecipe:
         whites=_f("whites", -100.0, 100.0, 0.0),
         blacks=_f("blacks", -100.0, 100.0, 0.0),
         temperature_k=temp_k,
-        temp_shift=_f("temp_shift", -100.0, 100.0, 0.0),
+        temp_shift=_f_val(temp_shift_val, -100.0, 100.0, 0.0),
         tint=_f("tint", -100.0, 100.0, 0.0),
         vibrance=_f("vibrance", -100.0, 100.0, 0.0),
         saturation=_f("saturation", -100.0, 100.0, 0.0),
         clarity=_f("clarity", -100.0, 100.0, 0.0),
+        lut_id=lut_id,
+        lut_strength=lut_strength,
     )
     return clamp_ai_parametric_recipe(base)

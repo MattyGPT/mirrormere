@@ -20,6 +20,7 @@ import { AskDrawer } from './components/AskDrawer';
 import {
   type CloudApprovalLaunch,
   CloudApprovalModal,
+  type CloudApprovalResult,
 } from './components/CloudApprovalModal';
 import { DarkroomBriefingPanel } from './components/DarkroomBriefingPanel';
 import { LeftNavRail } from './components/LeftNavRail';
@@ -141,6 +142,7 @@ function MirrormereShell() {
   const [editModeOpen, setEditModeOpen] = useState(false);
   const [compareMode, setCompareMode] = useState<'original' | 'variant' | 'split'>('original');
   const [cloudApprovalLaunch, setCloudApprovalLaunch] = useState<CloudApprovalLaunch | null>(null);
+  const [lastCloudApproval, setLastCloudApproval] = useState<CloudApprovalResult | null>(null);
   const [playToggleSeq, setPlayToggleSeq] = useState(0);
   const [burstStepSignal, setBurstStepSignal] = useState<{ dir: -1 | 1; seq: number } | null>(null);
   const [burstPickSignal, setBurstPickSignal] = useState(0);
@@ -971,6 +973,8 @@ function MirrormereShell() {
           allowInPlaceXmp={Boolean(
             libraries.find((l) => l.id === activeLoupeSummary.library_id)?.allow_in_place_xmp,
           )}
+          cloudProvider={cloudProvider}
+          lastCloudApproval={lastCloudApproval}
           onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
           facesZoomToggleSeq={facesZoomToggleSeq}
           onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
@@ -1120,7 +1124,8 @@ function MirrormereShell() {
         openAiCompatModel={openAiCompatModel}
         availableYears={availableYears}
         onClose={() => setCloudApprovalLaunch(null)}
-        onApproved={() => {
+        onApproved={(approved) => {
+          setLastCloudApproval(approved);
           void refreshPipeline();
         }}
       />

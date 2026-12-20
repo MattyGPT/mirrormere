@@ -12,10 +12,13 @@ from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import edits_cloud as edits_q
 from mirrormere.models import (
+    ActiveCloudJobOut,
     AssetEditsResponse,
     EditStackOut,
     EditStackRevertRequest,
     EditStackSaveRequest,
+    RenderVersionRequest,
+    RenderVersionResponse,
     XmpExportRequest,
     XmpExportResult,
 )
@@ -41,13 +44,56 @@ async def _refresh_shadow_xmp(db: Database, config: BootstrapConfig, asset_id: i
 
 @router.get("/api/assets/{asset_id}/edits", response_model=AssetEditsResponse)
 def get_asset_edits_endpoint(request: Request, asset_id: int) -> AssetEditsResponse:
-    """Return active parametric edit stack, version history, AI proposals, and generative variants."""
+    """Return active parametric edit stack, version history, AI proposals, variants, and active cloud jobs."""
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
     with db.read_conn() as conn:
         if conn.execute("SELECT 1 FROM assets WHERE id = ?", (asset_id,)).fetchone() is None:
             raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
         return edits_q.get_asset_edits(conn, asset_id, sidecars_dir=config.sidecars_dir)
+
+
+@router.get("/api/assets/{asset_id}/cloud-jobs", response_model=list[ActiveCloudJobOut])
+def list_asset_cloud_jobs_endpoint(request: Request, asset_id: int) -> list[ActiveCloudJobOut]:
+    """Return currently active (queued/leased/running) cloud_optin jobs for a single photo."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        if conn.execute("SELECT 1 FROM assets WHERE id = ?", (asset_id,)).fetchone() is None:
+            raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+        return edits_q.list_active_cloud_jobs_for_asset(conn, asset_id)
+
+
+@router.post("/api/assets/{asset_id}/render-version", response_model=RenderVersionResponse)
+async def render_asset_version_endpoint(
+    request: Request,
+    asset_id: int,
+    body: RenderVersionRequest,
+) -> RenderVersionResponse:
+    """Render full-res edited copy with EXIF preservation & Mirrormere Software tag (original untouched)."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    hub: EventHub = request.app.state.event_hub
+
+    try:
+        from mirrormere.worker.handlers.edit_renderer import render_and_save_version
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail="Edit renderer is not available yet") from exc
+
+    try:
+        result = await asyncio.to_thread(render_and_save_version, db, config, asset_id, body)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        _raise_for_value_error(exc)
+        raise  # pragma: no cover
+
+    hub.publish(
+        "asset_updated",
+        {"id": asset_id, "asset_id": asset_id, "variant_id": result.variant.id},
+    )
+    return result
 
 
 @router.put("/api/assets/{asset_id}/edits", response_model=EditStackOut)
