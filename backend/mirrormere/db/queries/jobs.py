@@ -673,7 +673,24 @@ def list_dead_letter_jobs(
 
 
 def retry_dead_letter_job(conn: sqlite3.Connection, job_id: int) -> bool:
-    """Re-queue a failed or dead-lettered job with reset attempt counter."""
+    """Re-queue a failed or dead-lettered job with reset attempt counter.
+
+    If the retried job belongs to a cloud approval that was already marked ``consumed``
+    (e.g. after sibling jobs in a bulk batch completed) and has not expired, re-open
+    that approval to ``approved`` so the operator-initiated retry can execute cleanly.
+    """
+    row = conn.execute(
+        """
+        SELECT approval_id
+        FROM jobs
+        WHERE id = ?
+          AND status IN ('dead_letter', 'failed')
+        """,
+        (job_id,),
+    ).fetchone()
+    if row is None:
+        return False
+
     cur = conn.execute(
         """
         UPDATE jobs
@@ -691,7 +708,22 @@ def retry_dead_letter_job(conn: sqlite3.Connection, job_id: int) -> bool:
         """,
         (job_id,),
     )
-    return cur.rowcount > 0
+    if cur.rowcount <= 0:
+        return False
+
+    approval_id = row["approval_id"]
+    if approval_id is not None:
+        conn.execute(
+            """
+            UPDATE ai_approvals
+            SET status = 'approved'
+            WHERE id = ?
+              AND status = 'consumed'
+              AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            """,
+            (int(approval_id),),
+        )
+    return True
 
 
 def cancel_job(conn: sqlite3.Connection, job_id: int) -> bool:

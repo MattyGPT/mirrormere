@@ -492,3 +492,84 @@ def test_vlm_local_handler_uses_hardened_payload_parsing(tmp_path: Path) -> None
             assert ann["ocr_text"] == long_menu.strip()
     finally:
         db.close()
+
+
+def test_retry_dead_letter_reopens_unexpired_consumed_cloud_approval(tmp_path: Path) -> None:
+    """Retrying a dead-letter cloud job re-opens an unexpired consumed approval (but never expired ones)."""
+    cfg = _make_config(tmp_path)
+    db = Database(cfg.catalog_db_path)
+    try:
+        db.migrate(backups_dir=cfg.backups_dir)
+        aid = _seed_single_photo(db, tmp_path / "photos", "retry_sign.jpg")
+        set_secret(
+            GEMINI_API_KEY_NAME,
+            "AIzaSyRetryApprovalTestKey000000000001",
+            data_dir=cfg.data_dir,
+            use_keyring=False,
+        )
+
+        with db.write_tx() as conn:
+            approval = edits_q.create_cloud_approval_and_job(
+                conn,
+                CloudApproveRequest(
+                    operation_type="cloud_vlm_tag",
+                    provider="gemini",
+                    asset_ids=[aid],
+                    user_confirmed=True,
+                    sync_execute=False,
+                ),
+                data_dir=cfg.data_dir,
+                use_keyring=False,
+            )
+            job_row = conn.execute(
+                "SELECT id FROM jobs WHERE approval_id = ?", (approval.approval_id,)
+            ).fetchone()
+            assert job_row is not None
+            jid = int(job_row["id"])
+            # Simulate batch siblings finishing & consuming the approval while this job hit dead_letter
+            conn.execute(
+                "UPDATE jobs SET status = 'dead_letter', attempts = 2, error_code = 'HANDLER_ERROR' WHERE id = ?",
+                (jid,),
+            )
+            conn.execute(
+                "UPDATE ai_approvals SET status = 'consumed' WHERE id = ?",
+                (approval.approval_id,),
+            )
+
+            assert jobs_q.retry_dead_letter_job(conn, jid) is True
+            ap_status = conn.execute(
+                "SELECT status FROM ai_approvals WHERE id = ?", (approval.approval_id,)
+            ).fetchone()["status"]
+            assert ap_status == "approved"
+
+        transport = _StaticCloudTransport(_base_vlm_dict(ocr_text="X" * 350))
+        assert (
+            run_worker_once(db, cfg, lanes=("cloud_optin",), max_jobs=5, cloud_transport=transport)
+            == 1
+        )
+        with db.read_conn() as rconn:
+            assert (
+                rconn.execute("SELECT status FROM jobs WHERE id = ?", (jid,)).fetchone()["status"]
+                == "succeeded"
+            )
+            assert (
+                rconn.execute(
+                    "SELECT status FROM ai_approvals WHERE id = ?", (approval.approval_id,)
+                ).fetchone()["status"]
+                == "consumed"
+            )
+
+        # Verify expired consumed approvals are NEVER re-opened on retry
+        with db.write_tx() as conn:
+            conn.execute("UPDATE jobs SET status = 'dead_letter' WHERE id = ?", (jid,))
+            conn.execute(
+                "UPDATE ai_approvals SET status = 'consumed', expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+                (approval.approval_id,),
+            )
+            assert jobs_q.retry_dead_letter_job(conn, jid) is True
+            ap_expired = conn.execute(
+                "SELECT status FROM ai_approvals WHERE id = ?", (approval.approval_id,)
+            ).fetchone()["status"]
+            assert ap_expired == "consumed"
+    finally:
+        db.close()
