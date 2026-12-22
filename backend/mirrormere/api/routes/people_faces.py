@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import time
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, Response
 
 from mirrormere.api.events import EventHub
 from mirrormere.db.connection import Database
@@ -262,18 +263,24 @@ async def recluster_faces_endpoint(
 @router.post("/api/people/clusters/{cluster_id}/name")
 def name_cluster_endpoint(
     request: Request,
+    response: Response,
     cluster_id: int,
     body: ClusterNameRequest,
     background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
     """Name an unnamed face cluster as a new person or assign it to an existing person."""
+    t_total = time.perf_counter()
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
     changed: list[int] = []
     deferred: list[int] = []
     explicit_entity_type = body.entity_type if "entity_type" in body.model_fields_set else None
+    lock_wait_ms = 0.0
+    t_tx_body = 0.0
     try:
         with db.write_tx() as conn:
+            lock_wait_ms = db.last_write_lock_wait_ms
+            t_tx_body = time.perf_counter()
             result = faces_q.name_cluster(
                 conn,
                 cluster_id,
@@ -284,6 +291,7 @@ def name_cluster_endpoint(
             )
             changed = _enqueue_text_embeds(conn, result.get("changed_asset_ids", []))
             deferred = list(result.get("deferred_search_asset_ids", []))
+        db_tx_ms = (time.perf_counter() - t_tx_body) * 1000.0
     except ValueError as exc:
         _raise_for_value_error(exc)
 
@@ -296,6 +304,20 @@ def name_cluster_endpoint(
         person_id=person.id,
         changed_asset_ids=changed,
         deferred_asset_ids=deferred,
+    )
+    total_ms = (time.perf_counter() - t_total) * 1000.0
+    response.headers["Server-Timing"] = (
+        f"lock_wait;dur={lock_wait_ms:.1f}, db_tx;dur={db_tx_ms:.1f}, total;dur={total_ms:.1f}"
+    )
+    logger.info(
+        "name_cluster cluster_id=%d person_id=%d faces=%d lock_wait_ms=%.1f db_tx_ms=%.1f total_ms=%.1f deferred_assets=%d",
+        cluster_id,
+        person.id,
+        person.face_count,
+        lock_wait_ms,
+        db_tx_ms,
+        total_ms,
+        len(deferred),
     )
     return {
         "person": person.model_dump(),

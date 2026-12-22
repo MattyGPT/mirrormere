@@ -243,6 +243,10 @@ def test_name_700_face_cluster_fast_synced_and_batched(tmp_path: Path) -> None:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
             assert resp.status_code == 200
+            server_timing = resp.headers.get("Server-Timing", "")
+            assert "lock_wait;dur=" in server_timing
+            assert "db_tx;dur=" in server_timing
+            assert "total;dur=" in server_timing
             body = resp.json()
             assert body["person"]["name"] == "Elena"
             assert body["person"]["face_count"] == 700
@@ -509,5 +513,116 @@ def test_sync_people_names_doc_sha256_parity(tmp_path: Path) -> None:
 
             # Calling full sync_asset_search_doc must detect ZERO hash drift!
             assert assets_q.sync_asset_search_doc(conn, aid) is False
+    finally:
+        db.close()
+
+
+def test_burst_group_non_blocking_diff_only_and_debounced(tmp_path: Path, monkeypatch: Any) -> None:
+    """recompute_duplicates_and_bursts holds no write lock during compute, does 0 writes on no-op, and debounces."""
+    from mirrormere.db.queries import jobs as jobs_q
+    from mirrormere.worker.handlers import bursts_dedup
+
+    app, _, db = _make_app(tmp_path)
+    (c1,), _ = _seed_cluster_with_faces(
+        db, root_path=tmp_path / "photos", cluster_sizes=[50]
+    )
+
+    try:
+        # Make assets 1..40 form 20 rapid burst pairs (1s apart, same dhash)
+        with db.write_tx() as wconn:
+            lib_id = int(wconn.execute("SELECT id FROM libraries LIMIT 1").fetchone()["id"])
+            aids = [
+                int(r["id"]) for r in wconn.execute("SELECT id FROM assets ORDER BY id ASC").fetchall()
+            ]
+            for pair_idx in range(20):
+                a1 = aids[pair_idx * 2]
+                a2 = aids[pair_idx * 2 + 1]
+                ts1 = f"2024-06-{(pair_idx % 25) + 1:02d}T12:{pair_idx:02d}:01Z"
+                ts2 = f"2024-06-{(pair_idx % 25) + 1:02d}T12:{pair_idx:02d}:02Z"
+                wconn.execute(
+                    "UPDATE assets SET captured_at_utc = ?, dhash_64 = ?, phash_64 = ?, sharpness_score = 50.0 WHERE id = ?",
+                    (ts1, 12345 + pair_idx, 9999000 + pair_idx, a1),
+                )
+                wconn.execute(
+                    "UPDATE assets SET captured_at_utc = ?, dhash_64 = ?, phash_64 = ?, sharpness_score = 80.0 WHERE id = ?",
+                    (ts2, 12345 + pair_idx, 9999000 + pair_idx, a2),
+                )
+
+        # Verify concurrent POST /api/people/clusters/{id}/name succeeds with <100ms while _plan_burst_groups runs
+        real_plan_bursts = bursts_dedup._plan_burst_groups
+        concurrent_result: dict[str, Any] = {}
+
+        with TestClient(app) as client:
+            csrf = client.get("/api/bootstrap").json()["csrf_token"]
+
+            def _plan_with_concurrent_name(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                plan = real_plan_bursts(*args, **kwargs)
+                if not concurrent_result:
+                    t0 = time.perf_counter()
+                    r = client.post(
+                        f"/api/people/clusters/{c1}/name",
+                        json={"name": "ConcurrentPerson"},
+                        headers={CSRF_HEADER: csrf},
+                    )
+                    concurrent_result["status"] = r.status_code
+                    concurrent_result["elapsed_ms"] = (time.perf_counter() - t0) * 1000.0
+                    concurrent_result["server_timing"] = r.headers.get("Server-Timing", "")
+                return plan
+
+            monkeypatch.setattr(bursts_dedup, "_plan_burst_groups", _plan_with_concurrent_name)
+            stats1 = bursts_dedup.recompute_duplicates_and_bursts(db, library_id=lib_id)
+
+        assert stats1["burst_groups"] == 20
+        assert concurrent_result["status"] == 200
+        assert concurrent_result["elapsed_ms"] < 200.0
+        assert "lock_wait;dur=" in concurrent_result["server_timing"]
+
+        # Second run with no catalog changes must perform ZERO write_tx calls!
+        monkeypatch.setattr(bursts_dedup, "_plan_burst_groups", real_plan_bursts)
+        write_tx_calls = 0
+        real_write_tx = db.write_tx
+
+        @contextmanager
+        def _count_tx() -> Any:
+            nonlocal write_tx_calls
+            write_tx_calls += 1
+            with real_write_tx() as conn:
+                yield conn
+
+        db.write_tx = _count_tx  # type: ignore[method-assign]
+        stats2 = bursts_dedup.recompute_duplicates_and_bursts(db, library_id=lib_id)
+        db.write_tx = real_write_tx  # type: ignore[method-assign]
+        assert stats2["burst_groups"] == 20
+        assert write_tx_calls == 0
+
+        # Verify maybe_enqueue_burst_group debounces during bulk thumbs and promotes to run_after=0 at tail
+        with db.write_tx() as wconn:
+            wconn.execute("DELETE FROM jobs WHERE job_type IN ('thumb_gen', 'burst_group')")
+            for idx in range(3):
+                jobs_q.enqueue_job(
+                    wconn,
+                    lane="thumbs",
+                    job_type="thumb_gen",
+                    dedupe_key=f"thumb_gen:{aids[idx]}",
+                    asset_id=aids[idx],
+                )
+            jid, created = bursts_dedup.maybe_enqueue_burst_group(
+                wconn, lib_id, debounce_ms=30_000, now_ms=1_000_000
+            )
+            assert created is True
+            row = wconn.execute("SELECT run_after FROM jobs WHERE id = ?", (jid,)).fetchone()
+            assert int(row["run_after"]) == 1_030_000
+
+            # Drain thumbs to 1 remaining queued job -> promotes existing queued burst_group to run_after=0
+            wconn.execute(
+                "DELETE FROM jobs WHERE job_type = 'thumb_gen' AND asset_id IN (?, ?)",
+                (aids[0], aids[1]),
+            )
+            jid2, created2 = bursts_dedup.maybe_enqueue_burst_group(
+                wconn, lib_id, debounce_ms=30_000, now_ms=1_005_000
+            )
+            assert (jid2, created2) == (jid, False)
+            row2 = wconn.execute("SELECT run_after FROM jobs WHERE id = ?", (jid,)).fetchone()
+            assert int(row2["run_after"]) == 0
     finally:
         db.close()

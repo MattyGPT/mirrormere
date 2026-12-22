@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from typing import Any
 
 from mirrormere.db.connection import Database
+from mirrormere.db.queries.jobs import current_time_ms, enqueue_job
 from mirrormere.db.queries.settings import get_setting
 
 logger = logging.getLogger(__name__)
@@ -16,6 +18,60 @@ logger = logging.getLogger(__name__)
 DEFAULT_NEAR_DUP_HAMMING_THRESHOLD = 10
 DEFAULT_BURST_WINDOW_SECONDS = 3.0
 BURST_DHASH_MAX_HAMMING = 16
+BURST_GROUP_DEBOUNCE_MS = 30_000
+_WRITE_PAIR_BATCH_SIZE = 250
+_WRITE_BURST_BATCH_SIZE = 200
+_WRITE_ASSET_BATCH_SIZE = 500
+
+
+def _chunked[T](items: Sequence[T], size: int) -> Iterable[Sequence[T]]:
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+def maybe_enqueue_burst_group(
+    conn: sqlite3.Connection,
+    library_id: int,
+    *,
+    priority: int = 250,
+    debounce_ms: int = BURST_GROUP_DEBOUNCE_MS,
+    now_ms: int | None = None,
+) -> tuple[int, bool]:
+    """Debounce `burst_group:{library_id}` during bulk thumbnail runs while draining immediately at tail.
+
+    When > 1 `thumb_gen` jobs remain queued on the `thumbs` lane, schedule with `run_after = now + debounce_ms`
+    so bulk scans run burst/dedup at most once every ~30s instead of after every single photo.
+    When <= 1 `thumb_gen` jobs remain queued (tail or small batch), schedule immediately (`run_after_ms=0`),
+    upgrading any previously delayed queued job in-place.
+    """
+    queued_thumbs = int(
+        conn.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT 1
+                FROM jobs
+                WHERE lane = 'thumbs'
+                  AND status = 'queued'
+                  AND job_type = 'thumb_gen'
+                LIMIT 2
+            )
+            """
+        ).fetchone()[0]
+    )
+    if queued_thumbs <= 1:
+        run_after = 0
+    else:
+        now = current_time_ms() if now_ms is None else int(now_ms)
+        run_after = now + max(0, int(debounce_ms))
+    return enqueue_job(
+        conn,
+        lane="ingest_fast",
+        job_type="burst_group",
+        dedupe_key=f"burst_group:{int(library_id)}",
+        priority=priority,
+        payload={"library_id": int(library_id)},
+        run_after_ms=run_after,
+    )
 
 
 def hamming_distance_64(a: int, b: int) -> int:
@@ -50,11 +106,12 @@ def _extract_burst_uuid(raw_exif_json: str | None) -> str | None:
     return None
 
 
-def _recompute_exact_duplicates(
+def _plan_exact_duplicates(
     conn: sqlite3.Connection,
     *,
     library_id: int | None,
-) -> tuple[int, set[tuple[int, int]]]:
+) -> tuple[int, set[tuple[int, int]], list[tuple[int, int]], list[int]]:
+    """Compute exact-duplicate pair diffs on a read-only connection (zero write lock)."""
     where = ["status = 'active'", "primary_asset_id IS NULL", "sha256 IS NOT NULL", "sha256 != ''"]
     params: list[Any] = []
     if library_id is not None:
@@ -78,62 +135,61 @@ def _recompute_exact_duplicates(
     for r in rows:
         by_sha.setdefault(str(r["sha256"]), []).append(int(r["id"]))
 
+    existing_exact: dict[tuple[int, int], tuple[int, float | None, float | None]] = {}
+    if any(len(aids) >= 2 for aids in by_sha.values()):
+        for er in conn.execute(
+            """
+            SELECT id, primary_asset_id, secondary_asset_id, distance, similarity_score
+            FROM asset_pairs
+            WHERE pair_type = 'exact_duplicate'
+            """
+        ).fetchall():
+            p_id = int(er["primary_asset_id"])
+            s_id = int(er["secondary_asset_id"])
+            key = (p_id, s_id) if p_id < s_id else (s_id, p_id)
+            existing_exact[key] = (
+                int(er["id"]),
+                float(er["distance"]) if er["distance"] is not None else None,
+                float(er["similarity_score"]) if er["similarity_score"] is not None else None,
+            )
+
     created_or_active = 0
     exact_pairs: set[tuple[int, int]] = set()
+    to_insert: list[tuple[int, int]] = []
+    to_update: list[int] = []
 
     for asset_ids in by_sha.values():
         if len(asset_ids) < 2:
             continue
         primary_id = asset_ids[0]
         for secondary_id in asset_ids[1:]:
-            pair_key = (min(primary_id, secondary_id), max(primary_id, secondary_id))
+            pair_key = (
+                (primary_id, secondary_id)
+                if primary_id < secondary_id
+                else (secondary_id, primary_id)
+            )
             exact_pairs.add(pair_key)
 
-            existing = conn.execute(
-                """
-                SELECT id FROM asset_pairs
-                WHERE pair_type = 'exact_duplicate'
-                  AND (
-                      (primary_asset_id = ? AND secondary_asset_id = ?)
-                      OR (primary_asset_id = ? AND secondary_asset_id = ?)
-                  )
-                LIMIT 1
-                """,
-                (primary_id, secondary_id, secondary_id, primary_id),
-            ).fetchone()
+            existing = existing_exact.get(pair_key)
             if existing is None:
-                conn.execute(
-                    """
-                    INSERT INTO asset_pairs (
-                        primary_asset_id, secondary_asset_id, pair_type,
-                        similarity_score, distance, detected_by, status
-                    )
-                    VALUES (?, ?, 'exact_duplicate', 1.0, 0.0, 'sha256', 'active')
-                    ON CONFLICT(primary_asset_id, secondary_asset_id, pair_type) DO NOTHING
-                    """,
-                    (primary_id, secondary_id),
-                )
+                to_insert.append((primary_id, secondary_id))
             else:
-                conn.execute(
-                    """
-                    UPDATE asset_pairs
-                    SET distance = 0.0, similarity_score = 1.0
-                    WHERE id = ?
-                    """,
-                    (int(existing["id"]),),
-                )
+                ex_id, ex_dist, ex_sim = existing
+                if ex_dist != 0.0 or ex_sim != 1.0:
+                    to_update.append(ex_id)
             created_or_active += 1
 
-    return created_or_active, exact_pairs
+    return created_or_active, exact_pairs, to_insert, to_update
 
 
-def _recompute_near_duplicates(
+def _plan_near_duplicates(
     conn: sqlite3.Connection,
     *,
     library_id: int | None,
     threshold: int,
     exact_pairs: set[tuple[int, int]],
-) -> int:
+) -> tuple[int, list[tuple[int, int, float, float]], list[tuple[float, float, int]]]:
+    """Compute near-duplicate LSH pair diffs on a read-only connection (zero write lock)."""
     where = ["status = 'active'", "primary_asset_id IS NULL", "phash_64 IS NOT NULL"]
     params: list[Any] = []
     if library_id is not None:
@@ -178,7 +234,28 @@ def _recompute_near_duplicates(
                     if pair_key not in exact_pairs:
                         candidate_pairs.add(pair_key)
 
+    existing_near: dict[tuple[int, int], tuple[int, float | None, float | None]] = {}
+    if candidate_pairs:
+        for er in conn.execute(
+            """
+            SELECT id, primary_asset_id, secondary_asset_id, distance, similarity_score
+            FROM asset_pairs
+            WHERE pair_type = 'near_duplicate'
+            """
+        ).fetchall():
+            p_id = int(er["primary_asset_id"])
+            s_id = int(er["secondary_asset_id"])
+            key = (p_id, s_id) if p_id < s_id else (s_id, p_id)
+            existing_near[key] = (
+                int(er["id"]),
+                float(er["distance"]) if er["distance"] is not None else None,
+                float(er["similarity_score"]) if er["similarity_score"] is not None else None,
+            )
+
     linked = 0
+    to_insert: list[tuple[int, int, float, float]] = []
+    to_update: list[tuple[float, float, int]] = []
+
     for a_id, b_id in sorted(candidate_pairs):
         a = assets_by_id[a_id]
         b = assets_by_id[b_id]
@@ -198,43 +275,19 @@ def _recompute_near_duplicates(
         b_key = (-b_pixels, -int(b["rating"] or 0), str(b["captured_at_utc"]), b_id)
         primary_id, secondary_id = (a_id, b_id) if a_key <= b_key else (b_id, a_id)
 
-        existing = conn.execute(
-            """
-            SELECT id FROM asset_pairs
-            WHERE pair_type = 'near_duplicate'
-              AND (
-                  (primary_asset_id = ? AND secondary_asset_id = ?)
-                  OR (primary_asset_id = ? AND secondary_asset_id = ?)
-              )
-            LIMIT 1
-            """,
-            (primary_id, secondary_id, secondary_id, primary_id),
-        ).fetchone()
+        pair_key = (a_id, b_id)
         sim = round(max(0.0, 1.0 - (p_dist / 64.0)), 4)
+        dist_f = float(p_dist)
+        existing = existing_near.get(pair_key)
         if existing is None:
-            conn.execute(
-                """
-                INSERT INTO asset_pairs (
-                    primary_asset_id, secondary_asset_id, pair_type,
-                    similarity_score, distance, detected_by, status
-                )
-                VALUES (?, ?, 'near_duplicate', ?, ?, 'perceptual_hash', 'active')
-                ON CONFLICT(primary_asset_id, secondary_asset_id, pair_type) DO NOTHING
-                """,
-                (primary_id, secondary_id, sim, float(p_dist)),
-            )
+            to_insert.append((primary_id, secondary_id, sim, dist_f))
         else:
-            conn.execute(
-                """
-                UPDATE asset_pairs
-                SET distance = ?, similarity_score = ?
-                WHERE id = ?
-                """,
-                (float(p_dist), sim, int(existing["id"])),
-            )
+            ex_id, ex_dist, ex_sim = existing
+            if ex_dist != dist_f or ex_sim != sim:
+                to_update.append((dist_f, sim, ex_id))
         linked += 1
 
-    return linked
+    return linked, to_insert, to_update
 
 
 _PRIMARY_FACE_AREA_RATIO = 0.35
@@ -336,12 +389,13 @@ def _pick_auto_best(frames: list[dict[str, Any]]) -> int:
     return int(best["id"])
 
 
-def _recompute_burst_groups(
+def _plan_burst_groups(
     conn: sqlite3.Connection,
     *,
     library_id: int | None,
     burst_window_seconds: float,
-) -> tuple[int, int]:
+) -> dict[str, Any]:
+    """Compute burst-group diffs entirely on a read-only connection (zero write lock)."""
     where = [
         "a.status = 'active'",
         "a.primary_asset_id IS NULL",
@@ -352,12 +406,20 @@ def _recompute_burst_groups(
         where.append("a.library_id = ?")
         params.append(library_id)
 
+    # Only transfer/parse raw_exif_json when it actually contains 'burst' (~<1% of photos),
+    # eliminating >100k redundant json.loads() calls on large libraries.
     rows = conn.execute(
         f"""
         SELECT
             a.id, a.library_id, a.captured_at_utc, a.dhash_64,
             a.sharpness_score, a.rating, a.burst_group_id,
-            m.camera_model, m.raw_exif_json
+            m.camera_model,
+            CASE
+                WHEN m.raw_exif_json IS NOT NULL
+                 AND instr(lower(m.raw_exif_json), 'burst') > 0
+                THEN m.raw_exif_json
+                ELSE NULL
+            END AS raw_exif_json
         FROM assets a
         LEFT JOIN asset_metadata m ON m.asset_id = a.id
         WHERE {' AND '.join(where)}
@@ -366,22 +428,31 @@ def _recompute_burst_groups(
         params,
     ).fetchall()
 
-    # Preserve existing manual/existing burst winners before updating groups
     bg_where = "WHERE library_id = ?" if library_id is not None else ""
     bg_params = (library_id,) if library_id is not None else ()
     existing_groups: dict[int, dict[str, Any]] = {
         int(r["id"]): dict(r)
         for r in conn.execute(
-            f"SELECT id, library_id, best_asset_id, selection_source FROM burst_groups {bg_where}",
+            f"""
+            SELECT
+                id, library_id, started_at_utc, ended_at_utc, frame_count,
+                representative_asset_id, best_asset_id, selection_source
+            FROM burst_groups
+            {bg_where}
+            """,
             bg_params,
         ).fetchall()
     }
 
     frames: list[dict[str, Any]] = []
+    asset_cur_bg: dict[int, int | None] = {}
     for r in rows:
         item = dict(r)
+        aid = int(r["id"])
+        asset_cur_bg[aid] = int(r["burst_group_id"]) if r["burst_group_id"] is not None else None
         item["ts"] = _parse_iso_ts(str(r["captured_at_utc"]))
-        item["burst_uuid"] = _extract_burst_uuid(r["raw_exif_json"])
+        raw_exif = r["raw_exif_json"]
+        item["burst_uuid"] = _extract_burst_uuid(raw_exif) if raw_exif is not None else None
         frames.append(item)
 
     burst_runs: list[list[dict[str, Any]]] = []
@@ -440,18 +511,23 @@ def _recompute_burst_groups(
         if len(current_run) >= 2:
             burst_runs.append(current_run)
 
-    active_group_ids: set[int] = set()
+    active_reused_ids: set[int] = set()
     grouped_asset_ids: set[int] = set()
 
     # Preload primary-face blink & eye-sharpness metrics for all assets inside burst runs
     run_asset_ids = [int(f["id"]) for run in burst_runs for f in run]
     face_metrics_by_asset = _load_burst_face_metrics(conn, run_asset_ids)
 
+    groups_to_update: list[tuple[str, str, int, int, int, str, int]] = []
+    groups_to_insert: list[tuple[int, str, str, int, int, str, list[int]]] = []
+    asset_links_existing: list[tuple[int, int, int]] = []
+
     for run in burst_runs:
         lib_id = int(run[0]["library_id"])
         run_ids = {int(f["id"]) for f in run}
         started_at = str(run[0]["captured_at_utc"])
         ended_at = str(run[-1]["captured_at_utc"])
+        frame_count = len(run)
 
         for f in run:
             fm = face_metrics_by_asset.get(int(f["id"]))
@@ -464,14 +540,13 @@ def _recompute_burst_groups(
                 f["has_primary_blink"] = False
                 f["avg_eye_sharpness"] = None
 
-        # Reuse an existing burst_group_id if one of the members already belongs to it
         reused_bg_id: int | None = None
         for f in run:
             prev_bg = f["burst_group_id"]
             if (
                 prev_bg is not None
                 and int(prev_bg) in existing_groups
-                and int(prev_bg) not in active_group_ids
+                and int(prev_bg) not in active_reused_ids
             ):
                 reused_bg_id = int(prev_bg)
                 break
@@ -488,63 +563,203 @@ def _recompute_burst_groups(
                 best_id = int(old_best)
                 selection_source = "user"
 
-            conn.execute(
+            # Diff-only: skip UPDATE when nothing on this burst group changed
+            changed = (
+                str(old_bg.get("started_at_utc") or "") != started_at
+                or str(old_bg.get("ended_at_utc") or "") != ended_at
+                or int(old_bg.get("frame_count") or 0) != frame_count
+                or (
+                    int(old_bg["representative_asset_id"])
+                    if old_bg.get("representative_asset_id") is not None
+                    else None
+                )
+                != best_id
+                or (int(old_best) if old_best is not None else None) != best_id
+                or str(old_bg.get("selection_source") or "") != selection_source
+            )
+            if changed:
+                groups_to_update.append(
+                    (started_at, ended_at, frame_count, best_id, best_id, selection_source, reused_bg_id)
+                )
+
+            active_reused_ids.add(reused_bg_id)
+            for aid in run_ids:
+                grouped_asset_ids.add(aid)
+                if asset_cur_bg.get(aid) != reused_bg_id:
+                    asset_links_existing.append((reused_bg_id, aid, reused_bg_id))
+        else:
+            groups_to_insert.append(
+                (lib_id, started_at, ended_at, frame_count, best_id, selection_source, sorted(run_ids))
+            )
+            grouped_asset_ids.update(run_ids)
+
+    assets_to_clear = [
+        aid for aid, cur_bg in asset_cur_bg.items() if cur_bg is not None and aid not in grouped_asset_ids
+    ]
+    groups_to_delete = [
+        old_bg_id for old_bg_id in existing_groups if old_bg_id not in active_reused_ids
+    ]
+
+    return {
+        "burst_groups_count": len(active_reused_ids) + len(groups_to_insert),
+        "burst_frames_count": len(grouped_asset_ids),
+        "groups_to_update": groups_to_update,
+        "groups_to_insert": groups_to_insert,
+        "asset_links_existing": asset_links_existing,
+        "assets_to_clear": assets_to_clear,
+        "groups_to_delete": groups_to_delete,
+    }
+
+
+def _apply_duplicate_and_burst_plan(
+    db: Database,
+    *,
+    exact_to_insert: list[tuple[int, int]],
+    exact_to_update: list[int],
+    near_to_insert: list[tuple[int, int, float, float]],
+    near_to_update: list[tuple[float, float, int]],
+    burst_plan: dict[str, Any],
+) -> None:
+    """Apply only changed duplicate/burst rows in short chunked write_tx() batches (<30ms each)."""
+    for chunk in _chunked(exact_to_insert, _WRITE_PAIR_BATCH_SIZE):
+        with db.write_tx() as wconn:
+            wconn.executemany(
+                """
+                INSERT INTO asset_pairs (
+                    primary_asset_id, secondary_asset_id, pair_type,
+                    similarity_score, distance, detected_by, status
+                )
+                VALUES (?, ?, 'exact_duplicate', 1.0, 0.0, 'sha256', 'active')
+                ON CONFLICT(primary_asset_id, secondary_asset_id, pair_type) DO NOTHING
+                """,
+                chunk,
+            )
+
+    for chunk in _chunked(exact_to_update, _WRITE_PAIR_BATCH_SIZE):
+        with db.write_tx() as wconn:
+            wconn.executemany(
+                """
+                UPDATE asset_pairs
+                SET distance = 0.0, similarity_score = 1.0
+                WHERE id = ?
+                """,
+                [(pid,) for pid in chunk],
+            )
+
+    for chunk in _chunked(near_to_insert, _WRITE_PAIR_BATCH_SIZE):
+        with db.write_tx() as wconn:
+            wconn.executemany(
+                """
+                INSERT INTO asset_pairs (
+                    primary_asset_id, secondary_asset_id, pair_type,
+                    similarity_score, distance, detected_by, status
+                )
+                VALUES (?, ?, 'near_duplicate', ?, ?, 'perceptual_hash', 'active')
+                ON CONFLICT(primary_asset_id, secondary_asset_id, pair_type) DO NOTHING
+                """,
+                chunk,
+            )
+
+    for chunk in _chunked(near_to_update, _WRITE_PAIR_BATCH_SIZE):
+        with db.write_tx() as wconn:
+            wconn.executemany(
+                """
+                UPDATE asset_pairs
+                SET distance = ?, similarity_score = ?
+                WHERE id = ?
+                """,
+                chunk,
+            )
+
+    # Update changed existing burst groups (preserving any concurrent manual user pick)
+    groups_to_update: list[tuple[str, str, int, int, int, str, int]] = burst_plan["groups_to_update"]
+    for chunk in _chunked(groups_to_update, _WRITE_BURST_BATCH_SIZE):
+        with db.write_tx() as wconn:
+            wconn.executemany(
                 """
                 UPDATE burst_groups
                 SET started_at_utc = ?,
                     ended_at_utc = ?,
                     frame_count = ?,
-                    representative_asset_id = ?,
-                    best_asset_id = ?,
-                    selection_source = ?,
+                    representative_asset_id = CASE
+                        WHEN selection_source = 'user' THEN representative_asset_id
+                        ELSE ?
+                    END,
+                    best_asset_id = CASE
+                        WHEN selection_source = 'user' THEN best_asset_id
+                        ELSE ?
+                    END,
+                    selection_source = CASE
+                        WHEN selection_source = 'user' THEN 'user'
+                        ELSE ?
+                    END,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE id = ?
                 """,
-                (started_at, ended_at, len(run), best_id, best_id, selection_source, reused_bg_id),
+                chunk,
             )
-            bg_id = reused_bg_id
-        else:
-            cur = conn.execute(
-                """
-                INSERT INTO burst_groups (
-                    library_id, started_at_utc, ended_at_utc, frame_count,
-                    representative_asset_id, best_asset_id, selection_source
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                RETURNING id
-                """,
-                (lib_id, started_at, ended_at, len(run), best_id, best_id, selection_source),
-            )
-            bg_id = int(cur.fetchone()["id"])
 
-        active_group_ids.add(bg_id)
-        for aid in run_ids:
-            grouped_asset_ids.add(aid)
-            conn.execute(
+    # Insert brand-new burst groups and link their member assets in short chunks
+    groups_to_insert: list[tuple[int, str, str, int, int, str, list[int]]] = burst_plan[
+        "groups_to_insert"
+    ]
+    for chunk in _chunked(groups_to_insert, _WRITE_BURST_BATCH_SIZE):
+        with db.write_tx() as wconn:
+            new_asset_links: list[tuple[int, int, int]] = []
+            for lib_id, started_at, ended_at, frame_count, best_id, selection_source, run_ids in chunk:
+                cur = wconn.execute(
+                    """
+                    INSERT INTO burst_groups (
+                        library_id, started_at_utc, ended_at_utc, frame_count,
+                        representative_asset_id, best_asset_id, selection_source
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id
+                    """,
+                    (lib_id, started_at, ended_at, frame_count, best_id, best_id, selection_source),
+                )
+                bg_id = int(cur.fetchone()["id"])
+                for aid in run_ids:
+                    new_asset_links.append((bg_id, aid, bg_id))
+            if new_asset_links:
+                wconn.executemany(
+                    """
+                    UPDATE assets
+                    SET burst_group_id = ?,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE id = ? AND (burst_group_id IS NULL OR burst_group_id != ?)
+                    """,
+                    new_asset_links,
+                )
+
+    asset_links_existing: list[tuple[int, int, int]] = burst_plan["asset_links_existing"]
+    for chunk in _chunked(asset_links_existing, _WRITE_ASSET_BATCH_SIZE):
+        with db.write_tx() as wconn:
+            wconn.executemany(
                 """
                 UPDATE assets
                 SET burst_group_id = ?,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE id = ? AND (burst_group_id IS NULL OR burst_group_id != ?)
                 """,
-                (bg_id, aid, bg_id),
+                chunk,
             )
 
-    # Clear stale burst_group_id on assets in scope no longer in a burst
-    for f in frames:
-        aid = int(f["id"])
-        if f["burst_group_id"] is not None and aid not in grouped_asset_ids:
-            conn.execute(
+    assets_to_clear: list[int] = burst_plan["assets_to_clear"]
+    for chunk in _chunked(assets_to_clear, _WRITE_ASSET_BATCH_SIZE):
+        with db.write_tx() as wconn:
+            wconn.executemany(
                 "UPDATE assets SET burst_group_id = NULL WHERE id = ?",
-                (aid,),
+                [(aid,) for aid in chunk],
             )
 
-    # Prune empty/orphaned burst groups in scope
-    for old_bg_id in existing_groups:
-        if old_bg_id not in active_group_ids:
-            conn.execute("DELETE FROM burst_groups WHERE id = ?", (old_bg_id,))
-
-    return len(active_group_ids), len(grouped_asset_ids)
+    groups_to_delete: list[int] = burst_plan["groups_to_delete"]
+    for chunk in _chunked(groups_to_delete, _WRITE_BURST_BATCH_SIZE):
+        with db.write_tx() as wconn:
+            wconn.executemany(
+                "DELETE FROM burst_groups WHERE id = ?",
+                [(bg_id,) for bg_id in chunk],
+            )
 
 
 def recompute_duplicates_and_bursts(
@@ -556,6 +771,9 @@ def recompute_duplicates_and_bursts(
 ) -> dict[str, int]:
     """Recompute exact duplicates, near duplicates (pHash/dHash), and burst stacks.
 
+    All full-catalog reads and Python computation execute on a read-only connection with zero
+    SQLite write lock; only changed rows are committed in short chunked write transactions so
+    concurrent API writes (e.g. naming faces/clusters) never stall.
     Exported for both the `burst_group` background job and `POST /api/bursts/recompute`.
     """
     with db.read_conn() as rconn:
@@ -581,23 +799,33 @@ def recompute_duplicates_and_bursts(
         else:
             window_s = max(0.5, float(burst_window_seconds))
 
-    with db.write_tx() as wconn:
-        exact_count, exact_pairs = _recompute_exact_duplicates(wconn, library_id=library_id)
-        near_count = _recompute_near_duplicates(
-            wconn,
+        exact_count, exact_pairs, exact_to_insert, exact_to_update = _plan_exact_duplicates(
+            rconn, library_id=library_id
+        )
+        near_count, near_to_insert, near_to_update = _plan_near_duplicates(
+            rconn,
             library_id=library_id,
             threshold=threshold,
             exact_pairs=exact_pairs,
         )
-        burst_groups_count, burst_frames_count = _recompute_burst_groups(
-            wconn,
+        burst_plan = _plan_burst_groups(
+            rconn,
             library_id=library_id,
             burst_window_seconds=window_s,
         )
 
+    _apply_duplicate_and_burst_plan(
+        db,
+        exact_to_insert=exact_to_insert,
+        exact_to_update=exact_to_update,
+        near_to_insert=near_to_insert,
+        near_to_update=near_to_update,
+        burst_plan=burst_plan,
+    )
+
     return {
         "exact_duplicates": exact_count,
         "near_duplicates": near_count,
-        "burst_groups": burst_groups_count,
-        "burst_frames": burst_frames_count,
+        "burst_groups": int(burst_plan["burst_groups_count"]),
+        "burst_frames": int(burst_plan["burst_frames_count"]),
     }

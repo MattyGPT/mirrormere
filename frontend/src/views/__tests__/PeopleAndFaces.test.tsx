@@ -581,4 +581,99 @@ describe('Milestone 3 People & Face Management UI', () => {
     });
     expect(getPeopleSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('optimistically moves named cluster into Named People & Pets at 0ms with saving indicator and rolls back cleanly on error', async () => {
+    vi.spyOn(apiClient, 'getPeople').mockResolvedValue({
+      people: [],
+      clusters: [
+        {
+          id: 7,
+          entity_type: 'person',
+          face_count: 61,
+          sample_faces: [SAMPLE_FACE_UNKNOWN],
+          suggested_person_id: null,
+          suggested_person_name: null,
+          suggestion_confidence: null,
+        },
+        {
+          id: 8,
+          entity_type: 'person',
+          face_count: 14,
+          sample_faces: [{ ...SAMPLE_FACE_UNKNOWN, id: 590 }],
+          suggested_person_id: null,
+          suggested_person_name: null,
+          suggestion_confidence: null,
+        },
+      ],
+      latest_undo_batch_uuid: null,
+      stats: {
+        total_faces: 75,
+        assigned_faces: 0,
+        suggested_faces: 0,
+        unnamed_clusters: 2,
+        named_people: 0,
+      },
+    });
+
+    let resolveFirst!: (value: { person: PersonSummaryOut; batch_uuid: string }) => void;
+    let rejectSecond!: (reason?: unknown) => void;
+    const firstPromise = new Promise<{ person: PersonSummaryOut; batch_uuid: string }>((res) => {
+      resolveFirst = res;
+    });
+    const secondPromise = new Promise<{ person: PersonSummaryOut; batch_uuid: string }>((_, rej) => {
+      rejectSecond = rej;
+    });
+
+    vi.spyOn(apiClient, 'nameCluster')
+      .mockReturnValueOnce(firstPromise)
+      .mockReturnValueOnce(secondPromise);
+
+    render(<PeopleView onOpenLoupeWithAssets={vi.fn()} />);
+
+    const input7 = await screen.findByLabelText('Name cluster 7');
+    fireEvent.change(input7, { target: { value: 'Nadia' } });
+    fireEvent.submit(input7.closest('form')!);
+
+    // 0ms optimistic: Nadia appears IMMEDIATELY with Saving… badge before POST resolves!
+    expect(screen.queryByTestId('cluster-card-7')).not.toBeInTheDocument();
+    expect(screen.getByText('Nadia')).toBeInTheDocument();
+    expect(screen.getByTestId('person-saving-indicator')).toHaveTextContent('Saving…');
+
+    // Resolve POST -> replaces temp card with authoritative server card & removes Saving…
+    resolveFirst({
+      person: {
+        id: 77,
+        name: 'Nadia',
+        entity_type: 'person',
+        face_count: 61,
+        asset_count: 58,
+        suggestion_count: 0,
+        cover_face_id: 504,
+        cover_crop_url: '/media/face/504',
+        is_favorite: false,
+        created_at: '2026-12-22T17:45:00Z',
+      },
+      batch_uuid: 'batch-nadia',
+    });
+
+    const authoritativeCard = await screen.findByTestId('person-card-77');
+    expect(authoritativeCard).toHaveTextContent('58 photos');
+    expect(screen.queryByTestId('person-saving-indicator')).not.toBeInTheDocument();
+
+    // Now test failure rollback on cluster 8
+    const input8 = screen.getByLabelText('Name cluster 8');
+    fireEvent.change(input8, { target: { value: 'BrokenSave' } });
+    fireEvent.submit(input8.closest('form')!);
+
+    expect(screen.queryByTestId('cluster-card-8')).not.toBeInTheDocument();
+    expect(screen.getByText('BrokenSave')).toBeInTheDocument();
+
+    rejectSecond(new Error('500 Server Error'));
+
+    // Rolls back cleanly: cluster 8 returns with draft preserved, optimistic card removed, error toast shown
+    const restoredInput8 = await screen.findByLabelText('Name cluster 8');
+    expect(restoredInput8).toHaveValue('BrokenSave');
+    expect(screen.queryByText('BrokenSave')).not.toBeInTheDocument();
+    expect(screen.getByTestId('people-toast')).toHaveTextContent(/Failed to name "BrokenSave"/i);
+  });
 });

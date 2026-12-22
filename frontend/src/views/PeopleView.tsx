@@ -57,6 +57,24 @@ function upsertPersonForFilter(
   return sortPeopleList([...filtered, person]);
 }
 
+function sortClustersList(list: FaceClusterOut[]): FaceClusterOut[] {
+  return [...list].sort((a, b) => {
+    const faceDiff = b.face_count - a.face_count;
+    if (faceDiff !== 0) return faceDiff;
+    return a.id - b.id;
+  });
+}
+
+function upsertCluster(clusters: FaceClusterOut[], cluster: FaceClusterOut): FaceClusterOut[] {
+  const without = clusters.filter((c) => c.id !== cluster.id);
+  return sortClustersList([...without, cluster]);
+}
+
+interface ToastMessage {
+  text: string;
+  tone: 'success' | 'error';
+}
+
 interface PeopleViewProps {
   initialPersonId?: number | null;
   undoSignal?: number;
@@ -76,7 +94,9 @@ export function PeopleView({
   const [entityFilter, setEntityFilter] = useState<EntityTypeFilter>('all');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [savingPersonIds, setSavingPersonIds] = useState<number[]>([]);
+  const optimisticIdSeqRef = useRef(0);
 
   // Merge multi-select state
   const [selectedPersonIds, setSelectedPersonIds] = useState<number[]>([]);
@@ -112,8 +132,18 @@ export function PeopleView({
   const overviewRef = useRef<PeopleOverviewResponse | null>(null);
   overviewRef.current = overview;
 
-  const showToast = useCallback((text: string) => {
-    setToast(text);
+  const showToast = useCallback((text: string, tone: 'success' | 'error' = 'success') => {
+    setToast({ text, tone });
+  }, []);
+
+  const markPersonSaving = useCallback((personId: number, saving: boolean) => {
+    setSavingPersonIds((prev) =>
+      saving
+        ? prev.includes(personId)
+          ? prev
+          : [...prev, personId]
+        : prev.filter((id) => id !== personId),
+    );
   }, []);
 
   const commitOverviewUpdate = useCallback(
@@ -198,7 +228,7 @@ export function PeopleView({
         await loadPersonDetail(selectedPersonId);
       }
     } catch (err) {
-      showToast(`Undo failed: ${String(err)}`);
+      showToast(`Undo failed: ${String(err)}`, 'error');
     } finally {
       setBusy(null);
     }
@@ -281,85 +311,200 @@ export function PeopleView({
       effectiveType && (effectiveType === 'pet' || explicitType !== undefined)
         ? { name, entity_type: effectiveType }
         : { name };
-    setBusy(`cluster-${cluster.id}`);
+
+    const tempId = -(++optimisticIdSeqRef.current);
+    const optimisticPerson: PersonSummaryOut = {
+      id: tempId,
+      name,
+      entity_type: effectiveType ?? 'person',
+      face_count: cluster.face_count,
+      asset_count: cluster.face_count,
+      suggestion_count: 0,
+      cover_face_id: cluster.sample_faces[0]?.id ?? null,
+      cover_crop_url: cluster.sample_faces[0]?.crop_url ?? null,
+      is_favorite: false,
+      created_at: new Date().toISOString(),
+    };
+
+    // 0ms optimistic update: immediately move cluster into Named People & Pets
+    setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
+    markPersonSaving(tempId, true);
+    commitOverviewUpdate((prev) => {
+      const nextPeople = upsertPersonForFilter(prev.people, optimisticPerson, entityFilter);
+      const nextClusters = prev.clusters.filter((c) => c.id !== cluster.id);
+      return {
+        ...prev,
+        people: nextPeople,
+        clusters: nextClusters,
+        stats: {
+          ...prev.stats,
+          named_people: nextPeople.length,
+          unnamed_clusters: Math.max(0, prev.stats.unnamed_clusters - 1),
+          assigned_faces: prev.stats.assigned_faces + cluster.face_count,
+        },
+      };
+    });
+
     try {
       const res = await apiClient.nameCluster(cluster.id, payload);
-      setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
+      markPersonSaving(tempId, false);
       commitOverviewUpdate((prev) => {
-        const nextPeople = upsertPersonForFilter(prev.people, res.person, entityFilter);
-        const nextClusters = prev.clusters.filter((c) => c.id !== cluster.id);
+        const withoutTemp = prev.people.filter((p) => p.id !== tempId);
+        const nextPeople = upsertPersonForFilter(withoutTemp, res.person, entityFilter);
         return {
           ...prev,
           people: nextPeople,
-          clusters: nextClusters,
           latest_undo_batch_uuid: res.batch_uuid,
           stats: {
             ...prev.stats,
             named_people: nextPeople.length,
-            unnamed_clusters: Math.max(0, prev.stats.unnamed_clusters - 1),
-            assigned_faces: prev.stats.assigned_faces + cluster.face_count,
           },
         };
       });
       showToast(`Named group as "${res.person.name}"`);
-    } finally {
-      setBusy(null);
+    } catch (err) {
+      markPersonSaving(tempId, false);
+      setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: name }));
+      commitOverviewUpdate((prev) => {
+        const nextPeople = prev.people.filter((p) => p.id !== tempId);
+        const nextClusters = upsertCluster(prev.clusters, cluster);
+        return {
+          ...prev,
+          people: nextPeople,
+          clusters: nextClusters,
+          stats: {
+            ...prev.stats,
+            named_people: nextPeople.length,
+            unnamed_clusters: prev.stats.unnamed_clusters + 1,
+            assigned_faces: Math.max(0, prev.stats.assigned_faces - cluster.face_count),
+          },
+        };
+      });
+      showToast(`Failed to name "${name}": ${String(err)}`, 'error');
     }
   };
 
   const handleAssignClusterToExisting = async (cluster: FaceClusterOut) => {
     const rawId = clusterAssignDrafts[cluster.id];
     if (!rawId) return;
-    setBusy(`cluster-assign-${cluster.id}`);
+    const targetPersonId = Number(rawId);
+    const prevTarget = overviewRef.current?.people.find((p) => p.id === targetPersonId) ?? null;
+
+    // 0ms optimistic update: immediately hide cluster & bump target person's counts
+    setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
+    markPersonSaving(targetPersonId, true);
+    commitOverviewUpdate((prev) => {
+      const nextPeople = sortPeopleList(
+        prev.people.map((p) =>
+          p.id === targetPersonId
+            ? {
+                ...p,
+                face_count: p.face_count + cluster.face_count,
+                asset_count: p.asset_count + cluster.face_count,
+              }
+            : p,
+        ),
+      );
+      const nextClusters = prev.clusters.filter((c) => c.id !== cluster.id);
+      return {
+        ...prev,
+        people: nextPeople,
+        clusters: nextClusters,
+        stats: {
+          ...prev.stats,
+          unnamed_clusters: Math.max(0, prev.stats.unnamed_clusters - 1),
+          assigned_faces: prev.stats.assigned_faces + cluster.face_count,
+        },
+      };
+    });
+
     try {
-      const res = await apiClient.nameCluster(cluster.id, { person_id: Number(rawId) });
-      setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
+      const res = await apiClient.nameCluster(cluster.id, { person_id: targetPersonId });
+      markPersonSaving(targetPersonId, false);
       commitOverviewUpdate((prev) => {
         const nextPeople = upsertPersonForFilter(prev.people, res.person, entityFilter);
-        const nextClusters = prev.clusters.filter((c) => c.id !== cluster.id);
         return {
           ...prev,
           people: nextPeople,
-          clusters: nextClusters,
           latest_undo_batch_uuid: res.batch_uuid,
           stats: {
             ...prev.stats,
             named_people: nextPeople.length,
-            unnamed_clusters: Math.max(0, prev.stats.unnamed_clusters - 1),
-            assigned_faces: prev.stats.assigned_faces + cluster.face_count,
           },
         };
       });
       showToast(`Added face group to "${res.person.name}"`);
-    } finally {
-      setBusy(null);
+    } catch (err) {
+      markPersonSaving(targetPersonId, false);
+      setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: rawId }));
+      commitOverviewUpdate((prev) => {
+        const nextPeople = sortPeopleList(
+          prev.people.map((p) =>
+            p.id === targetPersonId
+              ? prevTarget ?? {
+                  ...p,
+                  face_count: Math.max(0, p.face_count - cluster.face_count),
+                  asset_count: Math.max(0, p.asset_count - cluster.face_count),
+                }
+              : p,
+          ),
+        );
+        const nextClusters = upsertCluster(prev.clusters, cluster);
+        return {
+          ...prev,
+          people: nextPeople,
+          clusters: nextClusters,
+          stats: {
+            ...prev.stats,
+            unnamed_clusters: prev.stats.unnamed_clusters + 1,
+            assigned_faces: Math.max(0, prev.stats.assigned_faces - cluster.face_count),
+          },
+        };
+      });
+      showToast(`Failed to assign group: ${String(err)}`, 'error');
     }
   };
 
   const handleIgnoreCluster = async (clusterId: number) => {
-    setBusy(`cluster-ignore-${clusterId}`);
+    const ignoredCluster = overviewRef.current?.clusters.find((c) => c.id === clusterId) ?? null;
+
+    // 0ms optimistic update: immediately hide ignored cluster
+    commitOverviewUpdate((prev) => {
+      const nextClusters = prev.clusters.filter((c) => c.id !== clusterId);
+      return {
+        ...prev,
+        clusters: nextClusters,
+        stats: {
+          ...prev.stats,
+          unnamed_clusters: Math.max(0, prev.stats.unnamed_clusters - 1),
+          total_faces: Math.max(
+            0,
+            prev.stats.total_faces - (ignoredCluster?.face_count ?? 0),
+          ),
+        },
+      };
+    });
+
     try {
       const res = await apiClient.ignoreCluster(clusterId);
-      commitOverviewUpdate((prev) => {
-        const ignoredCluster = prev.clusters.find((c) => c.id === clusterId);
-        const nextClusters = prev.clusters.filter((c) => c.id !== clusterId);
-        return {
+      commitOverviewUpdate((prev) => ({
+        ...prev,
+        latest_undo_batch_uuid: res.batch_uuid,
+      }));
+      showToast('Face group hidden (Ctrl+Z to undo)');
+    } catch (err) {
+      if (ignoredCluster) {
+        commitOverviewUpdate((prev) => ({
           ...prev,
-          clusters: nextClusters,
-          latest_undo_batch_uuid: res.batch_uuid,
+          clusters: upsertCluster(prev.clusters, ignoredCluster),
           stats: {
             ...prev.stats,
-            unnamed_clusters: Math.max(0, prev.stats.unnamed_clusters - 1),
-            total_faces: Math.max(
-              0,
-              prev.stats.total_faces - (ignoredCluster?.face_count ?? 0),
-            ),
+            unnamed_clusters: prev.stats.unnamed_clusters + 1,
+            total_faces: prev.stats.total_faces + ignoredCluster.face_count,
           },
-        };
-      });
-      showToast('Face group hidden (Ctrl+Z to undo)');
-    } finally {
-      setBusy(null);
+        }));
+      }
+      showToast(`Failed to hide face group: ${String(err)}`, 'error');
     }
   };
 
@@ -668,8 +813,14 @@ export function PeopleView({
         </header>
 
         {toast && (
-          <div className="shrink-0 px-4 py-1.5 text-xs border-b border-[var(--mm-accent)]/30 bg-[var(--mm-accent)]/10 text-[var(--mm-accent)] flex items-center justify-between">
-            <span>{toast}</span>
+          <div
+            className={`shrink-0 px-4 py-1.5 text-xs border-b flex items-center justify-between ${
+              toast.tone === 'error'
+                ? 'border-[var(--mm-danger)]/40 bg-[var(--mm-danger)]/12 text-[var(--mm-danger)]'
+                : 'border-[var(--mm-accent)]/30 bg-[var(--mm-accent)]/10 text-[var(--mm-accent)]'
+            }`}
+          >
+            <span>{toast.text}</span>
             <button type="button" onClick={() => setToast(null)}>
               <X className="w-3.5 h-3.5" />
             </button>
@@ -1044,9 +1195,13 @@ export function PeopleView({
       {toast && (
         <div
           data-testid="people-toast"
-          className="shrink-0 px-4 py-2 text-xs border-b border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)] flex items-center justify-between"
+          className={`shrink-0 px-4 py-2 text-xs border-b flex items-center justify-between ${
+            toast.tone === 'error'
+              ? 'border-[var(--mm-danger)]/40 bg-[var(--mm-danger)]/12 text-[var(--mm-danger)]'
+              : 'border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)]'
+          }`}
         >
-          <span>{toast}</span>
+          <span>{toast.text}</span>
           <button type="button" onClick={() => setToast(null)}>
             <X className="w-3.5 h-3.5" />
           </button>
@@ -1132,6 +1287,8 @@ export function PeopleView({
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-7 gap-4">
                   {people.map((person) => {
                     const selected = selectedPersonIds.includes(person.id);
+                    const isSaving = savingPersonIds.includes(person.id);
+                    const isPendingNew = person.id < 0;
                     return (
                       <div
                         key={person.id}
@@ -1139,33 +1296,49 @@ export function PeopleView({
                         className={`group relative flex flex-col items-center p-3 border mm-radius bg-[var(--mm-bg-elevated)]/65 transition-colors ${
                           selected
                             ? 'border-[var(--mm-accent)] ring-1 ring-[var(--mm-accent)]'
-                            : 'border-[var(--mm-border)] hover:border-[var(--mm-accent)]/60'
+                            : isSaving
+                              ? 'border-[var(--mm-accent)]/50'
+                              : 'border-[var(--mm-border)] hover:border-[var(--mm-accent)]/60'
                         }`}
                       >
-                        <input
-                          type="checkbox"
-                          aria-label={`Select ${person.name} for merge`}
-                          checked={selected}
-                          onChange={() => toggleSelectPerson(person.id)}
-                          className="absolute top-2 left-2 w-4 h-4 accent-[var(--mm-accent)] cursor-pointer"
-                        />
+                        {!isPendingNew && (
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${person.name} for merge`}
+                            checked={selected}
+                            onChange={() => toggleSelectPerson(person.id)}
+                            className="absolute top-2 left-2 w-4 h-4 accent-[var(--mm-accent)] cursor-pointer"
+                          />
+                        )}
 
-                        {person.suggestion_count > 0 && (
+                        {isSaving ? (
                           <span
-                            title={`${person.suggestion_count} unreviewed suggestions`}
-                            className="absolute top-2 right-2 px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold rounded-full bg-[var(--mm-warning)] text-[#11121a]"
+                            data-testid="person-saving-indicator"
+                            title="Saving…"
+                            className="absolute top-2 right-2 px-1.5 py-0.5 text-[9px] font-mono-tabular font-medium rounded-full border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] animate-pulse"
                           >
-                            +{person.suggestion_count}
+                            Saving…
                           </span>
+                        ) : (
+                          person.suggestion_count > 0 && (
+                            <span
+                              title={`${person.suggestion_count} unreviewed suggestions`}
+                              className="absolute top-2 right-2 px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold rounded-full bg-[var(--mm-warning)] text-[#11121a]"
+                            >
+                              +{person.suggestion_count}
+                            </span>
+                          )
                         )}
 
                         <button
                           type="button"
+                          disabled={isPendingNew}
                           onClick={() => {
+                            if (isPendingNew) return;
                             setSelectedPersonId(person.id);
                             setDetailTab('photos');
                           }}
-                          className="flex flex-col items-center text-center w-full cursor-pointer"
+                          className="flex flex-col items-center text-center w-full cursor-pointer disabled:cursor-wait"
                         >
                           <div className="relative w-28 h-28 sm:w-32 sm:h-32 rounded-full overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg)] mb-2.5">
                             {person.cover_crop_url ? (
@@ -1347,7 +1520,7 @@ export function PeopleView({
                             </button>
                           </form>
 
-                          {people.length > 0 && (
+                          {people.some((p) => p.id > 0) && (
                             <div className="flex items-center gap-1.5">
                               <select
                                 aria-label={`Assign cluster ${cluster.id} to existing person`}
@@ -1361,11 +1534,13 @@ export function PeopleView({
                                 className="h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
                               >
                                 <option value="">Existing person…</option>
-                                {people.map((p) => (
-                                  <option key={p.id} value={p.id}>
-                                    {p.name}
-                                  </option>
-                                ))}
+                                {people
+                                  .filter((p) => p.id > 0)
+                                  .map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name}
+                                    </option>
+                                  ))}
                               </select>
                               <button
                                 type="button"

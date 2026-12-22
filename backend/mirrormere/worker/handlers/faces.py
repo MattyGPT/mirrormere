@@ -61,7 +61,8 @@ FACE_CLUSTER_PRIORITY = 60
 FACE_CLUSTER_INITIAL_THRESHOLD = 20
 FACE_CLUSTER_INCREMENTAL_THRESHOLD = 250
 FACE_CLUSTER_WATERMARK_KEY = "face_cluster_last_max_face_id"
-_PROTOTYPE_MATCH_BATCH_SIZE = 250
+_PROTOTYPE_MATCH_BATCH_SIZE = 100
+_CLUSTER_ASSIGN_BATCH_SIZE = 2000
 
 # Canonical 112x112 ArcFace 5-point reference landmarks (left eye, right eye, nose, left mouth, right mouth)
 ARCFACE_REF_LMK_112 = np.array(
@@ -1620,26 +1621,79 @@ def run_face_clustering(
     matched_to_people = 0
 
     # Step 1: Only match against person prototypes when prototypes actually exist.
-    # Chunk writes into short transactions so large libraries never stall SQLite writers.
+    # Vectorized read-only pre-filter eliminates guaranteed non-matches outside any write lock,
+    # and only candidate transitions enter short chunked write_tx() batches.
     with db.read_conn() as rconn:
-        initial_proto_count = int(
-            rconn.execute("SELECT COUNT(*) FROM person_prototypes").fetchone()[0]
-        )
-        cand_ids = (
-            [
-                int(r["id"])
-                for r in rconn.execute(
-                    """
-                    SELECT id FROM face_detections
-                    WHERE cluster_eligible = 1
-                      AND assignment_state IN ('unassigned', 'auto_suggested')
-                    ORDER BY id ASC
-                    """
-                ).fetchall()
-            ]
-            if initial_proto_count > 0
+        proto_rows = rconn.execute(
+            """
+            SELECT pp.person_id, pp.embedding_f32, p.entity_type
+            FROM person_prototypes pp
+            JOIN people p ON p.id = pp.person_id
+            WHERE p.merged_into_person_id IS NULL
+              AND p.is_hidden = 0
+            """
+        ).fetchall()
+        cand_rows = (
+            rconn.execute(
+                """
+                SELECT id, embedding_f32, assignment_state, entity_type
+                FROM face_detections
+                WHERE cluster_eligible = 1
+                  AND assignment_state IN ('unassigned', 'auto_suggested')
+                ORDER BY id ASC
+                """
+            ).fetchall()
+            if proto_rows
             else []
         )
+
+    cand_ids: list[int] = []
+    if proto_rows and cand_rows:
+        protos_by_et: dict[str, list[np.ndarray]] = {"person": [], "pet": []}
+        for pr in proto_rows:
+            et = str(pr["entity_type"]) if pr["entity_type"] in ("person", "pet") else "person"
+            vec = np.frombuffer(pr["embedding_f32"], dtype=np.float32).copy()
+            norm = float(np.linalg.norm(vec))
+            if norm > 0.0:
+                vec /= np.float32(norm)
+            protos_by_et[et].append(vec)
+
+        proto_mats: dict[str, np.ndarray] = {
+            et: np.vstack(vecs).astype(np.float32, copy=False)
+            for et, vecs in protos_by_et.items()
+            if vecs
+        }
+        # Include a small epsilon above suggest_max_dist so exact match_face_to_people decides borderlines
+        min_sim_prefilter = 1.0 - float(thresholds["suggest_max_dist"]) - 1e-4
+
+        unassigned_by_et: dict[str, list[Any]] = {"person": [], "pet": []}
+        for cr in cand_rows:
+            if str(cr["assignment_state"]) == "auto_suggested":
+                # Always re-verify existing suggestions (may promote, change, or clear)
+                cand_ids.append(int(cr["id"]))
+            else:
+                et = str(cr["entity_type"]) if cr["entity_type"] in ("person", "pet") else "person"
+                if et in proto_mats:
+                    unassigned_by_et[et].append(cr)
+
+        for et, rows_et in unassigned_by_et.items():
+            if not rows_et:
+                continue
+            p_mat_t = proto_mats[et].T  # shape (512, P)
+            chunk_n = 4096
+            for start in range(0, len(rows_et), chunk_n):
+                chunk = rows_et[start : start + chunk_n]
+                raw_buf = b"".join(r["embedding_f32"] for r in chunk)
+                mat = np.frombuffer(raw_buf, dtype=np.float32).reshape(
+                    len(chunk), FACE_EMBEDDING_DIM
+                ).copy()
+                norms = np.linalg.norm(mat, axis=1, keepdims=True)
+                norms = np.where(norms > 0.0, norms, 1.0)
+                mat /= norms
+                max_sims = np.max(mat @ p_mat_t, axis=1)
+                for local_idx in np.flatnonzero(max_sims >= min_sim_prefilter).tolist():
+                    cand_ids.append(int(chunk[local_idx]["id"]))
+        cand_ids.sort()
 
     if cand_ids:
         for batch_start in range(0, len(cand_ids), _PROTOTYPE_MATCH_BATCH_SIZE):
@@ -1822,24 +1876,15 @@ def run_face_clustering(
                         item["suggested_conf"] = round(max(0.0, min(1.0, 1.0 - dist)), 4)
                     break
 
-    # Step 4: Short atomic write transaction ONLY to replace unreviewed clusters and assign cluster_id,
-    # strictly guarding `assignment_state = 'unassigned'` so concurrent manual naming is never overwritten.
+    # Step 4: Chunked short write transactions to replace unreviewed clusters and assign cluster_id,
+    # strictly guarding `assignment_state = 'unassigned'` so concurrent manual naming is never overwritten
+    # and no single write_tx holds the SQLite lock across tens of thousands of rows.
     clusters_created = 0
     clustered_faces = 0
-    with db.write_tx() as wconn:
-        wconn.execute(
-            """
-            UPDATE face_detections
-            SET cluster_id = NULL
-            WHERE assignment_state = 'unassigned'
-              AND cluster_id IN (SELECT id FROM face_clusters WHERE status = 'unreviewed')
-            """
-        )
-        wconn.execute("DELETE FROM face_clusters WHERE status = 'unreviewed'")
-
+    with db.read_conn() as rconn:
         still_unassigned: set[int] = {
             int(r["id"])
-            for r in wconn.execute(
+            for r in rconn.execute(
                 """
                 SELECT id FROM face_detections
                 WHERE cluster_eligible = 1
@@ -1847,34 +1892,59 @@ def run_face_clustering(
                 """
             ).fetchall()
         }
+        old_unreviewed_ids = [
+            int(r["id"])
+            for r in rconn.execute(
+                "SELECT id FROM face_clusters WHERE status = 'unreviewed'"
+            ).fetchall()
+        ]
 
-        for item in computed_clusters:
-            active_fids = [fid for fid in item["member_fids"] if fid in still_unassigned]
-            if len(active_fids) < min_cluster_size:
-                continue
-            rep_face_id = item["rep_face_id"]
-            if rep_face_id not in still_unassigned:
-                rep_face_id = max(active_fids, key=lambda fid: (quality_by_fid.get(fid, 0.0), -fid))
+    # Insert new unreviewed clusters in short chunks (initially 0 faces point to them, so UI hides them)
+    pending_assignments: list[tuple[int, int]] = []
+    new_cluster_ids: list[int] = []
+    eligible_items: list[tuple[dict[str, Any], list[int], int]] = []
+    for item in computed_clusters:
+        active_fids = [fid for fid in item["member_fids"] if fid in still_unassigned]
+        if len(active_fids) < min_cluster_size:
+            continue
+        rep_face_id = item["rep_face_id"]
+        if rep_face_id not in still_unassigned:
+            rep_face_id = max(active_fids, key=lambda fid: (quality_by_fid.get(fid, 0.0), -fid))
+        eligible_items.append((item, active_fids, rep_face_id))
 
-            cur = wconn.execute(
-                """
-                INSERT INTO face_clusters (
-                    algorithm, representative_face_id, face_count, cohesion_score,
-                    status, suggested_person_id, suggestion_confidence, entity_type
+    for start in range(0, len(eligible_items), 250):
+        batch_items = eligible_items[start : start + 250]
+        with db.write_tx() as wconn:
+            for item, active_fids, rep_face_id in batch_items:
+                cur = wconn.execute(
+                    """
+                    INSERT INTO face_clusters (
+                        algorithm, representative_face_id, face_count, cohesion_score,
+                        status, suggested_person_id, suggestion_confidence, entity_type
+                    )
+                    VALUES ('chinese_whispers', ?, ?, ?, 'unreviewed', ?, ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        rep_face_id,
+                        len(active_fids),
+                        item["cohesion"],
+                        item["suggested_pid"],
+                        item["suggested_conf"],
+                        item["entity_type"],
+                    ),
                 )
-                VALUES ('chinese_whispers', ?, ?, ?, 'unreviewed', ?, ?, ?)
-                RETURNING id
-                """,
-                (
-                    rep_face_id,
-                    len(active_fids),
-                    item["cohesion"],
-                    item["suggested_pid"],
-                    item["suggested_conf"],
-                    item["entity_type"],
-                ),
-            )
-            cluster_id = int(cur.fetchone()["id"])
+                cluster_id = int(cur.fetchone()["id"])
+                new_cluster_ids.append(cluster_id)
+                for fid in active_fids:
+                    pending_assignments.append((cluster_id, fid))
+                clusters_created += 1
+                clustered_faces += len(active_fids)
+
+    # Assign face_detections.cluster_id in short chunked write_txs (~10-20ms each)
+    for start in range(0, len(pending_assignments), _CLUSTER_ASSIGN_BATCH_SIZE):
+        batch_assign = pending_assignments[start : start + _CLUSTER_ASSIGN_BATCH_SIZE]
+        with db.write_tx() as wconn:
             wconn.executemany(
                 """
                 UPDATE face_detections
@@ -1883,11 +1953,50 @@ def run_face_clustering(
                 WHERE id = ?
                   AND assignment_state = 'unassigned'
                 """,
-                [(cluster_id, fid) for fid in active_fids],
+                batch_assign,
             )
-            clusters_created += 1
-            clustered_faces += len(active_fids)
 
+    # Clear cluster_id on any unassigned faces still referencing old unreviewed clusters,
+    # delete old unreviewed clusters, and advance watermark in short chunks.
+    if old_unreviewed_ids:
+        with db.read_conn() as rconn:
+            stale_face_ids: list[int] = []
+            for start in range(0, len(old_unreviewed_ids), 450):
+                cid_chunk = old_unreviewed_ids[start : start + 450]
+                ph = ",".join("?" for _ in cid_chunk)
+                stale_face_ids.extend(
+                    int(r["id"])
+                    for r in rconn.execute(
+                        f"""
+                        SELECT id FROM face_detections
+                        WHERE assignment_state = 'unassigned'
+                          AND cluster_id IN ({ph})
+                        """,
+                        cid_chunk,
+                    ).fetchall()
+                )
+        for start in range(0, len(stale_face_ids), _CLUSTER_ASSIGN_BATCH_SIZE):
+            fid_chunk = stale_face_ids[start : start + _CLUSTER_ASSIGN_BATCH_SIZE]
+            ph = ",".join("?" for _ in fid_chunk)
+            with db.write_tx() as wconn:
+                wconn.execute(
+                    f"""
+                    UPDATE face_detections
+                    SET cluster_id = NULL
+                    WHERE id IN ({ph})
+                      AND assignment_state = 'unassigned'
+                    """,
+                    fid_chunk,
+                )
+
+    with db.write_tx() as wconn:
+        for start in range(0, len(old_unreviewed_ids), 450):
+            cid_chunk = old_unreviewed_ids[start : start + 450]
+            ph = ",".join("?" for _ in cid_chunk)
+            wconn.execute(
+                f"DELETE FROM face_clusters WHERE id IN ({ph}) AND status = 'unreviewed'",
+                cid_chunk,
+            )
         _record_face_cluster_watermark(wconn, max_processed_face_id)
 
     return {

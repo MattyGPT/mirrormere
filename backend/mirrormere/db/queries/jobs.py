@@ -43,7 +43,7 @@ def enqueue_job(
     """Idempotently enqueue a job; returns (job_id, created). Enforces DB cloud CHECK guardrail."""
     existing = conn.execute(
         """
-        SELECT id, status, priority FROM jobs
+        SELECT id, status, priority, run_after FROM jobs
         WHERE dedupe_key = ?
           AND status IN ('queued', 'leased', 'running', 'paused')
         LIMIT 1
@@ -52,16 +52,20 @@ def enqueue_job(
     ).fetchone()
     if existing is not None:
         existing_id = int(existing["id"])
-        if str(existing["status"]) == "queued" and int(priority) < int(existing["priority"]):
+        if str(existing["status"]) == "queued" and (
+            int(priority) < int(existing["priority"])
+            or int(run_after_ms) < int(existing["run_after"])
+        ):
             conn.execute(
                 """
                 UPDATE jobs
                 SET priority = MIN(priority, ?),
+                    run_after = MIN(run_after, ?),
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE id = ?
                   AND status = 'queued'
                 """,
-                (int(priority), existing_id),
+                (int(priority), int(run_after_ms), existing_id),
             )
         return existing_id, False
 

@@ -23,6 +23,7 @@ from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database, is_sqlite_lock_error
 from mirrormere.db.queries.jobs import enqueue_job
 from mirrormere.db.queries.settings import get_setting
+from mirrormere.worker.handlers.bursts_dedup import maybe_enqueue_burst_group
 
 logger = logging.getLogger(__name__)
 
@@ -584,14 +585,7 @@ def generate_proxies_for_asset(
             is_top_level_video = media_type == "video" and is_top_level
             with db.write_tx() as wconn:
                 if enqueue_burst_group:
-                    enqueue_job(
-                        wconn,
-                        lane="ingest_fast",
-                        job_type="burst_group",
-                        dedupe_key=f"burst_group:{lib_id}",
-                        priority=250,
-                        payload={"library_id": lib_id},
-                    )
+                    maybe_enqueue_burst_group(wconn, lib_id)
                 if enqueue_visual_embed and is_top_level_photo:
                     enqueue_job(
                         wconn,

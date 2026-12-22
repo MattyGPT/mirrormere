@@ -144,15 +144,15 @@ def _insert_missing_vec_faces(conn: sqlite3.Connection, face_ids: Sequence[int])
     if not face_ids:
         return
     for chunk in _chunked(face_ids):
-        ph = ",".join("?" for _ in chunk)
-        present = {
-            int(r["face_id"])
-            for r in conn.execute(
-                f"SELECT face_id FROM vec_face_embeddings WHERE face_id IN ({ph})",
-                chunk,
-            ).fetchall()
-        }
-        missing = [fid for fid in chunk if fid not in present]
+        missing = [
+            int(fid)
+            for fid in chunk
+            if conn.execute(
+                "SELECT 1 FROM vec_face_embeddings WHERE face_id = ?",
+                (int(fid),),
+            ).fetchone()
+            is None
+        ]
         if not missing:
             continue
         mph = ",".join("?" for _ in missing)
@@ -190,19 +190,19 @@ def _bulk_update_vec_faces_uniform(
     person_id: int | None,
     assignment_state: str,
 ) -> None:
-    """Fast chunked metadata update on vec_face_embeddings when all faces share person_id & state."""
+    """Fast PK-indexed metadata update on vec_face_embeddings (avoids vec0 full scan on IN (...))."""
     if not face_ids:
         return
     pid = int(person_id) if person_id is not None else 0
     for chunk in _chunked(face_ids):
-        ph = ",".join("?" for _ in chunk)
-        cur = conn.execute(
-            f"""
+        params = [(pid, assignment_state, int(fid)) for fid in chunk]
+        cur = conn.executemany(
+            """
             UPDATE vec_face_embeddings
             SET person_id = ?, assignment_state = ?
-            WHERE face_id IN ({ph})
+            WHERE face_id = ?
             """,
-            [pid, assignment_state, *chunk],
+            params,
         )
         if cur.rowcount < len(chunk):
             _insert_missing_vec_faces(conn, chunk)
@@ -780,7 +780,8 @@ def match_face_to_people(
     """Match a face detection against multi-prototype person centroids respecting negative constraints."""
     face = conn.execute(
         """
-        SELECT id, asset_id, embedding_f32, assignment_state, cluster_eligible, person_id, entity_type
+        SELECT id, asset_id, embedding_f32, assignment_state, cluster_eligible,
+               person_id, suggested_person_id, entity_type
         FROM face_detections
         WHERE id = ?
         """,
@@ -890,23 +891,27 @@ def match_face_to_people(
 
     asset_id = int(face["asset_id"])
     old_person_id = int(face["person_id"]) if face["person_id"] is not None else None
+    old_suggested_id = (
+        int(face["suggested_person_id"]) if face["suggested_person_id"] is not None else None
+    )
     changed_asset_ids: list[int] = []
 
     if not ranked_hits:
-        conn.execute(
-            """
-            UPDATE face_detections
-            SET person_id = NULL,
-                assignment_state = 'unassigned',
-                assignment_confidence = NULL,
-                suggested_person_id = NULL,
-                suggestion_confidence = NULL,
-                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-            WHERE id = ?
-            """,
-            (face_id,),
-        )
-        _sync_vec_face_row(conn, face_id)
+        if state != "unassigned" or old_person_id is not None or old_suggested_id is not None:
+            conn.execute(
+                """
+                UPDATE face_detections
+                SET person_id = NULL,
+                    assignment_state = 'unassigned',
+                    assignment_confidence = NULL,
+                    suggested_person_id = NULL,
+                    suggestion_confidence = NULL,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE id = ?
+                """,
+                (face_id,),
+            )
+            _sync_vec_face_row(conn, face_id)
         if old_person_id is not None:
             _refresh_person_counts(conn, old_person_id)
             if sync_asset_search_doc(conn, asset_id):
@@ -983,20 +988,21 @@ def match_face_to_people(
             "changed_asset_ids": changed_asset_ids,
         }
 
-    conn.execute(
-        """
-        UPDATE face_detections
-        SET person_id = NULL,
-            assignment_state = 'unassigned',
-            assignment_confidence = NULL,
-            suggested_person_id = NULL,
-            suggestion_confidence = NULL,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-        WHERE id = ?
-        """,
-        (face_id,),
-    )
-    _sync_vec_face_row(conn, face_id)
+    if state != "unassigned" or old_person_id is not None or old_suggested_id is not None:
+        conn.execute(
+            """
+            UPDATE face_detections
+            SET person_id = NULL,
+                assignment_state = 'unassigned',
+                assignment_confidence = NULL,
+                suggested_person_id = NULL,
+                suggestion_confidence = NULL,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+            """,
+            (face_id,),
+        )
+        _sync_vec_face_row(conn, face_id)
     if old_person_id is not None:
         _refresh_person_counts(conn, old_person_id)
         if sync_asset_search_doc(conn, asset_id):

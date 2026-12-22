@@ -173,9 +173,15 @@ class Database:
         else:
             yield self._get_read_conn()
 
+    @property
+    def last_write_lock_wait_ms(self) -> float:
+        """Return the most recent write_tx() lock-acquisition wait time in ms for this thread."""
+        return float(getattr(self._local, "last_write_lock_wait_ms", 0.0))
+
     @contextmanager
     def write_tx(self) -> Iterator[sqlite3.Connection]:
         """Execute a serialized BEGIN IMMEDIATE write transaction with automatic commit/rollback."""
+        wait_start = time.perf_counter()
         with self._write_lock:
             conn = self._get_write_conn()
             in_nested = conn.in_transaction
@@ -189,6 +195,7 @@ class Database:
                             raise
                         delay = _WRITE_TX_RETRY_DELAYS_S[attempt] * random.uniform(0.75, 1.25)
                         time.sleep(delay)
+                self._local.last_write_lock_wait_ms = (time.perf_counter() - wait_start) * 1000.0
             try:
                 yield conn
             except Exception:
