@@ -242,7 +242,7 @@ def complete_job(
             WHERE id = ?
               AND worker_id = ?
               AND status IN ('leased', 'running')
-            RETURNING lane, approval_id
+            RETURNING lane, job_type, approval_id
             """,
             (job_id, worker_id),
         ).fetchone()
@@ -255,7 +255,7 @@ def complete_job(
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             WHERE id = ?
               AND status IN ('leased', 'running')
-            RETURNING lane, approval_id
+            RETURNING lane, job_type, approval_id
             """,
             (job_id,),
         ).fetchone()
@@ -279,7 +279,8 @@ def complete_job(
     )
 
     approval_id = row["approval_id"]
-    if approval_id is not None:
+    # `cloud_ask` jobs are worker no-ops executed synchronously via POST /api/ask, which owns consuming the approval.
+    if approval_id is not None and str(row["job_type"]) != "cloud_ask":
         rem = conn.execute(
             """
             SELECT COUNT(*) AS cnt
