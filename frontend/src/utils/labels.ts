@@ -257,9 +257,16 @@ export function formatUndoAction(actionType: string): string {
     case 'confirm_face':
       return 'face confirmation';
     case 'confirm_all':
-      return 'confirming suggestions';
+    case 'confirm_all_suggestions':
+      return 'confirming all suggestions';
+    case 'confirm_suggestions':
+      return 'confirming selected suggestions';
     case 'reject_face':
       return 'face rejection';
+    case 'reject_suggestions':
+      return 'rejecting selected suggestions';
+    case 'reject_all_suggestions':
+      return 'rejecting all suggestions';
     case 'ignore_face':
       return 'hiding non-face';
     case 'name_cluster':

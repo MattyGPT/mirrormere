@@ -1,0 +1,252 @@
+"""Tests for single-transaction batch confirm/reject on person face suggestions & undo."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+from mirrormere.api.app import create_app
+from mirrormere.api.security import CSRF_HEADER
+from mirrormere.config import BootstrapConfig
+from mirrormere.db.connection import Database
+from mirrormere.db.queries import faces as faces_q
+from mirrormere.db.queries import libraries as libs_q
+from mirrormere.models import LibraryCreate
+
+
+def _make_env(tmp_path: Path) -> tuple[Database, BootstrapConfig]:
+    cfg = BootstrapConfig(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    cfg.ensure_directories()
+    db = Database(cfg.catalog_db_path)
+    db.migrate(backups_dir=cfg.backups_dir)
+    return db, cfg
+
+
+def _unit_vec(seed: int, noise: float = 0.0, base: np.ndarray | None = None) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    vec = rng.standard_normal(512).astype(np.float32)
+    vec /= np.float32(np.linalg.norm(vec))
+    if base is not None:
+        vec = (base + noise * vec).astype(np.float32)
+        vec /= np.float32(np.linalg.norm(vec))
+    return vec
+
+
+def _insert_asset(conn: Any, library_id: int, rel_path: str) -> int:
+    name = Path(rel_path).name
+    stem = Path(rel_path).stem
+    cur = conn.execute(
+        """
+        INSERT INTO assets (
+            library_id, rel_path, dir_path, filename, stem, ext,
+            media_type, mime_type, file_size, mtime_ns,
+            captured_at_utc, captured_year, captured_month, captured_day
+        )
+        VALUES (?, ?, '2024', ?, ?, 'jpg', 'photo', 'image/jpeg', 4096, 1,
+                '2024-06-15T12:00:00Z', 2024, 6, 15)
+        RETURNING id
+        """,
+        (library_id, rel_path, name, stem),
+    )
+    return int(cur.fetchone()["id"])
+
+
+def _insert_face(conn: Any, asset_id: int, vec: np.ndarray, *, bbox_x: float = 0.2) -> int:
+    return faces_q.upsert_face_detection(
+        conn,
+        asset_id=asset_id,
+        bbox_x=bbox_x,
+        bbox_y=0.18,
+        bbox_w=0.22,
+        bbox_h=0.31,
+        landmarks_5pt=[
+            [0.25, 0.25],
+            [0.35, 0.25],
+            [0.30, 0.32],
+            [0.26, 0.40],
+            [0.34, 0.40],
+        ],
+        det_score=0.96,
+        quality_score=0.9,
+        embedding_f32=vec.tobytes(),
+    )
+
+
+def _csrf_headers(client: TestClient) -> dict[str, str]:
+    token = client.get("/api/bootstrap").json()["csrf_token"]
+    return {CSRF_HEADER: token}
+
+
+def test_batch_confirm_selected_reject_selected_reject_all_and_undo(tmp_path: Path) -> None:
+    """Confirm Selected -> Reject Selected -> Reject All -> Undo restores faces & negative constraints."""
+    db, cfg = _make_env(tmp_path)
+    try:
+        base = _unit_vec(42)
+        with db.write_tx() as wconn:
+            lib = libs_q.create_library(
+                wconn, LibraryCreate(name="Main", root_path=str(tmp_path / "photos"))
+            )
+            seed_asset = _insert_asset(wconn, lib.id, "seed.jpg")
+            seed_face = _insert_face(wconn, seed_asset, base)
+            assigned = faces_q.assign_face(wconn, seed_face, new_person_name="Alex")
+            person_id = int(assigned["face"].person_id)
+
+            # Create 6 pending suggestions for Alex
+            sug_fids: list[int] = []
+            for idx in range(6):
+                aid = _insert_asset(wconn, lib.id, f"sug_{idx}.jpg")
+                fid = _insert_face(
+                    wconn,
+                    aid,
+                    _unit_vec(100 + idx, 0.05, base),
+                    bbox_x=0.1 + idx * 0.05,
+                )
+                wconn.execute(
+                    """
+                    UPDATE face_detections
+                    SET assignment_state = 'auto_suggested',
+                        suggested_person_id = ?,
+                        suggestion_confidence = ?
+                    WHERE id = ?
+                    """,
+                    (person_id, 0.75 - idx * 0.03, fid),
+                )
+                faces_q._sync_vec_face_row(wconn, fid)
+                sug_fids.append(fid)
+
+        app = create_app(db=db, config=cfg)
+        with TestClient(app) as client:
+            headers = _csrf_headers(client)
+
+            # 1. Verify detail suggestions include asset_id + normalized bbox coords for lightbox
+            detail = client.get(f"/api/people/{person_id}").json()
+            assert len(detail["suggestions"]) == 6
+            first_sug = detail["suggestions"][0]
+            assert first_sug["asset_id"] > 0
+            assert 0.0 <= first_sug["bbox_x"] <= 1.0
+            assert first_sug["bbox_w"] > 0.0
+            assert first_sug["bbox_h"] > 0.0
+
+            # 2. Safety check: explicit empty list is a strict no-op (never confirms/rejects all)
+            noop_confirm = client.post(
+                f"/api/people/{person_id}/suggestions/confirm",
+                json={"face_ids": []},
+                headers=headers,
+            )
+            assert noop_confirm.status_code == 200
+            assert noop_confirm.json()["confirmed_count"] == 0
+            assert noop_confirm.json()["batch_uuid"] is None
+
+            noop_reject = client.post(
+                f"/api/people/{person_id}/suggestions/reject",
+                json={"face_ids": []},
+                headers=headers,
+            )
+            assert noop_reject.status_code == 200
+            assert noop_reject.json()["rejected_count"] == 0
+            assert noop_reject.json()["batch_uuid"] is None
+
+            # 3. Confirm Selected (first 2 suggestions) in a single transaction
+            selected_confirm = sug_fids[:2]
+            res_conf = client.post(
+                f"/api/people/{person_id}/suggestions/confirm",
+                json={"face_ids": selected_confirm},
+                headers=headers,
+            )
+            assert res_conf.status_code == 200
+            conf_body = res_conf.json()
+            assert conf_body["confirmed_count"] == 2
+            assert sorted(conf_body["confirmed_face_ids"]) == sorted(selected_confirm)
+            assert conf_body["batch_uuid"]
+            assert conf_body["person"]["face_count"] == 3  # seed + 2 confirmed
+            assert conf_body["person"]["suggestion_count"] == 4
+
+            # 4. Reject Selected (next 2 suggestions) -> records negative constraints
+            selected_reject = sug_fids[2:4]
+            res_rej = client.post(
+                f"/api/people/{person_id}/suggestions/reject",
+                json={"face_ids": selected_reject},
+                headers=headers,
+            )
+            assert res_rej.status_code == 200
+            rej_body = res_rej.json()
+            assert rej_body["rejected_count"] == 2
+            assert sorted(rej_body["rejected_face_ids"]) == sorted(selected_reject)
+            assert rej_body["batch_uuid"]
+            assert rej_body["person"]["suggestion_count"] == 2
+
+            with db.read_conn() as rconn:
+                neg_rows = rconn.execute(
+                    "SELECT face_id FROM person_negative_constraints WHERE rejected_person_id = ?",
+                    (person_id,),
+                ).fetchall()
+                assert sorted(int(r["face_id"]) for r in neg_rows) == sorted(selected_reject)
+
+            # 5. Reject All remaining (last 2 suggestions) with omitted face_ids
+            res_rej_all = client.post(
+                f"/api/people/{person_id}/suggestions/reject",
+                json={},
+                headers=headers,
+            )
+            assert res_rej_all.status_code == 200
+            rej_all_body = res_rej_all.json()
+            assert rej_all_body["rejected_count"] == 2
+            assert sorted(rej_all_body["rejected_face_ids"]) == sorted(sug_fids[4:])
+            assert rej_all_body["person"]["suggestion_count"] == 0
+
+            # Verify 0 pending suggestions remain and all 4 rejected faces have negative constraints
+            after_detail = client.get(f"/api/people/{person_id}").json()
+            assert after_detail["suggestions"] == []
+            with db.read_conn() as rconn:
+                neg_rows = rconn.execute(
+                    "SELECT face_id FROM person_negative_constraints WHERE rejected_person_id = ?",
+                    (person_id,),
+                ).fetchall()
+                assert sorted(int(r["face_id"]) for r in neg_rows) == sorted(sug_fids[2:])
+
+            # 6. Undo Reject All -> restores last 2 suggestions & deletes their negative constraints!
+            undo_all = client.post("/api/people/undo", json={}, headers=headers)
+            assert undo_all.status_code == 200
+            assert undo_all.json()["action_type"] == "reject_all_suggestions"
+            assert undo_all.json()["affected_faces"] == 2
+
+            restored_detail = client.get(f"/api/people/{person_id}").json()
+            assert sorted(f["id"] for f in restored_detail["suggestions"]) == sorted(sug_fids[4:])
+            with db.read_conn() as rconn:
+                neg_rows = rconn.execute(
+                    "SELECT face_id FROM person_negative_constraints WHERE rejected_person_id = ?",
+                    (person_id,),
+                ).fetchall()
+                assert sorted(int(r["face_id"]) for r in neg_rows) == sorted(selected_reject)
+
+            # 7. Undo Reject Selected -> restores middle 2 suggestions & deletes their negative constraints
+            undo_sel_rej = client.post("/api/people/undo", json={}, headers=headers)
+            assert undo_sel_rej.status_code == 200
+            assert undo_sel_rej.json()["action_type"] == "reject_suggestions"
+            assert undo_sel_rej.json()["affected_faces"] == 2
+
+            with db.read_conn() as rconn:
+                neg_count = rconn.execute(
+                    "SELECT COUNT(*) FROM person_negative_constraints WHERE rejected_person_id = ?",
+                    (person_id,),
+                ).fetchone()[0]
+                assert int(neg_count) == 0
+
+            # 8. Undo Confirm Selected -> restores first 2 back to auto_suggested
+            undo_sel_conf = client.post("/api/people/undo", json={}, headers=headers)
+            assert undo_sel_conf.status_code == 200
+            assert undo_sel_conf.json()["action_type"] == "confirm_suggestions"
+            assert undo_sel_conf.json()["affected_faces"] == 2
+
+            final_detail = client.get(f"/api/people/{person_id}").json()
+            assert len(final_detail["suggestions"]) == 6
+            assert final_detail["face_count"] == 1
+    finally:
+        db.close()

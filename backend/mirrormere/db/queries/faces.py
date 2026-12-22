@@ -1690,7 +1690,7 @@ def get_person_detail(conn: sqlite3.Connection, person_id: int) -> PersonDetailO
         WHERE fd.suggested_person_id = ?
           AND fd.assignment_state = 'auto_suggested'
         ORDER BY fd.suggestion_confidence DESC, fd.id DESC
-        LIMIT 100
+        LIMIT 500
         """,
         (person_id,),
     ).fetchall()
@@ -2692,36 +2692,61 @@ def confirm_face_suggestion(conn: sqlite3.Connection, face_id: int) -> dict[str,
     return {"face": face_out, "batch_uuid": batch_uuid, "changed_asset_ids": changed_asset_ids}
 
 
-def confirm_all_person_suggestions(
+def confirm_person_suggestions(
     conn: sqlite3.Connection,
     person_id: int,
+    face_ids: Sequence[int] | None = None,
     *,
     sync_search_threshold: int | None = None,
 ) -> dict[str, Any]:
-    """Confirm all pending auto_suggested faces for a person in one undoable batch."""
+    """Confirm selected (or all, if face_ids is None) pending suggestions for a person in one atomic batch."""
     if conn.execute("SELECT 1 FROM people WHERE id = ?", (person_id,)).fetchone() is None:
         raise ValueError(f"Person {person_id} not found")
 
-    rows = conn.execute(
-        """
-        SELECT id, asset_id FROM face_detections
-        WHERE suggested_person_id = ? AND assignment_state = 'auto_suggested'
-        """,
-        (person_id,),
-    ).fetchall()
+    rows: list[sqlite3.Row] = []
+    if face_ids is None:
+        rows = conn.execute(
+            """
+            SELECT id, asset_id FROM face_detections
+            WHERE suggested_person_id = ? AND assignment_state = 'auto_suggested'
+            ORDER BY id ASC
+            """,
+            (person_id,),
+        ).fetchall()
+    else:
+        dedup_ids = sorted({int(fid) for fid in face_ids})
+        if dedup_ids:
+            for chunk in _chunked(dedup_ids):
+                ph = ",".join("?" for _ in chunk)
+                rows.extend(
+                    conn.execute(
+                        f"""
+                        SELECT id, asset_id FROM face_detections
+                        WHERE suggested_person_id = ?
+                          AND assignment_state = 'auto_suggested'
+                          AND id IN ({ph})
+                        ORDER BY id ASC
+                        """,
+                        [person_id, *chunk],
+                    ).fetchall()
+                )
+
     if not rows:
+        person_summary = _get_person_summary_row(conn, person_id)
         return {
             "confirmed_count": 0,
+            "confirmed_face_ids": [],
             "batch_uuid": None,
+            "person": person_summary,
             "changed_asset_ids": [],
             "deferred_search_asset_ids": [],
         }
 
-    face_ids = [int(r["id"]) for r in rows]
+    matched_face_ids = [int(r["id"]) for r in rows]
     asset_ids = {int(r["asset_id"]) for r in rows}
 
     snapshot = {
-        "faces": _snapshot_faces(conn, face_ids),
+        "faces": _snapshot_faces(conn, matched_face_ids),
         "people": _snapshot_people(conn, [person_id]),
         "created_person_ids": [],
         "clusters": [],
@@ -2729,7 +2754,7 @@ def confirm_all_person_suggestions(
         "removed_negative_constraints": [],
     }
 
-    for chunk in _chunked(face_ids):
+    for chunk in _chunked(matched_face_ids):
         ph = ",".join("?" for _ in chunk)
         conn.execute(
             f"""
@@ -2746,7 +2771,7 @@ def confirm_all_person_suggestions(
         )
     _bulk_update_vec_faces_uniform(
         conn,
-        face_ids,
+        matched_face_ids,
         person_id=person_id,
         assignment_state="user_confirmed",
     )
@@ -2756,21 +2781,168 @@ def confirm_all_person_suggestions(
         conn, asset_ids, sync_search_threshold
     )
 
+    action_type = "confirm_all_suggestions" if face_ids is None else "confirm_suggestions"
     batch_uuid = uuid.uuid4().hex
     _record_audit_snapshot(
         conn,
         batch_uuid=batch_uuid,
         db_action="confirm_face",
-        action_type="confirm_all_suggestions",
+        action_type=action_type,
         snapshot=snapshot,
-        after_summary={"person_id": person_id, "confirmed_count": len(face_ids)},
+        after_summary={"person_id": person_id, "confirmed_count": len(matched_face_ids)},
         target_person_id=person_id,
     )
+    person_summary = _get_person_summary_row(conn, person_id)
     return {
-        "confirmed_count": len(face_ids),
+        "confirmed_count": len(matched_face_ids),
+        "confirmed_face_ids": matched_face_ids,
         "batch_uuid": batch_uuid,
+        "person": person_summary,
         "changed_asset_ids": changed_asset_ids,
         "deferred_search_asset_ids": deferred_search_asset_ids,
+    }
+
+
+def confirm_all_person_suggestions(
+    conn: sqlite3.Connection,
+    person_id: int,
+    *,
+    sync_search_threshold: int | None = None,
+) -> dict[str, Any]:
+    """Confirm all pending auto_suggested faces for a person in one undoable batch."""
+    return confirm_person_suggestions(
+        conn,
+        person_id,
+        face_ids=None,
+        sync_search_threshold=sync_search_threshold,
+    )
+
+
+def reject_person_suggestions(
+    conn: sqlite3.Connection,
+    person_id: int,
+    face_ids: Sequence[int] | None = None,
+    *,
+    sync_search_threshold: int | None = None,
+) -> dict[str, Any]:
+    """Reject selected (or all, if face_ids is None) pending suggestions with negative constraints & undo."""
+    if conn.execute("SELECT 1 FROM people WHERE id = ?", (person_id,)).fetchone() is None:
+        raise ValueError(f"Person {person_id} not found")
+
+    rows: list[sqlite3.Row] = []
+    if face_ids is None:
+        rows = conn.execute(
+            """
+            SELECT id, asset_id FROM face_detections
+            WHERE suggested_person_id = ? AND assignment_state = 'auto_suggested'
+            ORDER BY id ASC
+            """,
+            (person_id,),
+        ).fetchall()
+    else:
+        dedup_ids = sorted({int(fid) for fid in face_ids})
+        if dedup_ids:
+            for chunk in _chunked(dedup_ids):
+                ph = ",".join("?" for _ in chunk)
+                rows.extend(
+                    conn.execute(
+                        f"""
+                        SELECT id, asset_id FROM face_detections
+                        WHERE suggested_person_id = ?
+                          AND assignment_state = 'auto_suggested'
+                          AND id IN ({ph})
+                        ORDER BY id ASC
+                        """,
+                        [person_id, *chunk],
+                    ).fetchall()
+                )
+
+    if not rows:
+        person_summary = _get_person_summary_row(conn, person_id)
+        return {
+            "rejected_count": 0,
+            "rejected_face_ids": [],
+            "batch_uuid": None,
+            "person": person_summary,
+            "changed_asset_ids": [],
+            "deferred_search_asset_ids": [],
+        }
+
+    matched_face_ids = [int(r["id"]) for r in rows]
+
+    existing_neg_ids: set[int] = set()
+    for chunk in _chunked(matched_face_ids):
+        ph = ",".join("?" for _ in chunk)
+        for nr in conn.execute(
+            f"""
+            SELECT face_id FROM person_negative_constraints
+            WHERE rejected_person_id = ? AND face_id IN ({ph})
+            """,
+            [person_id, *chunk],
+        ).fetchall():
+            existing_neg_ids.add(int(nr["face_id"]))
+
+    added_neg = [[fid, person_id] for fid in matched_face_ids if fid not in existing_neg_ids]
+
+    snapshot = {
+        "faces": _snapshot_faces(conn, matched_face_ids),
+        "people": _snapshot_people(conn, [person_id]),
+        "created_person_ids": [],
+        "clusters": [],
+        "added_negative_constraints": added_neg,
+        "removed_negative_constraints": [],
+    }
+
+    conn.executemany(
+        """
+        INSERT OR IGNORE INTO person_negative_constraints (face_id, rejected_person_id)
+        VALUES (?, ?)
+        """,
+        [(fid, person_id) for fid in matched_face_ids],
+    )
+
+    for chunk in _chunked(matched_face_ids):
+        ph = ",".join("?" for _ in chunk)
+        conn.execute(
+            f"""
+            UPDATE face_detections
+            SET suggested_person_id = NULL,
+                suggestion_confidence = NULL,
+                assignment_state = 'user_rejected',
+                assignment_confidence = NULL,
+                is_exemplar = 0,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id IN ({ph})
+            """,
+            chunk,
+        )
+
+    _bulk_update_vec_faces_uniform(
+        conn,
+        matched_face_ids,
+        person_id=None,
+        assignment_state="user_rejected",
+    )
+
+    action_type = "reject_all_suggestions" if face_ids is None else "reject_suggestions"
+    batch_uuid = uuid.uuid4().hex
+    _record_audit_snapshot(
+        conn,
+        batch_uuid=batch_uuid,
+        db_action="reject_face",
+        action_type=action_type,
+        snapshot=snapshot,
+        after_summary={"person_id": person_id, "rejected_count": len(matched_face_ids)},
+        target_person_id=person_id,
+    )
+    person_summary = _get_person_summary_row(conn, person_id)
+    return {
+        "rejected_count": len(matched_face_ids),
+        "rejected_face_ids": matched_face_ids,
+        "batch_uuid": batch_uuid,
+        "person": person_summary,
+        "changed_asset_ids": [],
+        "deferred_search_asset_ids": [],
     }
 
 

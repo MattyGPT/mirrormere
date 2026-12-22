@@ -36,6 +36,7 @@ import { formatUndoAction } from '../utils/labels';
 
 const UNNAMED_GROUPS_PAGE_SIZE = 24;
 const HIDDEN_GROUPS_PAGE_SIZE = 24;
+const SUGGESTIONS_INITIAL_VISIBLE = 40;
 
 function getIgnoredClusterCount(ov: PeopleOverviewResponse | null): number {
   if (!ov) return 0;
@@ -262,6 +263,11 @@ export function PeopleView({
   const [splitNameDraft, setSplitNameDraft] = useState('');
   const [splitAddNegative, setSplitAddNegative] = useState(true);
 
+  // Review Suggestions batch selection & grid expansion state
+  const [selectedSuggestionIds, setSelectedSuggestionIds] = useState<number[]>([]);
+  const [showAllSuggestions, setShowAllSuggestions] = useState(false);
+  const lastSelectedSuggestionIdRef = useRef<number | null>(null);
+
   // Progressive pagination for Unnamed Face Groups (prevents mounting thousands of face <img>s at once)
   const [visibleClusterCount, setVisibleClusterCount] = useState(UNNAMED_GROUPS_PAGE_SIZE);
   const overviewScrollRef = useRef<HTMLDivElement | null>(null);
@@ -448,6 +454,8 @@ export function PeopleView({
       setRenameDraft(detailRes.name);
       setSelectedFaceIds([]);
       setSplitNameDraft('');
+      setSelectedSuggestionIds([]);
+      lastSelectedSuggestionIdRef.current = null;
     } catch {
       setPersonDetail(null);
       setPersonAssets([]);
@@ -486,6 +494,9 @@ export function PeopleView({
   }, [initialPersonId]);
 
   useEffect(() => {
+    setShowAllSuggestions(false);
+    setSelectedSuggestionIds([]);
+    lastSelectedSuggestionIdRef.current = null;
     if (selectedPersonId !== null) {
       void loadPersonDetail(selectedPersonId);
     } else {
@@ -1165,17 +1176,205 @@ export function PeopleView({
     }
   };
 
-  const handleConfirmAllSuggestions = async () => {
+  const handleToggleSuggestionSelect = useCallback(
+    (faceId: number, shiftKey: boolean) => {
+      const allSuggestions = personDetail?.suggestions ?? [];
+      if (shiftKey && lastSelectedSuggestionIdRef.current !== null) {
+        const anchorIdx = allSuggestions.findIndex(
+          (f) => f.id === lastSelectedSuggestionIdRef.current,
+        );
+        const targetIdx = allSuggestions.findIndex((f) => f.id === faceId);
+        if (anchorIdx >= 0 && targetIdx >= 0) {
+          const start = Math.min(anchorIdx, targetIdx);
+          const end = Math.max(anchorIdx, targetIdx);
+          const rangeIds = allSuggestions.slice(start, end + 1).map((f) => f.id);
+          setSelectedSuggestionIds((prev) => {
+            const merged = new Set(prev);
+            for (const id of rangeIds) merged.add(id);
+            return Array.from(merged);
+          });
+          lastSelectedSuggestionIdRef.current = faceId;
+          return;
+        }
+      }
+      setSelectedSuggestionIds((prev) =>
+        prev.includes(faceId) ? prev.filter((id) => id !== faceId) : [...prev, faceId],
+      );
+      lastSelectedSuggestionIdRef.current = faceId;
+    },
+    [personDetail?.suggestions],
+  );
+
+  const handleSelectAllSuggestions = useCallback(() => {
     if (!personDetail) return;
-    setBusy('confirm-all');
+    setSelectedSuggestionIds(personDetail.suggestions.map((f) => f.id));
+    lastSelectedSuggestionIdRef.current =
+      personDetail.suggestions[personDetail.suggestions.length - 1]?.id ?? null;
+  }, [personDetail]);
+
+  const handleClearSuggestionSelection = useCallback(() => {
+    setSelectedSuggestionIds([]);
+    lastSelectedSuggestionIdRef.current = null;
+  }, []);
+
+  const runSuggestionBatchAction = async (
+    mode: 'confirm' | 'reject',
+    faceIds: number[] | null,
+  ) => {
+    if (!personDetail) return;
+    const personId = personDetail.id;
+    const targetIds =
+      faceIds === null ? personDetail.suggestions.map((f) => f.id) : faceIds;
+    if (targetIds.length === 0) return;
+
+    const targetSet = new Set(targetIds);
+    const removedCount = personDetail.suggestions.filter((f) => targetSet.has(f.id)).length;
+    const prevDetail = personDetail;
+    const prevSelected = selectedSuggestionIds;
+    const prevOverview = overviewRef.current;
+
+    // 0ms optimistic removal from Review Suggestions + live count updates
+    setSelectedSuggestionIds((prev) => prev.filter((id) => !targetSet.has(id)));
+    if (lastSelectedSuggestionIdRef.current !== null && targetSet.has(lastSelectedSuggestionIdRef.current)) {
+      lastSelectedSuggestionIdRef.current = null;
+    }
+    setPersonDetail((prev) => {
+      if (!prev || prev.id !== personId) return prev;
+      return {
+        ...prev,
+        suggestions: prev.suggestions.filter((f) => !targetSet.has(f.id)),
+        suggestion_count: Math.max(0, prev.suggestion_count - removedCount),
+        face_count: mode === 'confirm' ? prev.face_count + removedCount : prev.face_count,
+      };
+    });
+    commitOverviewUpdate((prev) => ({
+      ...prev,
+      people: prev.people.map((p) =>
+        p.id === personId
+          ? {
+              ...p,
+              suggestion_count: Math.max(0, p.suggestion_count - removedCount),
+              face_count: mode === 'confirm' ? p.face_count + removedCount : p.face_count,
+            }
+          : p,
+      ),
+      stats: {
+        ...prev.stats,
+        suggested_faces: Math.max(0, prev.stats.suggested_faces - removedCount),
+        assigned_faces:
+          mode === 'confirm'
+            ? prev.stats.assigned_faces + removedCount
+            : prev.stats.assigned_faces,
+      },
+    }));
+
+    const busyKey = `${mode}-${faceIds === null ? 'all' : 'selected'}`;
+    setBusy(busyKey);
+    inFlightMutationsRef.current += 1;
     try {
-      const res = await apiClient.confirmAllPersonSuggestions(personDetail.id);
-      showToast(`Confirmed ${res.confirmed_count} suggestions (Ctrl+Z to undo)`);
-      await Promise.all([loadOverview(), loadPersonDetail(personDetail.id)]);
+      if (mode === 'confirm') {
+        const res =
+          faceIds === null
+            ? await apiClient.confirmAllPersonSuggestions(personId)
+            : await apiClient.confirmPersonSuggestions(personId, targetIds);
+        const count = res.confirmed_count;
+        if (res.person) {
+          const updatedPerson = res.person;
+          setPersonDetail((prev) =>
+            prev && prev.id === personId
+              ? {
+                  ...prev,
+                  face_count: updatedPerson.face_count,
+                  asset_count: updatedPerson.asset_count,
+                  suggestion_count: updatedPerson.suggestion_count,
+                }
+              : prev,
+          );
+          commitOverviewUpdate((prev) => ({
+            ...prev,
+            people: upsertPersonForFilter(prev.people, updatedPerson, entityFilter),
+            latest_undo_batch_uuid: res.batch_uuid ?? prev.latest_undo_batch_uuid,
+          }));
+        } else if (res.batch_uuid) {
+          commitOverviewUpdate((prev) => ({
+            ...prev,
+            latest_undo_batch_uuid: res.batch_uuid ?? prev.latest_undo_batch_uuid,
+          }));
+        }
+        showToast(
+          `Confirmed ${count} suggestion${count === 1 ? '' : 's'} (Ctrl+Z to undo)`,
+        );
+        // Refresh photos & recent_faces quietly in background so confirmed faces appear in Photos/Faces tabs
+        void Promise.all([
+          apiClient.getPerson(personId),
+          apiClient.getPersonAssets(personId, { limit: 120 }),
+        ])
+          .then(([freshDetail, freshAssets]) => {
+            setPersonDetail((prev) => (prev && prev.id === personId ? freshDetail : prev));
+            setPersonAssets(freshAssets.items ?? []);
+          })
+          .catch(() => {});
+      } else {
+        const res = await apiClient.rejectPersonSuggestions(
+          personId,
+          faceIds === null ? undefined : targetIds,
+        );
+        const count = res.rejected_count;
+        if (res.person) {
+          const updatedPerson = res.person;
+          setPersonDetail((prev) =>
+            prev && prev.id === personId
+              ? {
+                  ...prev,
+                  face_count: updatedPerson.face_count,
+                  asset_count: updatedPerson.asset_count,
+                  suggestion_count: updatedPerson.suggestion_count,
+                }
+              : prev,
+          );
+          commitOverviewUpdate((prev) => ({
+            ...prev,
+            people: upsertPersonForFilter(prev.people, updatedPerson, entityFilter),
+            latest_undo_batch_uuid: res.batch_uuid ?? prev.latest_undo_batch_uuid,
+          }));
+        } else if (res.batch_uuid) {
+          commitOverviewUpdate((prev) => ({
+            ...prev,
+            latest_undo_batch_uuid: res.batch_uuid ?? prev.latest_undo_batch_uuid,
+          }));
+        }
+        showToast(
+          `Rejected ${count} suggestion${count === 1 ? '' : 's'} — won't suggest again (Ctrl+Z to undo)`,
+        );
+      }
+    } catch (err) {
+      // Clean rollback on failure
+      setPersonDetail((prev) => (prev && prev.id === personId ? prevDetail : prev));
+      setSelectedSuggestionIds(prevSelected);
+      if (prevOverview) {
+        overviewRef.current = prevOverview;
+        setOverview(prevOverview);
+      }
+      showToast(
+        formatPeopleError(
+          err,
+          mode === 'confirm' ? 'Failed to confirm suggestions' : 'Failed to reject suggestions',
+        ).text,
+        'error',
+      );
     } finally {
       setBusy(null);
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      flushPendingSilentRefresh();
     }
   };
+
+  const handleConfirmAllSuggestions = () => runSuggestionBatchAction('confirm', null);
+  const handleConfirmSelectedSuggestions = () =>
+    runSuggestionBatchAction('confirm', selectedSuggestionIds);
+  const handleRejectSelectedSuggestions = () =>
+    runSuggestionBatchAction('reject', selectedSuggestionIds);
+  const handleRejectAllSuggestions = () => runSuggestionBatchAction('reject', null);
 
   const handlePinExemplar = async (faceId: number, setAsCover = false) => {
     if (!personDetail) return;
@@ -1430,97 +1629,231 @@ export function PeopleView({
             </div>
           ) : (
             <>
-              {/* Review Suggestions Ribbon */}
-              {personDetail && personDetail.suggestions.length > 0 && (
-                <section
-                  data-testid="suggestions-ribbon"
-                  className="border border-[var(--mm-warning)]/40 bg-[var(--mm-warning)]/8 p-3.5 mm-radius space-y-3"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Sparkles className="w-4 h-4 text-[var(--mm-warning)]" />
-                      <h2 className="text-xs font-semibold">
-                        Review Suggestions ({personDetail.suggestions.length})
-                      </h2>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={busy === 'confirm-all'}
-                      onClick={() => void handleConfirmAllSuggestions()}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-[var(--mm-success)] text-[#11121a] hover:opacity-90 mm-radius disabled:opacity-50"
-                    >
-                      <CheckCheck className="w-3.5 h-3.5" />
-                      <span>Confirm All</span>
-                    </button>
-                  </div>
+              {/* Review Suggestions Multi-Row Grid with Batch Selection & Actions */}
+              {personDetail && personDetail.suggestions.length > 0 && (() => {
+                const totalSuggestions = personDetail.suggestions.length;
+                const visibleSuggestions = showAllSuggestions
+                  ? personDetail.suggestions
+                  : personDetail.suggestions.slice(0, SUGGESTIONS_INITIAL_VISIBLE);
+                const hiddenSuggestionCount = Math.max(
+                  0,
+                  totalSuggestions - visibleSuggestions.length,
+                );
+                const validSelectedIds = selectedSuggestionIds.filter((id) =>
+                  personDetail.suggestions.some((f) => f.id === id),
+                );
+                const selectedCount = validSelectedIds.length;
+                const allSelected = selectedCount === totalSuggestions && totalSuggestions > 0;
 
-                  <div className="flex items-center gap-3 overflow-x-auto pb-1">
-                    {personDetail.suggestions.map((face, faceIdx) => (
-                      <div
-                        key={face.id}
-                        data-testid={`suggestion-face-${face.id}`}
-                        className="w-28 shrink-0 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] mm-radius overflow-hidden"
-                      >
+                return (
+                  <section
+                    data-testid="suggestions-ribbon"
+                    className="border border-[var(--mm-warning)]/40 bg-[var(--mm-warning)]/8 p-3.5 mm-radius space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Sparkles className="w-4 h-4 text-[var(--mm-warning)]" />
+                        <h2 className="text-xs font-semibold">
+                          Review Suggestions ({totalSuggestions})
+                        </h2>
+                        {selectedCount > 0 && (
+                          <span
+                            data-testid="suggestions-selected-count"
+                            className="px-1.5 py-0.5 text-[10px] font-mono-tabular font-medium rounded border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]"
+                          >
+                            {selectedCount} selected
+                          </span>
+                        )}
+                        {hiddenSuggestionCount > 0 && (
+                          <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+                            Showing {visibleSuggestions.length} of {totalSuggestions}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {!allSelected && (
+                          <button
+                            type="button"
+                            data-testid="suggestions-select-all-btn"
+                            disabled={busy !== null}
+                            onClick={handleSelectAllSuggestions}
+                            className="px-2 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+                          >
+                            Select All
+                          </button>
+                        )}
+
+                        {selectedCount > 0 && (
+                          <>
+                            <button
+                              type="button"
+                              data-testid="confirm-selected-suggestions-btn"
+                              disabled={busy !== null}
+                              onClick={() => void handleConfirmSelectedSuggestions()}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-[var(--mm-success)] text-[#11121a] hover:opacity-90 mm-radius disabled:opacity-50"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Confirm Selected ({selectedCount})</span>
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="reject-selected-suggestions-btn"
+                              disabled={busy !== null}
+                              onClick={() => void handleRejectSelectedSuggestions()}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-danger)]/60 bg-[var(--mm-danger)]/15 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/25 mm-radius disabled:opacity-50"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              <span>Reject Selected ({selectedCount})</span>
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="suggestions-clear-selection-btn"
+                              disabled={busy !== null}
+                              onClick={handleClearSuggestionSelection}
+                              className="px-2 py-1 text-[11px] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+                            >
+                              Clear
+                            </button>
+                          </>
+                        )}
+
                         <button
                           type="button"
-                          data-testid={`suggestion-face-thumb-${face.id}`}
-                          onClick={() =>
-                            openFaceContext(
-                              personDetail.suggestions,
-                              faceIdx,
-                              `${personDetail.name} · Suggestions`,
-                            )
-                          }
-                          title="Click to view full photo in context"
-                          aria-label={`View photo in context for suggested face ${face.id}`}
-                          className="relative block w-28 h-28 bg-[var(--mm-bg)] cursor-pointer overflow-hidden hover:ring-2 hover:ring-inset hover:ring-[var(--mm-accent)] focus:outline-none focus:ring-2 focus:ring-inset focus:ring-[var(--mm-accent)] transition group"
+                          data-testid="confirm-all-suggestions-btn"
+                          disabled={busy !== null}
+                          onClick={() => void handleConfirmAllSuggestions()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-[var(--mm-success)] text-[#11121a] hover:opacity-90 mm-radius disabled:opacity-50"
                         >
-                          {face.crop_url ? (
-                            <img
-                              src={face.crop_url}
-                              alt={`Suggested face ${face.id}`}
-                              loading="lazy"
-                              decoding="async"
-                              className="w-full h-full object-cover group-hover:scale-105 transition-transform"
-                            />
-                          ) : (
-                            <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
-                              Face #{face.id}
-                            </div>
-                          )}
-                          {face.suggestion_confidence !== null && (
-                            <span className="absolute bottom-1 right-1 px-1 py-0.5 text-[10px] font-mono-tabular bg-black/75 text-[var(--mm-warning)] rounded">
-                              {Math.round(face.suggestion_confidence * 100)}%
-                            </span>
-                          )}
+                          <CheckCheck className="w-3.5 h-3.5" />
+                          <span>Confirm All ({totalSuggestions})</span>
                         </button>
-                        <div className="grid grid-cols-2 divide-x divide-[var(--mm-border)] border-t border-[var(--mm-border)]">
-                          <button
-                            type="button"
-                            disabled={busy !== null}
-                            onClick={() => void handleConfirmSuggestion(face.id)}
-                            aria-label={`Confirm suggestion ${face.id}`}
-                            title="Confirm"
-                            className="py-1.5 flex items-center justify-center text-[var(--mm-success)] hover:bg-[var(--mm-success)]/15"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy !== null}
-                            onClick={() => void handleRejectFace(face.id)}
-                            aria-label={`Not This Person ${face.id}`}
-                            title="Not This Person (won't suggest again)"
-                            className="py-1.5 flex items-center justify-center text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
+
+                        <button
+                          type="button"
+                          data-testid="reject-all-suggestions-btn"
+                          disabled={busy !== null}
+                          onClick={() => void handleRejectAllSuggestions()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-danger)]/50 bg-[var(--mm-bg)] text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15 mm-radius disabled:opacity-50"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          <span>Reject All ({totalSuggestions})</span>
+                        </button>
                       </div>
-                    ))}
-                  </div>
-                </section>
-              )}
+                    </div>
+
+                    <div
+                      data-testid="suggestions-grid"
+                      className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10 gap-2.5"
+                    >
+                      {visibleSuggestions.map((face, faceIdx) => {
+                        const isSelected = selectedSuggestionIds.includes(face.id);
+                        return (
+                          <div
+                            key={face.id}
+                            data-testid={`suggestion-face-${face.id}`}
+                            className={`border bg-[var(--mm-bg-elevated)] mm-radius overflow-hidden transition-colors ${
+                              isSelected
+                                ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)]/70'
+                                : 'border-[var(--mm-border)]'
+                            }`}
+                          >
+                            <div className="relative aspect-square bg-[var(--mm-bg)]">
+                              <button
+                                type="button"
+                                data-testid={`suggestion-face-thumb-${face.id}`}
+                                onClick={() =>
+                                  openFaceContext(
+                                    personDetail.suggestions,
+                                    faceIdx,
+                                    `${personDetail.name} · Suggestions`,
+                                  )
+                                }
+                                title="Click to view full photo in context"
+                                aria-label={`View photo in context for suggested face ${face.id}`}
+                                className="relative block w-full h-full bg-[var(--mm-bg)] cursor-pointer overflow-hidden hover:ring-2 hover:ring-inset hover:ring-[var(--mm-accent)] focus:outline-none focus:ring-2 focus:ring-inset focus:ring-[var(--mm-accent)] transition group"
+                              >
+                                {face.crop_url ? (
+                                  <img
+                                    src={face.crop_url}
+                                    alt={`Suggested face ${face.id}`}
+                                    loading="lazy"
+                                    decoding="async"
+                                    className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                                  />
+                                ) : (
+                                  <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                                    Face #{face.id}
+                                  </div>
+                                )}
+                                {face.suggestion_confidence !== null && (
+                                  <span className="pointer-events-none absolute bottom-1 right-1 px-1 py-0.5 text-[10px] font-mono-tabular bg-black/75 text-[var(--mm-warning)] rounded">
+                                    {Math.round(face.suggestion_confidence * 100)}%
+                                  </span>
+                                )}
+                              </button>
+
+                              <label
+                                onClick={(e) => e.stopPropagation()}
+                                title="Select suggestion (Shift+click for range)"
+                                className="absolute top-1.5 left-1.5 z-10 flex items-center justify-center p-0.5 rounded bg-black/55 backdrop-blur-[1px] cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  data-testid={`suggestion-checkbox-${face.id}`}
+                                  aria-label={`Select suggestion ${face.id}`}
+                                  checked={isSelected}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleToggleSuggestionSelect(face.id, e.shiftKey);
+                                  }}
+                                  onChange={() => {}}
+                                  className="w-4 h-4 accent-[var(--mm-accent)] cursor-pointer"
+                                />
+                              </label>
+                            </div>
+                            <div className="grid grid-cols-2 divide-x divide-[var(--mm-border)] border-t border-[var(--mm-border)]">
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => void handleConfirmSuggestion(face.id)}
+                                aria-label={`Confirm suggestion ${face.id}`}
+                                title="Confirm"
+                                className="py-1.5 flex items-center justify-center text-[var(--mm-success)] hover:bg-[var(--mm-success)]/15"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => void handleRejectFace(face.id)}
+                                aria-label={`Not This Person ${face.id}`}
+                                title="Not This Person (won't suggest again)"
+                                className="py-1.5 flex items-center justify-center text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {hiddenSuggestionCount > 0 && (
+                      <div className="flex justify-center pt-1">
+                        <button
+                          type="button"
+                          data-testid="suggestions-show-all-btn"
+                          onClick={() => setShowAllSuggestions(true)}
+                          className="px-4 py-1.5 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius transition-colors"
+                        >
+                          Show All ({totalSuggestions})
+                        </button>
+                      </div>
+                    )}
+                  </section>
+                );
+              })()}
 
               {/* Sub-tab 1: Photos */}
               {detailTab === 'photos' && (

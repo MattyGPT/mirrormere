@@ -649,7 +649,16 @@ export interface PersonSplitResponse {
 
 export interface ConfirmAllSuggestionsResponse {
   confirmed_count: number;
-  batch_uuid: string;
+  confirmed_face_ids?: number[];
+  batch_uuid: string | null;
+  person?: PersonSummaryOut | null;
+}
+
+export interface RejectSuggestionsResponse {
+  rejected_count: number;
+  rejected_face_ids?: number[];
+  batch_uuid: string | null;
+  person?: PersonSummaryOut | null;
 }
 
 export interface UndoFaceActionResponse {

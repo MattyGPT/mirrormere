@@ -860,6 +860,10 @@ class FaceRejectRequest(BaseModel):
     person_id: int | None = None
 
 
+class PersonSuggestionsBatchRequest(BaseModel):
+    face_ids: list[int] | None = None
+
+
 class PersonMergeRequest(BaseModel):
     source_person_ids: list[int] = Field(min_length=1)
     target_person_id: int

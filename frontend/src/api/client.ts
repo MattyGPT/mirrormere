@@ -72,6 +72,7 @@ import type {
   PickDirectoryRequest,
   PickDirectoryResponse,
   PipelineStatusResponse,
+  RejectSuggestionsResponse,
   RenderVersionRequest,
   RenderVersionResponse,
   SearchFacetsResponse,
@@ -719,6 +720,32 @@ export const apiClient = {
     return request<ConfirmAllSuggestionsResponse>(
       `/api/people/${encodeURIComponent(String(personId))}/suggestions/confirm-all`,
       { method: 'POST' },
+    );
+  },
+
+  async confirmPersonSuggestions(
+    personId: number,
+    faceIds?: number[],
+  ): Promise<ConfirmAllSuggestionsResponse> {
+    return request<ConfirmAllSuggestionsResponse>(
+      `/api/people/${encodeURIComponent(String(personId))}/suggestions/confirm`,
+      {
+        method: 'POST',
+        body: JSON.stringify(faceIds !== undefined ? { face_ids: faceIds } : {}),
+      },
+    );
+  },
+
+  async rejectPersonSuggestions(
+    personId: number,
+    faceIds?: number[],
+  ): Promise<RejectSuggestionsResponse> {
+    return request<RejectSuggestionsResponse>(
+      `/api/people/${encodeURIComponent(String(personId))}/suggestions/reject`,
+      {
+        method: 'POST',
+        body: JSON.stringify(faceIds !== undefined ? { face_ids: faceIds } : {}),
+      },
     );
   },
 

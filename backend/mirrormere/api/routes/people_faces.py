@@ -29,6 +29,7 @@ from mirrormere.models import (
     PersonDetailOut,
     PersonMergeRequest,
     PersonSplitRequest,
+    PersonSuggestionsBatchRequest,
     PersonSummaryOut,
     PersonUpdateRequest,
     UndoRequest,
@@ -580,6 +581,92 @@ def pin_person_exemplar_endpoint(
     return result["person"]
 
 
+@router.post("/api/people/{person_id}/suggestions/confirm")
+def confirm_person_suggestions_endpoint(
+    request: Request,
+    person_id: int,
+    background_tasks: BackgroundTasks,
+    body: PersonSuggestionsBatchRequest | None = None,
+) -> dict[str, Any]:
+    """Confirm selected (or all, when face_ids omitted) pending suggestions in one atomic undoable batch."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+    face_ids = body.face_ids if body is not None else None
+    changed: list[int] = []
+    deferred: list[int] = []
+    try:
+        with db.write_tx() as conn:
+            result = faces_q.confirm_person_suggestions(
+                conn,
+                person_id,
+                face_ids=face_ids,
+                sync_search_threshold=_INLINE_SEARCH_SYNC_LIMIT,
+            )
+            changed = _enqueue_text_embeds(conn, result.get("changed_asset_ids", []))
+            deferred = list(result.get("deferred_search_asset_ids", []))
+    except ValueError as exc:
+        _raise_for_value_error(exc)
+
+    if result["confirmed_count"] > 0:
+        _post_face_mutation(
+            db,
+            hub,
+            background_tasks,
+            action="confirm_suggestions" if face_ids is not None else "confirm_all_suggestions",
+            person_id=person_id,
+            changed_asset_ids=changed,
+            deferred_asset_ids=deferred,
+        )
+    person_out = result.get("person")
+    return {
+        "confirmed_count": result["confirmed_count"],
+        "confirmed_face_ids": result.get("confirmed_face_ids", []),
+        "batch_uuid": result["batch_uuid"],
+        "person": person_out.model_dump() if person_out is not None else None,
+    }
+
+
+@router.post("/api/people/{person_id}/suggestions/reject")
+def reject_person_suggestions_endpoint(
+    request: Request,
+    person_id: int,
+    background_tasks: BackgroundTasks,
+    body: PersonSuggestionsBatchRequest | None = None,
+) -> dict[str, Any]:
+    """Reject selected (or all, when face_ids omitted) pending suggestions with negative constraints & undo."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+    face_ids = body.face_ids if body is not None else None
+    try:
+        with db.write_tx() as conn:
+            result = faces_q.reject_person_suggestions(
+                conn,
+                person_id,
+                face_ids=face_ids,
+                sync_search_threshold=_INLINE_SEARCH_SYNC_LIMIT,
+            )
+    except ValueError as exc:
+        _raise_for_value_error(exc)
+
+    if result["rejected_count"] > 0:
+        _post_face_mutation(
+            db,
+            hub,
+            background_tasks,
+            action="reject_suggestions" if face_ids is not None else "reject_all_suggestions",
+            person_id=person_id,
+            changed_asset_ids=[],
+            deferred_asset_ids=[],
+        )
+    person_out = result.get("person")
+    return {
+        "rejected_count": result["rejected_count"],
+        "rejected_face_ids": result.get("rejected_face_ids", []),
+        "batch_uuid": result["batch_uuid"],
+        "person": person_out.model_dump() if person_out is not None else None,
+    }
+
+
 @router.post("/api/people/{person_id}/suggestions/confirm-all")
 def confirm_all_person_suggestions_endpoint(
     request: Request,
@@ -603,18 +690,22 @@ def confirm_all_person_suggestions_endpoint(
     except ValueError as exc:
         _raise_for_value_error(exc)
 
-    _post_face_mutation(
-        db,
-        hub,
-        background_tasks,
-        action="confirm_all_suggestions",
-        person_id=person_id,
-        changed_asset_ids=changed,
-        deferred_asset_ids=deferred,
-    )
+    if result["confirmed_count"] > 0:
+        _post_face_mutation(
+            db,
+            hub,
+            background_tasks,
+            action="confirm_all_suggestions",
+            person_id=person_id,
+            changed_asset_ids=changed,
+            deferred_asset_ids=deferred,
+        )
+    person_out = result.get("person")
     return {
         "confirmed_count": result["confirmed_count"],
+        "confirmed_face_ids": result.get("confirmed_face_ids", []),
         "batch_uuid": result["batch_uuid"],
+        "person": person_out.model_dump() if person_out is not None else None,
     }
 
 
