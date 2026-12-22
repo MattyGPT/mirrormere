@@ -79,7 +79,8 @@ ARCFACE_REF_LMK_112 = np.array(
 )
 
 _ENGINE_LOCK = threading.Lock()
-_ENGINE_CACHE: dict[tuple[str, int], ONNXFaceEngine] = {}
+_ENGINE_CACHE: dict[tuple[str, int], list[ONNXFaceEngine]] = {}
+_ENGINE_RR = 0
 _LMK106_LOCK = threading.Lock()
 _LMK106_CACHE: dict[str, ort.InferenceSession] = {}
 _CROP_LOCKS_GUARD = threading.Lock()
@@ -486,15 +487,40 @@ class ONNXFaceEngine:
         return results
 
 
-def _get_default_face_engine(config: BootstrapConfig, intra_op_threads: int) -> ONNXFaceEngine:
+def _get_default_face_engine(
+    config: BootstrapConfig,
+    intra_op_threads: int,
+    *,
+    pool_size: int = 1,
+) -> ONNXFaceEngine:
+    """Return a CPU-only ONNXFaceEngine from a bounded round-robin pool (0 MiB VRAM).
+
+    Evicts stale thread-count entries for the same `models_dir` so adaptive switching
+    between baseline and boosted thread counts never retains duplicate ORT sessions in RAM.
+    """
+    global _ENGINE_RR
     models_dir = config.data_dir / "models" / "buffalo_l"
-    key = (str(models_dir.resolve()), max(1, int(intra_op_threads)))
+    resolved_dir = str(models_dir.resolve())
+    threads = max(1, int(intra_op_threads))
+    target_pool = max(1, min(4, int(pool_size)))
+    key = (resolved_dir, threads)
     with _ENGINE_LOCK:
-        cached = _ENGINE_CACHE.get(key)
-        if cached is None:
-            cached = ONNXFaceEngine(models_dir, intra_op_threads=key[1])
-            _ENGINE_CACHE[key] = cached
-        return cached
+        stale_keys = [k for k in _ENGINE_CACHE if k[0] == resolved_dir and k != key]
+        for sk in stale_keys:
+            _ENGINE_CACHE.pop(sk, None)
+
+        pool = _ENGINE_CACHE.get(key)
+        if pool is None:
+            pool = []
+            _ENGINE_CACHE[key] = pool
+        if len(pool) > target_pool:
+            del pool[target_pool:]
+        while len(pool) < target_pool:
+            pool.append(ONNXFaceEngine(models_dir, intra_op_threads=threads))
+
+        idx = _ENGINE_RR % len(pool)
+        _ENGINE_RR += 1
+        return pool[idx]
 
 
 def _compute_crop_laplacian_var(rgb_image: np.ndarray, face: DetectedFace) -> float:
@@ -1217,6 +1243,8 @@ def process_face_detect(
     asset_id: int,
     *,
     face_engine: FaceEngine | None = None,
+    intra_op_threads_override: int | None = None,
+    engine_pool_size: int = 1,
     enqueue_downstream: bool = True,
 ) -> dict[str, Any]:
     """Detect faces on an asset's vlm_1024 proxy, store embeddings/crops, and incrementally match."""
@@ -1241,10 +1269,19 @@ def process_face_detect(
         pil_rgb = im.convert("RGB")
         rgb_np = np.asarray(pil_rgb, dtype=np.uint8)
 
+    effective_threads = (
+        max(1, int(intra_op_threads_override))
+        if intra_op_threads_override is not None
+        else thresholds["cpu_threads"]
+    )
     engine = (
         face_engine
         if face_engine is not None
-        else _get_default_face_engine(config, thresholds["cpu_threads"])
+        else _get_default_face_engine(
+            config,
+            effective_threads,
+            pool_size=engine_pool_size,
+        )
     )
     detections = engine.detect_and_embed(rgb_np)
 

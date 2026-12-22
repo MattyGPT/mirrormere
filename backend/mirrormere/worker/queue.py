@@ -72,6 +72,8 @@ class JobExecutionContext:
     ocr_engine: Callable[[Any], Any] | None = None
     video_transcriber: Callable[[Path], Any] | None = None
     face_engine: FaceEngine | None = None
+    face_intra_op_threads_override: int | None = None
+    face_engine_pool_size: int = 1
     pet_engine: PetEngine | None = None
     cloud_transport: CloudTransport | None = None
 
@@ -220,6 +222,8 @@ def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
             ctx.config,
             asset_id,
             face_engine=ctx.face_engine,
+            intra_op_threads_override=ctx.face_intra_op_threads_override,
+            engine_pool_size=ctx.face_engine_pool_size,
             enqueue_downstream=bool(payload.get("enqueue_downstream", True)),
         )
         return

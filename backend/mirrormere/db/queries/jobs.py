@@ -21,6 +21,9 @@ from mirrormere.models import (
 NO_RETRY_BURN_CODES = frozenset({"LLAMA_OFFLINE", "LLAMA_BUSY", "LLAMA_MODEL_MISMATCH"})
 CIRCUIT_TRIP_CODES = frozenset({"LLAMA_OFFLINE", "LLAMA_MODEL_MISMATCH"})
 
+WORKER_EFFECTIVE_CONCURRENCY_KEY = "worker_effective_concurrency"
+WORKER_EFFECTIVE_CONCURRENCY_TTL_MS = 60_000
+
 
 def current_time_ms() -> int:
     """Return current Unix epoch time in milliseconds."""
@@ -715,12 +718,108 @@ def set_lane_concurrency(conn: sqlite3.Connection, lane: str, concurrency_limit:
     return cur.rowcount > 0
 
 
+def set_worker_effective_concurrency(
+    conn: sqlite3.Connection,
+    lanes: dict[str, tuple[int, int]],
+    *,
+    pid: int | None = None,
+    now_ms: int | None = None,
+    cpu_count: int | None = None,
+    cpu_budget: int | None = None,
+    on_ac_power: bool | None = None,
+) -> None:
+    """Persist live worker effective lane concurrencies without mutating baseline limits or settings_version.
+
+    `lanes` maps `lane_name -> (effective_concurrency, baseline_concurrency)`.
+    """
+    ts_ms = current_time_ms() if now_ms is None else int(now_ms)
+    payload: dict[str, Any] = {
+        "updated_at_ms": ts_ms,
+        "lanes": {
+            str(lane): {
+                "effective": max(1, int(eff)),
+                "baseline": max(1, int(base)),
+            }
+            for lane, (eff, base) in lanes.items()
+        },
+    }
+    if pid is not None:
+        payload["pid"] = int(pid)
+    if cpu_count is not None:
+        payload["cpu_count"] = int(cpu_count)
+    if cpu_budget is not None:
+        payload["cpu_budget"] = int(cpu_budget)
+    if on_ac_power is not None:
+        payload["on_ac_power"] = bool(on_ac_power)
+
+    conn.execute(
+        """
+        INSERT INTO app_settings (key, value_json, updated_at)
+        VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value_json = excluded.value_json,
+            updated_at = excluded.updated_at
+        """,
+        (WORKER_EFFECTIVE_CONCURRENCY_KEY, json.dumps(payload, separators=(",", ":"))),
+    )
+
+
+def clear_worker_effective_concurrency(conn: sqlite3.Connection) -> None:
+    """Remove persisted live worker effective concurrency state on clean shutdown."""
+    conn.execute(
+        "DELETE FROM app_settings WHERE key = ?",
+        (WORKER_EFFECTIVE_CONCURRENCY_KEY,),
+    )
+
+
+def _read_live_effective_concurrencies(
+    conn: sqlite3.Connection,
+    *,
+    now_ms: int | None = None,
+    ttl_ms: int = WORKER_EFFECTIVE_CONCURRENCY_TTL_MS,
+) -> dict[str, tuple[int, int | None]]:
+    """Return fresh live `lane -> (effective, recorded_baseline)` overrides from active worker."""
+    raw = get_setting(conn, WORKER_EFFECTIVE_CONCURRENCY_KEY)
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+
+    updated_at_ms = parsed.get("updated_at_ms")
+    if not isinstance(updated_at_ms, (int, float)):
+        return {}
+    now = current_time_ms() if now_ms is None else int(now_ms)
+    if abs(now - int(updated_at_ms)) > max(1, int(ttl_ms)):
+        return {}
+
+    raw_lanes = parsed.get("lanes")
+    if not isinstance(raw_lanes, dict):
+        return {}
+
+    result: dict[str, tuple[int, int | None]] = {}
+    for lane, entry in raw_lanes.items():
+        if isinstance(entry, dict):
+            eff_raw = entry.get("effective")
+            base_raw = entry.get("baseline")
+            if isinstance(eff_raw, (int, float)) and int(eff_raw) >= 1:
+                base_val = int(base_raw) if isinstance(base_raw, (int, float)) and int(base_raw) >= 1 else None
+                result[str(lane)] = (int(eff_raw), base_val)
+        elif isinstance(entry, (int, float)) and int(entry) >= 1:
+            result[str(lane)] = (int(entry), None)
+    return result
+
+
 def get_pipeline_status(
     conn: sqlite3.Connection,
     *,
     llama_status: LlamaStatusOut | None = None,
 ) -> PipelineStatus:
     """Return full pipeline lane states and aggregate job counts."""
+    live_effective = _read_live_effective_concurrencies(conn)
     lane_rows = conn.execute(
         """
         SELECT
@@ -758,23 +857,33 @@ def get_pipeline_status(
         """
     ).fetchall()
 
-    lanes = [
-        LaneState(
-            lane=r["lane"],
-            lane_order=int(r["lane_order"]),
-            state=r["state"],
-            concurrency_limit=int(r["concurrency_limit"]),
-            circuit_state=r["circuit_state"],
-            circuit_open_until=r["circuit_open_until"],
-            consecutive_failures=int(r["consecutive_failures"]),
-            queued=int(r["queued_cnt"]),
-            expired_queued=int(r["expired_queued_cnt"]),
-            running=int(r["running_cnt"]),
-            succeeded=int(r["succeeded_cnt"]),
-            failed=int(r["failed_cnt"]),
+    lanes: list[LaneState] = []
+    for r in lane_rows:
+        lane_name = str(r["lane"])
+        lane_state = str(r["state"])
+        db_limit = int(r["concurrency_limit"])
+        effective_limit = db_limit
+        live_entry = live_effective.get(lane_name)
+        if lane_state == "running" and live_entry is not None:
+            eff_val, recorded_base = live_entry
+            if recorded_base is None or recorded_base == db_limit:
+                effective_limit = max(1, eff_val)
+        lanes.append(
+            LaneState(
+                lane=lane_name,
+                lane_order=int(r["lane_order"]),
+                state=lane_state,
+                concurrency_limit=effective_limit,
+                circuit_state=r["circuit_state"],
+                circuit_open_until=r["circuit_open_until"],
+                consecutive_failures=int(r["consecutive_failures"]),
+                queued=int(r["queued_cnt"]),
+                expired_queued=int(r["expired_queued_cnt"]),
+                running=int(r["running_cnt"]),
+                succeeded=int(r["succeeded_cnt"]),
+                failed=int(r["failed_cnt"]),
+            )
         )
-        for r in lane_rows
-    ]
 
     totals = conn.execute(
         """
