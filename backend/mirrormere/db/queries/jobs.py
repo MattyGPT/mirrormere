@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -87,6 +88,88 @@ def enqueue_job(
         ),
     )
     return int(cur.fetchone()["id"]), True
+
+
+_BULK_JOB_CHUNK_SIZE = 450
+
+
+def enqueue_text_embed_jobs(
+    conn: sqlite3.Connection,
+    asset_ids: Iterable[int],
+    *,
+    lane: str = "ingest_fast",
+    priority: int = 80,
+    max_attempts: int = 5,
+    run_after_ms: int = 0,
+) -> list[int]:
+    """Idempotently bulk-enqueue `text_embed` jobs for many assets in batched SQL."""
+    unique_ids = list(dict.fromkeys(int(aid) for aid in asset_ids))
+    if not unique_ids:
+        return []
+
+    for start in range(0, len(unique_ids), _BULK_JOB_CHUNK_SIZE):
+        chunk = unique_ids[start : start + _BULK_JOB_CHUNK_SIZE]
+        key_by_aid = {aid: f"text_embed:{aid}" for aid in chunk}
+        keys = list(key_by_aid.values())
+        ph = ",".join("?" for _ in keys)
+
+        existing_rows = conn.execute(
+            f"""
+            SELECT id, dedupe_key, status, priority
+            FROM jobs
+            WHERE dedupe_key IN ({ph})
+              AND status IN ('queued', 'leased', 'running', 'paused')
+            """,
+            keys,
+        ).fetchall()
+        existing_by_key = {str(r["dedupe_key"]): r for r in existing_rows}
+
+        to_upgrade: list[tuple[int, int]] = []
+        to_insert: list[tuple[str, int, int, str, str, int, int]] = []
+        for aid in chunk:
+            dkey = key_by_aid[aid]
+            existing = existing_by_key.get(dkey)
+            if existing is not None:
+                if str(existing["status"]) == "queued" and int(priority) < int(existing["priority"]):
+                    to_upgrade.append((int(priority), int(existing["id"])))
+            else:
+                to_insert.append(
+                    (
+                        lane,
+                        int(priority),
+                        aid,
+                        dkey,
+                        f'{{"asset_id":{aid}}}',
+                        int(max_attempts),
+                        int(run_after_ms),
+                    )
+                )
+
+        if to_upgrade:
+            conn.executemany(
+                """
+                UPDATE jobs
+                SET priority = MIN(priority, ?),
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE id = ?
+                  AND status = 'queued'
+                """,
+                to_upgrade,
+            )
+
+        if to_insert:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO jobs (
+                    lane, job_type, priority, asset_id, approval_id,
+                    dedupe_key, payload_json, status, max_attempts, run_after
+                )
+                VALUES (?, 'text_embed', ?, ?, NULL, ?, ?, 'queued', ?, ?)
+                """,
+                to_insert,
+            )
+
+    return unique_ids
 
 
 def claim_job(

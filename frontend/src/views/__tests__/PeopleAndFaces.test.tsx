@@ -496,4 +496,89 @@ describe('Milestone 3 People & Face Management UI', () => {
     expect(await screen.findByTestId('cluster-card-62')).toBeInTheDocument();
     expect(screen.queryByTestId('load-more-clusters-btn')).not.toBeInTheDocument();
   });
+
+  it('immediately displays newly named person in Named People & Pets from POST response without blocking on getPeople refetch', async () => {
+    const getPeopleSpy = vi.spyOn(apiClient, 'getPeople').mockResolvedValue({
+      people: [],
+      clusters: [
+        {
+          id: 1,
+          entity_type: 'person',
+          face_count: 700,
+          sample_faces: [SAMPLE_FACE_UNKNOWN],
+          suggested_person_id: null,
+          suggested_person_name: null,
+          suggestion_confidence: null,
+        },
+        {
+          id: 2,
+          entity_type: 'person',
+          face_count: 15,
+          sample_faces: [{ ...SAMPLE_FACE_UNKNOWN, id: 599 }],
+          suggested_person_id: null,
+          suggested_person_name: null,
+          suggestion_confidence: null,
+        },
+      ],
+      latest_undo_batch_uuid: null,
+      stats: {
+        total_faces: 715,
+        assigned_faces: 0,
+        suggested_faces: 0,
+        unnamed_clusters: 2,
+        named_people: 0,
+      },
+    });
+
+    const elena: PersonSummaryOut = {
+      id: 42,
+      name: 'Elena',
+      entity_type: 'person',
+      face_count: 700,
+      asset_count: 685,
+      suggestion_count: 0,
+      cover_face_id: 504,
+      cover_crop_url: '/media/face/504',
+      is_favorite: false,
+      created_at: '2026-12-22T17:00:00Z',
+    };
+
+    const nameClusterSpy = vi.spyOn(apiClient, 'nameCluster').mockResolvedValue({
+      person: elena,
+      batch_uuid: 'batch-elena-700',
+    });
+    const ignoreClusterSpy = vi.spyOn(apiClient, 'ignoreCluster').mockResolvedValue({
+      batch_uuid: 'batch-ignore-2',
+    });
+    const onPeopleChanged = vi.fn();
+
+    render(<PeopleView onOpenLoupeWithAssets={vi.fn()} onPeopleChanged={onPeopleChanged} />);
+
+    // Initial mount fetches once
+    const clusterInput = await screen.findByLabelText('Name cluster 1');
+    expect(getPeopleSpy).toHaveBeenCalledTimes(1);
+
+    // Name the 700-face cluster
+    fireEvent.change(clusterInput, { target: { value: 'Elena' } });
+    fireEvent.submit(clusterInput.closest('form')!);
+
+    // Elena appears immediately in Named People & Pets and cluster #1 disappears — with ZERO extra getPeople() calls!
+    const elenaCard = await screen.findByTestId('person-card-42');
+    expect(elenaCard).toHaveTextContent('Elena');
+    expect(elenaCard).toHaveTextContent('685 photos');
+    expect(screen.queryByTestId('cluster-card-1')).not.toBeInTheDocument();
+    expect(nameClusterSpy).toHaveBeenCalledWith(1, { name: 'Elena' });
+    expect(onPeopleChanged).toHaveBeenLastCalledWith([elena]);
+    expect(getPeopleSpy).toHaveBeenCalledTimes(1);
+
+    // Ignoring cluster #2 also removes it immediately without calling getPeople()
+    const cluster2Card = screen.getByTestId('cluster-card-2');
+    fireEvent.click(within(cluster2Card).getByRole('button', { name: /Ignore/i }));
+
+    await waitFor(() => {
+      expect(ignoreClusterSpy).toHaveBeenCalledWith(2);
+      expect(screen.queryByTestId('cluster-card-2')).not.toBeInTheDocument();
+    });
+    expect(getPeopleSpy).toHaveBeenCalledTimes(1);
+  });
 });

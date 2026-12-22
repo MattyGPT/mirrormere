@@ -18,6 +18,7 @@ VALID_SSE_EVENTS = frozenset(
         "theme_updated",
         "pipeline_progress",
         "asset_updated",
+        "people_updated",
         "scan_progress",
         "settings_updated",
     }

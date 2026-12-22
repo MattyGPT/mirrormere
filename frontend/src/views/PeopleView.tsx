@@ -32,6 +32,31 @@ import { formatUndoAction } from '../utils/labels';
 
 const UNNAMED_GROUPS_PAGE_SIZE = 24;
 
+function sortPeopleList(list: PersonSummaryOut[]): PersonSummaryOut[] {
+  return [...list].sort((a, b) => {
+    const favDiff = Number(Boolean(b.is_favorite)) - Number(Boolean(a.is_favorite));
+    if (favDiff !== 0) return favDiff;
+    const faceDiff = b.face_count - a.face_count;
+    if (faceDiff !== 0) return faceDiff;
+    const nameDiff = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    if (nameDiff !== 0) return nameDiff;
+    return a.id - b.id;
+  });
+}
+
+function upsertPersonForFilter(
+  people: PersonSummaryOut[],
+  person: PersonSummaryOut,
+  filter: EntityTypeFilter,
+): PersonSummaryOut[] {
+  const personType: EntityType = person.entity_type ?? 'person';
+  const filtered = people.filter((p) => p.id !== person.id);
+  if (filter !== 'all' && personType !== filter) {
+    return filtered;
+  }
+  return sortPeopleList([...filtered, person]);
+}
+
 interface PeopleViewProps {
   initialPersonId?: number | null;
   undoSignal?: number;
@@ -84,10 +109,26 @@ export function PeopleView({
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
 
   const lastUndoSignalRef = useRef<number>(undoSignal);
+  const overviewRef = useRef<PeopleOverviewResponse | null>(null);
+  overviewRef.current = overview;
 
   const showToast = useCallback((text: string) => {
     setToast(text);
   }, []);
+
+  const commitOverviewUpdate = useCallback(
+    (updater: (prev: PeopleOverviewResponse) => PeopleOverviewResponse) => {
+      const current = overviewRef.current;
+      if (!current) return;
+      const next = updater(current);
+      overviewRef.current = next;
+      setOverview(next);
+      if (entityFilter === 'all') {
+        onPeopleChanged?.(next.people);
+      }
+    },
+    [entityFilter, onPeopleChanged],
+  );
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -193,6 +234,7 @@ export function PeopleView({
         ? mergeTargetId
         : selectedPersonIds[0]!;
     const sourceIds = selectedPersonIds.filter((id) => id !== targetId);
+    const sourceIdSet = new Set(sourceIds);
     setBusy('merge');
     try {
       const res = await apiClient.mergePeople({
@@ -201,8 +243,30 @@ export function PeopleView({
       });
       setSelectedPersonIds([]);
       setMergeTargetId(null);
+      commitOverviewUpdate((prev) => {
+        const withoutSources = prev.people.filter((p) => !sourceIdSet.has(p.id));
+        const nextPeople = upsertPersonForFilter(withoutSources, res.target_person, entityFilter);
+        const nextClusters = prev.clusters.map((cl) =>
+          cl.suggested_person_id !== null && sourceIdSet.has(cl.suggested_person_id)
+            ? {
+                ...cl,
+                suggested_person_id: res.target_person.id,
+                suggested_person_name: res.target_person.name,
+              }
+            : cl,
+        );
+        return {
+          ...prev,
+          people: nextPeople,
+          clusters: nextClusters,
+          latest_undo_batch_uuid: res.batch_uuid,
+          stats: {
+            ...prev.stats,
+            named_people: nextPeople.length,
+          },
+        };
+      });
       showToast(`Merged into "${res.target_person.name}" (Ctrl+Z to undo)`);
-      await loadOverview();
     } finally {
       setBusy(null);
     }
@@ -221,8 +285,23 @@ export function PeopleView({
     try {
       const res = await apiClient.nameCluster(cluster.id, payload);
       setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
+      commitOverviewUpdate((prev) => {
+        const nextPeople = upsertPersonForFilter(prev.people, res.person, entityFilter);
+        const nextClusters = prev.clusters.filter((c) => c.id !== cluster.id);
+        return {
+          ...prev,
+          people: nextPeople,
+          clusters: nextClusters,
+          latest_undo_batch_uuid: res.batch_uuid,
+          stats: {
+            ...prev.stats,
+            named_people: nextPeople.length,
+            unnamed_clusters: Math.max(0, prev.stats.unnamed_clusters - 1),
+            assigned_faces: prev.stats.assigned_faces + cluster.face_count,
+          },
+        };
+      });
       showToast(`Named group as "${res.person.name}"`);
-      await loadOverview();
     } finally {
       setBusy(null);
     }
@@ -235,8 +314,23 @@ export function PeopleView({
     try {
       const res = await apiClient.nameCluster(cluster.id, { person_id: Number(rawId) });
       setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
+      commitOverviewUpdate((prev) => {
+        const nextPeople = upsertPersonForFilter(prev.people, res.person, entityFilter);
+        const nextClusters = prev.clusters.filter((c) => c.id !== cluster.id);
+        return {
+          ...prev,
+          people: nextPeople,
+          clusters: nextClusters,
+          latest_undo_batch_uuid: res.batch_uuid,
+          stats: {
+            ...prev.stats,
+            named_people: nextPeople.length,
+            unnamed_clusters: Math.max(0, prev.stats.unnamed_clusters - 1),
+            assigned_faces: prev.stats.assigned_faces + cluster.face_count,
+          },
+        };
+      });
       showToast(`Added face group to "${res.person.name}"`);
-      await loadOverview();
     } finally {
       setBusy(null);
     }
@@ -245,9 +339,25 @@ export function PeopleView({
   const handleIgnoreCluster = async (clusterId: number) => {
     setBusy(`cluster-ignore-${clusterId}`);
     try {
-      await apiClient.ignoreCluster(clusterId);
+      const res = await apiClient.ignoreCluster(clusterId);
+      commitOverviewUpdate((prev) => {
+        const ignoredCluster = prev.clusters.find((c) => c.id === clusterId);
+        const nextClusters = prev.clusters.filter((c) => c.id !== clusterId);
+        return {
+          ...prev,
+          clusters: nextClusters,
+          latest_undo_batch_uuid: res.batch_uuid,
+          stats: {
+            ...prev.stats,
+            unnamed_clusters: Math.max(0, prev.stats.unnamed_clusters - 1),
+            total_faces: Math.max(
+              0,
+              prev.stats.total_faces - (ignoredCluster?.face_count ?? 0),
+            ),
+          },
+        };
+      });
       showToast('Face group hidden (Ctrl+Z to undo)');
-      await loadOverview();
     } finally {
       setBusy(null);
     }
@@ -271,9 +381,25 @@ export function PeopleView({
     if (!trimmed) return;
     setBusy('rename');
     try {
-      await apiClient.updatePerson(personDetail.id, { name: trimmed });
+      const updated = await apiClient.updatePerson(personDetail.id, { name: trimmed });
       setEditingName(false);
-      await Promise.all([loadOverview(), loadPersonDetail(personDetail.id)]);
+      setPersonDetail((prev) =>
+        prev && prev.id === updated.id
+          ? {
+              ...prev,
+              name: updated.name,
+              cover_face_id: updated.cover_face_id,
+              cover_crop_url: updated.cover_crop_url,
+              is_favorite: updated.is_favorite,
+            }
+          : prev,
+      );
+      setRenameDraft(updated.name);
+      commitOverviewUpdate((prev) => ({
+        ...prev,
+        people: upsertPersonForFilter(prev.people, updated, entityFilter),
+      }));
+      showToast(`Renamed to "${updated.name}"`);
     } finally {
       setBusy(null);
     }
@@ -324,12 +450,15 @@ export function PeopleView({
         set_as_cover: setAsCover,
       });
       setPersonDetail(updated);
+      commitOverviewUpdate((prev) => ({
+        ...prev,
+        people: upsertPersonForFilter(prev.people, updated, entityFilter),
+      }));
       showToast(
         setAsCover
           ? 'Updated cover photo & pinned reference face'
           : 'Pinned as reference face (helps recognize across ages)',
       );
-      await loadOverview();
     } finally {
       setBusy(null);
     }

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 
 from mirrormere.api.events import EventHub
 from mirrormere.db.connection import Database
+from mirrormere.db.queries import assets as assets_q
 from mirrormere.db.queries import faces as faces_q
 from mirrormere.db.queries import jobs as jobs_q
 from mirrormere.models import (
@@ -29,7 +31,15 @@ from mirrormere.models import (
     UndoResponse,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(tags=["people-faces"])
+
+# Keep small face mutations (<= 25 assets) 100% synchronous for deterministic immediate search,
+# while offloading bulk search-doc FTS5 sync + text_embed enqueueing to chunked BackgroundTasks.
+_INLINE_SEARCH_SYNC_LIMIT = 25
+_DEFERRED_SYNC_CHUNK_SIZE = 150
+_SSE_PER_ASSET_EVENT_LIMIT = 25
 
 
 def _raise_for_value_error(exc: ValueError) -> None:
@@ -40,23 +50,73 @@ def _raise_for_value_error(exc: ValueError) -> None:
 
 
 def _enqueue_text_embeds(conn: sqlite3.Connection, changed_asset_ids: list[int]) -> list[int]:
-    unique_ids = list(dict.fromkeys(int(aid) for aid in changed_asset_ids))
-    for aid in unique_ids:
-        jobs_q.enqueue_job(
-            conn,
-            lane="ingest_fast",
-            job_type="text_embed",
-            dedupe_key=f"text_embed:{aid}",
-            priority=80,
-            asset_id=aid,
-            payload={"asset_id": aid},
+    return jobs_q.enqueue_text_embed_jobs(conn, changed_asset_ids)
+
+
+def _run_deferred_search_sync_and_embed(db: Database, asset_ids: list[int]) -> None:
+    """Sync asset_search_docs.people_names & enqueue text_embed jobs in short chunked write_txs."""
+    unique_ids = sorted({int(aid) for aid in asset_ids})
+    if not unique_ids:
+        return
+    try:
+        for start in range(0, len(unique_ids), _DEFERRED_SYNC_CHUNK_SIZE):
+            chunk = unique_ids[start : start + _DEFERRED_SYNC_CHUNK_SIZE]
+            with db.write_tx() as conn:
+                changed = assets_q.sync_people_names_for_assets(conn, chunk)
+                if changed:
+                    jobs_q.enqueue_text_embed_jobs(conn, changed)
+    except Exception:
+        logger.exception(
+            "Deferred people search-doc sync failed for %d assets",
+            len(unique_ids),
         )
-    return unique_ids
 
 
-def _emit_assets_updated(hub: EventHub, asset_ids: list[int]) -> None:
-    for aid in asset_ids:
-        hub.publish("asset_updated", {"id": aid, "asset_id": aid})
+def _emit_face_mutation_events(
+    hub: EventHub,
+    changed_asset_ids: list[int],
+    *,
+    action: str,
+    person_id: int | None = None,
+    deferred_asset_ids: list[int] | None = None,
+) -> None:
+    total_assets = len(deferred_asset_ids) if deferred_asset_ids else len(changed_asset_ids)
+    hub.publish(
+        "people_updated",
+        {
+            "action": action,
+            "person_id": person_id,
+            "asset_count": total_assets,
+        },
+    )
+    if not deferred_asset_ids and 0 < len(changed_asset_ids) <= _SSE_PER_ASSET_EVENT_LIMIT:
+        for aid in changed_asset_ids:
+            hub.publish("asset_updated", {"id": aid, "asset_id": aid})
+
+
+def _post_face_mutation(
+    db: Database,
+    hub: EventHub,
+    background_tasks: BackgroundTasks | None,
+    *,
+    action: str,
+    person_id: int | None = None,
+    changed_asset_ids: list[int] | None = None,
+    deferred_asset_ids: list[int] | None = None,
+) -> None:
+    changed = list(changed_asset_ids or ())
+    deferred = list(deferred_asset_ids or ())
+    if deferred and background_tasks is not None:
+        background_tasks.add_task(_run_deferred_search_sync_and_embed, db, deferred)
+    elif deferred:
+        _run_deferred_search_sync_and_embed(db, deferred)
+    _emit_face_mutation_events(
+        hub,
+        changed,
+        action=action,
+        person_id=person_id,
+        deferred_asset_ids=deferred,
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -84,24 +144,39 @@ def list_people_overview_endpoint(
 
 
 @router.post("/api/people/merge")
-def merge_people_endpoint(request: Request, body: PersonMergeRequest) -> dict[str, Any]:
+def merge_people_endpoint(
+    request: Request,
+    body: PersonMergeRequest,
+    background_tasks: BackgroundTasks,
+) -> dict[str, Any]:
     """Atomically merge source people into target person with grouped undo snapshot."""
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
     changed: list[int] = []
+    deferred: list[int] = []
     try:
         with db.write_tx() as conn:
             result = faces_q.merge_people(
                 conn,
                 body.source_person_ids,
                 body.target_person_id,
+                sync_search_threshold=_INLINE_SEARCH_SYNC_LIMIT,
             )
             changed = _enqueue_text_embeds(conn, result.get("changed_asset_ids", []))
+            deferred = list(result.get("deferred_search_asset_ids", []))
     except ValueError as exc:
         _raise_for_value_error(exc)
 
-    _emit_assets_updated(hub, changed)
     target: PersonSummaryOut = result["target_person"]
+    _post_face_mutation(
+        db,
+        hub,
+        background_tasks,
+        action="merge_people",
+        person_id=target.id,
+        changed_asset_ids=changed,
+        deferred_asset_ids=deferred,
+    )
     return {
         "target_person": target.model_dump(),
         "batch_uuid": result["batch_uuid"],
@@ -111,6 +186,7 @@ def merge_people_endpoint(request: Request, body: PersonMergeRequest) -> dict[st
 @router.post("/api/people/undo", response_model=UndoResponse)
 def undo_face_action_endpoint(
     request: Request,
+    background_tasks: BackgroundTasks,
     body: UndoRequest | None = None,
 ) -> UndoResponse:
     """Undo the latest (or specified batch_uuid) face/people action bit-for-bit."""
@@ -118,21 +194,46 @@ def undo_face_action_endpoint(
     hub: EventHub = request.app.state.event_hub
     batch_uuid = body.batch_uuid if body is not None else None
     changed: list[int] = []
+    deferred: list[int] = []
 
     try:
         with db.write_tx() as conn:
-            result = faces_q.undo_last_face_action(conn, batch_uuid=batch_uuid)
+            result = faces_q.undo_last_face_action(
+                conn,
+                batch_uuid=batch_uuid,
+                sync_search_threshold=_INLINE_SEARCH_SYNC_LIMIT,
+            )
             changed = _enqueue_text_embeds(conn, result.changed_asset_ids)
+            deferred = list(result.deferred_search_asset_ids)
     except ValueError as exc:
         _raise_for_value_error(exc)
 
-    _emit_assets_updated(hub, changed)
+    _post_face_mutation(
+        db,
+        hub,
+        background_tasks,
+        action="undo",
+        changed_asset_ids=changed,
+        deferred_asset_ids=deferred,
+    )
     return UndoResponse(
         undone_batch_uuid=result.undone_batch_uuid,
         action_type=result.action_type,
         affected_faces=result.affected_faces,
         affected_people=result.affected_people,
     )
+
+
+def _enqueue_recluster_job(db: Database) -> tuple[int, bool]:
+    with db.write_tx() as conn:
+        return jobs_q.enqueue_job(
+            conn,
+            lane="face_cpu",
+            job_type="face_cluster",
+            dedupe_key="face_cluster:global",
+            priority=50,
+            payload={},
+        )
 
 
 @router.post("/api/people/recluster")
@@ -154,15 +255,7 @@ async def recluster_faces_endpoint(
         summary = await asyncio.to_thread(run_face_clustering, db)
         return {"status": "completed", "summary": summary}
 
-    with db.write_tx() as conn:
-        job_id, created = jobs_q.enqueue_job(
-            conn,
-            lane="face_cpu",
-            job_type="face_cluster",
-            dedupe_key="face_cluster:global",
-            priority=50,
-            payload={},
-        )
+    job_id, created = await asyncio.to_thread(_enqueue_recluster_job, db)
     return {"status": "queued", "job_id": job_id, "created": created}
 
 
@@ -171,11 +264,13 @@ def name_cluster_endpoint(
     request: Request,
     cluster_id: int,
     body: ClusterNameRequest,
+    background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
     """Name an unnamed face cluster as a new person or assign it to an existing person."""
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
     changed: list[int] = []
+    deferred: list[int] = []
     explicit_entity_type = body.entity_type if "entity_type" in body.model_fields_set else None
     try:
         with db.write_tx() as conn:
@@ -185,13 +280,23 @@ def name_cluster_endpoint(
                 name=body.name,
                 person_id=body.person_id,
                 entity_type=explicit_entity_type,
+                sync_search_threshold=_INLINE_SEARCH_SYNC_LIMIT,
             )
             changed = _enqueue_text_embeds(conn, result.get("changed_asset_ids", []))
+            deferred = list(result.get("deferred_search_asset_ids", []))
     except ValueError as exc:
         _raise_for_value_error(exc)
 
-    _emit_assets_updated(hub, changed)
     person: PersonSummaryOut = result["person"]
+    _post_face_mutation(
+        db,
+        hub,
+        background_tasks,
+        action="name_cluster",
+        person_id=person.id,
+        changed_asset_ids=changed,
+        deferred_asset_ids=deferred,
+    )
     return {
         "person": person.model_dump(),
         "batch_uuid": result["batch_uuid"],
@@ -211,7 +316,13 @@ def ignore_cluster_endpoint(request: Request, cluster_id: int) -> dict[str, Any]
     except ValueError as exc:
         _raise_for_value_error(exc)
 
-    _emit_assets_updated(hub, changed)
+    _post_face_mutation(
+        db,
+        hub,
+        None,
+        action="ignore_cluster",
+        changed_asset_ids=changed,
+    )
     return {"batch_uuid": result["batch_uuid"]}
 
 
@@ -255,20 +366,37 @@ def update_person_endpoint(
     request: Request,
     person_id: int,
     body: PersonUpdateRequest,
+    background_tasks: BackgroundTasks,
 ) -> PersonSummaryOut:
     """Rename a person, toggle favorite, or change cover portrait face."""
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
     changed: list[int] = []
+    deferred: list[int] = []
     try:
         with db.write_tx() as conn:
-            result = faces_q.update_person(conn, person_id, body)
+            result = faces_q.update_person(
+                conn,
+                person_id,
+                body,
+                sync_search_threshold=_INLINE_SEARCH_SYNC_LIMIT,
+            )
             changed = _enqueue_text_embeds(conn, result.get("changed_asset_ids", []))
+            deferred = list(result.get("deferred_search_asset_ids", []))
     except ValueError as exc:
         _raise_for_value_error(exc)
 
-    _emit_assets_updated(hub, changed)
-    return result["person"]
+    person: PersonSummaryOut = result["person"]
+    _post_face_mutation(
+        db,
+        hub,
+        background_tasks,
+        action="update_person",
+        person_id=person.id,
+        changed_asset_ids=changed,
+        deferred_asset_ids=deferred,
+    )
+    return person
 
 
 @router.post("/api/people/{person_id}/split")
@@ -276,11 +404,13 @@ def split_person_endpoint(
     request: Request,
     person_id: int,
     body: PersonSplitRequest,
+    background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
     """Split selected faces out of a person (optionally into a new person + negative constraint)."""
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
     changed: list[int] = []
+    deferred: list[int] = []
     try:
         with db.write_tx() as conn:
             result = faces_q.split_person_faces(
@@ -289,13 +419,23 @@ def split_person_endpoint(
                 body.face_ids,
                 new_person_name=body.new_person_name,
                 add_negative_constraint=body.add_negative_constraint,
+                sync_search_threshold=_INLINE_SEARCH_SYNC_LIMIT,
             )
             changed = _enqueue_text_embeds(conn, result.get("changed_asset_ids", []))
+            deferred = list(result.get("deferred_search_asset_ids", []))
     except ValueError as exc:
         _raise_for_value_error(exc)
 
-    _emit_assets_updated(hub, changed)
     new_person: PersonSummaryOut | None = result.get("new_person")
+    _post_face_mutation(
+        db,
+        hub,
+        background_tasks,
+        action="split_person",
+        person_id=new_person.id if new_person is not None else person_id,
+        changed_asset_ids=changed,
+        deferred_asset_ids=deferred,
+    )
     return {
         "new_person": new_person.model_dump() if new_person is not None else None,
         "batch_uuid": result["batch_uuid"],
@@ -327,19 +467,34 @@ def pin_person_exemplar_endpoint(
 def confirm_all_person_suggestions_endpoint(
     request: Request,
     person_id: int,
+    background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
     """Confirm all pending face suggestions for a person in one atomic undoable batch."""
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
     changed: list[int] = []
+    deferred: list[int] = []
     try:
         with db.write_tx() as conn:
-            result = faces_q.confirm_all_person_suggestions(conn, person_id)
+            result = faces_q.confirm_all_person_suggestions(
+                conn,
+                person_id,
+                sync_search_threshold=_INLINE_SEARCH_SYNC_LIMIT,
+            )
             changed = _enqueue_text_embeds(conn, result.get("changed_asset_ids", []))
+            deferred = list(result.get("deferred_search_asset_ids", []))
     except ValueError as exc:
         _raise_for_value_error(exc)
 
-    _emit_assets_updated(hub, changed)
+    _post_face_mutation(
+        db,
+        hub,
+        background_tasks,
+        action="confirm_all_suggestions",
+        person_id=person_id,
+        changed_asset_ids=changed,
+        deferred_asset_ids=deferred,
+    )
     return {
         "confirmed_count": result["confirmed_count"],
         "batch_uuid": result["batch_uuid"],
@@ -387,8 +542,15 @@ def assign_face_endpoint(
     except ValueError as exc:
         _raise_for_value_error(exc)
 
-    _emit_assets_updated(hub, changed)
     face_out: FaceDetectionOut = result["face"]
+    _post_face_mutation(
+        db,
+        hub,
+        None,
+        action="assign_face",
+        person_id=face_out.person_id,
+        changed_asset_ids=changed,
+    )
     return {
         "face": face_out.model_dump(),
         "batch_uuid": result["batch_uuid"],
@@ -408,8 +570,15 @@ def confirm_face_endpoint(request: Request, face_id: int) -> dict[str, Any]:
     except ValueError as exc:
         _raise_for_value_error(exc)
 
-    _emit_assets_updated(hub, changed)
     face_out: FaceDetectionOut = result["face"]
+    _post_face_mutation(
+        db,
+        hub,
+        None,
+        action="confirm_face",
+        person_id=face_out.person_id,
+        changed_asset_ids=changed,
+    )
     return {
         "face": face_out.model_dump(),
         "batch_uuid": result["batch_uuid"],
@@ -434,8 +603,15 @@ def reject_face_endpoint(
     except ValueError as exc:
         _raise_for_value_error(exc)
 
-    _emit_assets_updated(hub, changed)
     face_out: FaceDetectionOut = result["face"]
+    _post_face_mutation(
+        db,
+        hub,
+        None,
+        action="reject_face",
+        person_id=person_id,
+        changed_asset_ids=changed,
+    )
     return {
         "face": face_out.model_dump(),
         "batch_uuid": result["batch_uuid"],
@@ -455,8 +631,14 @@ def ignore_face_endpoint(request: Request, face_id: int) -> dict[str, Any]:
     except ValueError as exc:
         _raise_for_value_error(exc)
 
-    _emit_assets_updated(hub, changed)
     face_out: FaceDetectionOut = result["face"]
+    _post_face_mutation(
+        db,
+        hub,
+        None,
+        action="ignore_face",
+        changed_asset_ids=changed,
+    )
     return {
         "face": face_out.model_dump(),
         "batch_uuid": result["batch_uuid"],

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 import numpy as np
@@ -15,6 +16,7 @@ from mirrormere.db.queries.assets import (
     encode_cursor,
     row_to_summary,
     sync_asset_search_doc,
+    sync_people_names_for_assets,
 )
 from mirrormere.models import (
     AssetListResponse,
@@ -39,6 +41,12 @@ DEFAULT_MIN_MARGIN = 0.06
 DEFAULT_MAX_EXEMPLARS = 5
 _MIN_PROTOTYPE_DIVERSITY_DIST = 0.12
 _VALID_ENTITY_TYPES = frozenset({"person", "pet"})
+_SQLITE_IN_CHUNK_SIZE = 450
+
+
+def _chunked[T](items: Sequence[T], size: int = _SQLITE_IN_CHUNK_SIZE) -> Iterable[Sequence[T]]:
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
 
 
 def _validate_entity_type(entity_type: str) -> EntityType:
@@ -49,9 +57,10 @@ def _validate_entity_type(entity_type: str) -> EntityType:
 
 
 class UndoExecutionResult(UndoResponse):
-    """UndoResponse carrying changed_asset_ids for internal text_embed re-enqueueing (excluded from JSON)."""
+    """UndoResponse carrying changed/deferred asset_ids for internal sync & text_embed (excluded from JSON)."""
 
     changed_asset_ids: list[int] = Field(default_factory=list, exclude=True)
+    deferred_search_asset_ids: list[int] = Field(default_factory=list, exclude=True)
 
 
 def _normalize_embedding_bytes(embedding_f32: bytes) -> tuple[np.ndarray, bytes]:
@@ -108,17 +117,131 @@ def _sync_vec_face_row(conn: sqlite3.Connection, face_id: int) -> None:
         """,
         (face_id,),
     ).fetchone()
-    conn.execute("DELETE FROM vec_face_embeddings WHERE face_id = ?", (face_id,))
     if row is None:
+        conn.execute("DELETE FROM vec_face_embeddings WHERE face_id = ?", (face_id,))
         return
     pid = int(row["person_id"]) if row["person_id"] is not None else 0
-    conn.execute(
+    cur = conn.execute(
         """
-        INSERT INTO vec_face_embeddings (face_id, embedding, person_id, assignment_state, asset_id)
-        VALUES (?, ?, ?, ?, ?)
+        UPDATE vec_face_embeddings
+        SET person_id = ?, assignment_state = ?
+        WHERE face_id = ?
         """,
-        (face_id, row["embedding_f32"], pid, str(row["assignment_state"]), int(row["asset_id"])),
+        (pid, str(row["assignment_state"]), face_id),
     )
+    if cur.rowcount == 0:
+        conn.execute(
+            """
+            INSERT INTO vec_face_embeddings (face_id, embedding, person_id, assignment_state, asset_id)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (face_id, row["embedding_f32"], pid, str(row["assignment_state"]), int(row["asset_id"])),
+        )
+
+
+def _insert_missing_vec_faces(conn: sqlite3.Connection, face_ids: Sequence[int]) -> None:
+    """Insert vec_face_embeddings rows for any face_ids missing from the virtual table."""
+    if not face_ids:
+        return
+    for chunk in _chunked(face_ids):
+        ph = ",".join("?" for _ in chunk)
+        present = {
+            int(r["face_id"])
+            for r in conn.execute(
+                f"SELECT face_id FROM vec_face_embeddings WHERE face_id IN ({ph})",
+                chunk,
+            ).fetchall()
+        }
+        missing = [fid for fid in chunk if fid not in present]
+        if not missing:
+            continue
+        mph = ",".join("?" for _ in missing)
+        rows = conn.execute(
+            f"""
+            SELECT id, asset_id, embedding_f32, person_id, assignment_state
+            FROM face_detections
+            WHERE id IN ({mph})
+            """,
+            missing,
+        ).fetchall()
+        if rows:
+            conn.executemany(
+                """
+                INSERT INTO vec_face_embeddings (face_id, embedding, person_id, assignment_state, asset_id)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        int(r["id"]),
+                        r["embedding_f32"],
+                        int(r["person_id"]) if r["person_id"] is not None else 0,
+                        str(r["assignment_state"]),
+                        int(r["asset_id"]),
+                    )
+                    for r in rows
+                ],
+            )
+
+
+def _bulk_update_vec_faces_uniform(
+    conn: sqlite3.Connection,
+    face_ids: Sequence[int],
+    *,
+    person_id: int | None,
+    assignment_state: str,
+) -> None:
+    """Fast chunked metadata update on vec_face_embeddings when all faces share person_id & state."""
+    if not face_ids:
+        return
+    pid = int(person_id) if person_id is not None else 0
+    for chunk in _chunked(face_ids):
+        ph = ",".join("?" for _ in chunk)
+        cur = conn.execute(
+            f"""
+            UPDATE vec_face_embeddings
+            SET person_id = ?, assignment_state = ?
+            WHERE face_id IN ({ph})
+            """,
+            [pid, assignment_state, *chunk],
+        )
+        if cur.rowcount < len(chunk):
+            _insert_missing_vec_faces(conn, chunk)
+
+
+def _sync_vec_face_rows_bulk(conn: sqlite3.Connection, face_ids: Sequence[int]) -> None:
+    """Fast chunked sync of vec_face_embeddings metadata from face_detections (avoids reading BLOBs)."""
+    if not face_ids:
+        return
+    uniq = sorted({int(fid) for fid in face_ids})
+    for chunk in _chunked(uniq):
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT id, person_id, assignment_state
+            FROM face_detections
+            WHERE id IN ({ph})
+            """,
+            chunk,
+        ).fetchall()
+        params = [
+            (
+                int(r["person_id"]) if r["person_id"] is not None else 0,
+                str(r["assignment_state"]),
+                int(r["id"]),
+            )
+            for r in rows
+        ]
+        if params:
+            cur = conn.executemany(
+                """
+                UPDATE vec_face_embeddings
+                SET person_id = ?, assignment_state = ?
+                WHERE face_id = ?
+                """,
+                params,
+            )
+            if cur.rowcount < len(params):
+                _insert_missing_vec_faces(conn, [int(r["id"]) for r in rows])
 
 
 def upsert_face_detection(
@@ -479,8 +602,10 @@ def rebuild_person_prototypes(
             "SELECT id FROM person_prototypes WHERE person_id = ?", (person_id,)
         ).fetchall()
     ]
-    for pid in old_proto_ids:
-        conn.execute("DELETE FROM vec_person_centroids WHERE prototype_id = ?", (pid,))
+    if old_proto_ids:
+        for chunk in _chunked(old_proto_ids):
+            ph = ",".join("?" for _ in chunk)
+            conn.execute(f"DELETE FROM vec_person_centroids WHERE prototype_id IN ({ph})", chunk)
     conn.execute("DELETE FROM person_prototypes WHERE person_id = ?", (person_id,))
 
     person_row = conn.execute(
@@ -526,25 +651,31 @@ def rebuild_person_prototypes(
         )
         return 0
 
-    vecs: list[np.ndarray] = []
-    years: list[int] = []
-    face_ids: list[int] = []
-    pinned_indices: list[int] = []
-    confirmed_indices: list[int] = []
+    n_rows = len(rows)
+    years: list[int] = [int(r["captured_year"]) for r in rows]
+    face_ids: list[int] = [int(r["id"]) for r in rows]
+    pinned_indices: list[int] = [idx for idx, r in enumerate(rows) if bool(r["is_exemplar"])]
+    confirmed_indices: list[int] = [
+        idx for idx, r in enumerate(rows) if r["assignment_state"] == "user_confirmed"
+    ]
 
-    for idx, r in enumerate(rows):
-        v, _ = _normalize_embedding_bytes(r["embedding_f32"])
-        vecs.append(v)
-        years.append(int(r["captured_year"]))
-        face_ids.append(int(r["id"]))
-        if bool(r["is_exemplar"]):
-            pinned_indices.append(idx)
-        if r["assignment_state"] == "user_confirmed":
-            confirmed_indices.append(idx)
+    # Single contiguous NumPy decode + vectorized L2 normalization across all embeddings
+    raw_buf = b"".join(r["embedding_f32"] for r in rows)
+    if len(raw_buf) != n_rows * FACE_EMBEDDING_BYTES:
+        for r in rows:
+            _normalize_embedding_bytes(r["embedding_f32"])
+    mat = np.frombuffer(raw_buf, dtype=np.float32).reshape(n_rows, FACE_EMBEDDING_DIM).copy()
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    nonzero = norms[:, 0] > 0.0
+    if np.any(nonzero):
+        mat[nonzero] /= norms[nonzero]
 
-    mat = np.stack(vecs, axis=0)  # float32[M, 512]
-    centroid_indices = confirmed_indices if confirmed_indices else list(range(len(vecs)))
-    mean_vec = mat[centroid_indices].mean(axis=0)
+    if confirmed_indices and len(confirmed_indices) < n_rows:
+        mean_vec = mat[confirmed_indices].mean(axis=0, dtype=np.float32)
+        centroid_sample_count = len(confirmed_indices)
+    else:
+        mean_vec = mat.mean(axis=0, dtype=np.float32)
+        centroid_sample_count = n_rows
     mean_norm = float(np.linalg.norm(mean_vec))
     if mean_norm > 0.0:
         mean_vec = (mean_vec / np.float32(mean_norm)).astype(np.float32)
@@ -555,17 +686,15 @@ def rebuild_person_prototypes(
             None,
             min(years),
             max(years),
-            len(centroid_indices),
+            centroid_sample_count,
             mean_vec.tobytes(),
         )
     ]
-    selected_vecs: list[np.ndarray] = [mean_vec]
     selected_face_idx: set[int] = set()
 
     # 1. Include user-pinned exemplars first
     for idx in pinned_indices[:max_exemplars]:
         selected_face_idx.add(idx)
-        selected_vecs.append(vecs[idx])
         protos_to_insert.append(
             (
                 "user_exemplar",
@@ -573,25 +702,24 @@ def rebuild_person_prototypes(
                 years[idx],
                 years[idx],
                 1,
-                vecs[idx].tobytes(),
+                mat[idx].tobytes(),
             )
         )
 
-    # 2. Fill remaining slots with deterministic farthest-point era sub-prototypes
+    # 2. Fill remaining slots with deterministic O(M) incremental farthest-point era sub-prototypes
     remaining_slots = max(0, max_exemplars - len(selected_face_idx))
-    if remaining_slots > 0 and len(vecs) > 1:
+    if remaining_slots > 0 and n_rows > 1:
+        min_dists = 1.0 - (mat @ mean_vec)
+        for idx in selected_face_idx:
+            np.minimum(min_dists, 1.0 - (mat @ mat[idx]), out=min_dists)
+        for idx in selected_face_idx:
+            min_dists[idx] = -1.0
+
         for _ in range(remaining_slots):
-            sel_mat = np.stack(selected_vecs, axis=0)  # [S, 512]
-            # cosine distance = 1 - dot(v, p)
-            dists = 1.0 - (mat @ sel_mat.T)  # [M, S]
-            min_dists = dists.min(axis=1)
-            for idx in selected_face_idx:
-                min_dists[idx] = -1.0
             best_idx = int(np.argmax(min_dists))
             if float(min_dists[best_idx]) < _MIN_PROTOTYPE_DIVERSITY_DIST:
                 break
             selected_face_idx.add(best_idx)
-            selected_vecs.append(vecs[best_idx])
             protos_to_insert.append(
                 (
                     "era_subcentroid",
@@ -599,9 +727,12 @@ def rebuild_person_prototypes(
                     years[best_idx],
                     years[best_idx],
                     1,
-                    vecs[best_idx].tobytes(),
+                    mat[best_idx].tobytes(),
                 )
             )
+            np.minimum(min_dists, 1.0 - (mat @ mat[best_idx]), out=min_dists)
+            for idx in selected_face_idx:
+                min_dists[idx] = -1.0
 
     inserted = 0
     for ptype, src_fid, y_start, y_end, sample_cnt, emb_bytes in protos_to_insert:
@@ -888,55 +1019,64 @@ def _snapshot_faces(conn: sqlite3.Connection, face_ids: list[int]) -> list[dict[
     if not face_ids:
         return []
     uniq = sorted({int(x) for x in face_ids})
-    ph = ",".join("?" for _ in uniq)
-    rows = conn.execute(
-        f"""
-        SELECT id, asset_id, cluster_id, person_id, assignment_state,
-               assignment_confidence, suggested_person_id, suggestion_confidence, is_exemplar,
-               entity_type
-        FROM face_detections
-        WHERE id IN ({ph})
-        ORDER BY id ASC
-        """,
-        uniq,
-    ).fetchall()
-    return [dict(r) for r in rows]
+    out: list[dict[str, Any]] = []
+    for chunk in _chunked(uniq):
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT id, asset_id, cluster_id, person_id, assignment_state,
+                   assignment_confidence, suggested_person_id, suggestion_confidence, is_exemplar,
+                   entity_type
+            FROM face_detections
+            WHERE id IN ({ph})
+            ORDER BY id ASC
+            """,
+            chunk,
+        ).fetchall()
+        out.extend(dict(r) for r in rows)
+    return out
 
 
 def _snapshot_people(conn: sqlite3.Connection, person_ids: list[int]) -> list[dict[str, Any]]:
     if not person_ids:
         return []
     uniq = sorted({int(x) for x in person_ids})
-    ph = ",".join("?" for _ in uniq)
-    rows = conn.execute(
-        f"""
-        SELECT id, display_name, sort_name, cover_face_id, is_hidden,
-               is_favorite, merged_into_person_id, entity_type
-        FROM people
-        WHERE id IN ({ph})
-        ORDER BY id ASC
-        """,
-        uniq,
-    ).fetchall()
-    return [dict(r) for r in rows]
+    out: list[dict[str, Any]] = []
+    for chunk in _chunked(uniq):
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT id, display_name, sort_name, cover_face_id, is_hidden,
+                   is_favorite, merged_into_person_id, entity_type
+            FROM people
+            WHERE id IN ({ph})
+            ORDER BY id ASC
+            """,
+            chunk,
+        ).fetchall()
+        out.extend(dict(r) for r in rows)
+    return out
 
 
 def _snapshot_clusters(conn: sqlite3.Connection, cluster_ids: list[int]) -> list[dict[str, Any]]:
     if not cluster_ids:
         return []
     uniq = sorted({int(x) for x in cluster_ids})
-    ph = ",".join("?" for _ in uniq)
-    rows = conn.execute(
-        f"""
-        SELECT id, person_id, status, face_count, suggested_person_id, suggestion_confidence,
-               entity_type
-        FROM face_clusters
-        WHERE id IN ({ph})
-        ORDER BY id ASC
-        """,
-        uniq,
-    ).fetchall()
-    return [dict(r) for r in rows]
+    out: list[dict[str, Any]] = []
+    for chunk in _chunked(uniq):
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT id, person_id, status, face_count, suggested_person_id, suggestion_confidence,
+                   entity_type
+            FROM face_clusters
+            WHERE id IN ({ph})
+            ORDER BY id ASC
+            """,
+            chunk,
+        ).fetchall()
+        out.extend(dict(r) for r in rows)
+    return out
 
 
 def _record_audit_snapshot(
@@ -952,6 +1092,8 @@ def _record_audit_snapshot(
     target_face_id: int | None = None,
 ) -> int:
     full_snapshot = {"action_type": action_type, **snapshot}
+    snap_json = json.dumps(full_snapshot, separators=(",", ":"))
+    after_json = json.dumps(after_summary, separators=(",", ":"))
     cur = conn.execute(
         """
         INSERT INTO face_audit_log (
@@ -968,20 +1110,31 @@ def _record_audit_snapshot(
             target_person_id,
             target_cluster_id,
             target_face_id,
-            json.dumps(full_snapshot, separators=(",", ":")),
-            json.dumps(after_summary, separators=(",", ":")),
-            json.dumps(full_snapshot, separators=(",", ":")),
+            snap_json,
+            after_json,
+            snap_json,
         ),
     )
     return int(cur.fetchone()["id"])
 
 
 def _sync_assets_search_docs(conn: sqlite3.Connection, asset_ids: set[int]) -> list[int]:
-    changed: list[int] = []
-    for aid in sorted(asset_ids):
-        if sync_asset_search_doc(conn, aid):
-            changed.append(aid)
-    return changed
+    if not asset_ids:
+        return []
+    return sync_people_names_for_assets(conn, asset_ids)
+
+
+def _sync_or_defer_assets_search_docs(
+    conn: sqlite3.Connection,
+    asset_ids: set[int],
+    sync_search_threshold: int | None,
+) -> tuple[list[int], list[int]]:
+    """Sync search docs inline when below threshold, else return sorted IDs for background chunking."""
+    if not asset_ids:
+        return [], []
+    if sync_search_threshold is not None and len(asset_ids) > sync_search_threshold:
+        return [], sorted(asset_ids)
+    return _sync_assets_search_docs(conn, asset_ids), []
 
 
 def _create_person_row(
@@ -1034,30 +1187,72 @@ def list_people_overview(
     safe_offset = max(0, int(clusters_offset))
     safe_limit = max(0, int(clusters_limit)) if clusters_limit is not None else None
 
-    if et_filter is not None:
-        person_rows = conn.execute(
-            """
-            SELECT id FROM people
-            WHERE is_hidden = 0
-              AND merged_into_person_id IS NULL
-              AND entity_type = ?
-            ORDER BY is_favorite DESC, (confirmed_face_count + auto_face_count) DESC, sort_name ASC, id ASC
-            """,
-            (et_filter,),
-        ).fetchall()
-    else:
-        person_rows = conn.execute(
-            """
-            SELECT id FROM people
-            WHERE is_hidden = 0 AND merged_into_person_id IS NULL
-            ORDER BY is_favorite DESC, (confirmed_face_count + auto_face_count) DESC, sort_name ASC, id ASC
-            """
-        ).fetchall()
+    people_filter_sql = "AND p.entity_type = ?" if et_filter is not None else ""
+    people_params: tuple[Any, ...] = (et_filter,) if et_filter is not None else ()
+    person_rows = conn.execute(
+        f"""
+        WITH face_stats AS (
+            SELECT
+                fd.person_id,
+                COUNT(*) AS face_count,
+                COUNT(DISTINCT CASE WHEN a.status = 'active' THEN fd.asset_id END) AS asset_count
+            FROM face_detections fd
+            JOIN assets a ON a.id = fd.asset_id
+            WHERE fd.person_id IS NOT NULL
+              AND fd.assignment_state IN ('auto_assigned', 'user_confirmed')
+            GROUP BY fd.person_id
+        ),
+        sug_stats AS (
+            SELECT
+                suggested_person_id AS person_id,
+                COUNT(*) AS suggestion_count
+            FROM face_detections
+            WHERE suggested_person_id IS NOT NULL
+              AND assignment_state = 'auto_suggested'
+            GROUP BY suggested_person_id
+        )
+        SELECT
+            p.id,
+            p.display_name,
+            p.entity_type,
+            p.cover_face_id,
+            p.is_favorite,
+            p.created_at,
+            COALESCE(fs.face_count, 0) AS face_count,
+            COALESCE(fs.asset_count, 0) AS asset_count,
+            COALESCE(ss.suggestion_count, 0) AS suggestion_count
+        FROM people p
+        LEFT JOIN face_stats fs ON fs.person_id = p.id
+        LEFT JOIN sug_stats ss ON ss.person_id = p.id
+        WHERE p.is_hidden = 0
+          AND p.merged_into_person_id IS NULL
+          {people_filter_sql}
+        ORDER BY p.is_favorite DESC, (p.confirmed_face_count + p.auto_face_count) DESC, p.sort_name ASC, p.id ASC
+        """,
+        people_params,
+    ).fetchall()
     people: list[PersonSummaryOut] = []
     for r in person_rows:
-        summary = _get_person_summary_row(conn, int(r["id"]))
-        if summary is not None:
-            people.append(summary)
+        cover_id = int(r["cover_face_id"]) if r["cover_face_id"] is not None else None
+        et: EntityType = (
+            r["entity_type"]
+            if r["entity_type"] in _VALID_ENTITY_TYPES
+            else "person"
+        )
+        people.append(
+            PersonSummaryOut(
+                id=int(r["id"]),
+                name=str(r["display_name"]),
+                entity_type=et,
+                face_count=int(r["face_count"]),
+                asset_count=int(r["asset_count"]),
+                suggestion_count=int(r["suggestion_count"]),
+                cover_face_id=cover_id,
+                cover_crop_url=f"/media/face/{cover_id}" if cover_id is not None else None,
+                is_favorite=bool(r["is_favorite"]),
+                created_at=str(r["created_at"]),
+            )
+        )
 
     cluster_filter_sql = "AND fc.entity_type = ?" if et_filter is not None else ""
     cluster_params: tuple[Any, ...] = (et_filter,) if et_filter is not None else ()
@@ -1428,6 +1623,7 @@ def name_cluster(
     name: str | None = None,
     person_id: int | None = None,
     entity_type: EntityType | None = None,
+    sync_search_threshold: int | None = None,
 ) -> dict[str, Any]:
     """Name an unnamed cluster as a new person/pet or merge it into an existing person/pet."""
     cluster = conn.execute(
@@ -1488,22 +1684,29 @@ def name_cluster(
         "removed_negative_constraints": [],
     }
 
-    for fid in face_ids:
-        conn.execute(
-            """
-            UPDATE face_detections
-            SET person_id = ?,
-                entity_type = ?,
-                assignment_state = 'user_confirmed',
-                assignment_confidence = 1.0,
-                suggested_person_id = NULL,
-                suggestion_confidence = NULL,
-                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-            WHERE id = ?
-            """,
-            (target_person_id, effective_et, fid),
+    if face_ids:
+        for chunk in _chunked(face_ids):
+            ph = ",".join("?" for _ in chunk)
+            conn.execute(
+                f"""
+                UPDATE face_detections
+                SET person_id = ?,
+                    entity_type = ?,
+                    assignment_state = 'user_confirmed',
+                    assignment_confidence = 1.0,
+                    suggested_person_id = NULL,
+                    suggestion_confidence = NULL,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE id IN ({ph})
+                """,
+                [target_person_id, effective_et, *chunk],
+            )
+        _bulk_update_vec_faces_uniform(
+            conn,
+            face_ids,
+            person_id=target_person_id,
+            assignment_state="user_confirmed",
         )
-        _sync_vec_face_row(conn, fid)
 
     conn.execute(
         """
@@ -1520,7 +1723,9 @@ def name_cluster(
     for pid in sorted(old_person_ids | {target_person_id}):
         rebuild_person_prototypes(conn, pid)
 
-    changed_asset_ids = _sync_assets_search_docs(conn, affected_assets)
+    changed_asset_ids, deferred_search_asset_ids = _sync_or_defer_assets_search_docs(
+        conn, affected_assets, sync_search_threshold
+    )
     batch_uuid = uuid.uuid4().hex
     _record_audit_snapshot(
         conn,
@@ -1539,6 +1744,7 @@ def name_cluster(
         "person": person_out,
         "batch_uuid": batch_uuid,
         "changed_asset_ids": changed_asset_ids,
+        "deferred_search_asset_ids": deferred_search_asset_ids,
     }
 
 
@@ -1566,20 +1772,27 @@ def ignore_cluster(conn: sqlite3.Connection, cluster_id: int) -> dict[str, Any]:
         "removed_negative_constraints": [],
     }
 
-    for fid in face_ids:
-        conn.execute(
-            """
-            UPDATE face_detections
-            SET assignment_state = 'ignored_non_face',
-                person_id = NULL,
-                suggested_person_id = NULL,
-                suggestion_confidence = NULL,
-                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-            WHERE id = ?
-            """,
-            (fid,),
+    if face_ids:
+        for chunk in _chunked(face_ids):
+            ph = ",".join("?" for _ in chunk)
+            conn.execute(
+                f"""
+                UPDATE face_detections
+                SET assignment_state = 'ignored_non_face',
+                    person_id = NULL,
+                    suggested_person_id = NULL,
+                    suggestion_confidence = NULL,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE id IN ({ph})
+                """,
+                chunk,
+            )
+        _bulk_update_vec_faces_uniform(
+            conn,
+            face_ids,
+            person_id=None,
+            assignment_state="ignored_non_face",
         )
-        _sync_vec_face_row(conn, fid)
 
     conn.execute(
         """
@@ -1601,7 +1814,7 @@ def ignore_cluster(conn: sqlite3.Connection, cluster_id: int) -> dict[str, Any]:
         after_summary={"cluster_id": cluster_id, "ignored_faces": len(face_ids)},
         target_cluster_id=cluster_id,
     )
-    return {"batch_uuid": batch_uuid, "changed_asset_ids": []}
+    return {"batch_uuid": batch_uuid, "changed_asset_ids": [], "deferred_search_asset_ids": []}
 
 
 def assign_face(
@@ -1780,7 +1993,12 @@ def confirm_face_suggestion(conn: sqlite3.Connection, face_id: int) -> dict[str,
     return {"face": face_out, "batch_uuid": batch_uuid, "changed_asset_ids": changed_asset_ids}
 
 
-def confirm_all_person_suggestions(conn: sqlite3.Connection, person_id: int) -> dict[str, Any]:
+def confirm_all_person_suggestions(
+    conn: sqlite3.Connection,
+    person_id: int,
+    *,
+    sync_search_threshold: int | None = None,
+) -> dict[str, Any]:
     """Confirm all pending auto_suggested faces for a person in one undoable batch."""
     if conn.execute("SELECT 1 FROM people WHERE id = ?", (person_id,)).fetchone() is None:
         raise ValueError(f"Person {person_id} not found")
@@ -1793,7 +2011,12 @@ def confirm_all_person_suggestions(conn: sqlite3.Connection, person_id: int) -> 
         (person_id,),
     ).fetchall()
     if not rows:
-        return {"confirmed_count": 0, "batch_uuid": None, "changed_asset_ids": []}
+        return {
+            "confirmed_count": 0,
+            "batch_uuid": None,
+            "changed_asset_ids": [],
+            "deferred_search_asset_ids": [],
+        }
 
     face_ids = [int(r["id"]) for r in rows]
     asset_ids = {int(r["asset_id"]) for r in rows}
@@ -1807,9 +2030,10 @@ def confirm_all_person_suggestions(conn: sqlite3.Connection, person_id: int) -> 
         "removed_negative_constraints": [],
     }
 
-    for fid in face_ids:
+    for chunk in _chunked(face_ids):
+        ph = ",".join("?" for _ in chunk)
         conn.execute(
-            """
+            f"""
             UPDATE face_detections
             SET person_id = ?,
                 assignment_state = 'user_confirmed',
@@ -1817,14 +2041,21 @@ def confirm_all_person_suggestions(conn: sqlite3.Connection, person_id: int) -> 
                 suggested_person_id = NULL,
                 suggestion_confidence = NULL,
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-            WHERE id = ?
+            WHERE id IN ({ph})
             """,
-            (person_id, fid),
+            [person_id, *chunk],
         )
-        _sync_vec_face_row(conn, fid)
+    _bulk_update_vec_faces_uniform(
+        conn,
+        face_ids,
+        person_id=person_id,
+        assignment_state="user_confirmed",
+    )
 
     rebuild_person_prototypes(conn, person_id)
-    changed_asset_ids = _sync_assets_search_docs(conn, asset_ids)
+    changed_asset_ids, deferred_search_asset_ids = _sync_or_defer_assets_search_docs(
+        conn, asset_ids, sync_search_threshold
+    )
 
     batch_uuid = uuid.uuid4().hex
     _record_audit_snapshot(
@@ -1840,6 +2071,7 @@ def confirm_all_person_suggestions(conn: sqlite3.Connection, person_id: int) -> 
         "confirmed_count": len(face_ids),
         "batch_uuid": batch_uuid,
         "changed_asset_ids": changed_asset_ids,
+        "deferred_search_asset_ids": deferred_search_asset_ids,
     }
 
 
@@ -1994,6 +2226,8 @@ def merge_people(
     conn: sqlite3.Connection,
     source_person_ids: list[int],
     target_person_id: int,
+    *,
+    sync_search_threshold: int | None = None,
 ) -> dict[str, Any]:
     """Merge one or more source people/pets into target_person_id in a single undoable batch."""
     sources = [int(pid) for pid in dict.fromkeys(source_person_ids) if int(pid) != int(target_person_id)]
@@ -2070,8 +2304,7 @@ def merge_people(
         """,
         [target_person_id, *sources],
     )
-    for fid in face_ids:
-        _sync_vec_face_row(conn, fid)
+    _sync_vec_face_rows_bulk(conn, face_ids)
 
     conn.execute(
         f"""
@@ -2098,7 +2331,9 @@ def merge_people(
     for src_pid in sources:
         rebuild_person_prototypes(conn, src_pid)
     rebuild_person_prototypes(conn, target_person_id)
-    changed_asset_ids = _sync_assets_search_docs(conn, affected_assets)
+    changed_asset_ids, deferred_search_asset_ids = _sync_or_defer_assets_search_docs(
+        conn, affected_assets, sync_search_threshold
+    )
 
     batch_uuid = uuid.uuid4().hex
     _record_audit_snapshot(
@@ -2121,6 +2356,7 @@ def merge_people(
         "target_person": target_out,
         "batch_uuid": batch_uuid,
         "changed_asset_ids": changed_asset_ids,
+        "deferred_search_asset_ids": deferred_search_asset_ids,
     }
 
 
@@ -2131,6 +2367,7 @@ def split_person_faces(
     *,
     new_person_name: str | None = None,
     add_negative_constraint: bool = True,
+    sync_search_threshold: int | None = None,
 ) -> dict[str, Any]:
     """Split selected faces off person_id into a new person/pet (or unassigned) with optional negative constraint."""
     source_person = conn.execute(
@@ -2148,11 +2385,15 @@ def split_person_faces(
     if not uniq_fids:
         raise ValueError("face_ids must not be empty")
 
-    ph = ",".join("?" for _ in uniq_fids)
-    rows = conn.execute(
-        f"SELECT id, asset_id FROM face_detections WHERE id IN ({ph})",
-        uniq_fids,
-    ).fetchall()
+    rows: list[sqlite3.Row] = []
+    for chunk in _chunked(uniq_fids):
+        ph = ",".join("?" for _ in chunk)
+        rows.extend(
+            conn.execute(
+                f"SELECT id, asset_id FROM face_detections WHERE id IN ({ph})",
+                chunk,
+            ).fetchall()
+        )
     if len(rows) != len(uniq_fids):
         raise ValueError("One or more face_ids do not exist")
     asset_ids = {int(r["asset_id"]) for r in rows}
@@ -2165,13 +2406,18 @@ def split_person_faces(
 
     added_neg: list[list[int]] = []
     if add_negative_constraint:
-        for fid in uniq_fids:
-            exists = conn.execute(
-                "SELECT 1 FROM person_negative_constraints WHERE face_id = ? AND rejected_person_id = ?",
-                (fid, person_id),
-            ).fetchone()
-            if exists is None:
-                added_neg.append([fid, person_id])
+        existing_neg: set[int] = set()
+        for chunk in _chunked(uniq_fids):
+            ph = ",".join("?" for _ in chunk)
+            for nr in conn.execute(
+                f"""
+                SELECT face_id FROM person_negative_constraints
+                WHERE rejected_person_id = ? AND face_id IN ({ph})
+                """,
+                [person_id, *chunk],
+            ).fetchall():
+                existing_neg.add(int(nr["face_id"]))
+        added_neg = [[fid, person_id] for fid in uniq_fids if fid not in existing_neg]
 
     snapshot = {
         "faces": _snapshot_faces(conn, uniq_fids),
@@ -2182,18 +2428,20 @@ def split_person_faces(
         "removed_negative_constraints": [],
     }
 
-    for fid in uniq_fids:
-        if add_negative_constraint:
+    if add_negative_constraint and added_neg:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO person_negative_constraints (face_id, rejected_person_id)
+            VALUES (?, ?)
+            """,
+            [(pair[0], pair[1]) for pair in added_neg],
+        )
+
+    if new_pid is not None:
+        for chunk in _chunked(uniq_fids):
+            ph = ",".join("?" for _ in chunk)
             conn.execute(
-                """
-                INSERT OR IGNORE INTO person_negative_constraints (face_id, rejected_person_id)
-                VALUES (?, ?)
-                """,
-                (fid, person_id),
-            )
-        if new_pid is not None:
-            conn.execute(
-                """
+                f"""
                 UPDATE face_detections
                 SET person_id = ?,
                     assignment_state = 'user_confirmed',
@@ -2202,13 +2450,21 @@ def split_person_faces(
                     suggestion_confidence = NULL,
                     is_exemplar = 0,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                WHERE id = ?
+                WHERE id IN ({ph})
                 """,
-                (new_pid, fid),
+                [new_pid, *chunk],
             )
-        else:
+        _bulk_update_vec_faces_uniform(
+            conn,
+            uniq_fids,
+            person_id=new_pid,
+            assignment_state="user_confirmed",
+        )
+    else:
+        for chunk in _chunked(uniq_fids):
+            ph = ",".join("?" for _ in chunk)
             conn.execute(
-                """
+                f"""
                 UPDATE face_detections
                 SET person_id = NULL,
                     assignment_state = 'unassigned',
@@ -2217,16 +2473,23 @@ def split_person_faces(
                     suggestion_confidence = NULL,
                     is_exemplar = 0,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                WHERE id = ?
+                WHERE id IN ({ph})
                 """,
-                (fid,),
+                chunk,
             )
-        _sync_vec_face_row(conn, fid)
+        _bulk_update_vec_faces_uniform(
+            conn,
+            uniq_fids,
+            person_id=None,
+            assignment_state="unassigned",
+        )
 
     rebuild_person_prototypes(conn, person_id)
     if new_pid is not None:
         rebuild_person_prototypes(conn, new_pid)
-    changed_asset_ids = _sync_assets_search_docs(conn, asset_ids)
+    changed_asset_ids, deferred_search_asset_ids = _sync_or_defer_assets_search_docs(
+        conn, asset_ids, sync_search_threshold
+    )
 
     batch_uuid = uuid.uuid4().hex
     _record_audit_snapshot(
@@ -2244,6 +2507,7 @@ def split_person_faces(
         "new_person": new_person_out,
         "batch_uuid": batch_uuid,
         "changed_asset_ids": changed_asset_ids,
+        "deferred_search_asset_ids": deferred_search_asset_ids,
     }
 
 
@@ -2312,8 +2576,14 @@ def pin_person_exemplar(
     return {"person": detail, "batch_uuid": batch_uuid, "changed_asset_ids": []}
 
 
-def rename_person(conn: sqlite3.Connection, person_id: int, name: str) -> dict[str, Any]:
-    """Rename a person and immediately sync asset_search_docs.people_names across their photos."""
+def rename_person(
+    conn: sqlite3.Connection,
+    person_id: int,
+    name: str,
+    *,
+    sync_search_threshold: int | None = None,
+) -> dict[str, Any]:
+    """Rename a person and sync asset_search_docs.people_names across their photos."""
     cleaned = name.strip()
     if not cleaned:
         raise ValueError("Person name must not be empty")
@@ -2350,7 +2620,9 @@ def rename_person(conn: sqlite3.Connection, person_id: int, name: str) -> dict[s
         """,
         (cleaned, cleaned.lower(), person_id),
     )
-    changed_asset_ids = _sync_assets_search_docs(conn, asset_ids)
+    changed_asset_ids, deferred_search_asset_ids = _sync_or_defer_assets_search_docs(
+        conn, asset_ids, sync_search_threshold
+    )
 
     batch_uuid = uuid.uuid4().hex
     _record_audit_snapshot(
@@ -2365,13 +2637,20 @@ def rename_person(conn: sqlite3.Connection, person_id: int, name: str) -> dict[s
 
     summary = _get_person_summary_row(conn, person_id)
     assert summary is not None
-    return {"person": summary, "batch_uuid": batch_uuid, "changed_asset_ids": changed_asset_ids}
+    return {
+        "person": summary,
+        "batch_uuid": batch_uuid,
+        "changed_asset_ids": changed_asset_ids,
+        "deferred_search_asset_ids": deferred_search_asset_ids,
+    }
 
 
 def update_person(
     conn: sqlite3.Connection,
     person_id: int,
     patch: PersonUpdateRequest,
+    *,
+    sync_search_threshold: int | None = None,
 ) -> dict[str, Any]:
     """Update person name, favorite status, and/or cover_face_id."""
     if conn.execute("SELECT 1 FROM people WHERE id = ?", (person_id,)).fetchone() is None:
@@ -2380,11 +2659,18 @@ def update_person(
     fields = patch.model_fields_set
     batch_uuid: str | None = None
     changed_asset_ids: list[int] = []
+    deferred_search_asset_ids: list[int] = []
 
     if "name" in fields and patch.name is not None:
-        res = rename_person(conn, person_id, patch.name)
+        res = rename_person(
+            conn,
+            person_id,
+            patch.name,
+            sync_search_threshold=sync_search_threshold,
+        )
         batch_uuid = res["batch_uuid"]
         changed_asset_ids = res["changed_asset_ids"]
+        deferred_search_asset_ids = res["deferred_search_asset_ids"]
 
     updates: list[str] = []
     params: list[Any] = []
@@ -2408,13 +2694,19 @@ def update_person(
 
     summary = _get_person_summary_row(conn, person_id)
     assert summary is not None
-    return {"person": summary, "batch_uuid": batch_uuid, "changed_asset_ids": changed_asset_ids}
+    return {
+        "person": summary,
+        "batch_uuid": batch_uuid,
+        "changed_asset_ids": changed_asset_ids,
+        "deferred_search_asset_ids": deferred_search_asset_ids,
+    }
 
 
 def undo_last_face_action(
     conn: sqlite3.Connection,
     *,
     batch_uuid: str | None = None,
+    sync_search_threshold: int | None = None,
 ) -> UndoExecutionResult:
     """Atomically revert the specified (or most recent) grouped HITL face action bit-for-bit."""
     if batch_uuid:
@@ -2510,19 +2802,38 @@ def undo_last_face_action(
             ),
         )
 
-    # 3. Restore face_detections rows and track all affected people/assets
+    # 3. Restore face_detections rows in bulk and track all affected people/assets
     restored_faces = snap.get("faces", [])
-    for f in restored_faces:
-        fid = int(f["id"])
-        affected_assets.add(int(f["asset_id"]))
-        # Record current person_id before overwriting so its prototypes get rebuilt too
-        cur_f = conn.execute("SELECT person_id FROM face_detections WHERE id = ?", (fid,)).fetchone()
-        if cur_f is not None and cur_f["person_id"] is not None:
-            affected_people.add(int(cur_f["person_id"]))
-        if f["person_id"] is not None:
-            affected_people.add(int(f["person_id"]))
+    restored_fids = [int(f["id"]) for f in restored_faces]
+    if restored_fids:
+        for chunk in _chunked(restored_fids):
+            ph = ",".join("?" for _ in chunk)
+            for cur_f in conn.execute(
+                f"SELECT person_id FROM face_detections WHERE id IN ({ph}) AND person_id IS NOT NULL",
+                chunk,
+            ).fetchall():
+                affected_people.add(int(cur_f["person_id"]))
 
-        conn.execute(
+        face_update_params = []
+        for f in restored_faces:
+            fid = int(f["id"])
+            affected_assets.add(int(f["asset_id"]))
+            if f["person_id"] is not None:
+                affected_people.add(int(f["person_id"]))
+            face_update_params.append(
+                (
+                    f["cluster_id"],
+                    f["person_id"],
+                    f["assignment_state"],
+                    f["assignment_confidence"],
+                    f.get("suggested_person_id"),
+                    f.get("suggestion_confidence"),
+                    int(f["is_exemplar"]),
+                    f.get("entity_type", "person"),
+                    fid,
+                )
+            )
+        conn.executemany(
             """
             UPDATE face_detections
             SET cluster_id = ?,
@@ -2536,40 +2847,37 @@ def undo_last_face_action(
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             WHERE id = ?
             """,
-            (
-                f["cluster_id"],
-                f["person_id"],
-                f["assignment_state"],
-                f["assignment_confidence"],
-                f.get("suggested_person_id"),
-                f.get("suggestion_confidence"),
-                int(f["is_exemplar"]),
-                f.get("entity_type", "person"),
-                fid,
-            ),
+            face_update_params,
         )
-        _sync_vec_face_row(conn, fid)
+        _sync_vec_face_rows_bulk(conn, restored_fids)
 
     # 4. Revert negative constraint changes
-    for pair in snap.get("added_negative_constraints", []):
-        conn.execute(
+    added_negs = snap.get("added_negative_constraints", [])
+    if added_negs:
+        conn.executemany(
             "DELETE FROM person_negative_constraints WHERE face_id = ? AND rejected_person_id = ?",
-            (int(pair[0]), int(pair[1])),
+            [(int(pair[0]), int(pair[1])) for pair in added_negs],
         )
-    for pair in snap.get("removed_negative_constraints", []):
-        conn.execute(
+    removed_negs = snap.get("removed_negative_constraints", [])
+    if removed_negs:
+        conn.executemany(
             "INSERT OR IGNORE INTO person_negative_constraints (face_id, rejected_person_id) VALUES (?, ?)",
-            (int(pair[0]), int(pair[1])),
+            [(int(pair[0]), int(pair[1])) for pair in removed_negs],
         )
 
     # 5. Delete any people created by the undone action (clean their vec centroids first)
     created_pids = [int(x) for x in snap.get("created_person_ids", [])]
     for cpid in created_pids:
         affected_people.discard(cpid)
-        for pr in conn.execute(
-            "SELECT id FROM person_prototypes WHERE person_id = ?", (cpid,)
-        ).fetchall():
-            conn.execute("DELETE FROM vec_person_centroids WHERE prototype_id = ?", (int(pr["id"]),))
+        proto_ids = [
+            int(pr["id"])
+            for pr in conn.execute(
+                "SELECT id FROM person_prototypes WHERE person_id = ?", (cpid,)
+            ).fetchall()
+        ]
+        for chunk in _chunked(proto_ids):
+            ph = ",".join("?" for _ in chunk)
+            conn.execute(f"DELETE FROM vec_person_centroids WHERE prototype_id IN ({ph})", chunk)
         conn.execute("DELETE FROM person_prototypes WHERE person_id = ?", (cpid,))
         conn.execute("DELETE FROM people WHERE id = ?", (cpid,))
 
@@ -2578,7 +2886,9 @@ def undo_last_face_action(
         rebuild_person_prototypes(conn, pid)
 
     # 7. Sync asset_search_docs.people_names for all affected assets
-    changed_asset_ids = _sync_assets_search_docs(conn, affected_assets)
+    changed_asset_ids, deferred_search_asset_ids = _sync_or_defer_assets_search_docs(
+        conn, affected_assets, sync_search_threshold
+    )
 
     # 8. Log undo record and mark original audit entry reverted
     undo_batch = uuid.uuid4().hex
@@ -2614,6 +2924,7 @@ def undo_last_face_action(
         affected_faces=len(restored_faces),
         affected_people=len(affected_people) + len(created_pids),
         changed_asset_ids=changed_asset_ids,
+        deferred_search_asset_ids=deferred_search_asset_ids,
     )
 
 

@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from collections.abc import Iterable
 from typing import Any
 
 from mirrormere.models import (
@@ -936,6 +937,111 @@ def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> bool:
         ),
     )
     return True
+
+
+_SEARCH_SYNC_CHUNK_SIZE = 450
+
+
+def sync_people_names_for_assets(
+    conn: sqlite3.Connection,
+    asset_ids: Iterable[int],
+) -> list[int]:
+    """Fast batched update of asset_search_docs.people_names & doc_sha256 for many assets.
+
+    Computes the exact same doc_sha256 as `sync_asset_search_doc` using 2 batched SELECTs
+    and 1 executemany UPDATE per chunk (falling back to `sync_asset_search_doc` only for
+    assets that do not yet have an `asset_search_docs` row).
+    """
+    unique_ids = sorted({int(aid) for aid in asset_ids})
+    if not unique_ids:
+        return []
+
+    changed: list[int] = []
+    for start in range(0, len(unique_ids), _SEARCH_SYNC_CHUNK_SIZE):
+        chunk = unique_ids[start : start + _SEARCH_SYNC_CHUNK_SIZE]
+        ph = ",".join("?" for _ in chunk)
+
+        existing_rows = conn.execute(
+            f"""
+            SELECT
+                asset_id,
+                title_caption,
+                vlm_description,
+                tags_text,
+                people_names,
+                location_text,
+                camera_text,
+                path_text,
+                ocr_text,
+                transcript_text,
+                doc_sha256
+            FROM asset_search_docs
+            WHERE asset_id IN ({ph})
+            """,
+            chunk,
+        ).fetchall()
+        existing_by_id = {int(r["asset_id"]): r for r in existing_rows}
+
+        people_rows = conn.execute(
+            f"""
+            SELECT DISTINCT fd.asset_id, p.display_name
+            FROM face_detections fd
+            JOIN people p ON p.id = fd.person_id
+            WHERE fd.asset_id IN ({ph})
+              AND fd.assignment_state IN ('auto_assigned', 'user_confirmed')
+              AND p.merged_into_person_id IS NULL
+              AND p.is_hidden = 0
+            ORDER BY fd.asset_id ASC, p.display_name ASC
+            """,
+            chunk,
+        ).fetchall()
+        names_by_asset: dict[int, list[str]] = {}
+        for pr in people_rows:
+            names_by_asset.setdefault(int(pr["asset_id"]), []).append(
+                str(pr["display_name"]).strip()
+            )
+
+        updates: list[tuple[str, str, int]] = []
+        for aid in chunk:
+            doc = existing_by_id.get(aid)
+            if doc is None:
+                if sync_asset_search_doc(conn, aid):
+                    changed.append(aid)
+                continue
+
+            new_people_names = " ".join(names_by_asset.get(aid, ()))
+            composed = "\n".join(
+                (
+                    str(doc["title_caption"]),
+                    str(doc["vlm_description"]),
+                    str(doc["tags_text"]),
+                    new_people_names,
+                    str(doc["location_text"]),
+                    str(doc["camera_text"]),
+                    str(doc["path_text"]),
+                    str(doc["ocr_text"]),
+                    str(doc["transcript_text"]),
+                )
+            )
+            new_sha = hashlib.sha256(composed.encode("utf-8")).hexdigest()
+            if str(doc["doc_sha256"]) == new_sha and str(doc["people_names"]) == new_people_names:
+                continue
+            updates.append((new_people_names, new_sha, aid))
+            changed.append(aid)
+
+        if updates:
+            conn.executemany(
+                """
+                UPDATE asset_search_docs
+                SET people_names = ?,
+                    doc_sha256 = ?,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE asset_id = ?
+                """,
+                updates,
+            )
+
+    return changed
 
 
 def update_asset(

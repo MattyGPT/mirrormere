@@ -293,6 +293,7 @@ export type SseEventName =
   | 'theme_updated'
   | 'pipeline_progress'
   | 'asset_updated'
+  | 'people_updated'
   | 'scan_progress'
   | 'settings_updated';
 
