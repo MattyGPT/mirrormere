@@ -793,6 +793,7 @@ class FaceClusterOut(BaseModel):
     id: int
     entity_type: EntityType = "person"
     face_count: int
+    representative_face_id: int | None = None
     sample_faces: list[FaceDetectionOut] = Field(default_factory=list)
     suggested_person_id: int | None = None
     suggested_person_name: str | None = None
@@ -829,6 +830,11 @@ class ClusterNameRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     person_id: int | None = None
     entity_type: EntityType = "person"
+    sample_face_ids: list[int] | None = None
+
+
+class ClusterIgnoreRequest(BaseModel):
+    sample_face_ids: list[int] | None = None
 
 
 class FaceAssignRequest(BaseModel):

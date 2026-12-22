@@ -23,6 +23,7 @@ import type {
   CloudModelsRefreshResponse,
   CloudSpendSummaryResponse,
   CloudUntaggedCountResponse,
+  ClusterIgnoreResponse,
   ClusterNameResponse,
   CollectionCreateRequest,
   CollectionListResponse,
@@ -727,7 +728,12 @@ export const apiClient = {
 
   async nameCluster(
     clusterId: number,
-    payload: { name?: string; person_id?: number; entity_type?: EntityType },
+    payload: {
+      name?: string;
+      person_id?: number;
+      entity_type?: EntityType;
+      sample_face_ids?: number[];
+    },
   ): Promise<ClusterNameResponse> {
     return request<ClusterNameResponse>(
       `/api/people/clusters/${encodeURIComponent(String(clusterId))}/name`,
@@ -738,10 +744,17 @@ export const apiClient = {
     );
   },
 
-  async ignoreCluster(clusterId: number): Promise<{ batch_uuid: string }> {
-    return request<{ batch_uuid: string }>(
+  async ignoreCluster(
+    clusterId: number,
+    payload?: { sample_face_ids?: number[] },
+  ): Promise<ClusterIgnoreResponse> {
+    const hasSamples = Boolean(payload?.sample_face_ids && payload.sample_face_ids.length > 0);
+    return request<ClusterIgnoreResponse>(
       `/api/people/clusters/${encodeURIComponent(String(clusterId))}/ignore`,
-      { method: 'POST' },
+      {
+        method: 'POST',
+        ...(hasSamples ? { body: JSON.stringify(payload) } : {}),
+      },
     );
   },
 

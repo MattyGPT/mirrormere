@@ -17,6 +17,7 @@ from mirrormere.db.queries import faces as faces_q
 from mirrormere.db.queries import jobs as jobs_q
 from mirrormere.models import (
     AssetListResponse,
+    ClusterIgnoreRequest,
     ClusterNameRequest,
     FaceAssignRequest,
     FaceDetectionOut,
@@ -44,6 +45,10 @@ _SSE_PER_ASSET_EVENT_LIMIT = 25
 
 
 def _raise_for_value_error(exc: ValueError) -> None:
+    if isinstance(exc, faces_q.ClusterConflictError):
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if isinstance(exc, faces_q.ClusterNotFoundError):
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     msg = str(exc)
     if "not found" in msg.lower():
         raise HTTPException(status_code=404, detail=msg) from exc
@@ -234,6 +239,7 @@ def _enqueue_recluster_job(db: Database) -> tuple[int, bool]:
             dedupe_key="face_cluster:global",
             priority=50,
             payload={},
+            run_after_ms=0,
         )
 
 
@@ -244,16 +250,27 @@ async def recluster_faces_endpoint(
 ) -> dict[str, Any]:
     """Enqueue (or run synchronously with ?sync=true) deterministic Chinese Whispers face clustering."""
     db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
 
     if sync:
         try:
-            from mirrormere.worker.handlers.faces import run_face_clustering
+            from mirrormere.worker.handlers.faces import (
+                FACE_CLUSTER_REVISION_KEY,
+                run_face_clustering,
+            )
         except ImportError as exc:
             raise HTTPException(
                 status_code=503,
                 detail="Face clustering handler is unavailable",
             ) from exc
-        summary = await asyncio.to_thread(run_face_clustering, db)
+        summary = await asyncio.to_thread(run_face_clustering, db, event_hub=hub)
+        with db.read_conn() as rconn:
+            rev_row = rconn.execute(
+                "SELECT value_json FROM app_settings WHERE key = ?",
+                (FACE_CLUSTER_REVISION_KEY,),
+            ).fetchone()
+            if rev_row is not None:
+                request.app.state.last_face_cluster_revision = str(rev_row["value_json"])
         return {"status": "completed", "summary": summary}
 
     job_id, created = await asyncio.to_thread(_enqueue_recluster_job, db)
@@ -287,6 +304,7 @@ def name_cluster_endpoint(
                 name=body.name,
                 person_id=body.person_id,
                 entity_type=explicit_entity_type,
+                sample_face_ids=body.sample_face_ids,
                 sync_search_threshold=_INLINE_SEARCH_SYNC_LIMIT,
             )
             changed = _enqueue_text_embeds(conn, result.get("changed_asset_ids", []))
@@ -296,6 +314,7 @@ def name_cluster_endpoint(
         _raise_for_value_error(exc)
 
     person: PersonSummaryOut = result["person"]
+    resolved_cluster_id: int | None = result.get("resolved_cluster_id")
     _post_face_mutation(
         db,
         hub,
@@ -310,8 +329,9 @@ def name_cluster_endpoint(
         f"lock_wait;dur={lock_wait_ms:.1f}, db_tx;dur={db_tx_ms:.1f}, total;dur={total_ms:.1f}"
     )
     logger.info(
-        "name_cluster cluster_id=%d person_id=%d faces=%d lock_wait_ms=%.1f db_tx_ms=%.1f total_ms=%.1f deferred_assets=%d",
+        "name_cluster cluster_id=%d resolved_cluster_id=%s person_id=%d faces=%d lock_wait_ms=%.1f db_tx_ms=%.1f total_ms=%.1f deferred_assets=%d",
         cluster_id,
+        resolved_cluster_id,
         person.id,
         person.face_count,
         lock_wait_ms,
@@ -322,18 +342,29 @@ def name_cluster_endpoint(
     return {
         "person": person.model_dump(),
         "batch_uuid": result["batch_uuid"],
+        "cluster_id": cluster_id,
+        "resolved_cluster_id": resolved_cluster_id,
     }
 
 
 @router.post("/api/people/clusters/{cluster_id}/ignore")
-def ignore_cluster_endpoint(request: Request, cluster_id: int) -> dict[str, Any]:
+def ignore_cluster_endpoint(
+    request: Request,
+    cluster_id: int,
+    body: ClusterIgnoreRequest | None = None,
+) -> dict[str, Any]:
     """Ignore an unnamed face cluster as non-faces (reversible via undo)."""
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
     changed: list[int] = []
+    sample_face_ids = body.sample_face_ids if body is not None else None
     try:
         with db.write_tx() as conn:
-            result = faces_q.ignore_cluster(conn, cluster_id)
+            result = faces_q.ignore_cluster(
+                conn,
+                cluster_id,
+                sample_face_ids=sample_face_ids,
+            )
             changed = _enqueue_text_embeds(conn, result.get("changed_asset_ids", []))
     except ValueError as exc:
         _raise_for_value_error(exc)
@@ -345,7 +376,11 @@ def ignore_cluster_endpoint(request: Request, cluster_id: int) -> dict[str, Any]
         action="ignore_cluster",
         changed_asset_ids=changed,
     )
-    return {"batch_uuid": result["batch_uuid"]}
+    return {
+        "batch_uuid": result["batch_uuid"],
+        "cluster_id": cluster_id,
+        "resolved_cluster_id": result.get("resolved_cluster_id"),
+    }
 
 
 # ----------------------------------------------------------------------------

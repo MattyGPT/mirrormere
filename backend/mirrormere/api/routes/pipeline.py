@@ -23,13 +23,14 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/pipeline", tags=["pipeline"])
 
 _LLAMA_STATUS_CACHE_TTL_SEC = 2.0
+_FACE_CLUSTER_REVISION_KEY = "face_cluster_revision"
 
 
 def _read_db_pipeline_snapshot(
     db: Database,
     config: BootstrapConfig,
-) -> tuple[PipelineStatus, str]:
-    """Read pipeline status, llama base URL, and system health on a SQLite read connection."""
+) -> tuple[PipelineStatus, str, str | None]:
+    """Read pipeline status, llama base URL, face_cluster_revision, and system health on a read conn."""
     with db.read_conn() as conn:
         base_url = (
             settings_q.get_setting(conn, "llama_base_url")
@@ -41,10 +42,11 @@ def _read_db_pipeline_snapshot(
             disk_warn_gib = float(disk_warn_raw) if disk_warn_raw is not None else 20.0
         except ValueError:
             disk_warn_gib = 20.0
+        face_cluster_rev = settings_q.get_setting(conn, _FACE_CLUSTER_REVISION_KEY)
         status = jobs_q.get_pipeline_status(conn)
 
     system_health = get_system_health(config, disk_warn_free_gib=disk_warn_gib)
-    return status.model_copy(update={"system_health": system_health}), base_url
+    return status.model_copy(update={"system_health": system_health}), base_url, face_cluster_rev
 
 
 async def get_llama_status(app: FastAPI, base_url: str) -> LlamaStatusOut:
@@ -82,7 +84,7 @@ async def get_llama_status(app: FastAPI, base_url: str) -> LlamaStatusOut:
 
 async def build_pipeline_status(app: FastAPI) -> PipelineStatus:
     """Build the full PipelineStatus payload shared by /api/pipeline/status and live SSE."""
-    snapshot, base_url = await asyncio.to_thread(
+    snapshot, base_url, _face_rev = await asyncio.to_thread(
         _read_db_pipeline_snapshot,
         app.state.db,
         app.state.config,
@@ -132,22 +134,32 @@ async def run_pipeline_progress_broadcaster(
     *,
     interval_sec: float = 2.0,
 ) -> None:
-    """Broadcast `pipeline_progress` SSE events when SQLite job state changes while clients watch."""
+    """Broadcast `pipeline_progress` and worker `people_updated` SSE events while clients watch."""
     hub: EventHub = app.state.event_hub
     poll_interval = max(0.01, float(interval_sec))
     last_fingerprint: tuple[Any, ...] | None = None
+    last_face_rev_initialized = False
+    last_face_rev: str | None = None
 
     while True:
         if hub.subscriber_count <= 0:
             last_fingerprint = None
             app.state.pipeline_last_fingerprint = None
+            last_face_rev_initialized = False
+            last_face_rev = None
             await hub.wait_for_subscribers()
 
         if hub.subscriber_count <= 0:
             continue
 
         try:
-            status = await build_pipeline_status(app)
+            snapshot, base_url, face_rev = await asyncio.to_thread(
+                _read_db_pipeline_snapshot,
+                app.state.db,
+                app.state.config,
+            )
+            llama_status = await get_llama_status(app, base_url)
+            status = snapshot.model_copy(update={"llama_status": llama_status})
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -162,6 +174,23 @@ async def run_pipeline_progress_broadcaster(
                 hub.publish("pipeline_progress", status.model_dump())
             else:
                 last_fingerprint = fp
+
+            shared_rev = getattr(app.state, "last_face_cluster_revision", None)
+            if not last_face_rev_initialized:
+                last_face_rev = shared_rev if shared_rev is not None else face_rev
+                app.state.last_face_cluster_revision = face_rev
+                last_face_rev_initialized = True
+            else:
+                effective_rev = shared_rev if shared_rev is not None else last_face_rev
+                if face_rev is not None and face_rev != effective_rev and hub.subscriber_count > 0:
+                    last_face_rev = face_rev
+                    app.state.last_face_cluster_revision = face_rev
+                    hub.publish(
+                        "people_updated",
+                        {"action": "face_cluster", "revision": face_rev},
+                    )
+                else:
+                    last_face_rev = face_rev
 
         await asyncio.sleep(poll_interval)
 

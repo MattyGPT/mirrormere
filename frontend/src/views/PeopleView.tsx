@@ -18,7 +18,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { apiClient } from '../api/client';
+import { ApiError, apiClient } from '../api/client';
 import type {
   AssetSummary,
   EntityType,
@@ -70,6 +70,118 @@ function upsertCluster(clusters: FaceClusterOut[], cluster: FaceClusterOut): Fac
   return sortClustersList([...without, cluster]);
 }
 
+function getClusterSampleFaceIds(cluster: FaceClusterOut): number[] {
+  const ids: number[] = [];
+  const seen = new Set<number>();
+  for (const face of cluster.sample_faces) {
+    if (face.id > 0 && !seen.has(face.id)) {
+      seen.add(face.id);
+      ids.push(face.id);
+    }
+  }
+  if (
+    cluster.representative_face_id &&
+    cluster.representative_face_id > 0 &&
+    !seen.has(cluster.representative_face_id)
+  ) {
+    ids.push(cluster.representative_face_id);
+  }
+  return ids;
+}
+
+function formatPeopleError(
+  err: unknown,
+  fallbackPrefix: string,
+  options: { clusterAction?: boolean } = {},
+): { text: string; isStaleCluster: boolean } {
+  const rawMessage =
+    err instanceof ApiError
+      ? err.message
+      : err instanceof Error
+        ? err.message
+        : String(err ?? '');
+  const cleanMsg = rawMessage
+    .replace(/^(?:ApiError|Error):\s*/i, '')
+    .trim();
+
+  const looksLikeStaleCluster =
+    (Boolean(options.clusterAction) &&
+      err instanceof ApiError &&
+      (err.status === 404 || err.status === 409)) ||
+    /face cluster \d+ not found|no longer available|already updated|already named|already hidden/i.test(
+      cleanMsg,
+    );
+
+  if (looksLikeStaleCluster) {
+    const isInternalJargon =
+      /face cluster \d+ not found/i.test(cleanMsg) ||
+      /^HTTP \d+$/i.test(cleanMsg) ||
+      cleanMsg.length === 0;
+    if (isInternalJargon) {
+      return {
+        text: 'This face group changed while background face indexing was running. The list has been refreshed — please try again.',
+        isStaleCluster: true,
+      };
+    }
+    const withRefreshNote = /refresh/i.test(cleanMsg)
+      ? cleanMsg
+      : `${cleanMsg.replace(/\.$/, '')}. The list has been refreshed.`;
+    return {
+      text: withRefreshNote,
+      isStaleCluster: true,
+    };
+  }
+
+  return {
+    text: cleanMsg ? `${fallbackPrefix}: ${cleanMsg}` : fallbackPrefix,
+    isStaleCluster: false,
+  };
+}
+
+function buildClusterMigrationMap(
+  prevClusters: FaceClusterOut[],
+  nextClusters: FaceClusterOut[],
+): Map<number, number> {
+  const nextIdSet = new Set(nextClusters.map((c) => c.id));
+  const faceToNextCluster = new Map<number, number>();
+  for (const nc of nextClusters) {
+    for (const fid of getClusterSampleFaceIds(nc)) {
+      if (!faceToNextCluster.has(fid)) {
+        faceToNextCluster.set(fid, nc.id);
+      }
+    }
+  }
+  const migration = new Map<number, number>();
+  for (const prev of prevClusters) {
+    if (nextIdSet.has(prev.id)) continue;
+    for (const fid of getClusterSampleFaceIds(prev)) {
+      const targetId = faceToNextCluster.get(fid);
+      if (targetId !== undefined) {
+        migration.set(prev.id, targetId);
+        break;
+      }
+    }
+  }
+  return migration;
+}
+
+function migrateDraftMap<T>(
+  prev: Record<number, T>,
+  migration: Map<number, number>,
+): Record<number, T> {
+  if (migration.size === 0) return prev;
+  let changed = false;
+  const next = { ...prev };
+  for (const [oldId, newId] of migration.entries()) {
+    if (oldId in prev && !(newId in next)) {
+      next[newId] = prev[oldId]!;
+      delete next[oldId];
+      changed = true;
+    }
+  }
+  return changed ? next : prev;
+}
+
 interface ToastMessage {
   text: string;
   tone: 'success' | 'error';
@@ -78,6 +190,7 @@ interface ToastMessage {
 interface PeopleViewProps {
   initialPersonId?: number | null;
   undoSignal?: number;
+  refreshSignal?: number;
   onClearInitialPerson?: () => void;
   onOpenLoupeWithAssets: (assets: AssetSummary[], index: number) => void;
   onPeopleChanged?: (people: PersonSummaryOut[]) => void;
@@ -86,6 +199,7 @@ interface PeopleViewProps {
 export function PeopleView({
   initialPersonId = null,
   undoSignal = 0,
+  refreshSignal = 0,
   onClearInitialPerson,
   onOpenLoupeWithAssets,
   onPeopleChanged,
@@ -129,6 +243,9 @@ export function PeopleView({
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
 
   const lastUndoSignalRef = useRef<number>(undoSignal);
+  const lastRefreshSignalRef = useRef<number>(refreshSignal);
+  const inFlightMutationsRef = useRef(0);
+  const pendingSilentRefreshRef = useRef(false);
   const overviewRef = useRef<PeopleOverviewResponse | null>(null);
   overviewRef.current = overview;
 
@@ -160,20 +277,47 @@ export function PeopleView({
     [entityFilter, onPeopleChanged],
   );
 
-  const loadOverview = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await apiClient.getPeople(entityFilter);
-      setOverview(res);
-      if (entityFilter === 'all') {
-        onPeopleChanged?.(res.people ?? []);
+  const loadOverview = useCallback(
+    async (options: { silent?: boolean } = {}) => {
+      const silent = Boolean(options.silent);
+      if (!silent) {
+        setLoading(true);
       }
-    } catch {
-      setOverview(null);
-    } finally {
-      setLoading(false);
+      try {
+        const res = await apiClient.getPeople(entityFilter);
+        const prevClusters = overviewRef.current?.clusters ?? [];
+        if (silent && prevClusters.length > 0) {
+          const migration = buildClusterMigrationMap(prevClusters, res.clusters ?? []);
+          if (migration.size > 0) {
+            setClusterNameDrafts((prev) => migrateDraftMap(prev, migration));
+            setClusterAssignDrafts((prev) => migrateDraftMap(prev, migration));
+            setClusterEntityDrafts((prev) => migrateDraftMap(prev, migration));
+          }
+        }
+        overviewRef.current = res;
+        setOverview(res);
+        if (entityFilter === 'all') {
+          onPeopleChanged?.(res.people ?? []);
+        }
+      } catch {
+        if (!silent) {
+          setOverview(null);
+        }
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [entityFilter, onPeopleChanged],
+  );
+
+  const flushPendingSilentRefresh = useCallback(() => {
+    if (inFlightMutationsRef.current === 0 && pendingSilentRefreshRef.current) {
+      pendingSilentRefreshRef.current = false;
+      void loadOverview({ silent: true });
     }
-  }, [entityFilter, onPeopleChanged]);
+  }, [loadOverview]);
 
   const loadPersonDetail = useCallback(async (personId: number) => {
     setLoadingDetail(true);
@@ -198,6 +342,16 @@ export function PeopleView({
   useEffect(() => {
     void loadOverview();
   }, [loadOverview]);
+
+  useEffect(() => {
+    if (refreshSignal === lastRefreshSignalRef.current) return;
+    lastRefreshSignalRef.current = refreshSignal;
+    if (inFlightMutationsRef.current > 0) {
+      pendingSilentRefreshRef.current = true;
+      return;
+    }
+    void loadOverview({ silent: true });
+  }, [refreshSignal, loadOverview]);
 
   useEffect(() => {
     if (initialPersonId !== null) {
@@ -228,7 +382,7 @@ export function PeopleView({
         await loadPersonDetail(selectedPersonId);
       }
     } catch (err) {
-      showToast(`Undo failed: ${String(err)}`, 'error');
+      showToast(formatPeopleError(err, 'Undo failed').text, 'error');
     } finally {
       setBusy(null);
     }
@@ -307,10 +461,18 @@ export function PeopleView({
     if (!name) return;
     const explicitType = clusterEntityDrafts[cluster.id];
     const effectiveType = explicitType ?? cluster.entity_type;
-    const payload =
+    const sampleFaceIds = getClusterSampleFaceIds(cluster);
+    const payload: {
+      name: string;
+      entity_type?: EntityType;
+      sample_face_ids?: number[];
+    } =
       effectiveType && (effectiveType === 'pet' || explicitType !== undefined)
         ? { name, entity_type: effectiveType }
         : { name };
+    if (sampleFaceIds.length > 0) {
+      payload.sample_face_ids = sampleFaceIds;
+    }
 
     const tempId = -(++optimisticIdSeqRef.current);
     const optimisticPerson: PersonSummaryOut = {
@@ -329,6 +491,7 @@ export function PeopleView({
     // 0ms optimistic update: immediately move cluster into Named People & Pets
     setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
     markPersonSaving(tempId, true);
+    inFlightMutationsRef.current += 1;
     commitOverviewUpdate((prev) => {
       const nextPeople = upsertPersonForFilter(prev.people, optimisticPerson, entityFilter);
       const nextClusters = prev.clusters.filter((c) => c.id !== cluster.id);
@@ -348,39 +511,69 @@ export function PeopleView({
     try {
       const res = await apiClient.nameCluster(cluster.id, payload);
       markPersonSaving(tempId, false);
+      const resolvedCid = res.resolved_cluster_id;
       commitOverviewUpdate((prev) => {
         const withoutTemp = prev.people.filter((p) => p.id !== tempId);
         const nextPeople = upsertPersonForFilter(withoutTemp, res.person, entityFilter);
+        const nextClusters =
+          resolvedCid !== undefined && resolvedCid !== null && resolvedCid !== cluster.id
+            ? prev.clusters.filter((c) => c.id !== resolvedCid)
+            : prev.clusters;
         return {
           ...prev,
           people: nextPeople,
+          clusters: nextClusters,
           latest_undo_batch_uuid: res.batch_uuid,
           stats: {
             ...prev.stats,
             named_people: nextPeople.length,
+            unnamed_clusters: nextClusters.length,
           },
         };
       });
       showToast(`Named group as "${res.person.name}"`);
     } catch (err) {
       markPersonSaving(tempId, false);
-      setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: name }));
-      commitOverviewUpdate((prev) => {
-        const nextPeople = prev.people.filter((p) => p.id !== tempId);
-        const nextClusters = upsertCluster(prev.clusters, cluster);
-        return {
-          ...prev,
-          people: nextPeople,
-          clusters: nextClusters,
-          stats: {
-            ...prev.stats,
-            named_people: nextPeople.length,
-            unnamed_clusters: prev.stats.unnamed_clusters + 1,
-            assigned_faces: Math.max(0, prev.stats.assigned_faces - cluster.face_count),
-          },
-        };
+      const formatted = formatPeopleError(err, `Failed to name "${name}"`, {
+        clusterAction: true,
       });
-      showToast(`Failed to name "${name}": ${String(err)}`, 'error');
+      if (formatted.isStaleCluster) {
+        commitOverviewUpdate((prev) => {
+          const nextPeople = prev.people.filter((p) => p.id !== tempId);
+          return {
+            ...prev,
+            people: nextPeople,
+            stats: {
+              ...prev.stats,
+              named_people: nextPeople.length,
+              assigned_faces: Math.max(0, prev.stats.assigned_faces - cluster.face_count),
+            },
+          };
+        });
+        showToast(formatted.text, 'error');
+        void loadOverview({ silent: true });
+      } else {
+        setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: name }));
+        commitOverviewUpdate((prev) => {
+          const nextPeople = prev.people.filter((p) => p.id !== tempId);
+          const nextClusters = upsertCluster(prev.clusters, cluster);
+          return {
+            ...prev,
+            people: nextPeople,
+            clusters: nextClusters,
+            stats: {
+              ...prev.stats,
+              named_people: nextPeople.length,
+              unnamed_clusters: prev.stats.unnamed_clusters + 1,
+              assigned_faces: Math.max(0, prev.stats.assigned_faces - cluster.face_count),
+            },
+          };
+        });
+        showToast(formatted.text, 'error');
+      }
+    } finally {
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      flushPendingSilentRefresh();
     }
   };
 
@@ -389,10 +582,18 @@ export function PeopleView({
     if (!rawId) return;
     const targetPersonId = Number(rawId);
     const prevTarget = overviewRef.current?.people.find((p) => p.id === targetPersonId) ?? null;
+    const sampleFaceIds = getClusterSampleFaceIds(cluster);
+    const payload: { person_id: number; sample_face_ids?: number[] } = {
+      person_id: targetPersonId,
+    };
+    if (sampleFaceIds.length > 0) {
+      payload.sample_face_ids = sampleFaceIds;
+    }
 
     // 0ms optimistic update: immediately hide cluster & bump target person's counts
     setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
     markPersonSaving(targetPersonId, true);
+    inFlightMutationsRef.current += 1;
     commitOverviewUpdate((prev) => {
       const nextPeople = sortPeopleList(
         prev.people.map((p) =>
@@ -419,56 +620,76 @@ export function PeopleView({
     });
 
     try {
-      const res = await apiClient.nameCluster(cluster.id, { person_id: targetPersonId });
+      const res = await apiClient.nameCluster(cluster.id, payload);
       markPersonSaving(targetPersonId, false);
+      const resolvedCid = res.resolved_cluster_id;
       commitOverviewUpdate((prev) => {
         const nextPeople = upsertPersonForFilter(prev.people, res.person, entityFilter);
+        const nextClusters =
+          resolvedCid !== undefined && resolvedCid !== null && resolvedCid !== cluster.id
+            ? prev.clusters.filter((c) => c.id !== resolvedCid)
+            : prev.clusters;
         return {
           ...prev,
           people: nextPeople,
+          clusters: nextClusters,
           latest_undo_batch_uuid: res.batch_uuid,
           stats: {
             ...prev.stats,
             named_people: nextPeople.length,
+            unnamed_clusters: nextClusters.length,
           },
         };
       });
       showToast(`Added face group to "${res.person.name}"`);
     } catch (err) {
       markPersonSaving(targetPersonId, false);
-      setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: rawId }));
-      commitOverviewUpdate((prev) => {
-        const nextPeople = sortPeopleList(
-          prev.people.map((p) =>
-            p.id === targetPersonId
-              ? prevTarget ?? {
-                  ...p,
-                  face_count: Math.max(0, p.face_count - cluster.face_count),
-                  asset_count: Math.max(0, p.asset_count - cluster.face_count),
-                }
-              : p,
-          ),
-        );
-        const nextClusters = upsertCluster(prev.clusters, cluster);
-        return {
-          ...prev,
-          people: nextPeople,
-          clusters: nextClusters,
-          stats: {
-            ...prev.stats,
-            unnamed_clusters: prev.stats.unnamed_clusters + 1,
-            assigned_faces: Math.max(0, prev.stats.assigned_faces - cluster.face_count),
-          },
-        };
+      const formatted = formatPeopleError(err, 'Failed to assign group', {
+        clusterAction: true,
       });
-      showToast(`Failed to assign group: ${String(err)}`, 'error');
+      if (formatted.isStaleCluster) {
+        showToast(formatted.text, 'error');
+        void loadOverview({ silent: true });
+      } else {
+        setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: rawId }));
+        commitOverviewUpdate((prev) => {
+          const nextPeople = sortPeopleList(
+            prev.people.map((p) =>
+              p.id === targetPersonId
+                ? prevTarget ?? {
+                    ...p,
+                    face_count: Math.max(0, p.face_count - cluster.face_count),
+                    asset_count: Math.max(0, p.asset_count - cluster.face_count),
+                  }
+                : p,
+            ),
+          );
+          const nextClusters = upsertCluster(prev.clusters, cluster);
+          return {
+            ...prev,
+            people: nextPeople,
+            clusters: nextClusters,
+            stats: {
+              ...prev.stats,
+              unnamed_clusters: prev.stats.unnamed_clusters + 1,
+              assigned_faces: Math.max(0, prev.stats.assigned_faces - cluster.face_count),
+            },
+          };
+        });
+        showToast(formatted.text, 'error');
+      }
+    } finally {
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      flushPendingSilentRefresh();
     }
   };
 
   const handleIgnoreCluster = async (clusterId: number) => {
     const ignoredCluster = overviewRef.current?.clusters.find((c) => c.id === clusterId) ?? null;
+    const sampleFaceIds = ignoredCluster ? getClusterSampleFaceIds(ignoredCluster) : [];
 
     // 0ms optimistic update: immediately hide ignored cluster
+    inFlightMutationsRef.current += 1;
     commitOverviewUpdate((prev) => {
       const nextClusters = prev.clusters.filter((c) => c.id !== clusterId);
       return {
@@ -486,25 +707,51 @@ export function PeopleView({
     });
 
     try {
-      const res = await apiClient.ignoreCluster(clusterId);
-      commitOverviewUpdate((prev) => ({
-        ...prev,
-        latest_undo_batch_uuid: res.batch_uuid,
-      }));
-      showToast('Face group hidden (Ctrl+Z to undo)');
-    } catch (err) {
-      if (ignoredCluster) {
-        commitOverviewUpdate((prev) => ({
+      const res =
+        sampleFaceIds.length > 0
+          ? await apiClient.ignoreCluster(clusterId, { sample_face_ids: sampleFaceIds })
+          : await apiClient.ignoreCluster(clusterId);
+      const resolvedCid = res.resolved_cluster_id;
+      commitOverviewUpdate((prev) => {
+        const nextClusters =
+          resolvedCid !== undefined && resolvedCid !== null && resolvedCid !== clusterId
+            ? prev.clusters.filter((c) => c.id !== resolvedCid)
+            : prev.clusters;
+        return {
           ...prev,
-          clusters: upsertCluster(prev.clusters, ignoredCluster),
+          clusters: nextClusters,
+          latest_undo_batch_uuid: res.batch_uuid,
           stats: {
             ...prev.stats,
-            unnamed_clusters: prev.stats.unnamed_clusters + 1,
-            total_faces: prev.stats.total_faces + ignoredCluster.face_count,
+            unnamed_clusters: nextClusters.length,
           },
-        }));
+        };
+      });
+      showToast('Face group hidden (Ctrl+Z to undo)');
+    } catch (err) {
+      const formatted = formatPeopleError(err, 'Failed to hide face group', {
+        clusterAction: true,
+      });
+      if (formatted.isStaleCluster) {
+        showToast(formatted.text, 'error');
+        void loadOverview({ silent: true });
+      } else {
+        if (ignoredCluster) {
+          commitOverviewUpdate((prev) => ({
+            ...prev,
+            clusters: upsertCluster(prev.clusters, ignoredCluster),
+            stats: {
+              ...prev.stats,
+              unnamed_clusters: prev.stats.unnamed_clusters + 1,
+              total_faces: prev.stats.total_faces + ignoredCluster.face_count,
+            },
+          }));
+        }
+        showToast(formatted.text, 'error');
       }
-      showToast(`Failed to hide face group: ${String(err)}`, 'error');
+    } finally {
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      flushPendingSilentRefresh();
     }
   };
 

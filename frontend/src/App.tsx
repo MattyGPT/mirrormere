@@ -93,6 +93,7 @@ function MirrormereShell() {
   const [peopleList, setPeopleList] = useState<PersonSummaryOut[]>([]);
   const [focusedPersonId, setFocusedPersonId] = useState<number | null>(null);
   const [peopleUndoSignal, setPeopleUndoSignal] = useState(0);
+  const [peopleRefreshSeq, setPeopleRefreshSeq] = useState(0);
   const [collectionsRefreshSeq, setCollectionsRefreshSeq] = useState(0);
   const [offlineMode, setOfflineMode] = useState(false);
   const [mapOnlineTiles, setMapOnlineTiles] = useState(false);
@@ -511,6 +512,13 @@ function MirrormereShell() {
       void refreshLibraries();
     });
 
+    const unsubPeople = bus.on<{ action?: string }>('people_updated', (payload) => {
+      void refreshPeopleList();
+      if (!payload || payload.action === 'face_cluster' || payload.action === 'recluster') {
+        setPeopleRefreshSeq((s) => s + 1);
+      }
+    });
+
     const unsubSettings = bus.on<{ offline_mode?: boolean; map_online_tiles?: boolean }>(
       'settings_updated',
       (payload) => {
@@ -529,10 +537,18 @@ function MirrormereShell() {
       unsubPipeline();
       unsubAsset();
       unsubScan();
+      unsubPeople();
       unsubSettings();
       bus.disconnect();
     };
-  }, [setServerTheme, refreshPipeline, refreshBuckets, refreshLibraries, effectiveFilters.libraryId]);
+  }, [
+    setServerTheme,
+    refreshPipeline,
+    refreshBuckets,
+    refreshLibraries,
+    refreshPeopleList,
+    effectiveFilters.libraryId,
+  ]);
 
   // Optimistic Rating / Flag Mutation
   const activeAsset =
@@ -867,6 +883,7 @@ function MirrormereShell() {
           <PeopleView
             initialPersonId={focusedPersonId}
             undoSignal={peopleUndoSignal}
+            refreshSignal={peopleRefreshSeq}
             onClearInitialPerson={() => setFocusedPersonId(null)}
             onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
             onPeopleChanged={setPeopleList}

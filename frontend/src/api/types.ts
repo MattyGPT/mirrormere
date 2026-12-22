@@ -605,6 +605,7 @@ export interface PersonDetailOut extends PersonSummaryOut {
 export interface FaceClusterOut {
   id: number;
   face_count: number;
+  representative_face_id?: number | null;
   sample_faces: FaceDetectionOut[];
   suggested_person_id: number | null;
   suggested_person_name: string | null;
@@ -652,6 +653,14 @@ export interface UndoFaceActionResponse {
 export interface ClusterNameResponse {
   person: PersonSummaryOut;
   batch_uuid: string;
+  cluster_id?: number;
+  resolved_cluster_id?: number | null;
+}
+
+export interface ClusterIgnoreResponse {
+  batch_uuid: string;
+  cluster_id?: number;
+  resolved_cluster_id?: number | null;
 }
 
 export interface FaceMutationResponse {

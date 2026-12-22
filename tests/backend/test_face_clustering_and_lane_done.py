@@ -659,3 +659,406 @@ def test_leftover_singletons_do_not_retrigger_face_cluster_thrash_loop(tmp_path:
             assert maybe_enqueue_face_cluster(wconn) is None
     finally:
         db.close()
+
+
+def test_cluster_renumbering_race_fallback_for_name_assign_and_ignore(tmp_path: Path) -> None:
+    """Naming, assigning, or ignoring a stale/renumbered cluster resolves seamlessly via sample_face_ids."""
+    db, cfg = _make_env(tmp_path)
+    try:
+        with db.write_tx() as wconn:
+            lib = libs_q.create_library(
+                wconn,
+                LibraryCreate(name="Main", root_path=str(tmp_path / "photos")),
+            )
+
+            def _make_cluster(prefix: str, count: int, seed_base: int) -> tuple[int, list[int]]:
+                base = _unit_vec(seed_base)
+                fids: list[int] = []
+                for idx in range(count):
+                    aid = _insert_asset(wconn, lib.id, f"{prefix}_{idx}.jpg")
+                    fids.append(_insert_face(wconn, aid, _unit_vec(seed_base * 10 + idx, 0.02, base)))
+                cid = int(
+                    wconn.execute(
+                        """
+                        INSERT INTO face_clusters (algorithm, representative_face_id, face_count, status)
+                        VALUES ('chinese_whispers', ?, ?, 'unreviewed')
+                        RETURNING id
+                        """,
+                        (fids[0], len(fids)),
+                    ).fetchone()["id"]
+                )
+                ph = ",".join("?" for _ in fids)
+                wconn.execute(
+                    f"UPDATE face_detections SET cluster_id = ? WHERE id IN ({ph})",
+                    [cid, *fids],
+                )
+                return cid, fids
+
+            # Cluster 1: renumbered before user clicks Name ("Luke Evankovich")
+            old_c1, c1_fids = _make_cluster("luke", 4, 101)
+            extra_luke_aid = _insert_asset(wconn, lib.id, "luke_extra.jpg")
+            extra_luke_fid = _insert_face(wconn, extra_luke_aid, _unit_vec(1019, 0.02, _unit_vec(101)))
+            new_c1 = int(
+                wconn.execute(
+                    """
+                    INSERT INTO face_clusters (algorithm, representative_face_id, face_count, status)
+                    VALUES ('chinese_whispers', ?, 5, 'unreviewed')
+                    RETURNING id
+                    """,
+                    (c1_fids[0],),
+                ).fetchone()["id"]
+            )
+            all_c1_fids = [*c1_fids, extra_luke_fid]
+            wconn.execute(
+                f"UPDATE face_detections SET cluster_id = ? WHERE id IN ({','.join('?' for _ in all_c1_fids)})",
+                [new_c1, *all_c1_fids],
+            )
+            wconn.execute("DELETE FROM face_clusters WHERE id = ?", (old_c1,))
+
+            # Cluster 2: renumbered before user clicks Assign to existing person
+            old_c2, c2_fids = _make_cluster("assign", 3, 202)
+            new_c2 = int(
+                wconn.execute(
+                    """
+                    INSERT INTO face_clusters (algorithm, representative_face_id, face_count, status)
+                    VALUES ('chinese_whispers', ?, 3, 'unreviewed')
+                    RETURNING id
+                    """,
+                    (c2_fids[0],),
+                ).fetchone()["id"]
+            )
+            wconn.execute(
+                f"UPDATE face_detections SET cluster_id = ? WHERE id IN ({','.join('?' for _ in c2_fids)})",
+                [new_c2, *c2_fids],
+            )
+            wconn.execute("DELETE FROM face_clusters WHERE id = ?", (old_c2,))
+
+            # Cluster 3: renumbered before user clicks Ignore
+            old_c3, c3_fids = _make_cluster("ign", 3, 303)
+            new_c3 = int(
+                wconn.execute(
+                    """
+                    INSERT INTO face_clusters (algorithm, representative_face_id, face_count, status)
+                    VALUES ('chinese_whispers', ?, 3, 'unreviewed')
+                    RETURNING id
+                    """,
+                    (c3_fids[0],),
+                ).fetchone()["id"]
+            )
+            wconn.execute(
+                f"UPDATE face_detections SET cluster_id = ? WHERE id IN ({','.join('?' for _ in c3_fids)})",
+                [new_c3, *c3_fids],
+            )
+            wconn.execute("DELETE FROM face_clusters WHERE id = ?", (old_c3,))
+
+            # Cluster 4: deleted and faces momentarily unclustered (cluster_id IS NULL)
+            old_c4, c4_fids = _make_cluster("direct", 2, 404)
+            wconn.execute(
+                f"UPDATE face_detections SET cluster_id = NULL WHERE id IN ({','.join('?' for _ in c4_fids)})",
+                c4_fids,
+            )
+            wconn.execute("DELETE FROM face_clusters WHERE id = ?", (old_c4,))
+
+        app = create_app(config=cfg, db=db, enable_theme_watcher=False, probe_llama_in_status=False)
+        with TestClient(app) as client:
+            csrf = client.get("/api/bootstrap").json()["csrf_token"]
+            headers = {CSRF_HEADER: csrf}
+
+            # A. Name stale old_c1 using sample_face_ids -> resolves to new_c1 with all 5 faces!
+            r1 = client.post(
+                f"/api/people/clusters/{old_c1}/name",
+                json={"name": "Luke Evankovich", "sample_face_ids": c1_fids[:3]},
+                headers=headers,
+            )
+            assert r1.status_code == 200
+            b1 = r1.json()
+            assert b1["cluster_id"] == old_c1
+            assert b1["resolved_cluster_id"] == new_c1
+            assert b1["person"]["name"] == "Luke Evankovich"
+            assert b1["person"]["face_count"] == 5
+            luke_pid = int(b1["person"]["id"])
+
+            # Undo works cleanly on the resolved cluster!
+            u1 = client.post(
+                "/api/people/undo",
+                json={"batch_uuid": b1["batch_uuid"]},
+                headers=headers,
+            )
+            assert u1.status_code == 200
+            assert u1.json()["affected_faces"] == 5
+
+            # Re-name again so Luke exists for Assign test
+            r1b = client.post(
+                f"/api/people/clusters/{old_c1}/name",
+                json={"name": "Luke Evankovich", "sample_face_ids": c1_fids[:3]},
+                headers=headers,
+            )
+            assert r1b.status_code == 200
+            luke_pid = int(r1b.json()["person"]["id"])
+
+            # B. Assign stale old_c2 to Luke via sample_face_ids -> resolves to new_c2
+            r2 = client.post(
+                f"/api/people/clusters/{old_c2}/name",
+                json={"person_id": luke_pid, "sample_face_ids": c2_fids[:2]},
+                headers=headers,
+            )
+            assert r2.status_code == 200
+            b2 = r2.json()
+            assert b2["resolved_cluster_id"] == new_c2
+            assert b2["person"]["face_count"] == 8
+
+            # C. Ignore stale old_c3 via sample_face_ids -> resolves to new_c3
+            r3 = client.post(
+                f"/api/people/clusters/{old_c3}/ignore",
+                json={"sample_face_ids": c3_fids[:2]},
+                headers=headers,
+            )
+            assert r3.status_code == 200
+            assert r3.json()["resolved_cluster_id"] == new_c3
+
+            # D. Name stale old_c4 when faces currently have cluster_id IS NULL -> operates directly on faces
+            r4 = client.post(
+                f"/api/people/clusters/{old_c4}/name",
+                json={"name": "Direct Match", "sample_face_ids": c4_fids},
+                headers=headers,
+            )
+            assert r4.status_code == 200
+            b4 = r4.json()
+            assert b4["resolved_cluster_id"] is None
+            assert b4["person"]["name"] == "Direct Match"
+            assert b4["person"]["face_count"] == 2
+
+            # Undo direct-face naming restores faces cleanly
+            u4 = client.post(
+                "/api/people/undo",
+                json={"batch_uuid": b4["batch_uuid"]},
+                headers=headers,
+            )
+            assert u4.status_code == 200
+            assert u4.json()["affected_faces"] == 2
+
+            # E. Calling Name on already-named sample faces returns clean plain-English 409
+            r_dup = client.post(
+                f"/api/people/clusters/{old_c1}/name",
+                json={"name": "Duplicate Luke", "sample_face_ids": c1_fids},
+                headers=headers,
+            )
+            assert r_dup.status_code == 409
+            assert "already named or matched" in r_dup.json()["detail"].lower()
+            assert str(old_c1) not in r_dup.json()["detail"]
+
+            # F. Calling Name on nonexistent cluster with no sample_face_ids returns plain-English 404
+            r_gone = client.post(
+                "/api/people/clusters/999999/name",
+                json={"name": "Ghost"},
+                headers=headers,
+            )
+            assert r_gone.status_code == 404
+            assert "999999" not in r_gone.json()["detail"]
+            assert "no longer available" in r_gone.json()["detail"].lower()
+    finally:
+        db.close()
+
+
+def test_run_face_clustering_preserves_stable_cluster_ids_and_emits_sse(tmp_path: Path) -> None:
+    """Re-clustering preserves existing face_clusters.id for overlapping groups and emits people_updated."""
+    db, cfg = _make_env(tmp_path)
+    try:
+        base_a = _unit_vec(11)
+        base_b = _unit_vec(22)
+        base_c = _unit_vec(33)
+
+        with db.write_tx() as wconn:
+            lib = libs_q.create_library(
+                wconn,
+                LibraryCreate(name="Main", root_path=str(tmp_path / "photos")),
+            )
+            fids_a = [
+                _insert_face(
+                    wconn,
+                    _insert_asset(wconn, lib.id, f"a_{i}.jpg"),
+                    _unit_vec(1100 + i, 0.02, base_a),
+                    quality=0.95 - i * 0.02,
+                )
+                for i in range(4)
+            ]
+            fids_b = [
+                _insert_face(
+                    wconn,
+                    _insert_asset(wconn, lib.id, f"b_{i}.jpg"),
+                    _unit_vec(2200 + i, 0.02, base_b),
+                    quality=0.92 - i * 0.02,
+                )
+                for i in range(3)
+            ]
+
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        class _StubHub:
+            def publish(self, event: str, payload: dict[str, Any]) -> None:
+                events.append((event, payload))
+
+        res1 = run_face_clustering(db, sim_threshold=0.58, min_cluster_size=2, seed=42, event_hub=_StubHub())
+        assert res1["clusters_created"] == 2
+        assert len(events) == 1
+        assert events[0][0] == "people_updated"
+        assert events[0][1]["action"] == "face_cluster"
+
+        with db.read_conn() as rconn:
+            cid_a_1 = int(
+                rconn.execute("SELECT cluster_id FROM face_detections WHERE id = ?", (fids_a[0],)).fetchone()[
+                    "cluster_id"
+                ]
+            )
+            cid_b_1 = int(
+                rconn.execute("SELECT cluster_id FROM face_detections WHERE id = ?", (fids_b[0],)).fetchone()[
+                    "cluster_id"
+                ]
+            )
+            rev1 = rconn.execute(
+                "SELECT value_json FROM app_settings WHERE key = ?",
+                (faces_handler.FACE_CLUSTER_REVISION_KEY,),
+            ).fetchone()["value_json"]
+            assert int(rev1) == 1
+
+        # Add more faces to A, B, and a brand new person C
+        with db.write_tx() as wconn:
+            for i in range(4, 6):
+                fids_a.append(
+                    _insert_face(
+                        wconn,
+                        _insert_asset(wconn, lib.id, f"a_{i}.jpg"),
+                        _unit_vec(1100 + i, 0.02, base_a),
+                    )
+                )
+            fids_b.append(
+                _insert_face(
+                    wconn,
+                    _insert_asset(wconn, lib.id, "b_3.jpg"),
+                    _unit_vec(2203, 0.02, base_b),
+                )
+            )
+            fids_c = [
+                _insert_face(
+                    wconn,
+                    _insert_asset(wconn, lib.id, f"c_{i}.jpg"),
+                    _unit_vec(3300 + i, 0.02, base_c),
+                )
+                for i in range(3)
+            ]
+
+        res2 = run_face_clustering(db, sim_threshold=0.58, min_cluster_size=2, seed=42, event_hub=_StubHub())
+        assert res2["clusters_created"] == 3
+        assert len(events) == 2
+
+        with db.read_conn() as rconn:
+            cid_a_2 = int(
+                rconn.execute("SELECT cluster_id FROM face_detections WHERE id = ?", (fids_a[0],)).fetchone()[
+                    "cluster_id"
+                ]
+            )
+            cid_b_2 = int(
+                rconn.execute("SELECT cluster_id FROM face_detections WHERE id = ?", (fids_b[0],)).fetchone()[
+                    "cluster_id"
+                ]
+            )
+            cid_c_2 = int(
+                rconn.execute("SELECT cluster_id FROM face_detections WHERE id = ?", (fids_c[0],)).fetchone()[
+                    "cluster_id"
+                ]
+            )
+            # A and B kept their exact original cluster IDs!
+            assert cid_a_2 == cid_a_1
+            assert cid_b_2 == cid_b_1
+            assert cid_c_2 not in (cid_a_1, cid_b_1)
+
+            row_a = rconn.execute("SELECT face_count FROM face_clusters WHERE id = ?", (cid_a_2,)).fetchone()
+            assert int(row_a["face_count"]) == 6
+            rev2 = rconn.execute(
+                "SELECT value_json FROM app_settings WHERE key = ?",
+                (faces_handler.FACE_CLUSTER_REVISION_KEY,),
+            ).fetchone()["value_json"]
+            assert int(rev2) == 2
+
+        # Verify sync POST /api/people/recluster?sync=true also publishes people_updated
+        app = create_app(config=cfg, db=db, enable_theme_watcher=False, probe_llama_in_status=False)
+        api_events: list[tuple[str, dict[str, Any]]] = []
+        real_pub = app.state.event_hub.publish
+
+        def _cap(ev: str, payload: dict[str, Any]) -> None:
+            api_events.append((ev, payload))
+            real_pub(ev, payload)
+
+        app.state.event_hub.publish = _cap  # type: ignore[method-assign]
+        with TestClient(app) as client:
+            csrf = client.get("/api/bootstrap").json()["csrf_token"]
+            resp = client.post("/api/people/recluster?sync=true", headers={CSRF_HEADER: csrf})
+            assert resp.status_code == 200
+            assert any(ev == "people_updated" and p.get("action") == "face_cluster" for ev, p in api_events)
+    finally:
+        db.close()
+
+
+def test_face_cluster_debounce_during_bulk_backlog_and_manual_override(tmp_path: Path) -> None:
+    """Incremental face_cluster is debounced during bulk face_detect backlogs, while manual/tail runs immediately."""
+    db, cfg = _make_env(tmp_path)
+    try:
+        with db.write_tx() as wconn:
+            lib = libs_q.create_library(
+                wconn,
+                LibraryCreate(name="Main", root_path=str(tmp_path / "photos")),
+            )
+            # Queue 5 face_detect jobs (active bulk scan)
+            for i in range(5):
+                aid = _insert_asset(wconn, lib.id, f"bk_{i}.jpg")
+                jobs_q.enqueue_job(
+                    wconn,
+                    lane="face_cpu",
+                    job_type="face_detect",
+                    dedupe_key=f"face_detect:{aid}",
+                    priority=150,
+                    asset_id=aid,
+                )
+            # Seed an existing cluster + 250 new unassigned faces
+            first_aid = _insert_asset(wconn, lib.id, "seed.jpg")
+            first_fid = _insert_face(wconn, first_aid, _unit_vec(1))
+            wconn.execute(
+                """
+                INSERT INTO face_clusters (algorithm, representative_face_id, face_count, status)
+                VALUES ('chinese_whispers', ?, 1, 'unreviewed')
+                """,
+                (first_fid,),
+            )
+            for i in range(250):
+                aid = _insert_asset(wconn, lib.id, f"inc_{i}.jpg")
+                _insert_face(wconn, aid, _unit_vec(500 + i))
+
+            t0 = 1_700_000_000_000
+            enq = maybe_enqueue_face_cluster(wconn, now_ms=t0)
+            assert enq is not None
+            jid, created = enq
+            assert created is True
+            row = wconn.execute("SELECT priority, run_after FROM jobs WHERE id = ?", (jid,)).fetchone()
+            assert int(row["priority"]) == FACE_CLUSTER_PRIORITY
+            assert int(row["run_after"]) == t0 + faces_handler.FACE_CLUSTER_DEBOUNCE_MS
+
+            # Subsequent call 10s later does NOT push run_after further out
+            enq2 = maybe_enqueue_face_cluster(wconn, now_ms=t0 + 10_000)
+            assert enq2 == (jid, False)
+            row2 = wconn.execute("SELECT run_after FROM jobs WHERE id = ?", (jid,)).fetchone()
+            assert int(row2["run_after"]) == t0 + faces_handler.FACE_CLUSTER_DEBOUNCE_MS
+
+        # Manual "Group Faces" button immediately overrides run_after=0 and priority=50
+        app = create_app(config=cfg, db=db, enable_theme_watcher=False, probe_llama_in_status=False)
+        with TestClient(app) as client:
+            csrf = client.get("/api/bootstrap").json()["csrf_token"]
+            resp = client.post("/api/people/recluster", headers={CSRF_HEADER: csrf})
+            assert resp.status_code == 200
+            assert resp.json()["job_id"] == jid
+
+        with db.read_conn() as rconn:
+            row3 = rconn.execute("SELECT priority, run_after FROM jobs WHERE id = ?", (jid,)).fetchone()
+            assert int(row3["priority"]) == 50
+            assert int(row3["run_after"]) == 0
+    finally:
+        db.close()

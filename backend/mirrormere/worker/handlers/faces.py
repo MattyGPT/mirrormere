@@ -30,7 +30,7 @@ from mirrormere.db.queries.faces import (
     match_face_to_people,
     upsert_face_detection,
 )
-from mirrormere.db.queries.jobs import enqueue_job
+from mirrormere.db.queries.jobs import current_time_ms, enqueue_job
 from mirrormere.db.queries.settings import get_setting
 from mirrormere.worker.handlers.proxies import (
     _decode_to_vips_thumbnail,
@@ -60,7 +60,9 @@ DEFAULT_DET_MIN_SCORE = 0.60
 FACE_CLUSTER_PRIORITY = 60
 FACE_CLUSTER_INITIAL_THRESHOLD = 20
 FACE_CLUSTER_INCREMENTAL_THRESHOLD = 250
+FACE_CLUSTER_DEBOUNCE_MS = 60_000
 FACE_CLUSTER_WATERMARK_KEY = "face_cluster_last_max_face_id"
+FACE_CLUSTER_REVISION_KEY = "face_cluster_revision"
 _PROTOTYPE_MATCH_BATCH_SIZE = 100
 _CLUSTER_ASSIGN_BATCH_SIZE = 2000
 
@@ -1358,12 +1360,31 @@ def _record_face_cluster_watermark(conn: sqlite3.Connection, max_face_id: int) -
     )
 
 
+def _bump_face_cluster_revision(conn: sqlite3.Connection) -> int:
+    """Increment the monotonic face_cluster_revision counter so API SSE broadcasts people_updated."""
+    cur = conn.execute(
+        """
+        INSERT INTO app_settings (key, value_json, updated_at)
+        VALUES (?, '1', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value_json = CAST(CAST(app_settings.value_json AS INTEGER) + 1 AS TEXT),
+            updated_at = excluded.updated_at
+        RETURNING value_json
+        """,
+        (FACE_CLUSTER_REVISION_KEY,),
+    )
+    row = cur.fetchone()
+    return int(row["value_json"]) if row is not None else 1
+
+
 def maybe_enqueue_face_cluster(
     conn: sqlite3.Connection,
     *,
     priority: int = FACE_CLUSTER_PRIORITY,
     initial_threshold: int = FACE_CLUSTER_INITIAL_THRESHOLD,
     incremental_threshold: int = FACE_CLUSTER_INCREMENTAL_THRESHOLD,
+    debounce_ms: int = FACE_CLUSTER_DEBOUNCE_MS,
+    now_ms: int | None = None,
 ) -> tuple[int, bool] | None:
     """Progressively enqueue `face_cluster:global` at priority 60 ahead of `face_detect` (150).
 
@@ -1371,9 +1392,11 @@ def maybe_enqueue_face_cluster(
     (via `face_cluster_last_max_face_id` watermark, falling back to `MAX(completed_at)`
     of succeeded `face_cluster` jobs on upgraded DBs) so leftover singletons
     (`cluster_id IS NULL`) never cause a re-clustering thrash loop:
-      (i)   no prior cluster run & no face_clusters exist yet and >= 20 eligible unassigned faces, OR
-      (ii)  >= 250 new eligible unassigned faces since the last cluster pass, OR
-      (iii) <= 1 face_detect jobs remain queued AND >= 1 new eligible unassigned face exists.
+      (i)   no prior cluster run & no face_clusters exist yet and >= 20 eligible unassigned faces (immediate), OR
+      (ii)  >= 250 new eligible unassigned faces since the last cluster pass (debounced by `debounce_ms`
+            during active `face_detect` backlogs so bulk scans don't churn cluster IDs every few seconds), OR
+      (iii) <= 1 face_detect jobs remain queued AND >= 1 new eligible unassigned face exists (immediate,
+            upgrading any debounced queued job in-place).
     """
     raw_watermark = get_setting(conn, FACE_CLUSTER_WATERMARK_KEY)
     last_max_face_id: int | None = None
@@ -1452,34 +1475,40 @@ def maybe_enqueue_face_cluster(
     if new_unclustered_cnt <= 0:
         return None
 
-    should_enqueue = new_unclustered_cnt >= incremental_threshold
-    if not should_enqueue and not has_prior_cluster_run and new_unclustered_cnt >= initial_threshold:
+    queued_face_detect = int(
+        conn.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT 1
+                FROM jobs
+                WHERE lane = 'face_cpu'
+                  AND status = 'queued'
+                  AND job_type = 'face_detect'
+                LIMIT 2
+            )
+            """
+        ).fetchone()[0]
+    )
+
+    is_initial_bootstrap = False
+    if not has_prior_cluster_run and new_unclustered_cnt >= initial_threshold:
         has_clusters = (
             conn.execute("SELECT 1 FROM face_clusters LIMIT 1").fetchone() is not None
         )
         if not has_clusters:
-            should_enqueue = True
+            is_initial_bootstrap = True
 
-    if not should_enqueue:
-        queued_face_detect = int(
-            conn.execute(
-                """
-                SELECT COUNT(*) FROM (
-                    SELECT 1
-                    FROM jobs
-                    WHERE lane = 'face_cpu'
-                      AND status = 'queued'
-                      AND job_type = 'face_detect'
-                    LIMIT 2
-                )
-                """
-            ).fetchone()[0]
-        )
-        if queued_face_detect <= 1:
-            should_enqueue = True
+    is_tail = queued_face_detect <= 1
+    is_incremental = new_unclustered_cnt >= incremental_threshold
 
-    if not should_enqueue:
+    if not (is_initial_bootstrap or is_tail or is_incremental):
         return None
+
+    if is_initial_bootstrap or is_tail:
+        run_after_ms = 0
+    else:
+        now = current_time_ms() if now_ms is None else int(now_ms)
+        run_after_ms = now + max(0, int(debounce_ms))
 
     return enqueue_job(
         conn,
@@ -1487,6 +1516,7 @@ def maybe_enqueue_face_cluster(
         job_type="face_cluster",
         dedupe_key="face_cluster:global",
         priority=priority,
+        run_after_ms=run_after_ms,
     )
 
 
@@ -1610,6 +1640,7 @@ def run_face_clustering(
     min_cluster_size: int = 2,
     max_iterations: int = 25,
     seed: int = 42,
+    event_hub: Any | None = None,
 ) -> dict[str, int]:
     """Run incremental person matching + deterministic Chinese Whispers discovery clustering.
 
@@ -1762,6 +1793,17 @@ def run_face_clustering(
             )
             wconn.execute("DELETE FROM face_clusters WHERE status = 'unreviewed'")
             _record_face_cluster_watermark(wconn, max_processed_face_id)
+            rev = _bump_face_cluster_revision(wconn)
+        if event_hub is not None:
+            event_hub.publish(
+                "people_updated",
+                {
+                    "action": "face_cluster",
+                    "revision": rev,
+                    "clusters_created": 0,
+                    "matched_to_people": matched_to_people,
+                },
+            )
         return {
             "matched_to_people": matched_to_people,
             "clusters_created": 0,
@@ -1876,32 +1918,57 @@ def run_face_clustering(
                         item["suggested_conf"] = round(max(0.0, min(1.0, 1.0 - dist)), 4)
                     break
 
-    # Step 4: Chunked short write transactions to replace unreviewed clusters and assign cluster_id,
-    # strictly guarding `assignment_state = 'unassigned'` so concurrent manual naming is never overwritten
-    # and no single write_tx holds the SQLite lock across tens of thousands of rows.
+    # Step 4: Preserve stable face_clusters.id across re-clustering runs and write only diffs
+    # in short chunked write transactions, strictly guarding `assignment_state = 'unassigned'`
+    # so concurrent manual naming is never overwritten and displayed cluster IDs stay stable.
     clusters_created = 0
     clustered_faces = 0
     with db.read_conn() as rconn:
-        still_unassigned: set[int] = {
-            int(r["id"])
-            for r in rconn.execute(
-                """
-                SELECT id FROM face_detections
-                WHERE cluster_eligible = 1
-                  AND assignment_state = 'unassigned'
-                """
-            ).fetchall()
-        }
-        old_unreviewed_ids = [
-            int(r["id"])
-            for r in rconn.execute(
-                "SELECT id FROM face_clusters WHERE status = 'unreviewed'"
-            ).fetchall()
-        ]
+        unassigned_rows = rconn.execute(
+            """
+            SELECT id, cluster_id FROM face_detections
+            WHERE cluster_eligible = 1
+              AND assignment_state = 'unassigned'
+            """
+        ).fetchall()
+        old_unreviewed_rows = rconn.execute(
+            """
+            SELECT id, representative_face_id, entity_type
+            FROM face_clusters
+            WHERE status = 'unreviewed'
+              AND person_id IS NULL
+            ORDER BY id ASC
+            """
+        ).fetchall()
 
-    # Insert new unreviewed clusters in short chunks (initially 0 faces point to them, so UI hides them)
-    pending_assignments: list[tuple[int, int]] = []
-    new_cluster_ids: list[int] = []
+    old_unreviewed_ids = [int(r["id"]) for r in old_unreviewed_rows]
+    old_unreviewed_set = set(old_unreviewed_ids)
+    old_rep_by_cluster: dict[int, int | None] = {
+        int(r["id"]): (
+            int(r["representative_face_id"]) if r["representative_face_id"] is not None else None
+        )
+        for r in old_unreviewed_rows
+    }
+    old_et_by_cluster: dict[int, str] = {
+        int(r["id"]): (
+            str(r["entity_type"]) if r["entity_type"] in ("person", "pet") else "person"
+        )
+        for r in old_unreviewed_rows
+    }
+
+    still_unassigned: set[int] = set()
+    prev_cluster_by_face: dict[int, int] = {}
+    old_cluster_sizes: dict[int, int] = {}
+    for r in unassigned_rows:
+        fid = int(r["id"])
+        still_unassigned.add(fid)
+        raw_cid = r["cluster_id"]
+        if raw_cid is not None:
+            cid = int(raw_cid)
+            if cid in old_unreviewed_set:
+                prev_cluster_by_face[fid] = cid
+                old_cluster_sizes[cid] = old_cluster_sizes.get(cid, 0) + 1
+
     eligible_items: list[tuple[dict[str, Any], list[int], int]] = []
     for item in computed_clusters:
         active_fids = [fid for fid in item["member_fids"] if fid in still_unassigned]
@@ -1912,38 +1979,109 @@ def run_face_clustering(
             rep_face_id = max(active_fids, key=lambda fid: (quality_by_fid.get(fid, 0.0), -fid))
         eligible_items.append((item, active_fids, rep_face_id))
 
+    # Deterministic 1-to-1 greedy matching of new clusters to existing unreviewed cluster IDs
+    # whenever a cluster shares >= 50% of either cluster's faces or its representative face.
+    candidate_matches: list[tuple[int, int, float, int, int, int]] = []
+    for new_idx, (item, active_fids, _rep_face_id) in enumerate(eligible_items):
+        overlap_counts: dict[int, int] = {}
+        active_set = set(active_fids)
+        for fid in active_fids:
+            old_cid = prev_cluster_by_face.get(fid)
+            if old_cid is not None and old_et_by_cluster.get(old_cid) == item["entity_type"]:
+                overlap_counts[old_cid] = overlap_counts.get(old_cid, 0) + 1
+        new_size = len(active_fids)
+        for old_cid, overlap in overlap_counts.items():
+            old_size = old_cluster_sizes.get(old_cid, 0)
+            rep_match = 1 if old_rep_by_cluster.get(old_cid) in active_set else 0
+            if overlap * 2 >= new_size or (old_size > 0 and overlap * 2 >= old_size) or rep_match:
+                union_size = max(1, new_size + old_size - overlap)
+                jaccard = float(overlap) / float(union_size)
+                candidate_matches.append((overlap, rep_match, jaccard, -old_cid, -new_idx, old_cid))
+
+    candidate_matches.sort(reverse=True)
+    reused_cid_by_new_idx: dict[int, int] = {}
+    kept_old_cids: set[int] = set()
+    for _overlap, _rep_match, _jaccard, _neg_old, neg_new_idx, old_cid in candidate_matches:
+        new_idx = -neg_new_idx
+        if new_idx in reused_cid_by_new_idx or old_cid in kept_old_cids:
+            continue
+        reused_cid_by_new_idx[new_idx] = old_cid
+        kept_old_cids.add(old_cid)
+
+    # Update kept clusters in-place and insert genuinely new clusters in short chunks
+    pending_updates: list[tuple[int, int]] = []
+    assigned_fids: set[int] = set()
     for start in range(0, len(eligible_items), 250):
-        batch_items = eligible_items[start : start + 250]
+        batch_slice = eligible_items[start : start + 250]
         with db.write_tx() as wconn:
-            for item, active_fids, rep_face_id in batch_items:
-                cur = wconn.execute(
-                    """
-                    INSERT INTO face_clusters (
-                        algorithm, representative_face_id, face_count, cohesion_score,
-                        status, suggested_person_id, suggestion_confidence, entity_type
+            for offset, (item, active_fids, rep_face_id) in enumerate(batch_slice):
+                new_idx = start + offset
+                reused_cid = reused_cid_by_new_idx.get(new_idx)
+                cluster_id: int | None = None
+                if reused_cid is not None:
+                    cur = wconn.execute(
+                        """
+                        UPDATE face_clusters
+                        SET representative_face_id = ?,
+                            face_count = ?,
+                            cohesion_score = ?,
+                            suggested_person_id = ?,
+                            suggestion_confidence = ?,
+                            entity_type = ?,
+                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        WHERE id = ?
+                          AND status = 'unreviewed'
+                          AND person_id IS NULL
+                        RETURNING id
+                        """,
+                        (
+                            rep_face_id,
+                            len(active_fids),
+                            item["cohesion"],
+                            item["suggested_pid"],
+                            item["suggested_conf"],
+                            item["entity_type"],
+                            reused_cid,
+                        ),
                     )
-                    VALUES ('chinese_whispers', ?, ?, ?, 'unreviewed', ?, ?, ?)
-                    RETURNING id
-                    """,
-                    (
-                        rep_face_id,
-                        len(active_fids),
-                        item["cohesion"],
-                        item["suggested_pid"],
-                        item["suggested_conf"],
-                        item["entity_type"],
-                    ),
-                )
-                cluster_id = int(cur.fetchone()["id"])
-                new_cluster_ids.append(cluster_id)
+                    updated_row = cur.fetchone()
+                    if updated_row is not None:
+                        cluster_id = int(updated_row["id"])
+                    else:
+                        # Concurrent user action just named/ignored reused_cid; do not steal its faces
+                        kept_old_cids.discard(reused_cid)
+                        continue
+                else:
+                    cur = wconn.execute(
+                        """
+                        INSERT INTO face_clusters (
+                            algorithm, representative_face_id, face_count, cohesion_score,
+                            status, suggested_person_id, suggestion_confidence, entity_type
+                        )
+                        VALUES ('chinese_whispers', ?, ?, ?, 'unreviewed', ?, ?, ?)
+                        RETURNING id
+                        """,
+                        (
+                            rep_face_id,
+                            len(active_fids),
+                            item["cohesion"],
+                            item["suggested_pid"],
+                            item["suggested_conf"],
+                            item["entity_type"],
+                        ),
+                    )
+                    cluster_id = int(cur.fetchone()["id"])
+
                 for fid in active_fids:
-                    pending_assignments.append((cluster_id, fid))
+                    assigned_fids.add(fid)
+                    if prev_cluster_by_face.get(fid) != cluster_id:
+                        pending_updates.append((cluster_id, fid))
                 clusters_created += 1
                 clustered_faces += len(active_fids)
 
-    # Assign face_detections.cluster_id in short chunked write_txs (~10-20ms each)
-    for start in range(0, len(pending_assignments), _CLUSTER_ASSIGN_BATCH_SIZE):
-        batch_assign = pending_assignments[start : start + _CLUSTER_ASSIGN_BATCH_SIZE]
+    # Assign face_detections.cluster_id ONLY for faces whose cluster_id changed (~10-20ms chunks)
+    for start in range(0, len(pending_updates), _CLUSTER_ASSIGN_BATCH_SIZE):
+        batch_assign = pending_updates[start : start + _CLUSTER_ASSIGN_BATCH_SIZE]
         with db.write_tx() as wconn:
             wconn.executemany(
                 """
@@ -1956,48 +2094,53 @@ def run_face_clustering(
                 batch_assign,
             )
 
-    # Clear cluster_id on any unassigned faces still referencing old unreviewed clusters,
-    # delete old unreviewed clusters, and advance watermark in short chunks.
-    if old_unreviewed_ids:
-        with db.read_conn() as rconn:
-            stale_face_ids: list[int] = []
-            for start in range(0, len(old_unreviewed_ids), 450):
-                cid_chunk = old_unreviewed_ids[start : start + 450]
-                ph = ",".join("?" for _ in cid_chunk)
-                stale_face_ids.extend(
-                    int(r["id"])
-                    for r in rconn.execute(
-                        f"""
-                        SELECT id FROM face_detections
-                        WHERE assignment_state = 'unassigned'
-                          AND cluster_id IN ({ph})
-                        """,
-                        cid_chunk,
-                    ).fetchall()
-                )
-        for start in range(0, len(stale_face_ids), _CLUSTER_ASSIGN_BATCH_SIZE):
-            fid_chunk = stale_face_ids[start : start + _CLUSTER_ASSIGN_BATCH_SIZE]
-            ph = ",".join("?" for _ in fid_chunk)
-            with db.write_tx() as wconn:
-                wconn.execute(
-                    f"""
-                    UPDATE face_detections
-                    SET cluster_id = NULL
-                    WHERE id IN ({ph})
-                      AND assignment_state = 'unassigned'
-                    """,
-                    fid_chunk,
-                )
+    # Clear cluster_id on any unassigned faces that dropped out of clusters (became singletons)
+    dropped_face_ids = sorted(fid for fid in prev_cluster_by_face if fid not in assigned_fids)
+    for start in range(0, len(dropped_face_ids), _CLUSTER_ASSIGN_BATCH_SIZE):
+        fid_chunk = dropped_face_ids[start : start + _CLUSTER_ASSIGN_BATCH_SIZE]
+        ph = ",".join("?" for _ in fid_chunk)
+        with db.write_tx() as wconn:
+            wconn.execute(
+                f"""
+                UPDATE face_detections
+                SET cluster_id = NULL
+                WHERE id IN ({ph})
+                  AND assignment_state = 'unassigned'
+                """,
+                fid_chunk,
+            )
 
+    retired_old_ids = [cid for cid in old_unreviewed_ids if cid not in kept_old_cids]
     with db.write_tx() as wconn:
-        for start in range(0, len(old_unreviewed_ids), 450):
-            cid_chunk = old_unreviewed_ids[start : start + 450]
+        for start in range(0, len(retired_old_ids), 450):
+            cid_chunk = retired_old_ids[start : start + 450]
             ph = ",".join("?" for _ in cid_chunk)
+            wconn.execute(
+                f"""
+                UPDATE face_detections
+                SET cluster_id = NULL
+                WHERE assignment_state = 'unassigned'
+                  AND cluster_id IN ({ph})
+                """,
+                cid_chunk,
+            )
             wconn.execute(
                 f"DELETE FROM face_clusters WHERE id IN ({ph}) AND status = 'unreviewed'",
                 cid_chunk,
             )
         _record_face_cluster_watermark(wconn, max_processed_face_id)
+        rev = _bump_face_cluster_revision(wconn)
+
+    if event_hub is not None:
+        event_hub.publish(
+            "people_updated",
+            {
+                "action": "face_cluster",
+                "revision": rev,
+                "clusters_created": clusters_created,
+                "matched_to_people": matched_to_people,
+            },
+        )
 
     return {
         "matched_to_people": matched_to_people,

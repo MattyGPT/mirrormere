@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { apiClient } from '../../api/client';
+import { ApiError, apiClient } from '../../api/client';
 import type {
   AssetDetail,
   AssetSummary,
@@ -226,7 +226,10 @@ describe('Milestone 3 People & Face Management UI', () => {
     fireEvent.submit(clusterInput.closest('form')!);
 
     await waitFor(() => {
-      expect(nameClusterSpy).toHaveBeenCalledWith(30, { name: 'Grandpa' });
+      expect(nameClusterSpy).toHaveBeenCalledWith(30, {
+        name: 'Grandpa',
+        sample_face_ids: [504],
+      });
     });
 
     // 2. Select Evie & Matt and merge into Evie
@@ -567,7 +570,10 @@ describe('Milestone 3 People & Face Management UI', () => {
     expect(elenaCard).toHaveTextContent('Elena');
     expect(elenaCard).toHaveTextContent('685 photos');
     expect(screen.queryByTestId('cluster-card-1')).not.toBeInTheDocument();
-    expect(nameClusterSpy).toHaveBeenCalledWith(1, { name: 'Elena' });
+    expect(nameClusterSpy).toHaveBeenCalledWith(1, {
+      name: 'Elena',
+      sample_face_ids: [504],
+    });
     expect(onPeopleChanged).toHaveBeenLastCalledWith([elena]);
     expect(getPeopleSpy).toHaveBeenCalledTimes(1);
 
@@ -576,7 +582,7 @@ describe('Milestone 3 People & Face Management UI', () => {
     fireEvent.click(within(cluster2Card).getByRole('button', { name: /Ignore/i }));
 
     await waitFor(() => {
-      expect(ignoreClusterSpy).toHaveBeenCalledWith(2);
+      expect(ignoreClusterSpy).toHaveBeenCalledWith(2, { sample_face_ids: [599] });
       expect(screen.queryByTestId('cluster-card-2')).not.toBeInTheDocument();
     });
     expect(getPeopleSpy).toHaveBeenCalledTimes(1);
@@ -675,5 +681,96 @@ describe('Milestone 3 People & Face Management UI', () => {
     expect(restoredInput8).toHaveValue('BrokenSave');
     expect(screen.queryByText('BrokenSave')).not.toBeInTheDocument();
     expect(screen.getByTestId('people-toast')).toHaveTextContent(/Failed to name "BrokenSave"/i);
+  });
+
+  it('sends sample_face_ids, preserves typing across silent refreshes, and shows plain-English recovery on stale cluster errors', async () => {
+    const initialOverview: PeopleOverviewResponse = {
+      people: [PERSON_EVIE],
+      clusters: [
+        {
+          id: 72301,
+          entity_type: 'person',
+          face_count: 12,
+          representative_face_id: 901,
+          sample_faces: [SAMPLE_FACE_UNKNOWN],
+          suggested_person_id: null,
+          suggested_person_name: null,
+          suggestion_confidence: null,
+        },
+      ],
+      latest_undo_batch_uuid: null,
+      stats: {
+        total_faces: 54,
+        assigned_faces: 42,
+        suggested_faces: 0,
+        unnamed_clusters: 1,
+        named_people: 1,
+      },
+    };
+
+    const renumberedOverview: PeopleOverviewResponse = {
+      ...initialOverview,
+      clusters: [
+        {
+          id: 72999,
+          entity_type: 'person',
+          face_count: 15,
+          representative_face_id: 901,
+          sample_faces: [SAMPLE_FACE_UNKNOWN],
+          suggested_person_id: null,
+          suggested_person_name: null,
+          suggestion_confidence: null,
+        },
+      ],
+    };
+
+    const getPeopleSpy = vi
+      .spyOn(apiClient, 'getPeople')
+      .mockResolvedValueOnce(initialOverview)
+      .mockResolvedValueOnce(renumberedOverview)
+      .mockResolvedValueOnce({
+        ...initialOverview,
+        clusters: [],
+        stats: { ...initialOverview.stats, unnamed_clusters: 0 },
+      });
+
+    const nameClusterSpy = vi
+      .spyOn(apiClient, 'nameCluster')
+      .mockRejectedValueOnce(new ApiError(404, 'Face cluster 72999 not found'));
+
+    const { rerender } = render(
+      <PeopleView refreshSignal={0} onOpenLoupeWithAssets={vi.fn()} />,
+    );
+
+    // User starts typing into cluster 72301
+    const input = await screen.findByLabelText('Name cluster 72301');
+    fireEvent.change(input, { target: { value: 'Luke Evankovich' } });
+    expect(input).toHaveValue('Luke Evankovich');
+
+    // Background SSE refreshSignal arrives while user is typing (cluster renumbered 72301 -> 72999)
+    rerender(<PeopleView refreshSignal={1} onOpenLoupeWithAssets={vi.fn()} />);
+
+    // Typed draft migrates cleanly to the updated cluster card without clobbering user input!
+    const migratedInput = await screen.findByLabelText('Name cluster 72999');
+    expect(migratedInput).toHaveValue('Luke Evankovich');
+
+    // Submit Name: sends deduplicated sample_face_ids (including representative_face_id)
+    fireEvent.submit(migratedInput.closest('form')!);
+
+    await waitFor(() => {
+      expect(nameClusterSpy).toHaveBeenCalledWith(72999, {
+        name: 'Luke Evankovich',
+        sample_face_ids: [504, 901],
+      });
+    });
+
+    // Stale 404 shows plain-English message (never raw "ApiError: Face cluster ... not found") and auto-refreshes
+    const toast = await screen.findByTestId('people-toast');
+    expect(toast.textContent).not.toMatch(/ApiError|Face cluster 72999 not found/i);
+    expect(toast.textContent).toMatch(/refreshed/i);
+    await waitFor(() => {
+      expect(getPeopleSpy).toHaveBeenCalledTimes(3);
+      expect(screen.queryByTestId('cluster-card-72999')).not.toBeInTheDocument();
+    });
   });
 });
