@@ -315,6 +315,28 @@ async def retry_job_endpoint(request: Request, job_id: int) -> dict[str, bool]:
     return {"ok": True}
 
 
+@router.post("/dead-letter/retry-all")
+async def retry_all_dead_letter_endpoint(request: Request) -> dict[str, Any]:
+    """Re-queue all failed and dead-lettered jobs with reset attempt counters."""
+    db: Database = request.app.state.db
+    with db.write_tx() as conn:
+        count = jobs_q.retry_all_dead_letter_jobs(conn)
+    status = await _build_pipeline_status(request)
+    _publish_pipeline_status(request.app, status)
+    return {"ok": True, "count": count}
+
+
+@router.post("/dead-letter/dismiss-all")
+async def dismiss_all_dead_letter_endpoint(request: Request) -> dict[str, Any]:
+    """Cancel/dismiss all failed and dead-lettered jobs."""
+    db: Database = request.app.state.db
+    with db.write_tx() as conn:
+        count = jobs_q.dismiss_all_dead_letter_jobs(conn)
+    status = await _build_pipeline_status(request)
+    _publish_pipeline_status(request.app, status)
+    return {"ok": True, "count": count}
+
+
 @router.post("/jobs/{job_id}/cancel")
 async def cancel_job_endpoint(request: Request, job_id: int) -> dict[str, bool]:
     """Dismiss/cancel a queued, failed, or dead-lettered job."""

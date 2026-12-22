@@ -26,7 +26,7 @@ from mirrormere.worker.handlers.geonames import resolve_asset_location
 from mirrormere.worker.handlers.metadata import ExifToolPool, extract_metadata
 from mirrormere.worker.handlers.ocr import process_asset_ocr
 from mirrormere.worker.handlers.pets import PetEngine, process_pet_detect
-from mirrormere.worker.handlers.proxies import generate_proxies_for_asset
+from mirrormere.worker.handlers.proxies import PermanentDecodeError, generate_proxies_for_asset
 from mirrormere.worker.handlers.scanner import (
     compute_sha256,
     ingest_single_path,
@@ -409,6 +409,28 @@ def process_one_job(
             "job_type": job["job_type"],
             "outcome": "failed",
             "error_code": exc.code,
+            "fail_result": fail_res,
+        }
+    except PermanentDecodeError as exc:
+        logger.warning("Job %d (%s) permanent decode failure: %s", job_id, job["job_type"], exc)
+        with ctx.db.write_tx() as wconn:
+            fail_res = fail_job(
+                wconn,
+                job_id=job_id,
+                error_code=exc.error_code,
+                error_message=str(exc)[:1000],
+                now_ms=now_ms,
+                retry_delay_ms=retry_delay_ms,
+                circuit_threshold=circuit_threshold,
+                circuit_base_backoff_ms=circuit_base_backoff_ms,
+                permanent=True,
+            )
+        return {
+            "job_id": job_id,
+            "lane": lane,
+            "job_type": job["job_type"],
+            "outcome": "failed",
+            "error_code": exc.error_code,
             "fail_result": fail_res,
         }
     except Exception as exc:

@@ -1124,6 +1124,8 @@ export interface DeadLetterJobOut {
   lane: string;
   job_type: string;
   asset_id: number | null;
+  asset_filename?: string | null;
+  asset_rel_path?: string | null;
   attempts: number;
   error_code: string | null;
   last_error: string | null;
@@ -1132,6 +1134,11 @@ export interface DeadLetterJobOut {
 
 export interface DeadLetterListResponse {
   items: DeadLetterJobOut[];
+}
+
+export interface DeadLetterBulkActionResponse {
+  ok: boolean;
+  count: number;
 }
 
 export interface BackupResultOut {

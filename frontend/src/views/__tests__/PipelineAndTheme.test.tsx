@@ -1024,4 +1024,99 @@ describe('PipelineDrawer & ThemeProvider', () => {
       '1,913 queued Cloud AI tasks have an expired approval',
     );
   });
+
+  it('displays asset_filename with rel_path tooltip on failed tasks and supports Retry All and Dismiss All', async () => {
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(apiClient, 'getDeadLetterJobs').mockResolvedValue({
+      items: [
+        {
+          id: 801,
+          lane: 'thumbs',
+          job_type: 'thumb_gen',
+          asset_id: 101,
+          asset_filename: 'IMG_2024_001.jpg',
+          asset_rel_path: '2024/Vacation/IMG_2024_001.jpg',
+          attempts: 1,
+          error_code: 'DECODE_ERROR',
+          last_error: 'Corrupt image file (all null bytes, 3.2 MB): IMG_2024_001.jpg',
+          updated_at: '2026-04-02T10:00:00Z',
+        },
+        {
+          id: 802,
+          lane: 'thumbs',
+          job_type: 'thumb_gen',
+          asset_id: 102,
+          asset_filename: 'CLIP_002.mov',
+          asset_rel_path: '2024/Clips/CLIP_002.mov',
+          attempts: 1,
+          error_code: 'DECODE_ERROR',
+          last_error: 'Video file contains no decodable video stream (3.8 KB): CLIP_002.mov',
+          updated_at: '2026-04-02T10:01:00Z',
+        },
+      ],
+    });
+    const retryAllSpy = vi
+      .spyOn(apiClient, 'retryAllDeadLetterJobs')
+      .mockResolvedValue({ ok: true, count: 2 });
+    const dismissAllSpy = vi
+      .spyOn(apiClient, 'dismissAllDeadLetterJobs')
+      .mockResolvedValue({ ok: true, count: 2 });
+
+    const { rerender } = render(
+      <PipelineDrawer
+        open
+        status={{
+          ...SAMPLE_PIPELINE,
+          counts: { ...SAMPLE_PIPELINE.counts, dead_letter: 2 },
+        }}
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+      />,
+    );
+
+    const filenameEl = await screen.findByTestId('dead-letter-filename-801');
+    expect(filenameEl).toHaveTextContent('IMG_2024_001.jpg');
+    expect(filenameEl).toHaveAttribute('title', '2024/Vacation/IMG_2024_001.jpg');
+
+    // Retry All button works in Failed Tasks header
+    const retryAllBtn = screen.getByTestId('dead-letter-retry-all');
+    fireEvent.click(retryAllBtn);
+    await waitFor(() => {
+      expect(retryAllSpy).toHaveBeenCalledTimes(1);
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+      expect(retryAllBtn).not.toBeDisabled();
+    });
+
+    // Dismiss All button works in Failed Tasks header
+    const dismissAllBtn = screen.getByTestId('dead-letter-dismiss-all');
+    fireEvent.click(dismissAllBtn);
+    await waitFor(() => {
+      expect(dismissAllSpy).toHaveBeenCalledTimes(1);
+      expect(onRefresh).toHaveBeenCalledTimes(2);
+      expect(dismissAllBtn).not.toBeDisabled();
+    });
+
+    // Bulk buttons disappear when dead_letter count drops to 0
+    rerender(
+      <PipelineDrawer
+        open
+        status={{
+          ...SAMPLE_PIPELINE,
+          counts: { ...SAMPLE_PIPELINE.counts, dead_letter: 0 },
+        }}
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('dead-letter-retry-all')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('dead-letter-dismiss-all')).not.toBeInTheDocument();
+  });
 });

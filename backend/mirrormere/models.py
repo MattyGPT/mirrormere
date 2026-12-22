@@ -1283,6 +1283,8 @@ class DeadLetterJobOut(BaseModel):
     lane: str
     job_type: str
     asset_id: int | None = None
+    asset_filename: str | None = None
+    asset_rel_path: str | None = None
     attempts: int
     error_code: str | None = None
     last_error: str | None = None

@@ -886,21 +886,21 @@ export function PipelineDrawer({
             data-testid="pipeline-dead-letter"
             className="border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius overflow-hidden"
           >
-            <button
-              type="button"
-              onClick={() => setDeadLetterOpen((o) => !o)}
-              title="Tasks that failed multiple times and were set aside so they don't block the queue. You can retry or dismiss them anytime."
-              className="w-full px-3 py-2 flex items-center justify-between text-xs font-medium hover:bg-[var(--mm-bg-elevated)]/60"
-            >
-              <span className="flex items-center gap-1.5">
+            <div className="px-3 py-2 flex items-center justify-between gap-2 hover:bg-[var(--mm-bg-elevated)]/60">
+              <button
+                type="button"
+                onClick={() => setDeadLetterOpen((o) => !o)}
+                title="Tasks that failed multiple times and were set aside so they don't block the queue. You can retry or dismiss them anytime."
+                className="min-w-0 flex-1 flex items-center gap-1.5 text-left text-xs font-medium"
+              >
                 {deadLetterOpen ? (
-                  <ChevronDown className="w-3.5 h-3.5" />
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0" />
                 ) : (
-                  <ChevronRight className="w-3.5 h-3.5" />
+                  <ChevronRight className="w-3.5 h-3.5 shrink-0" />
                 )}
-                <span>Failed Tasks (Stopped Retrying)</span>
+                <span className="truncate">Failed Tasks (Stopped Retrying)</span>
                 <span
-                  className={`font-mono-tabular tabular-nums text-[10px] px-1.5 py-0.5 rounded ${
+                  className={`font-mono-tabular tabular-nums text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
                     deadLetterCount > 0
                       ? 'bg-[var(--mm-danger)]/20 text-[var(--mm-danger)]'
                       : 'bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)]'
@@ -908,8 +908,47 @@ export function PipelineDrawer({
                 >
                   {deadLetterCount.toLocaleString()}
                 </span>
-              </span>
-            </button>
+              </button>
+
+              {(deadLetterCount > 0 || deadLetterJobs.length > 0) && (
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="dead-letter-retry-all"
+                    disabled={busyKey !== null}
+                    onClick={() =>
+                      void runAction('retry-all-dead-letter', async () => {
+                        await apiClient.retryAllDeadLetterJobs();
+                        setDeadLetterJobs([]);
+                        await onRefresh();
+                      })
+                    }
+                    title="Re-queue all failed tasks"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium border border-[var(--mm-accent)]/50 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/15 rounded disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-2.5 h-2.5" />
+                    <span>Retry All</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="dead-letter-dismiss-all"
+                    disabled={busyKey !== null}
+                    onClick={() =>
+                      void runAction('dismiss-all-dead-letter', async () => {
+                        await apiClient.dismissAllDeadLetterJobs();
+                        setDeadLetterJobs([]);
+                        await onRefresh();
+                      })
+                    }
+                    title="Dismiss all failed tasks"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium border border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] hover:border-[var(--mm-danger)] rounded disabled:opacity-50"
+                  >
+                    <Trash2 className="w-2.5 h-2.5" />
+                    <span>Dismiss All</span>
+                  </button>
+                </div>
+              )}
+            </div>
 
             {deadLetterOpen && (
               <div className="border-t border-[var(--mm-border)] p-2.5 space-y-2 text-xs">
@@ -937,9 +976,19 @@ export function PipelineDrawer({
                           {formatJobType(job.job_type)} · {formatLaneLabel(job.lane)}
                         </span>
                         <span className="text-[var(--mm-danger)] shrink-0">
-                          {formatErrorCode(job.error_code)} ({job.attempts} attempts)
+                          {formatErrorCode(job.error_code)} ({job.attempts}{' '}
+                          {job.attempts === 1 ? 'attempt' : 'attempts'})
                         </span>
                       </div>
+                      {job.asset_filename && (
+                        <div
+                          data-testid={`dead-letter-filename-${job.id}`}
+                          title={job.asset_rel_path ?? job.asset_filename}
+                          className="text-[11px] font-mono-tabular text-[var(--mm-fg)]/90 truncate"
+                        >
+                          {job.asset_filename}
+                        </div>
+                      )}
                       {job.last_error && (() => {
                         const expanded = Boolean(expandedErrorIds[job.id]);
                         return (

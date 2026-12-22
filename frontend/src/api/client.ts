@@ -31,6 +31,7 @@ import type {
   CollectionUpdateRequest,
   ConfirmAllSuggestionsResponse,
   DarkroomBriefingResponse,
+  DeadLetterBulkActionResponse,
   DeadLetterListResponse,
   DuplicateFilterType,
   DuplicateGroupListResponse,
@@ -1057,6 +1058,18 @@ export const apiClient = {
       `/api/pipeline/jobs/${encodeURIComponent(String(jobId))}/cancel`,
       { method: 'POST' },
     );
+  },
+
+  async retryAllDeadLetterJobs(): Promise<DeadLetterBulkActionResponse> {
+    return request<DeadLetterBulkActionResponse>('/api/pipeline/dead-letter/retry-all', {
+      method: 'POST',
+    });
+  },
+
+  async dismissAllDeadLetterJobs(): Promise<DeadLetterBulkActionResponse> {
+    return request<DeadLetterBulkActionResponse>('/api/pipeline/dead-letter/dismiss-all', {
+      method: 'POST',
+    });
   },
 
   async createOnlineBackup(): Promise<BackupResultOut> {

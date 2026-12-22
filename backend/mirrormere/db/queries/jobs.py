@@ -400,6 +400,7 @@ def fail_job(
     circuit_threshold: int = 3,
     circuit_base_backoff_ms: int = 15_000,
     circuit_max_backoff_ms: int = 300_000,
+    permanent: bool = False,
 ) -> dict[str, Any]:
     """Handle job failure with no-retry-burn for LLAMA_OFFLINE/LLAMA_BUSY and circuit breaker."""
     now = current_time_ms() if now_ms is None else int(now_ms)
@@ -496,8 +497,8 @@ def fail_job(
             "circuit_state": new_circuit_state,
         }
 
-    # Regular failure: escalate to dead_letter when attempts >= max_attempts
-    if attempts >= max_attempts:
+    # Regular failure: escalate to dead_letter when permanent or attempts >= max_attempts
+    if permanent or attempts >= max_attempts:
         new_status = "dead_letter"
         next_run_after = now
     else:
@@ -832,10 +833,15 @@ def list_dead_letter_jobs(
     clamped = max(1, min(int(limit), 500))
     rows = conn.execute(
         """
-        SELECT id, lane, job_type, asset_id, attempts, error_code, last_error, updated_at
-        FROM jobs
-        WHERE status = 'dead_letter'
-        ORDER BY updated_at DESC, id DESC
+        SELECT
+            j.id, j.lane, j.job_type, j.asset_id,
+            a.filename AS asset_filename,
+            a.rel_path AS asset_rel_path,
+            j.attempts, j.error_code, j.last_error, j.updated_at
+        FROM jobs j
+        LEFT JOIN assets a ON a.id = j.asset_id
+        WHERE j.status = 'dead_letter'
+        ORDER BY j.updated_at DESC, j.id DESC
         LIMIT ?
         """,
         (clamped,),
@@ -846,6 +852,8 @@ def list_dead_letter_jobs(
             lane=str(r["lane"]),
             job_type=str(r["job_type"]),
             asset_id=int(r["asset_id"]) if r["asset_id"] is not None else None,
+            asset_filename=str(r["asset_filename"]) if r["asset_filename"] is not None else None,
+            asset_rel_path=str(r["asset_rel_path"]) if r["asset_rel_path"] is not None else None,
             attempts=int(r["attempts"]),
             error_code=r["error_code"],
             last_error=r["last_error"],
@@ -925,3 +933,61 @@ def cancel_job(conn: sqlite3.Connection, job_id: int) -> bool:
         (job_id,),
     )
     return cur.rowcount > 0
+
+
+def retry_all_dead_letter_jobs(conn: sqlite3.Connection) -> int:
+    """Re-queue all failed and dead-lettered jobs with reset attempt counters."""
+    approval_rows = conn.execute(
+        """
+        SELECT DISTINCT approval_id
+        FROM jobs
+        WHERE status IN ('dead_letter', 'failed')
+          AND approval_id IS NOT NULL
+        """
+    ).fetchall()
+
+    cur = conn.execute(
+        """
+        UPDATE jobs
+        SET status = 'queued',
+            attempts = 0,
+            run_after = 0,
+            worker_id = NULL,
+            leased_at = NULL,
+            lease_expires_at = NULL,
+            error_code = NULL,
+            last_error = NULL,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE status IN ('dead_letter', 'failed')
+        """
+    )
+    count = int(cur.rowcount)
+
+    if count > 0 and approval_rows:
+        conn.executemany(
+            """
+            UPDATE ai_approvals
+            SET status = 'approved'
+            WHERE id = ?
+              AND status = 'consumed'
+              AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            """,
+            [(int(r["approval_id"]),) for r in approval_rows],
+        )
+    return count
+
+
+def dismiss_all_dead_letter_jobs(conn: sqlite3.Connection) -> int:
+    """Cancel/dismiss all failed and dead-lettered jobs."""
+    cur = conn.execute(
+        """
+        UPDATE jobs
+        SET status = 'cancelled',
+            worker_id = NULL,
+            leased_at = NULL,
+            lease_expires_at = NULL,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE status IN ('dead_letter', 'failed')
+        """
+    )
+    return int(cur.rowcount)

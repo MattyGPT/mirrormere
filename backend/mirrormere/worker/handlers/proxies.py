@@ -6,10 +6,13 @@ import contextlib
 import io
 import logging
 import os
+import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import threading
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,7 +20,7 @@ from typing import Any
 import imagehash
 import numpy as np
 import pyvips
-from PIL import Image, ImageOps
+from PIL import Image, ImageFile, ImageOps, UnidentifiedImageError
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database, is_sqlite_lock_error
@@ -26,6 +29,27 @@ from mirrormere.db.queries.settings import get_setting
 from mirrormere.worker.handlers.bursts_dedup import maybe_enqueue_burst_group
 
 logger = logging.getLogger(__name__)
+
+
+class PermanentDecodeError(RuntimeError):
+    """Raised when a media file is permanently corrupt, empty, or lacks decodable image/video data."""
+
+    def __init__(self, message: str, *, error_code: str = "DECODE_ERROR") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
+_NO_VIDEO_STREAM_MARKERS = (
+    "output file does not contain any stream",
+    "does not contain any stream",
+    "matches no streams",
+    "invalid argument",
+)
+_FILE_OBJ_REPR_RE = re.compile(r"<_io\.[^>]+>")
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_JPEG_REPAIRABLE_MARKERS = frozenset({0xDB, 0xC0, 0xC2, 0xC4, 0xE0, 0xE1, 0xE2, 0xED, 0xFE})
+_MAX_IN_MEMORY_FALLBACK_BYTES = 64 * 1024 * 1024
+_MAX_FULL_NULL_SCAN_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,12 +163,239 @@ def _normalize_srgb(image: pyvips.Image) -> pyvips.Image:
     return img
 
 
-def _extract_embedded_raw_preview(src_path: Path) -> bytes | None:
-    """Fast-path: extract embedded JPEG preview from RAW via exiftool -b (read-only)."""
+def _format_byte_size(num_bytes: int) -> str:
+    """Format byte counts cleanly for human-readable error diagnostics."""
+    if num_bytes == 0:
+        return "0 bytes"
+    if num_bytes < 1024:
+        return f"{num_bytes} bytes"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
+def _read_file_head_ro(src_path: Path, max_bytes: int = 65_536) -> tuple[int, bytes]:
+    """Read file size and leading bytes strictly via O_RDONLY."""
+    fd = os.open(src_path, os.O_RDONLY)
+    try:
+        st = os.fstat(fd)
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            head = fh.read(max_bytes)
+        return int(st.st_size), head
+    finally:
+        os.close(fd)
+
+
+def _read_all_bytes_ro(src_path: Path, max_bytes: int = _MAX_IN_MEMORY_FALLBACK_BYTES) -> bytes | None:
+    """Read full file strictly O_RDONLY if within max_bytes, else return None."""
+    fd = os.open(src_path, os.O_RDONLY)
+    try:
+        st = os.fstat(fd)
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            return fh.read(max_bytes)
+    finally:
+        os.close(fd)
+
+
+def _is_entirely_null_file(src_path: Path, file_size: int) -> bool:
+    """Return True if every byte in src_path is 0x00 (strictly O_RDONLY, bounded size)."""
+    if file_size <= 0 or file_size > _MAX_FULL_NULL_SCAN_BYTES:
+        return False
+    fd = os.open(src_path, os.O_RDONLY)
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            while True:
+                chunk = fh.read(65_536)
+                if not chunk:
+                    return True
+                if any(chunk):
+                    return False
+    finally:
+        os.close(fd)
+
+
+def _looks_like_text_or_html(head: bytes) -> bool:
+    """Return True if leading bytes look like HTML, XML, or plain ASCII text rather than an image."""
+    sample = head[:512].lstrip()
+    if not sample:
+        return False
+    lower = sample[:32].lower()
+    if lower.startswith((b"<!doctype", b"<html", b"<?xml", b"<head", b"<body", b"<script", b"{")) and not lower.startswith(b"<svg"):
+        return True
+    # Check if sample is purely printable ASCII/whitespace (>= 32 bytes)
+    if len(sample) >= 32:
+        printable = sum(1 for b in sample if b in (9, 10, 13) or 32 <= b <= 126)
+        if printable == len(sample):
+            return True
+    return False
+
+
+def _sanitize_error_detail(detail: str | None, src_path: Path) -> str:
+    """Strip internal Python file-handle reprs and full host paths from error snippets."""
+    if not detail:
+        return ""
+    cleaned = _FILE_OBJ_REPR_RE.sub(src_path.name, detail)
+    cleaned = cleaned.replace(str(src_path), src_path.name)
+    first_line = " ".join(cleaned.splitlines()[:2]).strip()
+    return first_line[:240]
+
+
+def _describe_unreadable_file(src_path: Path, detail: str | None = None) -> str:
+    """Build a clear, human-readable diagnostic explaining why a file cannot be decoded."""
+    try:
+        size, head = _read_file_head_ro(src_path, max_bytes=4096)
+    except OSError as exc:
+        return f"Cannot read media file {src_path.name}: {exc}"
+
+    size_label = _format_byte_size(size)
+    if size == 0:
+        return f"Empty image file (0 bytes): {src_path.name}"
+
+    lead = head[: min(len(head), 64)]
+    if lead and not any(lead):
+        if _is_entirely_null_file(src_path, size):
+            return f"Corrupt image file (all null bytes, {size_label}): {src_path.name}"
+        return f"Corrupt image file (null-filled header, {size_label}): {src_path.name}"
+
+    if _looks_like_text_or_html(head):
+        return f"Not a valid image (text/HTML content, {size_label}): {src_path.name}"
+
+    header_hex = head[:8].hex()
+    cleaned = _sanitize_error_detail(detail, src_path)
+    if cleaned and "cannot identify image file" not in cleaned.lower():
+        return f"Unreadable image file ({size_label}, header {header_hex}): {src_path.name} — {cleaned}"
+    return f"Unreadable or unsupported image file ({size_label}, header {header_hex}): {src_path.name}"
+
+
+def _decode_cgbi_png_to_png_bytes(raw: bytes) -> bytes | None:
+    """Un-crush an Apple CgBI PNG (raw deflate + premultiplied BGRA) into standard RGBA PNG bytes."""
+    if not raw.startswith(_PNG_SIGNATURE):
+        return None
+
+    pos = 8
+    is_cgbi = False
+    ihdr: bytes | None = None
+    idat_parts: list[bytes] = []
+
+    while pos + 12 <= len(raw):
+        length = struct.unpack(">I", raw[pos : pos + 4])[0]
+        ctype = raw[pos + 4 : pos + 8]
+        data_end = pos + 8 + length
+        if data_end + 4 > len(raw):
+            break
+        cdata = raw[pos + 8 : data_end]
+        pos = data_end + 4
+        if ctype == b"CgBI":
+            is_cgbi = True
+        elif ctype == b"IHDR":
+            ihdr = cdata
+        elif ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"IEND":
+            break
+
+    if not is_cgbi or ihdr is None or not idat_parts:
+        return None
+
+    try:
+        raw_inflated = zlib.decompress(b"".join(idat_parts), -15)
+        recompressed = zlib.compress(raw_inflated)
+        rebuilt = bytearray(_PNG_SIGNATURE)
+        for ctype, cdata in ((b"IHDR", ihdr), (b"IDAT", recompressed), (b"IEND", b"")):
+            crc = zlib.crc32(ctype + cdata) & 0xFFFFFFFF
+            rebuilt += struct.pack(">I", len(cdata)) + ctype + cdata + struct.pack(">I", crc)
+
+        with Image.open(io.BytesIO(bytes(rebuilt))) as pil_img:
+            rgba = pil_img.convert("RGBA")
+            arr = np.asarray(rgba, dtype=np.uint8).copy()
+            # Swap BGRA -> RGBA
+            arr[:, :, [0, 2]] = arr[:, :, [2, 0]]
+            # Un-premultiply RGB where 0 < alpha < 255
+            alpha = arr[:, :, 3]
+            partial = (alpha > 0) & (alpha < 255)
+            if np.any(partial):
+                a_f = alpha[partial].astype(np.float32)[:, None]
+                rgb_f = arr[partial, :3].astype(np.float32) * (255.0 / a_f)
+                arr[partial, :3] = np.clip(np.round(rgb_f), 0, 255).astype(np.uint8)
+            fixed = Image.fromarray(arr, mode="RGBA")
+            out = io.BytesIO()
+            fixed.save(out, format="PNG")
+            return out.getvalue()
+    except Exception as exc:
+        logger.debug("CgBI PNG decode failed: %s", exc)
+        return None
+
+
+def _try_repair_jpeg_markers(raw: bytes) -> bytes | None:
+    """Repair a single corrupted non-0xFF marker prefix byte at a verified JPEG segment boundary."""
+    if len(raw) < 16 or raw[:2] != b"\xff\xd8":
+        return None
+
+    pos = 2
+    repaired = False
+    buf: bytearray | None = None
+    data = raw
+    max_segments = 128
+
+    for _ in range(max_segments):
+        if pos + 4 > len(data):
+            break
+        if data[pos] == 0xFF:
+            # Skip fill 0xFF bytes
+            while pos < len(data) and data[pos] == 0xFF:
+                pos += 1
+            if pos >= len(data):
+                break
+            marker = data[pos]
+            pos += 1
+            if marker in (0xDA, 0xD9):  # SOS or EOI
+                break
+            if marker in (0x01,) or 0xD0 <= marker <= 0xD8:  # standalone markers
+                continue
+            if pos + 2 > len(data):
+                break
+            seg_len = int.from_bytes(data[pos : pos + 2], "big")
+            if seg_len < 2 or pos + seg_len > len(data):
+                break
+            pos += seg_len
+        else:
+            # Segment boundary byte is not 0xFF; check if next byte is a known JPEG marker
+            # whose declared segment length lands cleanly on the next 0xFF marker.
+            candidate_marker = data[pos + 1]
+            if candidate_marker not in _JPEG_REPAIRABLE_MARKERS:
+                break
+            seg_len = int.from_bytes(data[pos + 2 : pos + 4], "big")
+            next_pos = pos + 2 + seg_len
+            if seg_len < 2 or next_pos >= len(data) or data[next_pos] != 0xFF:
+                break
+            if buf is None:
+                buf = bytearray(raw)
+            buf[pos] = 0xFF
+            data = buf
+            repaired = True
+            pos = next_pos
+
+    return bytes(buf) if repaired and buf is not None else None
+
+
+def _extract_embedded_jpeg_preview(
+    src_path: Path,
+    *,
+    include_thumbnail: bool = False,
+) -> bytes | None:
+    """Extract embedded JPEG preview (or EXIF thumbnail) via exiftool -b (strictly read-only)."""
     exiftool = shutil.which("exiftool")
     if not exiftool:
         return None
-    for tag in ("-PreviewImage", "-JpgFromRaw", "-OtherImage"):
+    tags = (
+        ("-PreviewImage", "-JpgFromRaw", "-OtherImage", "-ThumbnailImage")
+        if include_thumbnail
+        else ("-PreviewImage", "-JpgFromRaw", "-OtherImage")
+    )
+    min_bytes = 512 if include_thumbnail else 2048
+    for tag in tags:
         try:
             proc = subprocess.run(
                 [exiftool, "-b", tag, str(src_path)],
@@ -152,11 +403,21 @@ def _extract_embedded_raw_preview(src_path: Path) -> bytes | None:
                 timeout=10.0,
                 check=False,
             )
-            if proc.returncode == 0 and len(proc.stdout) >= 2048 and proc.stdout[:2] == b"\xff\xd8":
+            if proc.returncode == 0 and len(proc.stdout) >= min_bytes and proc.stdout[:2] == b"\xff\xd8":
                 return proc.stdout
         except (OSError, subprocess.SubprocessError):
             continue
     return None
+
+
+def _extract_embedded_raw_preview(src_path: Path) -> bytes | None:
+    """Fast-path: extract embedded JPEG preview from RAW via exiftool -b (read-only)."""
+    return _extract_embedded_jpeg_preview(src_path, include_thumbnail=False)
+
+
+def _is_no_video_stream_stderr(stderr_text: str) -> bool:
+    low = stderr_text.lower()
+    return any(marker in low for marker in _NO_VIDEO_STREAM_MARKERS)
 
 
 def _extract_video_poster_bytes(src_path: Path, duration_ms: int | None) -> bytes:
@@ -195,7 +456,193 @@ def _extract_video_poster_bytes(src_path: Path, duration_ms: int | None) -> byte
             return proc.stdout
         last_err = proc.stderr.decode("utf-8", errors="replace").strip()
 
-    raise RuntimeError(f"ffmpeg failed to extract poster frame from {src_path}: {last_err}")
+    if _is_no_video_stream_stderr(last_err):
+        try:
+            size = src_path.stat().st_size
+        except OSError:
+            size = 0
+        raise PermanentDecodeError(
+            f"Video file contains no decodable video stream ({_format_byte_size(size)}): {src_path.name}"
+        )
+
+    cleaned = _sanitize_error_detail(last_err, src_path)
+    raise RuntimeError(f"ffmpeg failed to extract poster frame from {src_path.name}: {cleaned}")
+
+
+def _try_ffmpeg_image_fallback(src_path: Path) -> bytes | None:
+    """Try decoding a misnamed video/HEIC/exotic file via ffmpeg single-frame extraction."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src_path),
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=20.0, check=False)
+        if proc.returncode == 0 and len(proc.stdout) > 64:
+            return proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def _pillow_decode_to_png_bytes(
+    src_path: Path,
+    *,
+    max_edge: int,
+    allow_truncated: bool,
+) -> tuple[bytes, bool]:
+    """Decode image via Pillow strictly O_RDONLY and return (png_bytes, is_all_black)."""
+    fd = os.open(src_path, os.O_RDONLY)
+    try:
+        with _PILLOW_FALLBACK_LOCK:
+            prev_max_pixels = Image.MAX_IMAGE_PIXELS
+            prev_truncated = ImageFile.LOAD_TRUNCATED_IMAGES
+            Image.MAX_IMAGE_PIXELS = max(prev_max_pixels or 0, 250_000_000)
+            ImageFile.LOAD_TRUNCATED_IMAGES = allow_truncated
+            try:
+                with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as pil_img:
+                    pil_img.load()
+                    pil_oriented = ImageOps.exif_transpose(pil_img)
+                    pil_rgb = pil_oriented.convert("RGB")
+                    if max(pil_rgb.width, pil_rgb.height) > max_edge:
+                        pil_rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                    extrema = pil_rgb.getextrema()
+                    is_all_black = all(lo == 0 and hi == 0 for lo, hi in extrema)
+                    buf = io.BytesIO()
+                    pil_rgb.save(buf, format="PNG")
+                    return buf.getvalue(), is_all_black
+            finally:
+                Image.MAX_IMAGE_PIXELS = prev_max_pixels
+                ImageFile.LOAD_TRUNCATED_IMAGES = prev_truncated
+    finally:
+        os.close(fd)
+
+
+def _vips_thumbnail_buffer_materialized(
+    image_bytes: bytes,
+    max_edge: int,
+    *,
+    fail_on: str | None = None,
+) -> pyvips.Image:
+    """Decode encoded image bytes to an eagerly materialized sRGB pyvips thumbnail."""
+    kwargs: dict[str, Any] = {"size": pyvips.enums.Size.DOWN, "linear": False}
+    if fail_on is not None:
+        kwargs["fail_on"] = fail_on
+    img = pyvips.Image.thumbnail_buffer(image_bytes, max_edge, **kwargs)
+    return _normalize_srgb(img).copy_memory()
+
+
+def _decode_photo_fallback_to_vips(
+    src_path: Path,
+    *,
+    max_edge: int,
+    initial_error: Exception | None = None,
+) -> pyvips.Image:
+    """Multi-stage read-only recovery chain for non-standard or damaged photo files."""
+    last_detail = str(initial_error) if initial_error is not None else None
+
+    # 0. Fast rejection of empty, null-header corrupt, or HTML/text files before running heavy fallbacks
+    try:
+        size, head = _read_file_head_ro(src_path, max_bytes=4096)
+    except OSError as exc:
+        raise PermanentDecodeError(f"Cannot read media file {src_path.name}: {exc}") from exc
+
+    lead = head[: min(len(head), 64)]
+    if size == 0 or (lead and not any(lead)) or _looks_like_text_or_html(head):
+        raise PermanentDecodeError(_describe_unreadable_file(src_path, last_detail))
+
+    # 1. Permissive libvips retry (recovers mildly truncated / extraneous-byte JPEGs fast in SIMD)
+    try:
+        img = pyvips.Image.thumbnail(
+            str(src_path),
+            max_edge,
+            size=pyvips.enums.Size.DOWN,
+            linear=False,
+            fail_on="none",
+        )
+        return _normalize_srgb(img).copy_memory()
+    except pyvips.Error as exc:
+        last_detail = str(exc)
+
+    # 2. Apple CgBI ("crushed" iPhone) PNG un-crushing
+    if head.startswith(_PNG_SIGNATURE) and b"CgBI" in head[:64]:
+        raw = _read_all_bytes_ro(src_path)
+        if raw is not None:
+            fixed_png = _decode_cgbi_png_to_png_bytes(raw)
+            if fixed_png is not None:
+                try:
+                    return _vips_thumbnail_buffer_materialized(fixed_png, max_edge)
+                except pyvips.Error as exc:
+                    last_detail = str(exc)
+
+    # 3. In-memory JPEG segment-boundary marker repair (e.g. single zeroed 0xFF before DQT/SOF)
+    if head[:2] == b"\xff\xd8":
+        raw = _read_all_bytes_ro(src_path)
+        if raw is not None:
+            repaired = _try_repair_jpeg_markers(raw)
+            if repaired is not None:
+                try:
+                    return _vips_thumbnail_buffer_materialized(repaired, max_edge, fail_on="none")
+                except pyvips.Error as exc:
+                    last_detail = str(exc)
+
+    # 4. Pillow strict decode (handles exotic formats/ICC/headers supported by Pillow)
+    try:
+        png_bytes, _ = _pillow_decode_to_png_bytes(src_path, max_edge=max_edge, allow_truncated=False)
+        return _vips_thumbnail_buffer_materialized(png_bytes, max_edge)
+    except (OSError, UnidentifiedImageError, ValueError, pyvips.Error) as exc:
+        last_detail = str(exc)
+
+    # 5. Pillow truncated-image decode (recovers truncated JPEGs/PNGs)
+    truncated_candidate: bytes | None = None
+    truncated_is_black = False
+    try:
+        truncated_candidate, truncated_is_black = _pillow_decode_to_png_bytes(
+            src_path, max_edge=max_edge, allow_truncated=True
+        )
+        if not truncated_is_black:
+            return _vips_thumbnail_buffer_materialized(truncated_candidate, max_edge)
+    except (OSError, UnidentifiedImageError, ValueError, pyvips.Error) as exc:
+        last_detail = str(exc)
+
+    # 6. Embedded EXIF preview / thumbnail fallback (e.g. corrupt JPEG body with intact EXIF thumbnail)
+    embedded = _extract_embedded_jpeg_preview(src_path, include_thumbnail=True)
+    if embedded is not None:
+        try:
+            return _vips_thumbnail_buffer_materialized(embedded, max_edge, fail_on="none")
+        except pyvips.Error as exc:
+            last_detail = str(exc)
+
+    # If Pillow truncated decode succeeded (even if dark) and no embedded thumbnail existed, use it
+    if truncated_candidate is not None and not (head[:2] == b"\xff\xd8" and truncated_is_black):
+        try:
+            return _vips_thumbnail_buffer_materialized(truncated_candidate, max_edge)
+        except pyvips.Error as exc:
+            last_detail = str(exc)
+
+    # 7. ffmpeg single-frame fallback (handles misnamed video/HEIC/AVIF/exotic formats)
+    ff_bytes = _try_ffmpeg_image_fallback(src_path)
+    if ff_bytes is not None:
+        try:
+            return _vips_thumbnail_buffer_materialized(ff_bytes, max_edge, fail_on="none")
+        except pyvips.Error as exc:
+            last_detail = str(exc)
+
+    raise PermanentDecodeError(_describe_unreadable_file(src_path, last_detail))
 
 
 def _decode_to_vips_thumbnail(
@@ -237,13 +684,20 @@ def _decode_to_vips_thumbnail(
 
         # Full libraw_r demosaic fallback via pyvips under RAM-bounded semaphore
         with _RAW_SEMAPHORE:
-            img = pyvips.Image.thumbnail(
-                str(src_path),
-                max_edge,
-                size=pyvips.enums.Size.DOWN,
-                linear=False,
-            )
-            return _normalize_srgb(img)
+            try:
+                img = pyvips.Image.thumbnail(
+                    str(src_path),
+                    max_edge,
+                    size=pyvips.enums.Size.DOWN,
+                    linear=False,
+                )
+                return _normalize_srgb(img)
+            except pyvips.Error as exc:
+                return _decode_photo_fallback_to_vips(
+                    src_path,
+                    max_edge=max_edge,
+                    initial_error=exc,
+                )
 
     # Standard photo / animated GIF (first frame): pyvips.Image.thumbnail auto-rotates & shrink-on-loads
     try:
@@ -254,32 +708,12 @@ def _decode_to_vips_thumbnail(
             linear=False,
         )
         return _normalize_srgb(img)
-    except pyvips.Error:
-        # Fallback via Pillow strictly O_RDONLY for exotic/corrupt headers (EXIF-aware, resized before PNG)
-        fd = os.open(src_path, os.O_RDONLY)
-        try:
-            with _PILLOW_FALLBACK_LOCK:
-                prev_max_pixels = Image.MAX_IMAGE_PIXELS
-                Image.MAX_IMAGE_PIXELS = max(prev_max_pixels or 0, 250_000_000)
-                try:
-                    with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as pil_img:
-                        pil_oriented = ImageOps.exif_transpose(pil_img)
-                        pil_rgb = pil_oriented.convert("RGB")
-                        if max(pil_rgb.width, pil_rgb.height) > max_edge:
-                            pil_rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-                        buf = io.BytesIO()
-                        pil_rgb.save(buf, format="PNG")
-                finally:
-                    Image.MAX_IMAGE_PIXELS = prev_max_pixels
-            img = pyvips.Image.thumbnail_buffer(
-                buf.getvalue(),
-                max_edge,
-                size=pyvips.enums.Size.DOWN,
-                linear=False,
-            )
-            return _normalize_srgb(img)
-        finally:
-            os.close(fd)
+    except pyvips.Error as exc:
+        return _decode_photo_fallback_to_vips(
+            src_path,
+            max_edge=max_edge,
+            initial_error=exc,
+        )
 
 
 def _write_webp_atomic(
@@ -402,10 +836,11 @@ def ensure_proxy(
         if not src_path.is_file():
             raise FileNotFoundError(f"Source file for asset {asset_id} not found: {src_path}")
 
+        media_type = str(asset["media_type"])
         vips_img = _decode_to_vips_thumbnail(
             src_path,
             max_edge=spec.max_edge,
-            media_type=str(asset["media_type"]),
+            media_type=media_type,
             is_raw=bool(asset["is_raw"]),
             tier=tier,
             duration_ms=asset["duration_ms"],
@@ -413,9 +848,25 @@ def ensure_proxy(
 
         rel = proxy_rel_path(asset_id, tier)
         target_path = config.proxies_dir / rel
-        width, height, byte_size, webp_bytes = _write_webp_atomic(
-            vips_img, target_path, spec.quality
-        )
+        try:
+            width, height, byte_size, webp_bytes = _write_webp_atomic(
+                vips_img, target_path, spec.quality
+            )
+        except pyvips.Error as exc:
+            if media_type in ("video", "live_photo_motion"):
+                raise PermanentDecodeError(
+                    f"Failed to encode poster thumbnail for {src_path.name}: "
+                    f"{_sanitize_error_detail(str(exc), src_path)}"
+                ) from exc
+            # libvips decodes lazily during WebP encoding; retry through full recovery chain
+            fallback_img = _decode_photo_fallback_to_vips(
+                src_path,
+                max_edge=spec.max_edge,
+                initial_error=exc,
+            )
+            width, height, byte_size, webp_bytes = _write_webp_atomic(
+                fallback_img, target_path, spec.quality
+            )
 
         # Compute perceptual hashes & Laplacian variance sharpness in-memory (single libvips pass)
         dhash_64: int | None = asset["dhash_64"]
