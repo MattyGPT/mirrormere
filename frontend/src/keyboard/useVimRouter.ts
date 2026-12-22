@@ -4,6 +4,7 @@ import type { AssetFlag } from '../api/types';
 export type RouterMode = 'grid' | 'loupe' | 'settings' | 'help' | 'search' | 'ask';
 export type NavView =
   | 'timeline'
+  | 'folders'
   | 'people'
   | 'collections'
   | 'trips'
@@ -179,6 +180,11 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         if (key === 't') {
           event.preventDefault();
           cb.onNavigateView?.('timeline');
+          return;
+        }
+        if (key === 'l') {
+          event.preventDefault();
+          cb.onNavigateView?.('folders');
           return;
         }
         if (key === 'f') {

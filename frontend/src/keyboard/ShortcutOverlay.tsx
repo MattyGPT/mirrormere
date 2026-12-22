@@ -41,6 +41,7 @@ const GROUPS: ShortcutGroup[] = [
     title: 'Views & Panels (g + key)',
     items: [
       { keys: ['g t'], desc: 'Go to Timeline' },
+      { keys: ['g l'], desc: 'Go to Folders' },
       { keys: ['g f'], desc: 'Go to People & Faces' },
       { keys: ['g c'], desc: 'Go to Collections (Manual & Smart)' },
       { keys: ['g r'], desc: 'Go to Trips' },

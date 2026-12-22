@@ -5,6 +5,7 @@ import {
   Compass,
   Copy,
   FolderKanban,
+  FolderTree,
   HelpCircle,
   Images,
   Map as MapIcon,
@@ -33,6 +34,7 @@ const NAV_ITEMS: Array<{
   icon: typeof Images;
 }> = [
   { id: 'timeline', label: 'Timeline', shortcut: 'g t', icon: Images },
+  { id: 'folders', label: 'Folders', shortcut: 'g l', icon: FolderTree },
   { id: 'people', label: 'People', shortcut: 'g f', icon: Users },
   { id: 'collections', label: 'Collections', shortcut: 'g c', icon: FolderKanban },
   { id: 'trips', label: 'Trips', shortcut: 'g r', icon: Compass },

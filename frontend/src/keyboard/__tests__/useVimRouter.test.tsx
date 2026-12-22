@@ -189,6 +189,7 @@ describe('useVimRouter', () => {
 
     for (const [second, expectedView] of [
       ['t', 'timeline'],
+      ['l', 'folders'],
       ['f', 'people'],
       ['c', 'collections'],
       ['r', 'trips'],

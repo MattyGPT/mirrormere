@@ -23,6 +23,7 @@ from mirrormere.api.routes import (
     collections_memories,
     creative_ask,
     edits_xmp,
+    folders,
     frontier,
     fs,
     libraries,
@@ -192,6 +193,7 @@ def create_app(
 
     app.include_router(events_router)
     app.include_router(assets.router)
+    app.include_router(folders.router)
     app.include_router(search.router)
     app.include_router(map_ocr.router)
     app.include_router(bursts_duplicates.router)

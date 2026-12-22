@@ -36,6 +36,7 @@ import { type NavView, type RouterMode, useVimRouter } from './keyboard/useVimRo
 import { ThemeProvider, useTheme } from './theme/ThemeProvider';
 import { CollectionsView } from './views/CollectionsView';
 import { DuplicatesView } from './views/DuplicatesView';
+import { FoldersView } from './views/FoldersView';
 import { LoupeView } from './views/LoupeView';
 import { MapView } from './views/MapView';
 import { OnThisDayView } from './views/OnThisDayView';
@@ -876,6 +877,13 @@ function MirrormereShell() {
             manualCollections={manualCollections}
             onAddSelectedToCollection={handleAddToCollection}
             onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
+          />
+        )}
+
+        {activeView === 'folders' && (
+          <FoldersView
+            onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+            onOpenSettings={handleOpenSettings}
           />
         )}
 
