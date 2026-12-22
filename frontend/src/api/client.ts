@@ -25,6 +25,7 @@ import type {
   CloudUntaggedCountResponse,
   ClusterIgnoreResponse,
   ClusterNameResponse,
+  ClusterUnignoreResponse,
   CollectionCreateRequest,
   CollectionListResponse,
   CollectionOut,
@@ -48,6 +49,7 @@ import type {
   FaceMutationResponse,
   GeminiKeyTestResponse,
   GeoNamesStatusResponse,
+  IgnoredClustersResponse,
   Library,
   LocalAiProbeResponse,
   LutInfoOut,
@@ -752,6 +754,31 @@ export const apiClient = {
     const hasSamples = Boolean(payload?.sample_face_ids && payload.sample_face_ids.length > 0);
     return request<ClusterIgnoreResponse>(
       `/api/people/clusters/${encodeURIComponent(String(clusterId))}/ignore`,
+      {
+        method: 'POST',
+        ...(hasSamples ? { body: JSON.stringify(payload) } : {}),
+      },
+    );
+  },
+
+  async getIgnoredClusters(
+    params: { entityType?: EntityTypeFilter; limit?: number; offset?: number } = {},
+  ): Promise<IgnoredClustersResponse> {
+    const qs = buildQuery({
+      entity_type: params.entityType,
+      limit: params.limit ?? 24,
+      offset: params.offset ?? 0,
+    });
+    return request<IgnoredClustersResponse>(`/api/people/clusters/ignored${qs}`);
+  },
+
+  async unignoreCluster(
+    clusterId: number,
+    payload?: { sample_face_ids?: number[] },
+  ): Promise<ClusterUnignoreResponse> {
+    const hasSamples = Boolean(payload?.sample_face_ids && payload.sample_face_ids.length > 0);
+    return request<ClusterUnignoreResponse>(
+      `/api/people/clusters/${encodeURIComponent(String(clusterId))}/unignore`,
       {
         method: 'POST',
         ...(hasSamples ? { body: JSON.stringify(payload) } : {}),

@@ -773,4 +773,219 @@ describe('Milestone 3 People & Face Management UI', () => {
       expect(screen.queryByTestId('cluster-card-72999')).not.toBeInTheDocument();
     });
   });
+
+  it('toggles Hidden Groups panel, increments count on Ignore, restores optimistically with rollback on error, names hidden groups, and paginates', async () => {
+    const hiddenCluster1 = {
+      id: 801,
+      entity_type: 'person' as const,
+      face_count: 5,
+      representative_face_id: 8101,
+      sample_faces: [
+        {
+          ...SAMPLE_FACE_IGNORED,
+          id: 8101,
+          cluster_id: 801,
+          crop_url: '/media/face/8101',
+        },
+      ],
+      suggested_person_id: null,
+      suggested_person_name: null,
+      suggestion_confidence: null,
+    };
+    const hiddenCluster2 = {
+      id: 802,
+      entity_type: 'person' as const,
+      face_count: 3,
+      representative_face_id: 8102,
+      sample_faces: [
+        {
+          ...SAMPLE_FACE_IGNORED,
+          id: 8102,
+          cluster_id: 802,
+          crop_url: '/media/face/8102',
+        },
+      ],
+      suggested_person_id: null,
+      suggested_person_name: null,
+      suggestion_confidence: null,
+    };
+    const hiddenCluster3 = {
+      id: 803,
+      entity_type: 'person' as const,
+      face_count: 2,
+      representative_face_id: 8103,
+      sample_faces: [
+        {
+          ...SAMPLE_FACE_IGNORED,
+          id: 8103,
+          cluster_id: 803,
+          crop_url: '/media/face/8103',
+        },
+      ],
+      suggested_person_id: null,
+      suggested_person_name: null,
+      suggestion_confidence: null,
+    };
+
+    vi.spyOn(apiClient, 'getPeople').mockResolvedValue({
+      people: [PERSON_EVIE],
+      clusters: [
+        {
+          id: 40,
+          entity_type: 'person',
+          face_count: 4,
+          sample_faces: [{ ...SAMPLE_FACE_UNKNOWN, id: 4001, cluster_id: 40 }],
+          suggested_person_id: null,
+          suggested_person_name: null,
+          suggestion_confidence: null,
+        },
+      ],
+      ignored_cluster_count: 2,
+      latest_undo_batch_uuid: null,
+      stats: {
+        total_faces: 46,
+        assigned_faces: 42,
+        suggested_faces: 0,
+        unnamed_clusters: 1,
+        named_people: 1,
+        ignored_clusters: 2,
+      },
+    });
+
+    const ignoreSpy = vi.spyOn(apiClient, 'ignoreCluster').mockResolvedValue({
+      batch_uuid: 'batch-ignore-40',
+      cluster_id: 40,
+      resolved_cluster_id: 40,
+    });
+
+    const getIgnoredSpy = vi
+      .spyOn(apiClient, 'getIgnoredClusters')
+      .mockResolvedValueOnce({
+        clusters: [hiddenCluster1, hiddenCluster2],
+        total_count: 3,
+        limit: 24,
+        offset: 0,
+      })
+      .mockResolvedValueOnce({
+        clusters: [hiddenCluster3],
+        total_count: 3,
+        limit: 24,
+        offset: 2,
+      });
+
+    let resolveRestore!: (val: {
+      cluster: typeof hiddenCluster1;
+      batch_uuid: string;
+      cluster_id: number;
+      resolved_cluster_id: number;
+      restored_faces: number;
+    }) => void;
+    const restorePromise = new Promise<{
+      cluster: typeof hiddenCluster1;
+      batch_uuid: string;
+      cluster_id: number;
+      resolved_cluster_id: number;
+      restored_faces: number;
+    }>((res) => {
+      resolveRestore = res;
+    });
+
+    const unignoreSpy = vi
+      .spyOn(apiClient, 'unignoreCluster')
+      .mockReturnValueOnce(restorePromise)
+      .mockRejectedValueOnce(new Error('500 Restore Failed'));
+
+    const nameClusterSpy = vi.spyOn(apiClient, 'nameCluster').mockResolvedValue({
+      person: {
+        ...PERSON_MATT,
+        id: 88,
+        name: 'Sam',
+        face_count: 2,
+        asset_count: 2,
+      },
+      batch_uuid: 'batch-name-hidden-803',
+      cluster_id: 803,
+      resolved_cluster_id: 803,
+    });
+
+    render(<PeopleView onOpenLoupeWithAssets={vi.fn()} />);
+
+    // Initial Hidden Groups badge shows 2
+    const toggleBtn = await screen.findByTestId('toggle-hidden-groups-btn');
+    expect(screen.getByTestId('hidden-groups-count')).toHaveTextContent('2');
+
+    // Ignoring unnamed cluster #40 optimistically bumps Hidden Groups count to 3
+    const cluster40 = screen.getByTestId('cluster-card-40');
+    fireEvent.click(within(cluster40).getByRole('button', { name: /Ignore/i }));
+    expect(screen.getByTestId('hidden-groups-count')).toHaveTextContent('3');
+    await waitFor(() => {
+      expect(ignoreSpy).toHaveBeenCalledWith(40, { sample_face_ids: [4001] });
+    });
+
+    // Click Hidden Groups toggle -> loads page 1 of hidden groups with lazy portraits
+    fireEvent.click(toggleBtn);
+    const hiddenSection = await screen.findByTestId('hidden-groups-section');
+    expect(getIgnoredSpy).toHaveBeenCalledWith({
+      entityType: 'all',
+      limit: 24,
+      offset: 0,
+    });
+    const hiddenCard801 = within(hiddenSection).getByTestId('hidden-cluster-card-801');
+    expect(hiddenCard801).toHaveTextContent('Hidden');
+    const hiddenImg = within(hiddenCard801).getByAltText('Hidden cluster 801 face 8101');
+    expect(hiddenImg).toHaveAttribute('loading', 'lazy');
+
+    // Pagination button loads remaining hidden cluster 803
+    fireEvent.click(screen.getByTestId('load-more-hidden-clusters-btn'));
+    expect(await screen.findByTestId('hidden-cluster-card-803')).toBeInTheDocument();
+    expect(getIgnoredSpy).toHaveBeenLastCalledWith({
+      entityType: 'all',
+      limit: 24,
+      offset: 2,
+    });
+
+    // 0ms optimistic Restore on hidden cluster 801
+    fireEvent.click(screen.getByTestId('restore-cluster-801'));
+    expect(screen.queryByTestId('hidden-cluster-card-801')).not.toBeInTheDocument();
+    expect(screen.getByTestId('cluster-card-801')).toBeInTheDocument();
+    expect(screen.getByTestId('hidden-groups-count')).toHaveTextContent('2');
+
+    resolveRestore({
+      cluster: {
+        ...hiddenCluster1,
+        sample_faces: [
+          { ...hiddenCluster1.sample_faces[0]!, assignment_state: 'unassigned' },
+        ],
+      },
+      batch_uuid: 'batch-unignore-801',
+      cluster_id: 801,
+      resolved_cluster_id: 801,
+      restored_faces: 5,
+    });
+    await waitFor(() => {
+      expect(unignoreSpy).toHaveBeenCalledWith(801, { sample_face_ids: [8101] });
+      expect(screen.getByTestId('people-toast')).toHaveTextContent(/restored/i);
+    });
+
+    // Restore failure on hidden cluster 802 rolls back cleanly
+    fireEvent.click(screen.getByTestId('restore-cluster-802'));
+    expect(screen.queryByTestId('hidden-cluster-card-802')).not.toBeInTheDocument();
+    expect(await screen.findByTestId('hidden-cluster-card-802')).toBeInTheDocument();
+    expect(screen.queryByTestId('cluster-card-802')).not.toBeInTheDocument();
+    expect(screen.getByTestId('hidden-groups-count')).toHaveTextContent('2');
+    expect(screen.getByTestId('people-toast')).toHaveTextContent(/Failed to restore/i);
+
+    // Name hidden cluster 803 directly in place
+    const nameHiddenInput = screen.getByLabelText('Name hidden cluster 803');
+    fireEvent.change(nameHiddenInput, { target: { value: 'Sam' } });
+    fireEvent.submit(nameHiddenInput.closest('form')!);
+
+    expect(await screen.findByTestId('person-card-88')).toHaveTextContent('Sam');
+    expect(screen.queryByTestId('hidden-cluster-card-803')).not.toBeInTheDocument();
+    expect(screen.getByTestId('hidden-groups-count')).toHaveTextContent('1');
+    expect(nameClusterSpy).toHaveBeenCalledWith(803, {
+      name: 'Sam',
+      sample_face_ids: [8103],
+    });
+  });
 });

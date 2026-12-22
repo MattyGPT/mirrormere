@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Check,
   CheckCheck,
+  Eye,
   EyeOff,
   GitMerge,
   Image as ImageIcon,
@@ -10,6 +11,7 @@ import {
   Pencil,
   Pin,
   RefreshCw,
+  RotateCcw,
   Scissors,
   Sparkles,
   Undo2,
@@ -31,6 +33,27 @@ import type {
 import { formatUndoAction } from '../utils/labels';
 
 const UNNAMED_GROUPS_PAGE_SIZE = 24;
+const HIDDEN_GROUPS_PAGE_SIZE = 24;
+
+function getIgnoredClusterCount(ov: PeopleOverviewResponse | null): number {
+  if (!ov) return 0;
+  return ov.ignored_cluster_count ?? ov.stats.ignored_clusters ?? 0;
+}
+
+function withAdjustedHiddenCount(
+  prev: PeopleOverviewResponse,
+  delta: number,
+): PeopleOverviewResponse {
+  const nextCount = Math.max(0, getIgnoredClusterCount(prev) + delta);
+  return {
+    ...prev,
+    ignored_cluster_count: nextCount,
+    stats: {
+      ...prev.stats,
+      ignored_clusters: nextCount,
+    },
+  };
+}
 
 function sortPeopleList(list: PersonSummaryOut[]): PersonSummaryOut[] {
   return [...list].sort((a, b) => {
@@ -242,12 +265,21 @@ export function PeopleView({
   const overviewScrollRef = useRef<HTMLDivElement | null>(null);
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
 
+  // Hidden (Ignored) Face Groups panel state
+  const [showHiddenGroups, setShowHiddenGroups] = useState(false);
+  const [hiddenClusters, setHiddenClusters] = useState<FaceClusterOut[]>([]);
+  const [hiddenTotalCount, setHiddenTotalCount] = useState(0);
+  const [loadingHidden, setLoadingHidden] = useState(false);
+  const [loadingMoreHidden, setLoadingMoreHidden] = useState(false);
+
   const lastUndoSignalRef = useRef<number>(undoSignal);
   const lastRefreshSignalRef = useRef<number>(refreshSignal);
   const inFlightMutationsRef = useRef(0);
   const pendingSilentRefreshRef = useRef(false);
   const overviewRef = useRef<PeopleOverviewResponse | null>(null);
   overviewRef.current = overview;
+  const showHiddenGroupsRef = useRef(showHiddenGroups);
+  showHiddenGroupsRef.current = showHiddenGroups;
 
   const showToast = useCallback((text: string, tone: 'success' | 'error' = 'success') => {
     setToast({ text, tone });
@@ -312,12 +344,68 @@ export function PeopleView({
     [entityFilter, onPeopleChanged],
   );
 
+  const loadHiddenClusters = useCallback(
+    async (options: { silent?: boolean; append?: boolean; offset?: number } = {}) => {
+      const silent = Boolean(options.silent);
+      const append = Boolean(options.append);
+      const offset = options.offset ?? 0;
+      if (append) {
+        setLoadingMoreHidden(true);
+      } else if (!silent) {
+        setLoadingHidden(true);
+      }
+      try {
+        const res = await apiClient.getIgnoredClusters({
+          entityType: entityFilter,
+          limit: HIDDEN_GROUPS_PAGE_SIZE,
+          offset,
+        });
+        setHiddenTotalCount(res.total_count);
+        setHiddenClusters((prev) => {
+          if (!append) return res.clusters;
+          const seen = new Set(prev.map((c) => c.id));
+          const merged = [...prev];
+          for (const item of res.clusters) {
+            if (!seen.has(item.id)) {
+              seen.add(item.id);
+              merged.push(item);
+            }
+          }
+          return merged;
+        });
+        commitOverviewUpdate((prev) => ({
+          ...prev,
+          ignored_cluster_count: res.total_count,
+          stats: {
+            ...prev.stats,
+            ignored_clusters: res.total_count,
+          },
+        }));
+      } catch {
+        if (!silent && !append) {
+          setHiddenClusters([]);
+          setHiddenTotalCount(0);
+        }
+      } finally {
+        if (append) {
+          setLoadingMoreHidden(false);
+        } else if (!silent) {
+          setLoadingHidden(false);
+        }
+      }
+    },
+    [entityFilter, commitOverviewUpdate],
+  );
+
   const flushPendingSilentRefresh = useCallback(() => {
     if (inFlightMutationsRef.current === 0 && pendingSilentRefreshRef.current) {
       pendingSilentRefreshRef.current = false;
       void loadOverview({ silent: true });
+      if (showHiddenGroupsRef.current) {
+        void loadHiddenClusters({ silent: true });
+      }
     }
-  }, [loadOverview]);
+  }, [loadOverview, loadHiddenClusters]);
 
   const loadPersonDetail = useCallback(async (personId: number) => {
     setLoadingDetail(true);
@@ -344,6 +432,11 @@ export function PeopleView({
   }, [loadOverview]);
 
   useEffect(() => {
+    if (!showHiddenGroups) return;
+    void loadHiddenClusters();
+  }, [showHiddenGroups, loadHiddenClusters]);
+
+  useEffect(() => {
     if (refreshSignal === lastRefreshSignalRef.current) return;
     lastRefreshSignalRef.current = refreshSignal;
     if (inFlightMutationsRef.current > 0) {
@@ -351,7 +444,10 @@ export function PeopleView({
       return;
     }
     void loadOverview({ silent: true });
-  }, [refreshSignal, loadOverview]);
+    if (showHiddenGroupsRef.current) {
+      void loadHiddenClusters({ silent: true });
+    }
+  }, [refreshSignal, loadOverview, loadHiddenClusters]);
 
   useEffect(() => {
     if (initialPersonId !== null) {
@@ -378,6 +474,9 @@ export function PeopleView({
         `Undid ${formatUndoAction(res.action_type)} (${res.affected_faces} faces, ${res.affected_people} people)`,
       );
       await loadOverview();
+      if (showHiddenGroupsRef.current) {
+        await loadHiddenClusters({ silent: true });
+      }
       if (selectedPersonId !== null) {
         await loadPersonDetail(selectedPersonId);
       }
@@ -386,7 +485,14 @@ export function PeopleView({
     } finally {
       setBusy(null);
     }
-  }, [overview?.latest_undo_batch_uuid, showToast, loadOverview, selectedPersonId, loadPersonDetail]);
+  }, [
+    overview?.latest_undo_batch_uuid,
+    showToast,
+    loadOverview,
+    loadHiddenClusters,
+    selectedPersonId,
+    loadPersonDetail,
+  ]);
 
   // Trigger undo when Ctrl+Z signal increments from App's vim router
   useEffect(() => {
@@ -456,7 +562,11 @@ export function PeopleView({
     }
   };
 
-  const handleNameCluster = async (cluster: FaceClusterOut) => {
+  const handleNameCluster = async (
+    cluster: FaceClusterOut,
+    options: { fromHidden?: boolean } = {},
+  ) => {
+    const fromHidden = Boolean(options.fromHidden);
     const name = (clusterNameDrafts[cluster.id] ?? '').trim();
     if (!name) return;
     const explicitType = clusterEntityDrafts[cluster.id];
@@ -492,8 +602,25 @@ export function PeopleView({
     setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
     markPersonSaving(tempId, true);
     inFlightMutationsRef.current += 1;
+    if (fromHidden) {
+      setHiddenClusters((prev) => prev.filter((c) => c.id !== cluster.id));
+      setHiddenTotalCount((prev) => Math.max(0, prev - 1));
+    }
     commitOverviewUpdate((prev) => {
       const nextPeople = upsertPersonForFilter(prev.people, optimisticPerson, entityFilter);
+      if (fromHidden) {
+        const withHidden = withAdjustedHiddenCount(prev, -1);
+        return {
+          ...withHidden,
+          people: nextPeople,
+          stats: {
+            ...withHidden.stats,
+            named_people: nextPeople.length,
+            total_faces: withHidden.stats.total_faces + cluster.face_count,
+            assigned_faces: withHidden.stats.assigned_faces + cluster.face_count,
+          },
+        };
+      }
       const nextClusters = prev.clusters.filter((c) => c.id !== cluster.id);
       return {
         ...prev,
@@ -512,11 +639,22 @@ export function PeopleView({
       const res = await apiClient.nameCluster(cluster.id, payload);
       markPersonSaving(tempId, false);
       const resolvedCid = res.resolved_cluster_id;
+      if (
+        fromHidden &&
+        resolvedCid !== undefined &&
+        resolvedCid !== null &&
+        resolvedCid !== cluster.id
+      ) {
+        setHiddenClusters((prev) => prev.filter((c) => c.id !== resolvedCid));
+      }
       commitOverviewUpdate((prev) => {
         const withoutTemp = prev.people.filter((p) => p.id !== tempId);
         const nextPeople = upsertPersonForFilter(withoutTemp, res.person, entityFilter);
         const nextClusters =
-          resolvedCid !== undefined && resolvedCid !== null && resolvedCid !== cluster.id
+          !fromHidden &&
+          resolvedCid !== undefined &&
+          resolvedCid !== null &&
+          resolvedCid !== cluster.id
             ? prev.clusters.filter((c) => c.id !== resolvedCid)
             : prev.clusters;
         return {
@@ -546,16 +684,39 @@ export function PeopleView({
             stats: {
               ...prev.stats,
               named_people: nextPeople.length,
+              total_faces: fromHidden
+                ? Math.max(0, prev.stats.total_faces - cluster.face_count)
+                : prev.stats.total_faces,
               assigned_faces: Math.max(0, prev.stats.assigned_faces - cluster.face_count),
             },
           };
         });
         showToast(formatted.text, 'error');
         void loadOverview({ silent: true });
+        if (fromHidden || showHiddenGroupsRef.current) {
+          void loadHiddenClusters({ silent: true });
+        }
       } else {
         setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: name }));
+        if (fromHidden) {
+          setHiddenClusters((prev) => upsertCluster(prev, cluster));
+          setHiddenTotalCount((prev) => prev + 1);
+        }
         commitOverviewUpdate((prev) => {
           const nextPeople = prev.people.filter((p) => p.id !== tempId);
+          if (fromHidden) {
+            const withHidden = withAdjustedHiddenCount(prev, 1);
+            return {
+              ...withHidden,
+              people: nextPeople,
+              stats: {
+                ...withHidden.stats,
+                named_people: nextPeople.length,
+                total_faces: Math.max(0, withHidden.stats.total_faces - cluster.face_count),
+                assigned_faces: Math.max(0, withHidden.stats.assigned_faces - cluster.face_count),
+              },
+            };
+          }
           const nextClusters = upsertCluster(prev.clusters, cluster);
           return {
             ...prev,
@@ -577,7 +738,11 @@ export function PeopleView({
     }
   };
 
-  const handleAssignClusterToExisting = async (cluster: FaceClusterOut) => {
+  const handleAssignClusterToExisting = async (
+    cluster: FaceClusterOut,
+    options: { fromHidden?: boolean } = {},
+  ) => {
+    const fromHidden = Boolean(options.fromHidden);
     const rawId = clusterAssignDrafts[cluster.id];
     if (!rawId) return;
     const targetPersonId = Number(rawId);
@@ -594,6 +759,10 @@ export function PeopleView({
     setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
     markPersonSaving(targetPersonId, true);
     inFlightMutationsRef.current += 1;
+    if (fromHidden) {
+      setHiddenClusters((prev) => prev.filter((c) => c.id !== cluster.id));
+      setHiddenTotalCount((prev) => Math.max(0, prev - 1));
+    }
     commitOverviewUpdate((prev) => {
       const nextPeople = sortPeopleList(
         prev.people.map((p) =>
@@ -606,6 +775,18 @@ export function PeopleView({
             : p,
         ),
       );
+      if (fromHidden) {
+        const withHidden = withAdjustedHiddenCount(prev, -1);
+        return {
+          ...withHidden,
+          people: nextPeople,
+          stats: {
+            ...withHidden.stats,
+            total_faces: withHidden.stats.total_faces + cluster.face_count,
+            assigned_faces: withHidden.stats.assigned_faces + cluster.face_count,
+          },
+        };
+      }
       const nextClusters = prev.clusters.filter((c) => c.id !== cluster.id);
       return {
         ...prev,
@@ -623,10 +804,21 @@ export function PeopleView({
       const res = await apiClient.nameCluster(cluster.id, payload);
       markPersonSaving(targetPersonId, false);
       const resolvedCid = res.resolved_cluster_id;
+      if (
+        fromHidden &&
+        resolvedCid !== undefined &&
+        resolvedCid !== null &&
+        resolvedCid !== cluster.id
+      ) {
+        setHiddenClusters((prev) => prev.filter((c) => c.id !== resolvedCid));
+      }
       commitOverviewUpdate((prev) => {
         const nextPeople = upsertPersonForFilter(prev.people, res.person, entityFilter);
         const nextClusters =
-          resolvedCid !== undefined && resolvedCid !== null && resolvedCid !== cluster.id
+          !fromHidden &&
+          resolvedCid !== undefined &&
+          resolvedCid !== null &&
+          resolvedCid !== cluster.id
             ? prev.clusters.filter((c) => c.id !== resolvedCid)
             : prev.clusters;
         return {
@@ -650,8 +842,15 @@ export function PeopleView({
       if (formatted.isStaleCluster) {
         showToast(formatted.text, 'error');
         void loadOverview({ silent: true });
+        if (fromHidden || showHiddenGroupsRef.current) {
+          void loadHiddenClusters({ silent: true });
+        }
       } else {
         setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: rawId }));
+        if (fromHidden) {
+          setHiddenClusters((prev) => upsertCluster(prev, cluster));
+          setHiddenTotalCount((prev) => prev + 1);
+        }
         commitOverviewUpdate((prev) => {
           const nextPeople = sortPeopleList(
             prev.people.map((p) =>
@@ -664,6 +863,18 @@ export function PeopleView({
                 : p,
             ),
           );
+          if (fromHidden) {
+            const withHidden = withAdjustedHiddenCount(prev, 1);
+            return {
+              ...withHidden,
+              people: nextPeople,
+              stats: {
+                ...withHidden.stats,
+                total_faces: Math.max(0, withHidden.stats.total_faces - cluster.face_count),
+                assigned_faces: Math.max(0, withHidden.stats.assigned_faces - cluster.face_count),
+              },
+            };
+          }
           const nextClusters = upsertCluster(prev.clusters, cluster);
           return {
             ...prev,
@@ -688,19 +899,24 @@ export function PeopleView({
     const ignoredCluster = overviewRef.current?.clusters.find((c) => c.id === clusterId) ?? null;
     const sampleFaceIds = ignoredCluster ? getClusterSampleFaceIds(ignoredCluster) : [];
 
-    // 0ms optimistic update: immediately hide ignored cluster
+    // 0ms optimistic update: immediately hide ignored cluster & increment Hidden Groups count
     inFlightMutationsRef.current += 1;
+    if (showHiddenGroupsRef.current && ignoredCluster) {
+      setHiddenClusters((prev) => upsertCluster(prev, ignoredCluster));
+      setHiddenTotalCount((prev) => prev + 1);
+    }
     commitOverviewUpdate((prev) => {
       const nextClusters = prev.clusters.filter((c) => c.id !== clusterId);
+      const withHidden = withAdjustedHiddenCount(prev, 1);
       return {
-        ...prev,
+        ...withHidden,
         clusters: nextClusters,
         stats: {
-          ...prev.stats,
-          unnamed_clusters: Math.max(0, prev.stats.unnamed_clusters - 1),
+          ...withHidden.stats,
+          unnamed_clusters: Math.max(0, withHidden.stats.unnamed_clusters - 1),
           total_faces: Math.max(
             0,
-            prev.stats.total_faces - (ignoredCluster?.face_count ?? 0),
+            withHidden.stats.total_faces - (ignoredCluster?.face_count ?? 0),
           ),
         },
       };
@@ -733,20 +949,119 @@ export function PeopleView({
         clusterAction: true,
       });
       if (formatted.isStaleCluster) {
+        if (showHiddenGroupsRef.current && ignoredCluster) {
+          setHiddenClusters((prev) => prev.filter((c) => c.id !== ignoredCluster.id));
+          setHiddenTotalCount((prev) => Math.max(0, prev - 1));
+        }
         showToast(formatted.text, 'error');
         void loadOverview({ silent: true });
+        if (showHiddenGroupsRef.current) {
+          void loadHiddenClusters({ silent: true });
+        }
       } else {
+        if (showHiddenGroupsRef.current && ignoredCluster) {
+          setHiddenClusters((prev) => prev.filter((c) => c.id !== ignoredCluster.id));
+          setHiddenTotalCount((prev) => Math.max(0, prev - 1));
+        }
         if (ignoredCluster) {
-          commitOverviewUpdate((prev) => ({
+          commitOverviewUpdate((prev) => {
+            const withHidden = withAdjustedHiddenCount(prev, -1);
+            return {
+              ...withHidden,
+              clusters: upsertCluster(withHidden.clusters, ignoredCluster),
+              stats: {
+                ...withHidden.stats,
+                unnamed_clusters: withHidden.stats.unnamed_clusters + 1,
+                total_faces: withHidden.stats.total_faces + ignoredCluster.face_count,
+              },
+            };
+          });
+        }
+        showToast(formatted.text, 'error');
+      }
+    } finally {
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      flushPendingSilentRefresh();
+    }
+  };
+
+  const handleRestoreCluster = async (cluster: FaceClusterOut) => {
+    const sampleFaceIds = getClusterSampleFaceIds(cluster);
+
+    // 0ms optimistic update: remove from Hidden list, decrement hidden count, insert into Unnamed Face Groups
+    inFlightMutationsRef.current += 1;
+    setHiddenClusters((prev) => prev.filter((c) => c.id !== cluster.id));
+    setHiddenTotalCount((prev) => Math.max(0, prev - 1));
+    commitOverviewUpdate((prev) => {
+      const withHidden = withAdjustedHiddenCount(prev, -1);
+      const nextClusters = upsertCluster(withHidden.clusters, cluster);
+      return {
+        ...withHidden,
+        clusters: nextClusters,
+        stats: {
+          ...withHidden.stats,
+          unnamed_clusters: nextClusters.length,
+          total_faces: withHidden.stats.total_faces + cluster.face_count,
+        },
+      };
+    });
+
+    try {
+      const res =
+        sampleFaceIds.length > 0
+          ? await apiClient.unignoreCluster(cluster.id, { sample_face_ids: sampleFaceIds })
+          : await apiClient.unignoreCluster(cluster.id);
+      const restored = res.cluster ?? cluster;
+      commitOverviewUpdate((prev) => {
+        const withoutRequested = prev.clusters.filter((c) => c.id !== cluster.id);
+        const nextClusters = upsertCluster(withoutRequested, restored);
+        return {
+          ...prev,
+          clusters: nextClusters,
+          latest_undo_batch_uuid: res.batch_uuid,
+          stats: {
+            ...prev.stats,
+            unnamed_clusters: nextClusters.length,
+          },
+        };
+      });
+      showToast('Face group restored to Unnamed Face Groups (Ctrl+Z to undo)');
+    } catch (err) {
+      const formatted = formatPeopleError(err, 'Failed to restore face group', {
+        clusterAction: true,
+      });
+      if (formatted.isStaleCluster) {
+        commitOverviewUpdate((prev) => {
+          const nextClusters = prev.clusters.filter((c) => c.id !== cluster.id);
+          return {
             ...prev,
-            clusters: upsertCluster(prev.clusters, ignoredCluster),
+            clusters: nextClusters,
             stats: {
               ...prev.stats,
-              unnamed_clusters: prev.stats.unnamed_clusters + 1,
-              total_faces: prev.stats.total_faces + ignoredCluster.face_count,
+              unnamed_clusters: nextClusters.length,
+              total_faces: Math.max(0, prev.stats.total_faces - cluster.face_count),
             },
-          }));
-        }
+          };
+        });
+        showToast(formatted.text, 'error');
+        void loadOverview({ silent: true });
+        void loadHiddenClusters({ silent: true });
+      } else {
+        setHiddenClusters((prev) => upsertCluster(prev, cluster));
+        setHiddenTotalCount((prev) => prev + 1);
+        commitOverviewUpdate((prev) => {
+          const withHidden = withAdjustedHiddenCount(prev, 1);
+          const nextClusters = withHidden.clusters.filter((c) => c.id !== cluster.id);
+          return {
+            ...withHidden,
+            clusters: nextClusters,
+            stats: {
+              ...withHidden.stats,
+              unnamed_clusters: nextClusters.length,
+              total_faces: Math.max(0, withHidden.stats.total_faces - cluster.face_count),
+            },
+          };
+        });
         showToast(formatted.text, 'error');
       }
     } finally {
@@ -894,6 +1209,11 @@ export function PeopleView({
   const people = overview?.people ?? [];
   const clusters = overview?.clusters ?? [];
   const canUndo = Boolean(overview?.latest_undo_batch_uuid);
+  const hiddenClusterCount = showHiddenGroups
+    ? Math.max(hiddenTotalCount, getIgnoredClusterCount(overview))
+    : getIgnoredClusterCount(overview);
+  const hasMoreHiddenClusters = hiddenClusters.length < hiddenTotalCount;
+  const remainingHiddenClusters = Math.max(0, hiddenTotalCount - hiddenClusters.length);
   const visibleClusters = clusters.slice(0, visibleClusterCount);
   const hasMoreClusters = visibleClusterCount < clusters.length;
   const remainingClusters = Math.max(0, clusters.length - visibleClusters.length);
@@ -1428,6 +1748,32 @@ export function PeopleView({
 
           <button
             type="button"
+            data-testid="toggle-hidden-groups-btn"
+            aria-pressed={showHiddenGroups}
+            onClick={() => setShowHiddenGroups((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium border mm-radius transition-colors ${
+              showHiddenGroups
+                ? 'border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                : 'border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+            }`}
+            title={showHiddenGroups ? 'Close hidden face groups' : 'View hidden face groups'}
+          >
+            {showHiddenGroups ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+            <span>Hidden Groups</span>
+            <span
+              data-testid="hidden-groups-count"
+              className={`px-1.5 py-0.5 text-[10px] leading-none font-mono-tabular rounded-full ${
+                showHiddenGroups
+                  ? 'bg-[var(--mm-accent)]/25 text-[var(--mm-accent)]'
+                  : 'bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] border border-[var(--mm-border)]'
+              }`}
+            >
+              {hiddenClusterCount.toLocaleString()}
+            </span>
+          </button>
+
+          <button
+            type="button"
             disabled={busy === 'recluster'}
             onClick={() => void handleRecluster()}
             className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius"
@@ -1511,6 +1857,230 @@ export function PeopleView({
           </div>
         ) : (
           <>
+            {/* Hidden Face Groups Panel (toggled from header button) */}
+            {showHiddenGroups && (
+              <section
+                data-testid="hidden-groups-section"
+                className="space-y-3 p-4 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/45 mm-radius"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <EyeOff className="w-3.5 h-3.5 text-[var(--mm-fg-muted)]" />
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                      Hidden Face Groups ({hiddenTotalCount.toLocaleString()})
+                    </h2>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {hiddenTotalCount > HIDDEN_GROUPS_PAGE_SIZE && (
+                      <span
+                        data-testid="hidden-groups-progress"
+                        className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]"
+                      >
+                        Showing {hiddenClusters.length.toLocaleString()} of{' '}
+                        {hiddenTotalCount.toLocaleString()}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setShowHiddenGroups(false)}
+                      aria-label="Close hidden face groups"
+                      className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {loadingHidden && hiddenClusters.length === 0 ? (
+                  <div className="py-6 text-center text-xs font-mono-tabular text-[var(--mm-fg-muted)]">
+                    Loading hidden face groups…
+                  </div>
+                ) : hiddenClusters.length === 0 ? (
+                  <div className="p-4 border border-dashed border-[var(--mm-border)] bg-[var(--mm-bg)]/40 mm-radius text-xs text-[var(--mm-fg-muted)]">
+                    No hidden face groups. Groups you hide from Unnamed Face Groups appear here so you can restore or name them anytime.
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+                      {hiddenClusters.map((cluster) => (
+                        <div
+                          key={cluster.id}
+                          data-testid={`hidden-cluster-card-${cluster.id}`}
+                          className="border border-[var(--mm-border)] bg-[var(--mm-bg)]/75 p-3.5 mm-radius space-y-3"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 text-xs flex-wrap">
+                              <span className="font-semibold">Group #{cluster.id}</span>
+                              <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)]">
+                                Hidden
+                              </span>
+                              {cluster.entity_type === 'pet' && (
+                                <span
+                                  data-testid={`pet-badge-hidden-cluster-${cluster.id}`}
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]"
+                                >
+                                  <PawPrint className="w-2.5 h-2.5" />
+                                  <span>Pet</span>
+                                </span>
+                              )}
+                              <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+                                {cluster.face_count} {cluster.entity_type === 'pet' ? 'photos' : 'faces'}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={busy !== null}
+                              data-testid={`restore-cluster-${cluster.id}`}
+                              aria-label={`Restore group ${cluster.id}`}
+                              onClick={() => void handleRestoreCluster(cluster)}
+                              className="inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-medium border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>Restore</span>
+                            </button>
+                          </div>
+
+                          {/* Sample Face Strip */}
+                          <div className="flex items-center gap-2 overflow-x-auto">
+                            {cluster.sample_faces.map((face) => (
+                              <div
+                                key={face.id}
+                                className="w-16 h-16 shrink-0 rounded-full overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]"
+                              >
+                                {face.crop_url ? (
+                                  <img
+                                    src={face.crop_url}
+                                    alt={`Hidden cluster ${cluster.id} face ${face.id}`}
+                                    loading="lazy"
+                                    decoding="async"
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                                    #{face.id}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+
+                          {/* Inline Name New or Assign Existing right from Hidden Groups */}
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                void handleNameCluster(cluster, { fromHidden: true });
+                              }}
+                              className="flex items-center gap-1.5 flex-1 min-w-[220px]"
+                            >
+                              <select
+                                aria-label={`Type for hidden cluster ${cluster.id}`}
+                                value={clusterEntityDrafts[cluster.id] ?? cluster.entity_type ?? 'person'}
+                                onChange={(e) =>
+                                  setClusterEntityDrafts((prev) => ({
+                                    ...prev,
+                                    [cluster.id]: e.target.value as EntityType,
+                                  }))
+                                }
+                                className="h-7 px-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[11px]"
+                              >
+                                <option value="person">Person</option>
+                                <option value="pet">Pet</option>
+                              </select>
+                              <input
+                                type="text"
+                                value={clusterNameDrafts[cluster.id] ?? ''}
+                                onChange={(e) =>
+                                  setClusterNameDrafts((prev) => ({
+                                    ...prev,
+                                    [cluster.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder={
+                                  (clusterEntityDrafts[cluster.id] ?? cluster.entity_type) === 'pet'
+                                    ? 'Name as pet…'
+                                    : 'Name as new person…'
+                                }
+                                aria-label={`Name hidden cluster ${cluster.id}`}
+                                className="flex-1 h-7 px-2 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                              />
+                              <button
+                                type="submit"
+                                disabled={!(clusterNameDrafts[cluster.id] ?? '').trim() || busy !== null}
+                                className="inline-flex items-center gap-1 h-7 px-2.5 font-medium bg-[var(--mm-accent)] text-[#11121a] disabled:opacity-40 mm-radius"
+                              >
+                                <UserPlus className="w-3 h-3" />
+                                <span>Name</span>
+                              </button>
+                            </form>
+
+                            {people.some((p) => p.id > 0) && (
+                              <div className="flex items-center gap-1.5">
+                                <select
+                                  aria-label={`Assign hidden cluster ${cluster.id} to existing person`}
+                                  value={clusterAssignDrafts[cluster.id] ?? ''}
+                                  onChange={(e) =>
+                                    setClusterAssignDrafts((prev) => ({
+                                      ...prev,
+                                      [cluster.id]: e.target.value,
+                                    }))
+                                  }
+                                  className="h-7 px-2 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                                >
+                                  <option value="">Existing person…</option>
+                                  {people
+                                    .filter((p) => p.id > 0)
+                                    .map((p) => (
+                                      <option key={p.id} value={p.id}>
+                                        {p.name}
+                                      </option>
+                                    ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  disabled={!clusterAssignDrafts[cluster.id] || busy !== null}
+                                  onClick={() =>
+                                    void handleAssignClusterToExisting(cluster, {
+                                      fromHidden: true,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 h-7 px-2 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] disabled:opacity-40 mm-radius"
+                                >
+                                  <UserCheck className="w-3 h-3" />
+                                  <span>Assign</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {hasMoreHiddenClusters && (
+                      <div className="flex justify-center pt-2">
+                        <button
+                          type="button"
+                          disabled={loadingMoreHidden}
+                          data-testid="load-more-hidden-clusters-btn"
+                          onClick={() =>
+                            void loadHiddenClusters({
+                              append: true,
+                              offset: hiddenClusters.length,
+                            })
+                          }
+                          className="px-4 py-1.5 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius transition-colors disabled:opacity-50"
+                        >
+                          {loadingMoreHidden
+                            ? 'Loading…'
+                            : `Show More Hidden Groups (${Math.min(HIDDEN_GROUPS_PAGE_SIZE, remainingHiddenClusters)} of ${remainingHiddenClusters.toLocaleString()} remaining)`}
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+            )}
+
             {/* Named People Grid */}
             <section className="space-y-3">
               <div className="flex items-center justify-between">

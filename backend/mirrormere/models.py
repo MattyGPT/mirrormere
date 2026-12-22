@@ -806,13 +806,22 @@ class PeopleStatsOut(BaseModel):
     suggested_faces: int = 0
     unnamed_clusters: int = 0
     named_people: int = 0
+    ignored_clusters: int = 0
 
 
 class PeopleOverviewResponse(BaseModel):
     people: list[PersonSummaryOut]
     clusters: list[FaceClusterOut]
+    ignored_cluster_count: int = 0
     latest_undo_batch_uuid: str | None = None
     stats: PeopleStatsOut
+
+
+class IgnoredClustersResponse(BaseModel):
+    clusters: list[FaceClusterOut]
+    total_count: int = 0
+    limit: int = 24
+    offset: int = 0
 
 
 class PersonCreateRequest(BaseModel):
@@ -834,6 +843,10 @@ class ClusterNameRequest(BaseModel):
 
 
 class ClusterIgnoreRequest(BaseModel):
+    sample_face_ids: list[int] | None = None
+
+
+class ClusterUnignoreRequest(BaseModel):
     sample_face_ids: list[int] | None = None
 
 

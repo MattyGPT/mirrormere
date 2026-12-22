@@ -266,6 +266,8 @@ export function formatUndoAction(actionType: string): string {
       return 'naming face group';
     case 'ignore_cluster':
       return 'hiding face group';
+    case 'unignore_cluster':
+      return 'restoring hidden face group';
     default:
       return titleCaseFallback(actionType).toLowerCase();
   }

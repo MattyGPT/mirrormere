@@ -19,10 +19,12 @@ from mirrormere.models import (
     AssetListResponse,
     ClusterIgnoreRequest,
     ClusterNameRequest,
+    ClusterUnignoreRequest,
     FaceAssignRequest,
     FaceDetectionOut,
     FacePinRequest,
     FaceRejectRequest,
+    IgnoredClustersResponse,
     PeopleOverviewResponse,
     PersonDetailOut,
     PersonMergeRequest,
@@ -277,6 +279,25 @@ async def recluster_faces_endpoint(
     return {"status": "queued", "job_id": job_id, "created": created}
 
 
+@router.get("/api/people/clusters/ignored", response_model=IgnoredClustersResponse)
+def list_ignored_clusters_endpoint(
+    request: Request,
+    entity_type: Annotated[Literal["all", "person", "pet"], Query()] = "all",
+    limit: Annotated[int, Query(ge=1, le=500)] = 24,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> IgnoredClustersResponse:
+    """Return paginated hidden (ignored) face clusters with sample face portraits."""
+    db: Database = request.app.state.db
+    resolved_entity_type = None if entity_type == "all" else entity_type
+    with db.read_conn() as conn:
+        return faces_q.list_ignored_clusters(
+            conn,
+            entity_type=resolved_entity_type,
+            limit=limit,
+            offset=offset,
+        )
+
+
 @router.post("/api/people/clusters/{cluster_id}/name")
 def name_cluster_endpoint(
     request: Request,
@@ -380,6 +401,45 @@ def ignore_cluster_endpoint(
         "batch_uuid": result["batch_uuid"],
         "cluster_id": cluster_id,
         "resolved_cluster_id": result.get("resolved_cluster_id"),
+    }
+
+
+@router.post("/api/people/clusters/{cluster_id}/unignore")
+def unignore_cluster_endpoint(
+    request: Request,
+    cluster_id: int,
+    body: ClusterUnignoreRequest | None = None,
+) -> dict[str, Any]:
+    """Restore a hidden (ignored) face cluster back to Unnamed Face Groups (reversible via undo)."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+    changed: list[int] = []
+    sample_face_ids = body.sample_face_ids if body is not None else None
+    try:
+        with db.write_tx() as conn:
+            result = faces_q.unignore_cluster(
+                conn,
+                cluster_id,
+                sample_face_ids=sample_face_ids,
+            )
+            changed = _enqueue_text_embeds(conn, result.get("changed_asset_ids", []))
+    except ValueError as exc:
+        _raise_for_value_error(exc)
+
+    _post_face_mutation(
+        db,
+        hub,
+        None,
+        action="unignore_cluster",
+        changed_asset_ids=changed,
+    )
+    restored_cluster = result.get("cluster")
+    return {
+        "cluster": restored_cluster.model_dump() if restored_cluster is not None else None,
+        "batch_uuid": result["batch_uuid"],
+        "cluster_id": cluster_id,
+        "resolved_cluster_id": result.get("resolved_cluster_id"),
+        "restored_faces": result.get("restored_faces", 0),
     }
 
 

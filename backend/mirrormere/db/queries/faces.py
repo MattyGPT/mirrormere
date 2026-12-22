@@ -23,6 +23,7 @@ from mirrormere.models import (
     EntityType,
     FaceClusterOut,
     FaceDetectionOut,
+    IgnoredClustersResponse,
     LikenessReferenceOut,
     PeopleOverviewResponse,
     PeopleStatsOut,
@@ -1451,19 +1452,197 @@ def list_people_overview(
             """
         ).fetchone()
 
+    ignored_cluster_count = int(
+        conn.execute(
+            f"""
+            SELECT COUNT(*)
+            FROM face_clusters fc
+            WHERE fc.status = 'ignored'
+              AND fc.person_id IS NULL
+              {cluster_filter_sql}
+              AND EXISTS (
+                  SELECT 1 FROM face_detections fd
+                  WHERE fd.cluster_id = fc.id
+                    AND fd.assignment_state = 'ignored_non_face'
+              )
+            """,
+            cluster_params,
+        ).fetchone()[0]
+    )
+
     stats = PeopleStatsOut(
         total_faces=int(counts["total_faces"]),
         assigned_faces=int(counts["assigned_faces"]),
         suggested_faces=int(counts["suggested_faces"]),
         unnamed_clusters=total_unnamed_clusters,
         named_people=len(people),
+        ignored_clusters=ignored_cluster_count,
     )
 
     return PeopleOverviewResponse(
         people=people,
         clusters=clusters,
+        ignored_cluster_count=ignored_cluster_count,
         latest_undo_batch_uuid=latest_undo,
         stats=stats,
+    )
+
+
+def list_ignored_clusters(
+    conn: sqlite3.Connection,
+    *,
+    entity_type: EntityType | None = None,
+    limit: int = 24,
+    offset: int = 0,
+) -> IgnoredClustersResponse:
+    """Return paginated hidden (ignored) face clusters with sample portraits in one batched query."""
+    et_filter = _validate_entity_type(entity_type) if entity_type is not None else None
+    safe_limit = max(1, min(int(limit), 500))
+    safe_offset = max(0, int(offset))
+
+    cluster_filter_sql = "AND fc.entity_type = ?" if et_filter is not None else ""
+    cluster_params: tuple[Any, ...] = (et_filter,) if et_filter is not None else ()
+
+    cluster_rows = conn.execute(
+        f"""
+        SELECT
+            fc.id,
+            fc.entity_type,
+            fc.representative_face_id,
+            fc.suggested_person_id,
+            sp.display_name AS suggested_person_name,
+            fc.suggestion_confidence,
+            COUNT(fd.id) AS live_count
+        FROM face_clusters fc
+        JOIN face_detections fd
+          ON fd.cluster_id = fc.id
+         AND fd.assignment_state = 'ignored_non_face'
+        LEFT JOIN people sp ON sp.id = fc.suggested_person_id
+        WHERE fc.status = 'ignored'
+          AND fc.person_id IS NULL
+          {cluster_filter_sql}
+        GROUP BY fc.id
+        ORDER BY live_count DESC, fc.id ASC
+        """,
+        cluster_params,
+    ).fetchall()
+
+    total_count = len(cluster_rows)
+    page_rows = cluster_rows[safe_offset : safe_offset + safe_limit]
+
+    samples_by_cluster: dict[int, list[FaceDetectionOut]] = {}
+    if page_rows:
+        page_cids = [int(r["id"]) for r in page_rows]
+        ph = ",".join("?" for _ in page_cids)
+        batched_rows = conn.execute(
+            f"""
+            WITH ignored_cluster_faces AS (
+                SELECT
+                    fd.id,
+                    fd.asset_id,
+                    fd.bbox_x,
+                    fd.bbox_y,
+                    fd.bbox_w,
+                    fd.bbox_h,
+                    fd.det_score,
+                    fd.quality_score,
+                    fd.cluster_eligible,
+                    fd.assignment_state,
+                    fd.person_id,
+                    fd.suggested_person_id,
+                    fd.suggestion_confidence,
+                    fd.cluster_id,
+                    fd.is_exemplar,
+                    fd.ear_min,
+                    fd.eye_sharpness,
+                    fd.smile_score,
+                    fd.is_blinking,
+                    fd.entity_type,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY fd.cluster_id
+                        ORDER BY fd.quality_score DESC, fd.id ASC
+                    ) AS rn
+                FROM face_detections fd
+                WHERE fd.cluster_id IN ({ph})
+                  AND fd.assignment_state = 'ignored_non_face'
+            )
+            SELECT
+                icf.id,
+                icf.asset_id,
+                icf.bbox_x,
+                icf.bbox_y,
+                icf.bbox_w,
+                icf.bbox_h,
+                icf.det_score,
+                icf.quality_score,
+                icf.cluster_eligible,
+                icf.assignment_state,
+                icf.person_id,
+                p.display_name AS person_name,
+                icf.suggested_person_id,
+                sp.display_name AS suggested_person_name,
+                icf.suggestion_confidence,
+                icf.cluster_id,
+                icf.is_exemplar,
+                icf.ear_min,
+                icf.eye_sharpness,
+                icf.smile_score,
+                icf.is_blinking,
+                icf.entity_type
+            FROM ignored_cluster_faces icf
+            LEFT JOIN people p ON p.id = icf.person_id
+            LEFT JOIN people sp ON sp.id = icf.suggested_person_id
+            WHERE icf.rn <= 6
+            ORDER BY icf.cluster_id ASC, icf.rn ASC
+            """,
+            page_cids,
+        ).fetchall()
+        for sr in batched_rows:
+            cid = int(sr["cluster_id"])
+            samples_by_cluster.setdefault(cid, []).append(_row_to_face_out(sr))
+
+    clusters: list[FaceClusterOut] = []
+    for cr in page_rows:
+        cid = int(cr["id"])
+        cluster_et: EntityType = (
+            cr["entity_type"]
+            if cr["entity_type"] in _VALID_ENTITY_TYPES
+            else "person"
+        )
+        clusters.append(
+            FaceClusterOut(
+                id=cid,
+                entity_type=cluster_et,
+                face_count=int(cr["live_count"]),
+                representative_face_id=(
+                    int(cr["representative_face_id"])
+                    if cr["representative_face_id"] is not None
+                    else None
+                ),
+                sample_faces=samples_by_cluster.get(cid, []),
+                suggested_person_id=(
+                    int(cr["suggested_person_id"])
+                    if cr["suggested_person_id"] is not None
+                    else None
+                ),
+                suggested_person_name=(
+                    str(cr["suggested_person_name"])
+                    if cr["suggested_person_name"] is not None
+                    else None
+                ),
+                suggestion_confidence=(
+                    float(cr["suggestion_confidence"])
+                    if cr["suggestion_confidence"] is not None
+                    else None
+                ),
+            )
+        )
+
+    return IgnoredClustersResponse(
+        clusters=clusters,
+        total_count=total_count,
+        limit=safe_limit,
+        offset=safe_offset,
     )
 
 
@@ -1661,7 +1840,7 @@ def _resolve_cluster_target(
         (cluster_id,),
     ).fetchone()
 
-    def _load_cluster_faces(cid: int) -> list[sqlite3.Row]:
+    def _load_cluster_faces(cid: int, *, include_ignored: bool = False) -> list[sqlite3.Row]:
         if for_ignore:
             return conn.execute(
                 """
@@ -1669,6 +1848,16 @@ def _resolve_cluster_target(
                 FROM face_detections
                 WHERE cluster_id = ?
                   AND assignment_state NOT IN ('user_confirmed', 'auto_assigned', 'ignored_non_face')
+                """,
+                (cid,),
+            ).fetchall()
+        if include_ignored:
+            return conn.execute(
+                """
+                SELECT id, asset_id, person_id, entity_type
+                FROM face_detections
+                WHERE cluster_id = ?
+                  AND assignment_state NOT IN ('user_confirmed', 'auto_assigned')
                 """,
                 (cid,),
             ).fetchall()
@@ -1689,11 +1878,16 @@ def _resolve_cluster_target(
             if cluster["entity_type"] in _VALID_ENTITY_TYPES
             else "person"
         )
-        face_rows = _load_cluster_faces(cluster_id)
         if status == "unreviewed":
+            face_rows = _load_cluster_faces(cluster_id)
             if face_rows or not uniq_sample_ids:
                 return cluster_id, cluster_et, face_rows
             # Cluster row still exists momentarily during re-clustering, but faces already moved
+        elif status == "ignored" and not for_ignore:
+            # Allow naming / assigning directly from a hidden (ignored) face group
+            face_rows = _load_cluster_faces(cluster_id, include_ignored=True)
+            if face_rows or not uniq_sample_ids:
+                return cluster_id, cluster_et, face_rows
         elif not uniq_sample_ids:
             if status == "named":
                 raise ClusterConflictError(
@@ -1703,6 +1897,7 @@ def _resolve_cluster_target(
                 raise ClusterConflictError(
                     "This face group was already hidden. The list has been refreshed."
                 )
+            face_rows = _load_cluster_faces(cluster_id)
             return cluster_id, cluster_et, face_rows
 
     if not uniq_sample_ids:
@@ -1733,6 +1928,50 @@ def _resolve_cluster_target(
         r for r in sample_rows if str(r["assignment_state"]) in _ACTIONABLE_CLUSTER_STATES
     ]
     if not actionable_rows:
+        ignored_rows = [
+            r for r in sample_rows if str(r["assignment_state"]) == "ignored_non_face"
+        ]
+        if not for_ignore and ignored_rows:
+            ignored_counts: dict[int, int] = {}
+            for r in ignored_rows:
+                if r["cluster_id"] is not None:
+                    cid = int(r["cluster_id"])
+                    ignored_counts[cid] = ignored_counts.get(cid, 0) + 1
+            if ignored_counts:
+                cand_cids = sorted(ignored_counts.keys())
+                ph = ",".join("?" for _ in cand_cids)
+                live_ignored = conn.execute(
+                    f"""
+                    SELECT id, entity_type, face_count
+                    FROM face_clusters
+                    WHERE id IN ({ph})
+                      AND status = 'ignored'
+                      AND person_id IS NULL
+                    """,
+                    cand_cids,
+                ).fetchall()
+                if live_ignored:
+                    best_ignored = max(
+                        live_ignored,
+                        key=lambda cr: (
+                            ignored_counts.get(int(cr["id"]), 0),
+                            int(cr["face_count"]),
+                            -int(cr["id"]),
+                        ),
+                    )
+                    resolved_cid = int(best_ignored["id"])
+                    resolved_et: EntityType = (
+                        best_ignored["entity_type"]
+                        if best_ignored["entity_type"] in _VALID_ENTITY_TYPES
+                        else "person"
+                    )
+                    resolved_faces = _load_cluster_faces(resolved_cid, include_ignored=True)
+                    if resolved_faces:
+                        return resolved_cid, resolved_et, resolved_faces
+            pet_votes = sum(1 for r in ignored_rows if r["entity_type"] == "pet")
+            direct_et: EntityType = "pet" if pet_votes > len(ignored_rows) / 2 else "person"
+            return None, direct_et, ignored_rows
+
         states = {str(r["assignment_state"]) for r in sample_rows}
         if states & {"user_confirmed", "auto_assigned"}:
             raise ClusterConflictError(
@@ -1997,6 +2236,281 @@ def ignore_cluster(
         "batch_uuid": batch_uuid,
         "cluster_id": cluster_id,
         "resolved_cluster_id": resolved_cluster_id,
+        "changed_asset_ids": [],
+        "deferred_search_asset_ids": [],
+    }
+
+
+def _get_unreviewed_cluster_out(
+    conn: sqlite3.Connection,
+    cluster_id: int,
+) -> FaceClusterOut | None:
+    cr = conn.execute(
+        """
+        SELECT
+            fc.id,
+            fc.entity_type,
+            fc.representative_face_id,
+            fc.suggested_person_id,
+            sp.display_name AS suggested_person_name,
+            fc.suggestion_confidence
+        FROM face_clusters fc
+        LEFT JOIN people sp ON sp.id = fc.suggested_person_id
+        WHERE fc.id = ?
+        """,
+        (cluster_id,),
+    ).fetchone()
+    if cr is None:
+        return None
+    live_count = int(
+        conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM face_detections
+            WHERE cluster_id = ?
+              AND assignment_state NOT IN ('ignored_non_face', 'user_confirmed', 'auto_assigned')
+            """,
+            (cluster_id,),
+        ).fetchone()[0]
+    )
+    if live_count == 0:
+        return None
+    sample_rows = conn.execute(
+        f"""
+        {_FACE_SELECT_SQL}
+        WHERE fd.cluster_id = ?
+          AND fd.assignment_state NOT IN ('ignored_non_face', 'user_confirmed', 'auto_assigned')
+        ORDER BY fd.quality_score DESC, fd.id ASC
+        LIMIT 6
+        """,
+        (cluster_id,),
+    ).fetchall()
+    cluster_et: EntityType = (
+        cr["entity_type"] if cr["entity_type"] in _VALID_ENTITY_TYPES else "person"
+    )
+    return FaceClusterOut(
+        id=int(cr["id"]),
+        entity_type=cluster_et,
+        face_count=live_count,
+        representative_face_id=(
+            int(cr["representative_face_id"])
+            if cr["representative_face_id"] is not None
+            else None
+        ),
+        sample_faces=[_row_to_face_out(sr) for sr in sample_rows],
+        suggested_person_id=(
+            int(cr["suggested_person_id"]) if cr["suggested_person_id"] is not None else None
+        ),
+        suggested_person_name=(
+            str(cr["suggested_person_name"])
+            if cr["suggested_person_name"] is not None
+            else None
+        ),
+        suggestion_confidence=(
+            float(cr["suggestion_confidence"])
+            if cr["suggestion_confidence"] is not None
+            else None
+        ),
+    )
+
+
+def _resolve_ignored_cluster_target(
+    conn: sqlite3.Connection,
+    cluster_id: int,
+    *,
+    sample_face_ids: Sequence[int] | None,
+) -> tuple[int | None, list[sqlite3.Row]]:
+    uniq_sample_ids = list(
+        dict.fromkeys(int(fid) for fid in (sample_face_ids or ()) if int(fid) > 0)
+    )
+
+    cluster = conn.execute(
+        "SELECT id, status FROM face_clusters WHERE id = ?",
+        (cluster_id,),
+    ).fetchone()
+
+    def _load_ignored_faces(cid: int) -> list[sqlite3.Row]:
+        return conn.execute(
+            """
+            SELECT id, asset_id, person_id, entity_type
+            FROM face_detections
+            WHERE cluster_id = ?
+              AND assignment_state = 'ignored_non_face'
+            """,
+            (cid,),
+        ).fetchall()
+
+    if cluster is not None:
+        status = str(cluster["status"])
+        if status == "ignored":
+            face_rows = _load_ignored_faces(cluster_id)
+            if face_rows or not uniq_sample_ids:
+                return cluster_id, face_rows
+        elif not uniq_sample_ids:
+            if status == "unreviewed":
+                raise ClusterConflictError(
+                    "This face group is already visible in Unnamed Face Groups."
+                )
+            if status == "named":
+                raise ClusterConflictError(
+                    "This face group was already named. The list has been refreshed."
+                )
+            raise ClusterNotFoundError(
+                "This hidden face group is no longer available."
+            )
+
+    if not uniq_sample_ids:
+        raise ClusterNotFoundError("This hidden face group is no longer available.")
+
+    sample_rows: list[sqlite3.Row] = []
+    for chunk in _chunked(uniq_sample_ids):
+        ph = ",".join("?" for _ in chunk)
+        sample_rows.extend(
+            conn.execute(
+                f"""
+                SELECT id, asset_id, person_id, cluster_id, assignment_state, entity_type
+                FROM face_detections
+                WHERE id IN ({ph})
+                """,
+                chunk,
+            ).fetchall()
+        )
+    if not sample_rows:
+        raise ClusterNotFoundError("This hidden face group is no longer available.")
+
+    ignored_rows = [
+        r for r in sample_rows if str(r["assignment_state"]) == "ignored_non_face"
+    ]
+    if not ignored_rows:
+        states = {str(r["assignment_state"]) for r in sample_rows}
+        if states & {"user_confirmed", "auto_assigned"}:
+            raise ClusterConflictError("This face group was already named.")
+        if states & _ACTIONABLE_CLUSTER_STATES:
+            raise ClusterConflictError(
+                "This face group is already visible in Unnamed Face Groups."
+            )
+        raise ClusterNotFoundError("This hidden face group is no longer available.")
+
+    counts_by_cid: dict[int, int] = {}
+    for r in ignored_rows:
+        if r["cluster_id"] is not None:
+            cid = int(r["cluster_id"])
+            counts_by_cid[cid] = counts_by_cid.get(cid, 0) + 1
+
+    if counts_by_cid:
+        cand_cids = sorted(counts_by_cid.keys())
+        ph = ",".join("?" for _ in cand_cids)
+        live_ignored = conn.execute(
+            f"""
+            SELECT id, face_count
+            FROM face_clusters
+            WHERE id IN ({ph})
+              AND status = 'ignored'
+              AND person_id IS NULL
+            """,
+            cand_cids,
+        ).fetchall()
+        if live_ignored:
+            best_cluster = max(
+                live_ignored,
+                key=lambda cr: (
+                    counts_by_cid.get(int(cr["id"]), 0),
+                    int(cr["face_count"]),
+                    -int(cr["id"]),
+                ),
+            )
+            resolved_cid = int(best_cluster["id"])
+            resolved_faces = _load_ignored_faces(resolved_cid)
+            if resolved_faces:
+                return resolved_cid, resolved_faces
+
+    return None, ignored_rows
+
+
+def unignore_cluster(
+    conn: sqlite3.Connection,
+    cluster_id: int,
+    *,
+    sample_face_ids: Sequence[int] | None = None,
+) -> dict[str, Any]:
+    """Restore a hidden (ignored) face cluster back to unreviewed with its faces unassigned."""
+    resolved_cluster_id, face_rows = _resolve_ignored_cluster_target(
+        conn,
+        cluster_id,
+        sample_face_ids=sample_face_ids,
+    )
+    face_ids = [int(r["id"]) for r in face_rows]
+    snapshot = {
+        "faces": _snapshot_faces(conn, face_ids),
+        "people": [],
+        "created_person_ids": [],
+        "clusters": _snapshot_clusters(
+            conn, [resolved_cluster_id] if resolved_cluster_id is not None else []
+        ),
+        "added_negative_constraints": [],
+        "removed_negative_constraints": [],
+    }
+
+    if face_ids:
+        for chunk in _chunked(face_ids):
+            ph = ",".join("?" for _ in chunk)
+            conn.execute(
+                f"""
+                UPDATE face_detections
+                SET assignment_state = 'unassigned',
+                    person_id = NULL,
+                    suggested_person_id = NULL,
+                    suggestion_confidence = NULL,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE id IN ({ph})
+                """,
+                chunk,
+            )
+        _bulk_update_vec_faces_uniform(
+            conn,
+            face_ids,
+            person_id=None,
+            assignment_state="unassigned",
+        )
+
+    if resolved_cluster_id is not None:
+        conn.execute(
+            """
+            UPDATE face_clusters
+            SET status = 'unreviewed',
+                person_id = NULL,
+                face_count = ?,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+            """,
+            (len(face_ids), resolved_cluster_id),
+        )
+
+    batch_uuid = uuid.uuid4().hex
+    _record_audit_snapshot(
+        conn,
+        batch_uuid=batch_uuid,
+        db_action="ignore_face",
+        action_type="unignore_cluster",
+        snapshot=snapshot,
+        after_summary={
+            "cluster_id": resolved_cluster_id,
+            "requested_cluster_id": cluster_id,
+            "restored_faces": len(face_ids),
+        },
+        target_cluster_id=resolved_cluster_id,
+    )
+    restored_cluster = (
+        _get_unreviewed_cluster_out(conn, resolved_cluster_id)
+        if resolved_cluster_id is not None
+        else None
+    )
+    return {
+        "cluster": restored_cluster,
+        "batch_uuid": batch_uuid,
+        "cluster_id": cluster_id,
+        "resolved_cluster_id": resolved_cluster_id,
+        "restored_faces": len(face_ids),
         "changed_asset_ids": [],
         "deferred_search_asset_ids": [],
     }

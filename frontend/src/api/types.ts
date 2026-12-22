@@ -619,13 +619,22 @@ export interface PeopleStats {
   suggested_faces: number;
   unnamed_clusters: number;
   named_people: number;
+  ignored_clusters?: number;
 }
 
 export interface PeopleOverviewResponse {
   people: PersonSummaryOut[];
   clusters: FaceClusterOut[];
+  ignored_cluster_count?: number;
   latest_undo_batch_uuid: string | null;
   stats: PeopleStats;
+}
+
+export interface IgnoredClustersResponse {
+  clusters: FaceClusterOut[];
+  total_count: number;
+  limit: number;
+  offset: number;
 }
 
 export interface PersonMergeResponse {
@@ -661,6 +670,14 @@ export interface ClusterIgnoreResponse {
   batch_uuid: string;
   cluster_id?: number;
   resolved_cluster_id?: number | null;
+}
+
+export interface ClusterUnignoreResponse {
+  cluster?: FaceClusterOut | null;
+  batch_uuid: string;
+  cluster_id?: number;
+  resolved_cluster_id?: number | null;
+  restored_faces?: number;
 }
 
 export interface FaceMutationResponse {
