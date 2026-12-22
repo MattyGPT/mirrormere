@@ -26,10 +26,12 @@ import type {
   EntityType,
   EntityTypeFilter,
   FaceClusterOut,
+  FaceDetectionOut,
   PeopleOverviewResponse,
   PersonDetailOut,
   PersonSummaryOut,
 } from '../api/types';
+import { FaceContextModal } from '../components/FaceContextModal';
 import { formatUndoAction } from '../utils/labels';
 
 const UNNAMED_GROUPS_PAGE_SIZE = 24;
@@ -271,6 +273,33 @@ export function PeopleView({
   const [hiddenTotalCount, setHiddenTotalCount] = useState(0);
   const [loadingHidden, setLoadingHidden] = useState(false);
   const [loadingMoreHidden, setLoadingMoreHidden] = useState(false);
+
+  // Face Photo Context Lightbox state
+  const [contextModal, setContextModal] = useState<{
+    faces: FaceDetectionOut[];
+    initialIndex: number;
+    groupLabel: string;
+  } | null>(null);
+
+  const openFaceContext = useCallback(
+    (faces: FaceDetectionOut[], initialIndex: number, groupLabel: string) => {
+      if (faces.length === 0) return;
+      setContextModal({ faces, initialIndex, groupLabel });
+    },
+    [],
+  );
+
+  const closeFaceContext = useCallback(() => {
+    setContextModal(null);
+  }, []);
+
+  const handleOpenContextAssetInLoupe = useCallback(
+    (asset: AssetSummary) => {
+      setContextModal(null);
+      onOpenLoupeWithAssets([asset], 0);
+    },
+    [onOpenLoupeWithAssets],
+  );
 
   const lastUndoSignalRef = useRef<number>(undoSignal);
   const lastRefreshSignalRef = useRef<number>(refreshSignal);
@@ -1426,20 +1455,33 @@ export function PeopleView({
                   </div>
 
                   <div className="flex items-center gap-3 overflow-x-auto pb-1">
-                    {personDetail.suggestions.map((face) => (
+                    {personDetail.suggestions.map((face, faceIdx) => (
                       <div
                         key={face.id}
                         data-testid={`suggestion-face-${face.id}`}
                         className="w-28 shrink-0 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] mm-radius overflow-hidden"
                       >
-                        <div className="relative w-28 h-28 bg-[var(--mm-bg)]">
+                        <button
+                          type="button"
+                          data-testid={`suggestion-face-thumb-${face.id}`}
+                          onClick={() =>
+                            openFaceContext(
+                              personDetail.suggestions,
+                              faceIdx,
+                              `${personDetail.name} · Suggestions`,
+                            )
+                          }
+                          title="Click to view full photo in context"
+                          aria-label={`View photo in context for suggested face ${face.id}`}
+                          className="relative block w-28 h-28 bg-[var(--mm-bg)] cursor-pointer overflow-hidden hover:ring-2 hover:ring-inset hover:ring-[var(--mm-accent)] focus:outline-none focus:ring-2 focus:ring-inset focus:ring-[var(--mm-accent)] transition group"
+                        >
                           {face.crop_url ? (
                             <img
                               src={face.crop_url}
                               alt={`Suggested face ${face.id}`}
                               loading="lazy"
                               decoding="async"
-                              className="w-full h-full object-cover"
+                              className="w-full h-full object-cover group-hover:scale-105 transition-transform"
                             />
                           ) : (
                             <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
@@ -1451,7 +1493,7 @@ export function PeopleView({
                               {Math.round(face.suggestion_confidence * 100)}%
                             </span>
                           )}
-                        </div>
+                        </button>
                         <div className="grid grid-cols-2 divide-x divide-[var(--mm-border)] border-t border-[var(--mm-border)]">
                           <button
                             type="button"
@@ -1564,7 +1606,7 @@ export function PeopleView({
                   )}
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-3">
-                    {personDetail.recent_faces.map((face) => {
+                    {personDetail.recent_faces.map((face, faceIdx) => {
                       const checked = selectedFaceIds.includes(face.id);
                       const isCover = personDetail.cover_face_id === face.id;
                       return (
@@ -1576,19 +1618,34 @@ export function PeopleView({
                           }`}
                         >
                           <div className="relative aspect-square bg-[var(--mm-bg)]">
-                            {face.crop_url ? (
-                              <img
-                                src={face.crop_url}
-                                alt={`Face ${face.id}`}
-                                loading="lazy"
-                                decoding="async"
-                                className="w-full h-full object-cover"
-                              />
-                            ) : (
-                              <div className="w-full h-full flex items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)]">
-                                Face #{face.id}
-                              </div>
-                            )}
+                            <button
+                              type="button"
+                              data-testid={`person-face-thumb-${face.id}`}
+                              onClick={() =>
+                                openFaceContext(
+                                  personDetail.recent_faces,
+                                  faceIdx,
+                                  personDetail.name,
+                                )
+                              }
+                              title="Click to view full photo in context"
+                              aria-label={`View photo in context for face ${face.id}`}
+                              className="block w-full h-full cursor-pointer overflow-hidden hover:ring-2 hover:ring-inset hover:ring-[var(--mm-accent)] focus:outline-none focus:ring-2 focus:ring-inset focus:ring-[var(--mm-accent)] transition group"
+                            >
+                              {face.crop_url ? (
+                                <img
+                                  src={face.crop_url}
+                                  alt={`Face ${face.id}`}
+                                  loading="lazy"
+                                  decoding="async"
+                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                                />
+                              ) : (
+                                <div className="w-full h-full flex items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                                  Face #{face.id}
+                                </div>
+                              )}
+                            </button>
 
                             <input
                               type="checkbox"
@@ -1601,11 +1658,11 @@ export function PeopleView({
                                     : [...prev, face.id],
                                 )
                               }
-                              className="absolute top-1.5 left-1.5 w-4 h-4 accent-[var(--mm-accent)]"
+                              className="absolute top-1.5 left-1.5 z-10 w-4 h-4 accent-[var(--mm-accent)] cursor-pointer"
                             />
 
                             {(face.is_exemplar || isCover) && (
-                              <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 text-[9px] font-mono-tabular bg-black/75 text-[var(--mm-accent)] rounded">
+                              <span className="pointer-events-none absolute top-1.5 right-1.5 px-1.5 py-0.5 text-[9px] font-mono-tabular bg-black/75 text-[var(--mm-accent)] rounded">
                                 {isCover ? 'COVER' : 'REFERENCE'}
                               </span>
                             )}
@@ -1658,6 +1715,15 @@ export function PeopleView({
             </>
           )}
         </div>
+
+        <FaceContextModal
+          open={contextModal !== null}
+          faces={contextModal?.faces ?? []}
+          initialIndex={contextModal?.initialIndex ?? 0}
+          groupLabel={contextModal?.groupLabel ?? ''}
+          onClose={closeFaceContext}
+          onOpenInLoupe={handleOpenContextAssetInLoupe}
+        />
       </div>
     );
   }
@@ -1941,11 +2007,22 @@ export function PeopleView({
                           </div>
 
                           {/* Sample Face Strip */}
-                          <div className="flex items-center gap-2 overflow-x-auto">
-                            {cluster.sample_faces.map((face) => (
-                              <div
+                          <div className="flex items-center gap-2 overflow-x-auto py-1 px-0.5">
+                            {cluster.sample_faces.map((face, faceIdx) => (
+                              <button
                                 key={face.id}
-                                className="w-16 h-16 shrink-0 rounded-full overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]"
+                                type="button"
+                                data-testid={`hidden-cluster-face-thumb-${cluster.id}-${face.id}`}
+                                onClick={() =>
+                                  openFaceContext(
+                                    cluster.sample_faces,
+                                    faceIdx,
+                                    `Hidden Group #${cluster.id}`,
+                                  )
+                                }
+                                title="Click to view full photo in context"
+                                aria-label={`View photo in context for hidden group ${cluster.id} face ${faceIdx + 1} of ${cluster.sample_faces.length}`}
+                                className="w-16 h-16 shrink-0 rounded-full overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] cursor-pointer hover:ring-2 hover:ring-[var(--mm-accent)] hover:scale-105 focus:outline-none focus:ring-2 focus:ring-[var(--mm-accent)] transition"
                               >
                                 {face.crop_url ? (
                                   <img
@@ -1960,7 +2037,7 @@ export function PeopleView({
                                     #{face.id}
                                   </div>
                                 )}
-                              </div>
+                              </button>
                             ))}
                           </div>
 
@@ -2263,11 +2340,22 @@ export function PeopleView({
                         </div>
 
                         {/* Sample Face Strip */}
-                        <div className="flex items-center gap-2 overflow-x-auto">
-                          {cluster.sample_faces.map((face) => (
-                            <div
+                        <div className="flex items-center gap-2 overflow-x-auto py-1 px-0.5">
+                          {cluster.sample_faces.map((face, faceIdx) => (
+                            <button
                               key={face.id}
-                              className="w-16 h-16 shrink-0 rounded-full overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg)]"
+                              type="button"
+                              data-testid={`cluster-face-thumb-${cluster.id}-${face.id}`}
+                              onClick={() =>
+                                openFaceContext(
+                                  cluster.sample_faces,
+                                  faceIdx,
+                                  `Group #${cluster.id}`,
+                                )
+                              }
+                              title="Click to view full photo in context"
+                              aria-label={`View photo in context for group ${cluster.id} face ${faceIdx + 1} of ${cluster.sample_faces.length}`}
+                              className="w-16 h-16 shrink-0 rounded-full overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg)] cursor-pointer hover:ring-2 hover:ring-[var(--mm-accent)] hover:scale-105 focus:outline-none focus:ring-2 focus:ring-[var(--mm-accent)] transition"
                             >
                               {face.crop_url ? (
                                 <img
@@ -2282,7 +2370,7 @@ export function PeopleView({
                                   #{face.id}
                                 </div>
                               )}
-                            </div>
+                            </button>
                           ))}
                         </div>
 
@@ -2399,6 +2487,15 @@ export function PeopleView({
           </>
         )}
       </div>
+
+      <FaceContextModal
+        open={contextModal !== null}
+        faces={contextModal?.faces ?? []}
+        initialIndex={contextModal?.initialIndex ?? 0}
+        groupLabel={contextModal?.groupLabel ?? ''}
+        onClose={closeFaceContext}
+        onOpenInLoupe={handleOpenContextAssetInLoupe}
+      />
     </div>
   );
 }
