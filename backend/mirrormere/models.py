@@ -467,6 +467,7 @@ class LaneState(BaseModel):
     circuit_open_until: int | None = None
     consecutive_failures: int = 0
     queued: int = 0
+    expired_queued: int = 0
     running: int = 0
     succeeded: int = 0
     failed: int = 0

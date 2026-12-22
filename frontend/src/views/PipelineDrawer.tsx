@@ -106,7 +106,8 @@ function circuitBadge(
   lane: string,
   running: number,
   paused: boolean,
-): { label: string; cls: string; working?: boolean } {
+  expiredQueued = 0,
+): { label: string; cls: string; working?: boolean; warning?: boolean } {
   const s = circuitState.toLowerCase();
   if (s === 'open') {
     return {
@@ -125,6 +126,13 @@ function circuitBadge(
       label: 'Working',
       cls: 'border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]',
       working: true,
+    };
+  }
+  if (!paused && lane === 'cloud_optin' && expiredQueued > 0) {
+    return {
+      label: 'Approval Expired',
+      cls: 'border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]',
+      warning: true,
     };
   }
   return {
@@ -682,7 +690,14 @@ export function PipelineDrawer({
                 failed: 0,
               };
               const paused = isLanePaused(data.state);
-              const circuit = circuitBadge(data.circuit_state, meta.lane, data.running, paused);
+              const expiredQueued = data.expired_queued ?? 0;
+              const circuit = circuitBadge(
+                data.circuit_state,
+                meta.lane,
+                data.running,
+                paused,
+                expiredQueued,
+              );
               const circuitOpenPaused =
                 data.state === 'paused_circuit_breaker' && data.circuit_state === 'open';
               const laneDone = data.succeeded ?? 0;
@@ -794,12 +809,28 @@ export function PipelineDrawer({
                         <span
                           className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border ${circuit.cls}`}
                         >
-                          {data.circuit_state === 'open' && <AlertTriangle className="w-2.5 h-2.5" />}
+                          {(data.circuit_state === 'open' || circuit.warning) && (
+                            <AlertTriangle className="w-2.5 h-2.5" />
+                          )}
                           {circuit.label}
                         </span>
                       )}
                     </div>
                   </div>
+
+                  {meta.lane === 'cloud_optin' && expiredQueued > 0 && (
+                    <div
+                      data-testid="pipeline-lane-cloud_optin-expired-notice"
+                      className="flex items-start gap-1.5 pt-1 text-[10px] text-[var(--mm-warning)] leading-snug"
+                    >
+                      <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                      <span>
+                        {expiredQueued.toLocaleString()} queued Cloud AI{' '}
+                        {expiredQueued === 1 ? 'task has' : 'tasks have'} an expired approval and
+                        will not run until re-approved or cleared.
+                      </span>
+                    </div>
+                  )}
 
                   {laneTotal > 0 && (
                     <div

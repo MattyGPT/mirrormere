@@ -213,6 +213,7 @@ export interface PipelineLaneStatus {
   concurrency_limit: number;
   circuit_state: 'closed' | 'open' | 'half_open' | string;
   queued: number;
+  expired_queued?: number;
   running: number;
   succeeded?: number;
   failed: number;

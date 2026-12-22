@@ -685,6 +685,26 @@ def process_vlm_tag(
             (asset_id,),
         )
 
+        # Cancel any pending queued cloud_vlm_tag jobs for this asset so Cloud AI
+        # never spends API credits re-tagging a photo already tagged by Local AI.
+        wconn.execute(
+            """
+            UPDATE jobs
+            SET status = 'cancelled',
+                worker_id = NULL,
+                leased_at = NULL,
+                lease_expires_at = NULL,
+                error_code = 'SUPERSEDED_BY_LOCAL_VLM',
+                last_error = 'Cancelled because photo was tagged by Local AI',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE asset_id = ?
+              AND job_type = 'cloud_vlm_tag'
+              AND lane = 'cloud_optin'
+              AND status = 'queued'
+            """,
+            (asset_id,),
+        )
+
         # Strict GPS/user precedence: ONLY write vlm_inferred when no exif_gps/user_override exists
         # AND confidence >= min_loc_conf (default 0.75).
         if (

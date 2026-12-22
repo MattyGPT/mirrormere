@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 from mirrormere.db.queries.settings import get_setting, is_offline_mode
@@ -230,7 +231,7 @@ def complete_job(
     job_id: int,
     worker_id: str | None = None,
 ) -> bool:
-    """Mark a job succeeded and close any half-open circuit breaker on its lane."""
+    """Mark a job succeeded, close any half-open circuit breaker, and consume finished cloud approvals."""
     if worker_id is not None:
         row = conn.execute(
             """
@@ -241,7 +242,7 @@ def complete_job(
             WHERE id = ?
               AND worker_id = ?
               AND status IN ('leased', 'running')
-            RETURNING lane
+            RETURNING lane, approval_id
             """,
             (job_id, worker_id),
         ).fetchone()
@@ -254,7 +255,7 @@ def complete_job(
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             WHERE id = ?
               AND status IN ('leased', 'running')
-            RETURNING lane
+            RETURNING lane, approval_id
             """,
             (job_id,),
         ).fetchone()
@@ -276,6 +277,27 @@ def complete_job(
         """,
         (lane,),
     )
+
+    approval_id = row["approval_id"]
+    if approval_id is not None:
+        rem = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM jobs
+            WHERE approval_id = ?
+              AND status IN ('queued', 'leased', 'running', 'paused')
+            """,
+            (int(approval_id),),
+        ).fetchone()
+        if rem is not None and int(rem["cnt"]) == 0:
+            conn.execute(
+                """
+                UPDATE ai_approvals
+                SET status = 'consumed'
+                WHERE id = ? AND status = 'approved'
+                """,
+                (int(approval_id),),
+            )
     return True
 
 
@@ -454,6 +476,53 @@ def reap_stale_leases(conn: sqlite3.Connection, *, now_ms: int | None = None) ->
     return cur.rowcount
 
 
+def reap_expired_cloud_approvals(
+    conn: sqlite3.Connection,
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, int]:
+    """Expire overdue cloud approvals and cancel leftover queued cloud_optin jobs."""
+    now = datetime.now(UTC) if now_utc is None else now_utc.astimezone(UTC)
+    now_iso = now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+    ap_cur = conn.execute(
+        """
+        UPDATE ai_approvals
+        SET status = 'expired'
+        WHERE status = 'approved'
+          AND expires_at IS NOT NULL
+          AND expires_at <= ?
+        """,
+        (now_iso,),
+    )
+
+    job_cur = conn.execute(
+        """
+        UPDATE jobs
+        SET status = 'cancelled',
+            worker_id = NULL,
+            leased_at = NULL,
+            lease_expires_at = NULL,
+            error_code = 'APPROVAL_EXPIRED',
+            last_error = 'Cloud approval expired before execution',
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE lane = 'cloud_optin'
+          AND status = 'queued'
+          AND NOT EXISTS (
+              SELECT 1 FROM ai_approvals ap
+              WHERE ap.id = jobs.approval_id
+                AND ap.status = 'approved'
+                AND (ap.expires_at IS NULL OR ap.expires_at > ?)
+          )
+        """,
+        (now_iso,),
+    )
+    return {
+        "expired_approvals": int(ap_cur.rowcount),
+        "cancelled_jobs": int(job_cur.rowcount),
+    }
+
+
 def pause_lane(conn: sqlite3.Connection, lane: str) -> bool:
     """Pause a specific pipeline lane by user request."""
     cur = conn.execute(
@@ -573,7 +642,23 @@ def get_pipeline_status(
             pl.circuit_state,
             pl.circuit_open_until,
             pl.consecutive_failures,
-            COALESCE(SUM(CASE WHEN j.status = 'queued' THEN 1 ELSE 0 END), 0) AS queued_cnt,
+            COALESCE(SUM(CASE
+                WHEN j.status = 'queued' AND (
+                    j.lane != 'cloud_optin'
+                    OR EXISTS (
+                        SELECT 1 FROM ai_approvals ap
+                        WHERE ap.id = j.approval_id
+                          AND ap.status = 'approved'
+                          AND (ap.expires_at IS NULL OR ap.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                    )
+                ) THEN 1 ELSE 0 END), 0) AS queued_cnt,
+            COALESCE(SUM(CASE
+                WHEN j.status = 'queued' AND j.lane = 'cloud_optin' AND NOT EXISTS (
+                    SELECT 1 FROM ai_approvals ap
+                    WHERE ap.id = j.approval_id
+                      AND ap.status = 'approved'
+                      AND (ap.expires_at IS NULL OR ap.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ) THEN 1 ELSE 0 END), 0) AS expired_queued_cnt,
             COALESCE(SUM(CASE WHEN j.status IN ('leased', 'running') THEN 1 ELSE 0 END), 0) AS running_cnt,
             COALESCE(SUM(CASE WHEN j.status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded_cnt,
             COALESCE(SUM(CASE WHEN j.status IN ('failed', 'dead_letter') THEN 1 ELSE 0 END), 0) AS failed_cnt
@@ -594,6 +679,7 @@ def get_pipeline_status(
             circuit_open_until=r["circuit_open_until"],
             consecutive_failures=int(r["consecutive_failures"]),
             queued=int(r["queued_cnt"]),
+            expired_queued=int(r["expired_queued_cnt"]),
             running=int(r["running_cnt"]),
             succeeded=int(r["succeeded_cnt"]),
             failed=int(r["failed_cnt"]),
@@ -604,7 +690,16 @@ def get_pipeline_status(
     totals = conn.execute(
         """
         SELECT
-            COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
+            COALESCE(SUM(CASE
+                WHEN status = 'queued' AND (
+                    lane != 'cloud_optin'
+                    OR EXISTS (
+                        SELECT 1 FROM ai_approvals ap
+                        WHERE ap.id = jobs.approval_id
+                          AND ap.status = 'approved'
+                          AND (ap.expires_at IS NULL OR ap.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                    )
+                ) THEN 1 ELSE 0 END), 0) AS queued,
             COALESCE(SUM(CASE WHEN status IN ('leased', 'running') THEN 1 ELSE 0 END), 0) AS running,
             COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded,
             COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,

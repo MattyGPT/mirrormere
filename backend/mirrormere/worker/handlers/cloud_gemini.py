@@ -1243,6 +1243,49 @@ def execute_cloud_job(
     max_edge = min(int(approval["max_proxy_long_edge"]), MAX_CLOUD_PROXY_LONG_EDGE)
     est_cost = float(approval["estimated_cost_usd"])
 
+    # Prevent duplicate cloud spend if this photo was already tagged while queued
+    # (unless force_retag is explicitly requested).
+    if job_type == "cloud_vlm_tag" and asset_ids and not bool(payload.get("force_retag", False)):
+        target_asset_id = asset_ids[0]
+        with db.read_conn() as rconn:
+            existing_ann = rconn.execute(
+                "SELECT id FROM vlm_annotations WHERE asset_id = ? AND is_active = 1 LIMIT 1",
+                (target_asset_id,),
+            ).fetchone()
+        if existing_ann is not None:
+            logger.info(
+                "Skipping cloud_vlm_tag for asset %d (already has active VLM annotation %d); $0.00 spent",
+                target_asset_id,
+                int(existing_ann["id"]),
+            )
+            total_approved_assets = max(1, int(approval["asset_count"]))
+            with db.write_tx() as wconn:
+                if total_approved_assets <= 1:
+                    mark_approval_consumed(wconn, approval_id)
+                else:
+                    rem_row = wconn.execute(
+                        """
+                        SELECT COUNT(*) AS cnt
+                        FROM jobs
+                        WHERE approval_id = ?
+                          AND job_type = 'cloud_vlm_tag'
+                          AND status IN ('queued', 'leased', 'running', 'paused')
+                          AND (? IS NULL OR id != ?)
+                        """,
+                        (approval_id, job_id, job_id),
+                    ).fetchone()
+                    if rem_row is not None and int(rem_row["cnt"]) == 0:
+                        mark_approval_consumed(wconn, approval_id)
+            return {
+                "operation_type": job_type,
+                "asset_id": target_asset_id,
+                "provider": provider,
+                "model_id": model_id,
+                "skipped": True,
+                "reason": "already_tagged",
+                "annotation_id": int(existing_ann["id"]),
+            }
+
     # Resolve transport (injectable mock or provider-agnostic transport with write-only secret)
     active_transport = transport
     if active_transport is None:

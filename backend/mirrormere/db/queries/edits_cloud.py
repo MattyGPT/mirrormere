@@ -1432,6 +1432,31 @@ def create_cloud_approval_and_job(
         ).strip()
 
     if req.operation_type == "cloud_vlm_tag":
+        # Cancel any older stale queued cloud_vlm_tag jobs for overlapping assets
+        # so superseded batches never cause duplicate spend or phantom queued counts.
+        if est.asset_ids:
+            for chunk_start in range(0, len(est.asset_ids), 500):
+                chunk = est.asset_ids[chunk_start : chunk_start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"""
+                    UPDATE jobs
+                    SET status = 'cancelled',
+                        worker_id = NULL,
+                        leased_at = NULL,
+                        lease_expires_at = NULL,
+                        error_code = 'SUPERSEDED_BY_NEWER_BATCH',
+                        last_error = 'Cancelled because asset was included in a newer Cloud AI tagging batch',
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE lane = 'cloud_optin'
+                      AND job_type = 'cloud_vlm_tag'
+                      AND status = 'queued'
+                      AND (approval_id IS NULL OR approval_id != ?)
+                      AND asset_id IN ({placeholders})
+                    """,
+                    [approval_id, *chunk],
+                )
+
         enqueued_job_ids: list[int] = []
         for aid in est.asset_ids:
             item_payload: dict[str, Any] = {

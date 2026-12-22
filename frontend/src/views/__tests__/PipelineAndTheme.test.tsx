@@ -978,4 +978,50 @@ describe('PipelineDrawer & ThemeProvider', () => {
     );
     expect(screen.getByTestId('pipeline-lane-face_cpu-progress')).toHaveTextContent('75.6%');
   });
+
+  it('shows Approval Expired warning badge instead of Ready when cloud_optin has expired queued jobs', () => {
+    const expiredStatus: PipelineStatusResponse = {
+      lanes: [
+        {
+          lane: 'cloud_optin',
+          state: 'running',
+          concurrency_limit: 4,
+          circuit_state: 'closed',
+          queued: 0,
+          expired_queued: 1913,
+          running: 0,
+          succeeded: 3088,
+          failed: 0,
+        },
+      ],
+      counts: { queued: 0, running: 0, succeeded: 3088, failed: 0, dead_letter: 0 },
+      llama_status: {
+        reachable: true,
+        base_url: 'http://127.0.0.1:1234',
+        loaded_models: [],
+        active_model: null,
+      },
+      offline_mode: false,
+    };
+
+    render(
+      <PipelineDrawer
+        open
+        status={expiredStatus}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+      />,
+    );
+
+    const cloudCard = screen.getByTestId('pipeline-lane-cloud_optin');
+    expect(within(cloudCard).getByText('Approval Expired')).toBeInTheDocument();
+    expect(within(cloudCard).queryByText('Ready')).not.toBeInTheDocument();
+    expect(within(cloudCard).getByTestId('pipeline-lane-cloud_optin-expired-notice')).toHaveTextContent(
+      '1,913 queued Cloud AI tasks have an expired approval',
+    );
+  });
 });

@@ -17,7 +17,11 @@ import httpx
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
-from mirrormere.db.queries.jobs import heartbeat_job, reap_stale_leases
+from mirrormere.db.queries.jobs import (
+    heartbeat_job,
+    reap_expired_cloud_approvals,
+    reap_stale_leases,
+)
 from mirrormere.db.queries.settings import get_settings_version
 from mirrormere.models import SystemHealthOut
 from mirrormere.ops.backup import get_system_health, run_idle_maintenance
@@ -457,8 +461,15 @@ class WorkerSupervisor:
     def _reap_once(self) -> int:
         with self.db.write_tx() as wconn:
             reaped = reap_stale_leases(wconn)
+            cloud_reaped = reap_expired_cloud_approvals(wconn)
         if reaped > 0:
             logger.info("Reaped %d stale job leases", reaped)
+        if cloud_reaped["expired_approvals"] > 0 or cloud_reaped["cancelled_jobs"] > 0:
+            logger.info(
+                "Reaped %d expired cloud approval(s) and cancelled %d stale cloud_optin job(s)",
+                cloud_reaped["expired_approvals"],
+                cloud_reaped["cancelled_jobs"],
+            )
         return reaped
 
     def _heartbeat_loop(self) -> None:
