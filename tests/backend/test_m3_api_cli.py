@@ -448,3 +448,142 @@ def test_media_face_crop_and_multi_person_search_and_cli(
     sdata = json.loads(search_res.output)
     assert sdata["total_count"] == 1
     assert sdata["items"][0]["id"] == a_both
+
+
+def test_media_face_crop_zero_write_fast_path_and_proxy_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GET /media/face/{id} serves cached crops and generates missing crops from proxies with ZERO write_tx()."""
+    from PIL import Image
+
+    app, cfg, db = _make_m3_app(tmp_path)
+    _, asset_ids = _seed_library_and_assets(db, tmp_path / "photos", count=2)
+    a_cached, a_missing = asset_ids
+
+    # Face 1: pre-existing canonical crop on disk
+    f_cached = _insert_face(db, a_cached, axis=1)
+    canonical_cached = cfg.cache_dir / f"faces/{f_cached % 256:02x}/{f_cached}.webp"
+    canonical_cached.parent.mkdir(parents=True, exist_ok=True)
+    expected_bytes = b"RIFF\x14\x00\x00\x00WEBPVP8 \x00\x00"
+    canonical_cached.write_bytes(expected_bytes)
+
+    # Face 2: crop missing on disk, but asset has a cached vlm_1024 WebP proxy on disk
+    f_missing = _insert_face(db, a_missing, axis=2)
+    proxy_rel = f"vlm_1024/{a_missing % 256:02x}/{a_missing}.webp"
+    proxy_abs = cfg.proxies_dir / proxy_rel
+    proxy_abs.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (640, 480), color=(90, 140, 210)).save(proxy_abs, format="WEBP", quality=85)
+    with db.write_tx() as wconn:
+        wconn.execute(
+            """
+            INSERT INTO asset_proxies (
+                asset_id, tier, rel_path, format, width, height, byte_size, color_space, source_mtime_ns
+            )
+            VALUES (?, 'vlm_1024', ?, 'webp', 640, 480, ?, 'sRGB', 0)
+            """,
+            (a_missing, proxy_rel, proxy_abs.stat().st_size),
+        )
+
+    def _forbid_write_tx():
+        raise AssertionError("GET /media/face/{id} must NOT acquire db.write_tx()")
+
+    try:
+        with TestClient(app) as client:
+            monkeypatch.setattr(db, "write_tx", _forbid_write_tx)
+
+            # 1. Existing cached crop served on zero-write fast path
+            r_cached = client.get(f"/media/face/{f_cached}")
+            assert r_cached.status_code == 200
+            assert r_cached.content == expected_bytes
+            assert "immutable" in r_cached.headers["cache-control"]
+
+            # 2. Missing crop generated on-demand from cached proxy with zero write_tx()
+            r_gen = client.get(f"/media/face/{f_missing}")
+            assert r_gen.status_code == 200
+            assert r_gen.headers["content-type"].startswith("image/webp")
+            assert "immutable" in r_gen.headers["cache-control"]
+            gen_path = cfg.cache_dir / f"faces/{f_missing % 256:02x}/{f_missing}.webp"
+            assert gen_path.is_file() and gen_path.stat().st_size > 0
+            with Image.open(gen_path) as im:
+                assert im.size == (160, 160)
+                assert im.format == "WEBP"
+    finally:
+        db.close()
+
+
+def test_people_overview_optional_cluster_pagination_backwards_compatible(tmp_path: Path) -> None:
+    """GET /api/people preserves full default response while supporting optional clusters_limit/clusters_offset."""
+    app, _cfg, db = _make_m3_app(tmp_path)
+    _, asset_ids = _seed_library_and_assets(db, tmp_path / "photos", count=10)
+
+    # Create 5 unnamed clusters of 2 faces each
+    with db.write_tx() as conn:
+        for idx in range(5):
+            a1 = asset_ids[idx * 2]
+            a2 = asset_ids[idx * 2 + 1]
+            f1 = faces_q.upsert_face_detection(
+                conn,
+                asset_id=a1,
+                bbox_x=0.1,
+                bbox_y=0.1,
+                bbox_w=0.2,
+                bbox_h=0.2,
+                landmarks_5pt=[[0.15, 0.15]] * 5,
+                det_score=0.95,
+                quality_score=0.9,
+                embedding_f32=_unit_face_vec(idx + 1),
+            )
+            f2 = faces_q.upsert_face_detection(
+                conn,
+                asset_id=a2,
+                bbox_x=0.1,
+                bbox_y=0.1,
+                bbox_w=0.2,
+                bbox_h=0.2,
+                landmarks_5pt=[[0.15, 0.15]] * 5,
+                det_score=0.95,
+                quality_score=0.8,
+                embedding_f32=_unit_face_vec(idx + 1),
+            )
+            cid = int(
+                conn.execute(
+                    """
+                    INSERT INTO face_clusters (
+                        algorithm, representative_face_id, face_count, cohesion_score, status
+                    )
+                    VALUES ('chinese_whispers', ?, 2, 0.99, 'unreviewed')
+                    RETURNING id
+                    """,
+                    (f1,),
+                ).fetchone()["id"]
+            )
+            conn.execute(
+                "UPDATE face_detections SET cluster_id = ? WHERE id IN (?, ?)",
+                (cid, f1, f2),
+            )
+
+    try:
+        with TestClient(app) as client:
+            full = client.get("/api/people")
+            assert full.status_code == 200
+            full_data = full.json()
+            assert full_data["stats"]["unnamed_clusters"] == 5
+            assert len(full_data["clusters"]) == 5
+
+            page1 = client.get("/api/people?clusters_limit=2&clusters_offset=0")
+            assert page1.status_code == 200
+            p1_data = page1.json()
+            assert p1_data["stats"]["unnamed_clusters"] == 5
+            assert [c["id"] for c in p1_data["clusters"]] == [
+                c["id"] for c in full_data["clusters"][:2]
+            ]
+
+            page2 = client.get("/api/people?clusters_limit=2&clusters_offset=2")
+            assert page2.status_code == 200
+            p2_data = page2.json()
+            assert p2_data["stats"]["unnamed_clusters"] == 5
+            assert [c["id"] for c in p2_data["clusters"]] == [
+                c["id"] for c in full_data["clusters"][2:4]
+            ]
+    finally:
+        db.close()

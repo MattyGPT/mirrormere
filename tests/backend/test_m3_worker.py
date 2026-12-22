@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pytest
 from PIL import Image, ImageDraw, ImageFilter
 
 from mirrormere.config import BootstrapConfig
@@ -616,5 +617,94 @@ def test_face_detect_auto_match_negative_constraint_fts_and_supervisor_hot_reloa
             assert sup.runtime_config.face_cpu_threads == 6
         finally:
             sup.stop()
+    finally:
+        db.close()
+
+
+def test_ensure_face_crop_skips_write_tx_on_disk_hit_and_uses_fast_proxy_or_vips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ensure_face_crop avoids SQLite write contention on cache hits, cached proxies, and vips shrink-on-load."""
+    import mirrormere.worker.handlers.faces as faces_handler
+
+    db, cfg = _make_env(tmp_path)
+    lib_root = tmp_path / "fast_crops"
+    _make_textured_photo(lib_root / "p1.jpg", size=(1200, 900), seed=11)
+    _make_textured_photo(lib_root / "p2.jpg", size=(1200, 900), seed=22)
+
+    try:
+        with db.write_tx() as wconn:
+            lib = libs_q.create_library(wconn, LibraryCreate(name="FastCrops", root_path=str(lib_root)))
+
+        reconcile_library(db, lib.id, enqueue_downstream=False)
+        with db.read_conn() as rconn:
+            aids = [int(r["id"]) for r in rconn.execute("SELECT id FROM assets ORDER BY id ASC").fetchall()]
+        a1, a2 = aids
+
+        with db.write_tx() as wconn:
+            fid_proxy = faces_q.upsert_face_detection(
+                wconn,
+                asset_id=a1,
+                bbox_x=0.25,
+                bbox_y=0.2,
+                bbox_w=0.25,
+                bbox_h=0.3,
+                landmarks_5pt=_frontal_landmarks(0.25, 0.2, 0.25, 0.3),
+                det_score=0.95,
+                quality_score=0.9,
+                embedding_f32=_unit_vec(1).tobytes(),
+            )
+            wconn.execute(
+                "UPDATE face_detections SET face_crop_rel_path = ? WHERE id = ?",
+                (f"faces/{fid_proxy % 256:02x}/{fid_proxy}.webp", fid_proxy),
+            )
+            fid_orig = faces_q.upsert_face_detection(
+                wconn,
+                asset_id=a2,
+                bbox_x=0.3,
+                bbox_y=0.25,
+                bbox_w=0.25,
+                bbox_h=0.3,
+                landmarks_5pt=_frontal_landmarks(0.3, 0.25, 0.25, 0.3),
+                det_score=0.95,
+                quality_score=0.9,
+                embedding_f32=_unit_vec(2).tobytes(),
+            )
+            wconn.execute(
+                "UPDATE face_detections SET face_crop_rel_path = ? WHERE id = ?",
+                (f"faces/{fid_orig % 256:02x}/{fid_orig}.webp", fid_orig),
+            )
+
+        # Put a cached grid_640 proxy on disk for a1 (no DB write needed)
+        grid_rel = f"grid_640/{a1 % 256:02x}/{a1}.webp"
+        grid_abs = cfg.proxies_dir / grid_rel
+        grid_abs.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (640, 480), color=(40, 120, 180)).save(grid_abs, format="WEBP", quality=80)
+
+        def _forbid_write_tx():
+            raise AssertionError("ensure_face_crop must NOT acquire db.write_tx() here")
+
+        def _forbid_ensure_proxy(*_args: object, **_kwargs: object) -> Path:
+            raise AssertionError("ensure_face_crop must NOT call ensure_proxy()")
+
+        monkeypatch.setattr(db, "write_tx", _forbid_write_tx)
+        monkeypatch.setattr(faces_handler, "ensure_proxy", _forbid_ensure_proxy)
+
+        # 1. Missing crop for a1 generates from cached grid_640 proxy with zero write_tx()
+        p_proxy = ensure_face_crop(db, cfg, fid_proxy)
+        assert p_proxy.is_file()
+        with Image.open(p_proxy) as im:
+            assert im.size == (FACE_CROP_SIZE, FACE_CROP_SIZE)
+            assert im.format == "WEBP"
+
+        # 2. Second call hits deterministic disk fast path with zero write_tx()
+        assert ensure_face_crop(db, cfg, fid_proxy) == p_proxy
+
+        # 3. Missing crop for a2 (no cached proxy) uses pyvips shrink-on-load with zero write_tx() & no ensure_proxy()
+        p_orig = ensure_face_crop(db, cfg, fid_orig)
+        assert p_orig.is_file()
+        with Image.open(p_orig) as im:
+            assert im.size == (FACE_CROP_SIZE, FACE_CROP_SIZE)
+            assert im.format == "WEBP"
     finally:
         db.close()

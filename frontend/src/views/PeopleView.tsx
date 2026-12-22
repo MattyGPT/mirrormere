@@ -30,6 +30,8 @@ import type {
 } from '../api/types';
 import { formatUndoAction } from '../utils/labels';
 
+const UNNAMED_GROUPS_PAGE_SIZE = 24;
+
 interface PeopleViewProps {
   initialPersonId?: number | null;
   undoSignal?: number;
@@ -75,6 +77,11 @@ export function PeopleView({
   const [selectedFaceIds, setSelectedFaceIds] = useState<number[]>([]);
   const [splitNameDraft, setSplitNameDraft] = useState('');
   const [splitAddNegative, setSplitAddNegative] = useState(true);
+
+  // Progressive pagination for Unnamed Face Groups (prevents mounting thousands of face <img>s at once)
+  const [visibleClusterCount, setVisibleClusterCount] = useState(UNNAMED_GROUPS_PAGE_SIZE);
+  const overviewScrollRef = useRef<HTMLDivElement | null>(null);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
 
   const lastUndoSignalRef = useRef<number>(undoSignal);
 
@@ -366,6 +373,40 @@ export function PeopleView({
   const people = overview?.people ?? [];
   const clusters = overview?.clusters ?? [];
   const canUndo = Boolean(overview?.latest_undo_batch_uuid);
+  const visibleClusters = clusters.slice(0, visibleClusterCount);
+  const hasMoreClusters = visibleClusterCount < clusters.length;
+  const remainingClusters = Math.max(0, clusters.length - visibleClusters.length);
+
+  const handleLoadMoreClusters = useCallback(() => {
+    setVisibleClusterCount((prev) => Math.min(clusters.length, prev + UNNAMED_GROUPS_PAGE_SIZE));
+  }, [clusters.length]);
+
+  useEffect(() => {
+    setVisibleClusterCount(UNNAMED_GROUPS_PAGE_SIZE);
+  }, [entityFilter]);
+
+  useEffect(() => {
+    if (selectedPersonId !== null || !hasMoreClusters) return;
+    if (typeof IntersectionObserver === 'undefined') return;
+    const sentinel = loadMoreSentinelRef.current;
+    if (!sentinel) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleClusterCount((prev) =>
+            Math.min(clusters.length, prev + UNNAMED_GROUPS_PAGE_SIZE),
+          );
+        }
+      },
+      {
+        root: overviewScrollRef.current,
+        rootMargin: '250px',
+      },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [selectedPersonId, hasMoreClusters, clusters.length, visibleClusterCount]);
 
   // ============================================================================
   // PERSON DETAIL SUB-VIEW
@@ -395,6 +436,7 @@ export function PeopleView({
               <img
                 src={personDetail.cover_crop_url}
                 alt={personDetail.name}
+                decoding="async"
                 className="w-9 h-9 rounded-full object-cover border border-[var(--mm-border)] shrink-0"
               />
             ) : (
@@ -548,6 +590,8 @@ export function PeopleView({
                             <img
                               src={face.crop_url}
                               alt={`Suggested face ${face.id}`}
+                              loading="lazy"
+                              decoding="async"
                               className="w-full h-full object-cover"
                             />
                           ) : (
@@ -609,6 +653,8 @@ export function PeopleView({
                             <img
                               src={asset.grid_url || asset.micro_url || ''}
                               alt={asset.filename}
+                              loading="lazy"
+                              decoding="async"
                               className="w-full h-full object-cover"
                             />
                           ) : (
@@ -687,6 +733,8 @@ export function PeopleView({
                               <img
                                 src={face.crop_url}
                                 alt={`Face ${face.id}`}
+                                loading="lazy"
+                                decoding="async"
                                 className="w-full h-full object-cover"
                               />
                             ) : (
@@ -925,7 +973,7 @@ export function PeopleView({
         </div>
       )}
 
-      <div className="flex-1 overflow-y-auto p-4 space-y-6">
+      <div ref={overviewScrollRef} className="flex-1 overflow-y-auto p-4 space-y-6">
         {loading && !overview ? (
           <div className="text-xs font-mono-tabular text-[var(--mm-fg-muted)] py-10 text-center">
             Loading people &amp; face groups…
@@ -995,6 +1043,8 @@ export function PeopleView({
                               <img
                                 src={person.cover_crop_url}
                                 alt={person.name}
+                                loading="lazy"
+                                decoding="async"
                                 className="w-full h-full object-cover group-hover:scale-105 transition-transform"
                               />
                             ) : (
@@ -1033,162 +1083,196 @@ export function PeopleView({
 
             {/* Unnamed Face Groups Section */}
             <section className="space-y-3 pt-4 border-t border-[var(--mm-border)]">
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
-                Unnamed Face Groups ({clusters.length})
-              </h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                  Unnamed Face Groups ({clusters.length.toLocaleString()})
+                </h2>
+                {clusters.length > UNNAMED_GROUPS_PAGE_SIZE && (
+                  <span
+                    data-testid="unnamed-groups-progress"
+                    className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]"
+                  >
+                    Showing {visibleClusters.length.toLocaleString()} of{' '}
+                    {clusters.length.toLocaleString()}
+                  </span>
+                )}
+              </div>
 
               {clusters.length === 0 ? (
                 <div className="p-4 border border-dashed border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/30 mm-radius text-xs text-[var(--mm-fg-muted)]">
                   No unnamed face groups waiting for review.
                 </div>
               ) : (
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-                  {clusters.map((cluster) => (
-                    <div
-                      key={cluster.id}
-                      data-testid={`cluster-card-${cluster.id}`}
-                      className="border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/65 p-3.5 mm-radius space-y-3"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-xs">
-                          <span className="font-semibold">Group #{cluster.id}</span>
-                          {cluster.entity_type === 'pet' && (
-                            <span
-                              data-testid={`pet-badge-cluster-${cluster.id}`}
-                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]"
-                            >
-                              <PawPrint className="w-2.5 h-2.5" />
-                              <span>Pet</span>
+                <>
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+                    {visibleClusters.map((cluster) => (
+                      <div
+                        key={cluster.id}
+                        data-testid={`cluster-card-${cluster.id}`}
+                        className="border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/65 p-3.5 mm-radius space-y-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs">
+                            <span className="font-semibold">Group #{cluster.id}</span>
+                            {cluster.entity_type === 'pet' && (
+                              <span
+                                data-testid={`pet-badge-cluster-${cluster.id}`}
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]"
+                              >
+                                <PawPrint className="w-2.5 h-2.5" />
+                                <span>Pet</span>
+                              </span>
+                            )}
+                            <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+                              {cluster.face_count} {cluster.entity_type === 'pet' ? 'photos' : 'faces'}
                             </span>
-                          )}
-                          <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
-                            {cluster.face_count} {cluster.entity_type === 'pet' ? 'photos' : 'faces'}
-                          </span>
-                          {cluster.suggested_person_name && (
-                            <span className="px-1.5 py-0.5 text-[10px] rounded border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)]">
-                              Maybe {cluster.suggested_person_name}
-                            </span>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          disabled={busy !== null}
-                          onClick={() => void handleIgnoreCluster(cluster.id)}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-danger)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] mm-radius"
-                        >
-                          <EyeOff className="w-3 h-3" />
-                          <span>Ignore</span>
-                        </button>
-                      </div>
-
-                      {/* Sample Face Strip */}
-                      <div className="flex items-center gap-2 overflow-x-auto">
-                        {cluster.sample_faces.map((face) => (
-                          <div
-                            key={face.id}
-                            className="w-16 h-16 shrink-0 rounded-full overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg)]"
-                          >
-                            {face.crop_url ? (
-                              <img
-                                src={face.crop_url}
-                                alt={`Cluster ${cluster.id} face ${face.id}`}
-                                className="w-full h-full object-cover"
-                              />
-                            ) : (
-                              <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
-                                #{face.id}
-                              </div>
+                            {cluster.suggested_person_name && (
+                              <span className="px-1.5 py-0.5 text-[10px] rounded border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)]">
+                                Maybe {cluster.suggested_person_name}
+                              </span>
                             )}
                           </div>
-                        ))}
-                      </div>
-
-                      {/* Name New or Assign Existing */}
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <form
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            void handleNameCluster(cluster);
-                          }}
-                          className="flex items-center gap-1.5 flex-1 min-w-[220px]"
-                        >
-                          <select
-                            aria-label={`Type for cluster ${cluster.id}`}
-                            data-testid={`cluster-entity-type-${cluster.id}`}
-                            value={clusterEntityDrafts[cluster.id] ?? cluster.entity_type ?? 'person'}
-                            onChange={(e) =>
-                              setClusterEntityDrafts((prev) => ({
-                                ...prev,
-                                [cluster.id]: e.target.value as EntityType,
-                              }))
-                            }
-                            className="h-7 px-1.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[11px]"
-                          >
-                            <option value="person">Person</option>
-                            <option value="pet">Pet</option>
-                          </select>
-                          <input
-                            type="text"
-                            value={clusterNameDrafts[cluster.id] ?? ''}
-                            onChange={(e) =>
-                              setClusterNameDrafts((prev) => ({
-                                ...prev,
-                                [cluster.id]: e.target.value,
-                              }))
-                            }
-                            placeholder={
-                              (clusterEntityDrafts[cluster.id] ?? cluster.entity_type) === 'pet'
-                                ? 'Name as pet…'
-                                : 'Name as new person…'
-                            }
-                            aria-label={`Name cluster ${cluster.id}`}
-                            className="flex-1 h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
-                          />
                           <button
-                            type="submit"
-                            disabled={!(clusterNameDrafts[cluster.id] ?? '').trim() || busy !== null}
-                            className="inline-flex items-center gap-1 h-7 px-2.5 font-medium bg-[var(--mm-accent)] text-[#11121a] disabled:opacity-40 mm-radius"
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => void handleIgnoreCluster(cluster.id)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-danger)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] mm-radius"
                           >
-                            <UserPlus className="w-3 h-3" />
-                            <span>Name</span>
+                            <EyeOff className="w-3 h-3" />
+                            <span>Ignore</span>
                           </button>
-                        </form>
+                        </div>
 
-                        {people.length > 0 && (
-                          <div className="flex items-center gap-1.5">
+                        {/* Sample Face Strip */}
+                        <div className="flex items-center gap-2 overflow-x-auto">
+                          {cluster.sample_faces.map((face) => (
+                            <div
+                              key={face.id}
+                              className="w-16 h-16 shrink-0 rounded-full overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg)]"
+                            >
+                              {face.crop_url ? (
+                                <img
+                                  src={face.crop_url}
+                                  alt={`Cluster ${cluster.id} face ${face.id}`}
+                                  loading="lazy"
+                                  decoding="async"
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                                  #{face.id}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* Name New or Assign Existing */}
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void handleNameCluster(cluster);
+                            }}
+                            className="flex items-center gap-1.5 flex-1 min-w-[220px]"
+                          >
                             <select
-                              aria-label={`Assign cluster ${cluster.id} to existing person`}
-                              value={clusterAssignDrafts[cluster.id] ?? ''}
+                              aria-label={`Type for cluster ${cluster.id}`}
+                              data-testid={`cluster-entity-type-${cluster.id}`}
+                              value={clusterEntityDrafts[cluster.id] ?? cluster.entity_type ?? 'person'}
                               onChange={(e) =>
-                                setClusterAssignDrafts((prev) => ({
+                                setClusterEntityDrafts((prev) => ({
+                                  ...prev,
+                                  [cluster.id]: e.target.value as EntityType,
+                                }))
+                              }
+                              className="h-7 px-1.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[11px]"
+                            >
+                              <option value="person">Person</option>
+                              <option value="pet">Pet</option>
+                            </select>
+                            <input
+                              type="text"
+                              value={clusterNameDrafts[cluster.id] ?? ''}
+                              onChange={(e) =>
+                                setClusterNameDrafts((prev) => ({
                                   ...prev,
                                   [cluster.id]: e.target.value,
                                 }))
                               }
-                              className="h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
-                            >
-                              <option value="">Existing person…</option>
-                              {people.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                  {p.name}
-                                </option>
-                              ))}
-                            </select>
+                              placeholder={
+                                (clusterEntityDrafts[cluster.id] ?? cluster.entity_type) === 'pet'
+                                  ? 'Name as pet…'
+                                  : 'Name as new person…'
+                              }
+                              aria-label={`Name cluster ${cluster.id}`}
+                              className="flex-1 h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                            />
                             <button
-                              type="button"
-                              disabled={!clusterAssignDrafts[cluster.id] || busy !== null}
-                              onClick={() => void handleAssignClusterToExisting(cluster)}
-                              className="inline-flex items-center gap-1 h-7 px-2 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] disabled:opacity-40 mm-radius"
+                              type="submit"
+                              disabled={!(clusterNameDrafts[cluster.id] ?? '').trim() || busy !== null}
+                              className="inline-flex items-center gap-1 h-7 px-2.5 font-medium bg-[var(--mm-accent)] text-[#11121a] disabled:opacity-40 mm-radius"
                             >
-                              <UserCheck className="w-3 h-3" />
-                              <span>Assign</span>
+                              <UserPlus className="w-3 h-3" />
+                              <span>Name</span>
                             </button>
-                          </div>
-                        )}
+                          </form>
+
+                          {people.length > 0 && (
+                            <div className="flex items-center gap-1.5">
+                              <select
+                                aria-label={`Assign cluster ${cluster.id} to existing person`}
+                                value={clusterAssignDrafts[cluster.id] ?? ''}
+                                onChange={(e) =>
+                                  setClusterAssignDrafts((prev) => ({
+                                    ...prev,
+                                    [cluster.id]: e.target.value,
+                                  }))
+                                }
+                                className="h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+                              >
+                                <option value="">Existing person…</option>
+                                {people.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.name}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                disabled={!clusterAssignDrafts[cluster.id] || busy !== null}
+                                onClick={() => void handleAssignClusterToExisting(cluster)}
+                                className="inline-flex items-center gap-1 h-7 px-2 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] disabled:opacity-40 mm-radius"
+                              >
+                                <UserCheck className="w-3 h-3" />
+                                <span>Assign</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       </div>
+                    ))}
+                  </div>
+
+                  {hasMoreClusters && (
+                    <div
+                      ref={loadMoreSentinelRef}
+                      data-testid="load-more-clusters-sentinel"
+                      className="flex flex-col items-center justify-center gap-2 pt-3 pb-4"
+                    >
+                      <button
+                        type="button"
+                        data-testid="load-more-clusters-btn"
+                        onClick={handleLoadMoreClusters}
+                        className="px-4 py-1.5 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius transition-colors"
+                      >
+                        Load More Groups (
+                        {Math.min(UNNAMED_GROUPS_PAGE_SIZE, remainingClusters)} of{' '}
+                        {remainingClusters.toLocaleString()} remaining)
+                      </button>
                     </div>
-                  ))}
-                </div>
+                  )}
+                </>
               )}
             </section>
           </>

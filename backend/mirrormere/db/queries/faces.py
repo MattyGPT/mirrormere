@@ -1026,9 +1026,13 @@ def list_people_overview(
     conn: sqlite3.Connection,
     *,
     entity_type: EntityType | None = None,
+    clusters_limit: int | None = None,
+    clusters_offset: int = 0,
 ) -> PeopleOverviewResponse:
     """Return active named people/pets, unreviewed clusters, latest undo batch, and aggregate stats."""
     et_filter = _validate_entity_type(entity_type) if entity_type is not None else None
+    safe_offset = max(0, int(clusters_offset))
+    safe_limit = max(0, int(clusters_limit)) if clusters_limit is not None else None
 
     if et_filter is not None:
         person_rows = conn.execute(
@@ -1055,79 +1059,122 @@ def list_people_overview(
         if summary is not None:
             people.append(summary)
 
-    if et_filter is not None:
-        cluster_rows = conn.execute(
-            """
-            SELECT
-                fc.id,
-                fc.entity_type,
-                fc.face_count,
-                fc.suggested_person_id,
-                sp.display_name AS suggested_person_name,
-                fc.suggestion_confidence
-            FROM face_clusters fc
-            LEFT JOIN people sp ON sp.id = fc.suggested_person_id
-            WHERE fc.status = 'unreviewed'
-              AND fc.person_id IS NULL
-              AND fc.entity_type = ?
-            ORDER BY fc.face_count DESC, fc.id ASC
-            """,
-            (et_filter,),
-        ).fetchall()
-    else:
-        cluster_rows = conn.execute(
-            """
-            SELECT
-                fc.id,
-                fc.entity_type,
-                fc.face_count,
-                fc.suggested_person_id,
-                sp.display_name AS suggested_person_name,
-                fc.suggestion_confidence
-            FROM face_clusters fc
-            LEFT JOIN people sp ON sp.id = fc.suggested_person_id
-            WHERE fc.status = 'unreviewed'
-              AND fc.person_id IS NULL
-            ORDER BY fc.face_count DESC, fc.id ASC
-            """
-        ).fetchall()
+    cluster_filter_sql = "AND fc.entity_type = ?" if et_filter is not None else ""
+    cluster_params: tuple[Any, ...] = (et_filter,) if et_filter is not None else ()
 
-    clusters: list[FaceClusterOut] = []
+    cluster_rows = conn.execute(
+        f"""
+        SELECT
+            fc.id,
+            fc.entity_type,
+            fc.face_count,
+            fc.suggested_person_id,
+            sp.display_name AS suggested_person_name,
+            fc.suggestion_confidence
+        FROM face_clusters fc
+        LEFT JOIN people sp ON sp.id = fc.suggested_person_id
+        WHERE fc.status = 'unreviewed'
+          AND fc.person_id IS NULL
+          {cluster_filter_sql}
+        ORDER BY fc.face_count DESC, fc.id ASC
+        """,
+        cluster_params,
+    ).fetchall()
+
+    # Single batched window-function query replaces 2*N per-cluster queries
+    samples_by_cluster: dict[int, list[FaceDetectionOut]] = {}
+    live_count_by_cluster: dict[int, int] = {}
+    if cluster_rows:
+        batched_rows = conn.execute(
+            f"""
+            WITH active_cluster_faces AS (
+                SELECT
+                    fd.id,
+                    fd.asset_id,
+                    fd.bbox_x,
+                    fd.bbox_y,
+                    fd.bbox_w,
+                    fd.bbox_h,
+                    fd.det_score,
+                    fd.quality_score,
+                    fd.cluster_eligible,
+                    fd.assignment_state,
+                    fd.person_id,
+                    fd.suggested_person_id,
+                    fd.suggestion_confidence,
+                    fd.cluster_id,
+                    fd.is_exemplar,
+                    fd.ear_min,
+                    fd.eye_sharpness,
+                    fd.smile_score,
+                    fd.is_blinking,
+                    fd.entity_type,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY fd.cluster_id
+                        ORDER BY fd.quality_score DESC, fd.id ASC
+                    ) AS rn,
+                    COUNT(*) OVER (PARTITION BY fd.cluster_id) AS live_count
+                FROM face_detections fd
+                JOIN face_clusters fc ON fc.id = fd.cluster_id
+                WHERE fc.status = 'unreviewed'
+                  AND fc.person_id IS NULL
+                  {cluster_filter_sql}
+                  AND fd.assignment_state NOT IN ('ignored_non_face', 'user_confirmed', 'auto_assigned')
+            )
+            SELECT
+                acf.id,
+                acf.asset_id,
+                acf.bbox_x,
+                acf.bbox_y,
+                acf.bbox_w,
+                acf.bbox_h,
+                acf.det_score,
+                acf.quality_score,
+                acf.cluster_eligible,
+                acf.assignment_state,
+                acf.person_id,
+                p.display_name AS person_name,
+                acf.suggested_person_id,
+                sp.display_name AS suggested_person_name,
+                acf.suggestion_confidence,
+                acf.cluster_id,
+                acf.is_exemplar,
+                acf.ear_min,
+                acf.eye_sharpness,
+                acf.smile_score,
+                acf.is_blinking,
+                acf.entity_type,
+                acf.live_count
+            FROM active_cluster_faces acf
+            LEFT JOIN people p ON p.id = acf.person_id
+            LEFT JOIN people sp ON sp.id = acf.suggested_person_id
+            WHERE acf.rn <= 6
+            ORDER BY acf.cluster_id ASC, acf.rn ASC
+            """,
+            cluster_params,
+        ).fetchall()
+        for sr in batched_rows:
+            cid = int(sr["cluster_id"])
+            live_count_by_cluster[cid] = int(sr["live_count"])
+            samples_by_cluster.setdefault(cid, []).append(_row_to_face_out(sr))
+
+    all_live_clusters: list[FaceClusterOut] = []
     for cr in cluster_rows:
         cid = int(cr["id"])
+        live_count = live_count_by_cluster.get(cid, 0)
+        if live_count == 0:
+            continue
         cluster_et: EntityType = (
             cr["entity_type"]
             if cr["entity_type"] in _VALID_ENTITY_TYPES
             else "person"
         )
-        sample_rows = conn.execute(
-            f"""
-            {_FACE_SELECT_SQL}
-            WHERE fd.cluster_id = ?
-              AND fd.assignment_state NOT IN ('ignored_non_face', 'user_confirmed', 'auto_assigned')
-            ORDER BY fd.quality_score DESC, fd.id ASC
-            LIMIT 6
-            """,
-            (cid,),
-        ).fetchall()
-        live_count = int(
-            conn.execute(
-                """
-                SELECT COUNT(*) FROM face_detections
-                WHERE cluster_id = ?
-                  AND assignment_state NOT IN ('ignored_non_face', 'user_confirmed', 'auto_assigned')
-                """,
-                (cid,),
-            ).fetchone()[0]
-        )
-        if live_count == 0:
-            continue
-        clusters.append(
+        all_live_clusters.append(
             FaceClusterOut(
                 id=cid,
                 entity_type=cluster_et,
                 face_count=live_count,
-                sample_faces=[_row_to_face_out(sr) for sr in sample_rows],
+                sample_faces=samples_by_cluster.get(cid, []),
                 suggested_person_id=(
                     int(cr["suggested_person_id"])
                     if cr["suggested_person_id"] is not None
@@ -1145,6 +1192,14 @@ def list_people_overview(
                 ),
             )
         )
+
+    total_unnamed_clusters = len(all_live_clusters)
+    if safe_limit is not None:
+        clusters = all_live_clusters[safe_offset : safe_offset + safe_limit]
+    elif safe_offset > 0:
+        clusters = all_live_clusters[safe_offset:]
+    else:
+        clusters = all_live_clusters
 
     undo_row = conn.execute(
         """
@@ -1185,7 +1240,7 @@ def list_people_overview(
         total_faces=int(counts["total_faces"]),
         assigned_faces=int(counts["assigned_faces"]),
         suggested_faces=int(counts["suggested_faces"]),
-        unnamed_clusters=len(clusters),
+        unnamed_clusters=total_unnamed_clusters,
         named_people=len(people),
     )
 

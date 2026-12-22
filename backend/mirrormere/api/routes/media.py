@@ -200,10 +200,21 @@ async def get_media_proxy(request: Request, asset_id: int, tier: str) -> FileRes
 
 
 @router.get("/face/{face_id}")
-async def get_media_face_crop(request: Request, face_id: int) -> FileResponse:
+def get_media_face_crop(request: Request, face_id: int) -> FileResponse:
     """Serve cached 160x160 face crop WebP with immutable Cache-Control, building on-demand if absent."""
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
+
+    # Zero-SQLite, zero-write fast path: serve deterministic canonical crop directly from disk.
+    if face_id > 0:
+        canonical_rel = f"faces/{face_id % 256:02x}/{face_id}.webp"
+        canonical_candidate = _resolve_safe_path(config.cache_dir, canonical_rel)
+        if canonical_candidate.is_file() and canonical_candidate.stat().st_size > 0:
+            return FileResponse(
+                path=canonical_candidate,
+                media_type="image/webp",
+                headers={"Cache-Control": PROXY_CACHE_CONTROL},
+            )
 
     with db.read_conn() as conn:
         face_row = conn.execute(
@@ -223,7 +234,7 @@ async def get_media_face_crop(request: Request, face_id: int) -> FileResponse:
                 candidate = _resolve_safe_path(base_dir, rel_str)
             except HTTPException:
                 continue
-            if candidate.is_file():
+            if candidate.is_file() and candidate.stat().st_size > 0:
                 crop_path = candidate
                 break
 
@@ -237,17 +248,31 @@ async def get_media_face_crop(request: Request, face_id: int) -> FileResponse:
             ) from exc
 
         try:
-            generated = await asyncio.to_thread(ensure_face_crop, db, config, face_id)
+            generated = ensure_face_crop(db, config, face_id, update_db=False)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             msg = str(exc)
             status_code = 404 if "not found" in msg.lower() else 400
             raise HTTPException(status_code=status_code, detail=msg) from exc
+        except sqlite3.OperationalError as exc:
+            if is_sqlite_lock_error(exc):
+                logger.warning("SQLite busy while generating face crop %d: %s", face_id, exc)
+                raise HTTPException(
+                    status_code=503,
+                    detail="Catalog temporarily busy generating face crop; please retry",
+                    headers={"Retry-After": "1"},
+                ) from exc
+            logger.exception("SQLite error generating face crop %d", face_id)
+            raise HTTPException(status_code=500, detail="Catalog error generating face crop") from exc
 
         resolved_cache = config.cache_dir.expanduser().resolve()
         candidate = Path(generated).expanduser().resolve()
-        if not candidate.is_relative_to(resolved_cache) or not candidate.is_file():
+        if (
+            not candidate.is_relative_to(resolved_cache)
+            or not candidate.is_file()
+            or candidate.stat().st_size <= 0
+        ):
             raise HTTPException(status_code=404, detail="Generated face crop could not be located")
         crop_path = candidate
 

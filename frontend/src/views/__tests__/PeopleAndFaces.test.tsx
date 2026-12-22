@@ -430,4 +430,70 @@ describe('Milestone 3 People & Face Management UI', () => {
       );
     });
   });
+
+  it('paginates 60+ unnamed face groups to 24 initially, loads more on click, and sets loading="lazy" on face portraits', async () => {
+    const manyClusters = Array.from({ length: 62 }, (_, idx) => {
+      const cid = idx + 1;
+      const fid = 1000 + cid;
+      return {
+        id: cid,
+        face_count: 5,
+        sample_faces: [
+          {
+            ...SAMPLE_FACE_UNKNOWN,
+            id: fid,
+            cluster_id: cid,
+            crop_url: `/media/face/${fid}`,
+          },
+        ],
+        suggested_person_id: null,
+        suggested_person_name: null,
+        suggestion_confidence: null,
+      };
+    });
+
+    vi.spyOn(apiClient, 'getPeople').mockResolvedValue({
+      people: [PERSON_EVIE],
+      clusters: manyClusters,
+      latest_undo_batch_uuid: null,
+      stats: {
+        total_faces: 352,
+        assigned_faces: 42,
+        suggested_faces: 0,
+        unnamed_clusters: 62,
+        named_people: 1,
+      },
+    });
+
+    render(<PeopleView onOpenLoupeWithAssets={vi.fn()} />);
+
+    // First page renders exactly 24 unnamed cluster cards
+    expect(await screen.findByTestId('cluster-card-1')).toBeInTheDocument();
+    expect(screen.getByTestId('cluster-card-24')).toBeInTheDocument();
+    expect(screen.queryByTestId('cluster-card-25')).not.toBeInTheDocument();
+    expect(screen.getByTestId('unnamed-groups-progress')).toHaveTextContent('Showing 24 of 62');
+
+    // Named person cover + unnamed cluster face images all have loading="lazy" & decoding="async"
+    const evieImg = screen.getByAltText('Evie');
+    expect(evieImg).toHaveAttribute('loading', 'lazy');
+    expect(evieImg).toHaveAttribute('decoding', 'async');
+
+    const clusterFaceImg = screen.getByAltText('Cluster 1 face 1001');
+    expect(clusterFaceImg).toHaveAttribute('loading', 'lazy');
+    expect(clusterFaceImg).toHaveAttribute('decoding', 'async');
+
+    // Clicking "Load More Groups" reveals the next 24 (48 total)
+    const loadMoreBtn = screen.getByTestId('load-more-clusters-btn');
+    expect(loadMoreBtn).toHaveTextContent(/Load More Groups/i);
+    fireEvent.click(loadMoreBtn);
+
+    expect(await screen.findByTestId('cluster-card-48')).toBeInTheDocument();
+    expect(screen.queryByTestId('cluster-card-49')).not.toBeInTheDocument();
+    expect(screen.getByTestId('unnamed-groups-progress')).toHaveTextContent('Showing 48 of 62');
+
+    // Clicking again reveals the remaining 14 (62 total) and removes the button
+    fireEvent.click(screen.getByTestId('load-more-clusters-btn'));
+    expect(await screen.findByTestId('cluster-card-62')).toBeInTheDocument();
+    expect(screen.queryByTestId('load-more-clusters-btn')).not.toBeInTheDocument();
+  });
 });

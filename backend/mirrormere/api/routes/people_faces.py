@@ -68,12 +68,19 @@ def _emit_assets_updated(hub: EventHub, asset_ids: list[int]) -> None:
 def list_people_overview_endpoint(
     request: Request,
     entity_type: Annotated[Literal["all", "person", "pet"], Query()] = "all",
+    clusters_limit: Annotated[int | None, Query(ge=1, le=5000)] = None,
+    clusters_offset: Annotated[int, Query(ge=0)] = 0,
 ) -> PeopleOverviewResponse:
     """List named people/pets, unnamed clusters, latest undo batch, and aggregate face stats."""
     db: Database = request.app.state.db
     resolved_entity_type = None if entity_type == "all" else entity_type
     with db.read_conn() as conn:
-        return faces_q.list_people_overview(conn, entity_type=resolved_entity_type)
+        return faces_q.list_people_overview(
+            conn,
+            entity_type=resolved_entity_type,
+            clusters_limit=clusters_limit,
+            clusters_offset=clusters_offset,
+        )
 
 
 @router.post("/api/people/merge")

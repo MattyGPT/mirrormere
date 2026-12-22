@@ -19,10 +19,11 @@ import cv2
 import httpx
 import numpy as np
 import onnxruntime as ort
-from PIL import Image
+import pyvips
+from PIL import Image, ImageOps
 
 from mirrormere.config import BootstrapConfig
-from mirrormere.db.connection import Database
+from mirrormere.db.connection import Database, is_sqlite_lock_error
 from mirrormere.db.queries.faces import (
     DEFAULT_MIN_MARGIN,
     FACE_EMBEDDING_DIM,
@@ -31,7 +32,11 @@ from mirrormere.db.queries.faces import (
 )
 from mirrormere.db.queries.jobs import enqueue_job
 from mirrormere.db.queries.settings import get_setting
-from mirrormere.worker.handlers.proxies import ensure_proxy
+from mirrormere.worker.handlers.proxies import (
+    _decode_to_vips_thumbnail,
+    ensure_proxy,
+    proxy_rel_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -862,19 +867,16 @@ def _get_crop_lock(face_id: int) -> threading.Lock:
         return lock
 
 
-def _crop_and_save_face_webp(
-    pil_img: Image.Image,
+def _compute_face_crop_box(
+    img_w: int,
+    img_h: int,
     *,
     bbox_x: float,
     bbox_y: float,
     bbox_w: float,
     bbox_h: float,
-    target_path: Path,
-) -> Path:
-    """Crop a padded square (~25% margin) around normalized bbox, resize 160x160, write atomically."""
-    rgb = pil_img.convert("RGB")
-    img_w, img_h = rgb.size
-
+) -> tuple[int, int, int, int]:
+    """Compute a padded square (~25% margin) pixel box around a normalized face bbox."""
     cx = (bbox_x + bbox_w * 0.5) * float(img_w)
     cy = (bbox_y + bbox_h * 0.5) * float(img_h)
     side = max(bbox_w * float(img_w), bbox_h * float(img_h)) * FACE_CROP_MARGIN_SCALE
@@ -887,23 +889,24 @@ def _crop_and_save_face_webp(
     y2 = int(round(min(float(img_h), cy + half)))
 
     if x2 <= x1:
+        x1 = min(x1, max(0, img_w - 1))
         x2 = min(img_w, x1 + 1)
     if y2 <= y1:
+        y1 = min(y1, max(0, img_h - 1))
         y2 = min(img_h, y1 + 1)
+    return x1, y1, x2, y2
 
-    cropped = rgb.crop((x1, y1, x2, y2)).resize(
-        (FACE_CROP_SIZE, FACE_CROP_SIZE), Image.Resampling.LANCZOS
-    )
 
-    buf = io.BytesIO()
-    cropped.save(buf, format="WEBP", quality=85)
-    webp_bytes = buf.getvalue()
-
+def _write_bytes_atomic(data: bytes, target_path: Path) -> Path:
+    """Atomically write bytes to target_path via a same-directory .tmp file + os.replace."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.parent / f".tmp.{target_path.stem}.{os.getpid()}.{threading.get_ident()}.webp"
+    tmp_path = (
+        target_path.parent
+        / f".tmp.{target_path.stem}.{os.getpid()}.{threading.get_ident()}.webp"
+    )
     try:
         with open(tmp_path, "wb") as fh:
-            fh.write(webp_bytes)
+            fh.write(data)
         os.replace(tmp_path, target_path)
     except Exception:
         if tmp_path.exists():
@@ -913,12 +916,94 @@ def _crop_and_save_face_webp(
     return target_path
 
 
-def _load_pil_for_asset_readonly(
+def _crop_and_save_face_webp(
+    pil_img: Image.Image,
+    *,
+    bbox_x: float,
+    bbox_y: float,
+    bbox_w: float,
+    bbox_h: float,
+    target_path: Path,
+) -> Path:
+    """Crop a padded square (~25% margin) around normalized bbox, resize 160x160, write atomically."""
+    rgb = pil_img.convert("RGB")
+    img_w, img_h = rgb.size
+    x1, y1, x2, y2 = _compute_face_crop_box(
+        img_w, img_h, bbox_x=bbox_x, bbox_y=bbox_y, bbox_w=bbox_w, bbox_h=bbox_h
+    )
+    cropped = rgb.crop((x1, y1, x2, y2)).resize(
+        (FACE_CROP_SIZE, FACE_CROP_SIZE), Image.Resampling.LANCZOS
+    )
+
+    buf = io.BytesIO()
+    cropped.save(buf, format="WEBP", quality=85)
+    return _write_bytes_atomic(buf.getvalue(), target_path)
+
+
+def _crop_and_save_face_webp_vips(
+    vips_img: pyvips.Image,
+    *,
+    bbox_x: float,
+    bbox_y: float,
+    bbox_w: float,
+    bbox_h: float,
+    target_path: Path,
+) -> Path:
+    """Crop a padded square via pyvips, resize 160x160 WebP, and write atomically."""
+    img_w, img_h = int(vips_img.width), int(vips_img.height)
+    x1, y1, x2, y2 = _compute_face_crop_box(
+        img_w, img_h, bbox_x=bbox_x, bbox_y=bbox_y, bbox_w=bbox_w, bbox_h=bbox_h
+    )
+    cropped = vips_img.extract_area(x1, y1, x2 - x1, y2 - y1)
+    if cropped.bands == 2:
+        cropped = cropped.extract_band(0)
+    if cropped.bands == 1:
+        cropped = cropped.colourspace("srgb")
+    if cropped.bands > 3:
+        cropped = cropped.extract_band(0, n=3)
+    resized = cropped.thumbnail_image(
+        FACE_CROP_SIZE,
+        height=FACE_CROP_SIZE,
+        size=pyvips.enums.Size.FORCE,
+    )
+    webp_bytes: bytes = resized.write_to_buffer(".webp", Q=85, strip=True)
+    return _write_bytes_atomic(webp_bytes, target_path)
+
+
+def _find_cached_proxy_for_face_crop(
+    config: BootstrapConfig,
+    asset_id: int,
+    proxies_by_tier: dict[str, str],
+) -> Path | None:
+    """Return the fastest already-cached proxy file on disk (vlm_1024 -> grid_640 -> loupe_2560)."""
+    for tier in ("vlm_1024", "grid_640", "loupe_2560"):
+        seen: set[str] = set()
+        candidates = []
+        db_rel = proxies_by_tier.get(tier)
+        if db_rel:
+            seen.add(db_rel)
+            candidates.append(config.proxies_dir / db_rel)
+        canonical = proxy_rel_path(asset_id, tier)
+        if canonical not in seen:
+            candidates.append(config.proxies_dir / canonical)
+        for p in candidates:
+            if p.is_file() and p.stat().st_size > 0:
+                return p
+    return None
+
+
+def _generate_face_crop_from_asset_readonly(
     db: Database,
     config: BootstrapConfig,
     asset_id: int,
-) -> Image.Image:
-    """Load an image for face cropping preferring cached loupe_2560 -> vlm_1024 -> O_RDONLY original."""
+    *,
+    bbox_x: float,
+    bbox_y: float,
+    bbox_w: float,
+    bbox_h: float,
+    target_path: Path,
+) -> Path:
+    """Generate a 160x160 face crop with zero SQLite writes, preferring fast proxies & pyvips shrink-on-load."""
     with db.read_conn() as rconn:
         proxies = {
             str(r["tier"]): str(r["rel_path"])
@@ -929,7 +1014,7 @@ def _load_pil_for_asset_readonly(
         }
         asset = rconn.execute(
             """
-            SELECT a.rel_path, l.root_path
+            SELECT a.rel_path, a.media_type, a.is_raw, a.duration_ms, l.root_path
             FROM assets a
             JOIN libraries l ON l.id = a.library_id
             WHERE a.id = ?
@@ -937,21 +1022,29 @@ def _load_pil_for_asset_readonly(
             (asset_id,),
         ).fetchone()
 
-    for tier in ("loupe_2560", "vlm_1024", "grid_640"):
-        rel = proxies.get(tier)
-        if rel:
-            p = config.proxies_dir / rel
-            if p.is_file() and p.stat().st_size > 0:
-                with Image.open(p) as im:
-                    return im.convert("RGB")
-
-    # Try generating vlm_1024 proxy cleanly (handles RAW/HEIC/orientation/ICC)
-    try:
-        vlm_path = ensure_proxy(db, config, asset_id, "vlm_1024")
-        with Image.open(vlm_path) as im:
-            return im.convert("RGB")
-    except Exception:
-        pass
+    cached_proxy = _find_cached_proxy_for_face_crop(config, asset_id, proxies)
+    if cached_proxy is not None:
+        try:
+            vips_img = pyvips.Image.new_from_file(str(cached_proxy), access="sequential")
+            return _crop_and_save_face_webp_vips(
+                vips_img,
+                bbox_x=bbox_x,
+                bbox_y=bbox_y,
+                bbox_w=bbox_w,
+                bbox_h=bbox_h,
+                target_path=target_path,
+            )
+        except Exception as exc:
+            logger.debug("pyvips face crop from proxy %s failed, falling back to Pillow: %s", cached_proxy, exc)
+            with Image.open(cached_proxy) as im:
+                return _crop_and_save_face_webp(
+                    im,
+                    bbox_x=bbox_x,
+                    bbox_y=bbox_y,
+                    bbox_w=bbox_w,
+                    bbox_h=bbox_h,
+                    target_path=target_path,
+                )
 
     if asset is None:
         raise FileNotFoundError(f"Asset {asset_id} not found for face crop")
@@ -960,10 +1053,39 @@ def _load_pil_for_asset_readonly(
     if not src_path.is_file():
         raise FileNotFoundError(f"Source file for asset {asset_id} not found: {src_path}")
 
+    # Fast zero-write decode via pyvips shrink-on-load (never decodes 40MP+ originals in Pillow)
+    try:
+        vips_img = _decode_to_vips_thumbnail(
+            src_path,
+            max_edge=1024,
+            media_type=str(asset["media_type"] or "photo"),
+            is_raw=bool(asset["is_raw"]),
+            tier="vlm_1024",
+            duration_ms=asset["duration_ms"],
+        )
+        return _crop_and_save_face_webp_vips(
+            vips_img,
+            bbox_x=bbox_x,
+            bbox_y=bbox_y,
+            bbox_w=bbox_w,
+            bbox_h=bbox_h,
+            target_path=target_path,
+        )
+    except Exception as exc:
+        logger.debug("pyvips shrink-on-load face crop for asset %d failed, falling back to Pillow: %s", asset_id, exc)
+
     fd = os.open(src_path, os.O_RDONLY)
     try:
         with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as im:
-            return im.convert("RGB")
+            oriented = ImageOps.exif_transpose(im)
+            return _crop_and_save_face_webp(
+                oriented,
+                bbox_x=bbox_x,
+                bbox_y=bbox_y,
+                bbox_w=bbox_w,
+                bbox_h=bbox_h,
+                target_path=target_path,
+            )
     finally:
         os.close(fd)
 
@@ -974,11 +1096,19 @@ def ensure_face_crop(
     face_id: int,
     *,
     source_image: Image.Image | None = None,
+    update_db: bool = True,
 ) -> Path:
     """Return existing 160x160 face crop WebP Path, or generate it atomically on demand.
 
-    Exported for `@api-builder`'s `GET /media/face/{face_id}` route.
+    Checks deterministic `CACHE_DIR/faces/<shard>/<face_id>.webp` FIRST on disk to avoid
+    SQLite read/write lock contention during concurrent UI loading.
+    Exported for `GET /media/face/{face_id}` and worker face/pet handlers.
     """
+    canonical_rel = _face_crop_rel_path(face_id)
+    canonical_path = config.cache_dir / canonical_rel
+    if canonical_path.is_file() and canonical_path.stat().st_size > 0:
+        return canonical_path
+
     with db.read_conn() as rconn:
         row = rconn.execute(
             """
@@ -991,43 +1121,60 @@ def ensure_face_crop(
     if row is None:
         raise ValueError(f"Face detection {face_id} not found")
 
-    rel = str(row["face_crop_rel_path"]) if row["face_crop_rel_path"] else _face_crop_rel_path(face_id)
-    cached_path = config.cache_dir / rel
-    if cached_path.is_file() and cached_path.stat().st_size > 0:
-        return cached_path
+    existing_rel = str(row["face_crop_rel_path"]) if row["face_crop_rel_path"] else ""
+    if existing_rel and existing_rel != canonical_rel:
+        custom_path = config.cache_dir / existing_rel
+        if custom_path.is_file() and custom_path.stat().st_size > 0:
+            return custom_path
 
     lock = _get_crop_lock(face_id)
     with lock:
-        if cached_path.is_file() and cached_path.stat().st_size > 0:
-            return cached_path
+        if canonical_path.is_file() and canonical_path.stat().st_size > 0:
+            return canonical_path
 
-        canonical_rel = _face_crop_rel_path(face_id)
-        target_path = config.cache_dir / canonical_rel
-        pil_img = (
-            source_image
-            if source_image is not None
-            else _load_pil_for_asset_readonly(db, config, int(row["asset_id"]))
-        )
-        _crop_and_save_face_webp(
-            pil_img,
-            bbox_x=float(row["bbox_x"]),
-            bbox_y=float(row["bbox_y"]),
-            bbox_w=float(row["bbox_w"]),
-            bbox_h=float(row["bbox_h"]),
-            target_path=target_path,
-        )
-
-        with db.write_tx() as wconn:
-            wconn.execute(
-                """
-                UPDATE face_detections
-                SET face_crop_rel_path = ?,
-                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                WHERE id = ?
-                """,
-                (canonical_rel, face_id),
+        if source_image is not None:
+            _crop_and_save_face_webp(
+                source_image,
+                bbox_x=float(row["bbox_x"]),
+                bbox_y=float(row["bbox_y"]),
+                bbox_w=float(row["bbox_w"]),
+                bbox_h=float(row["bbox_h"]),
+                target_path=canonical_path,
             )
-        return target_path
+        else:
+            _generate_face_crop_from_asset_readonly(
+                db,
+                config,
+                int(row["asset_id"]),
+                bbox_x=float(row["bbox_x"]),
+                bbox_y=float(row["bbox_y"]),
+                bbox_w=float(row["bbox_w"]),
+                bbox_h=float(row["bbox_h"]),
+                target_path=canonical_path,
+            )
+
+        if update_db and existing_rel != canonical_rel:
+            try:
+                with db.write_tx() as wconn:
+                    wconn.execute(
+                        """
+                        UPDATE face_detections
+                        SET face_crop_rel_path = ?,
+                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        WHERE id = ? AND (face_crop_rel_path IS NULL OR face_crop_rel_path != ?)
+                        """,
+                        (canonical_rel, face_id, canonical_rel),
+                    )
+            except sqlite3.OperationalError as exc:
+                if is_sqlite_lock_error(exc):
+                    logger.warning(
+                        "Skipped face_crop_rel_path DB update for face %d due to SQLite lock: %s",
+                        face_id,
+                        exc,
+                    )
+                else:
+                    raise
+        return canonical_path
 
 
 def _read_face_thresholds(db: Database) -> dict[str, Any]:
