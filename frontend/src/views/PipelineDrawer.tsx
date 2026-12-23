@@ -41,6 +41,7 @@ interface PipelineDrawerProps {
   onPauseAll: () => Promise<void> | void;
   onResumeAll: () => Promise<void> | void;
   onAccelerateCloudTagging?: () => void;
+  onOpenThermalSettings?: () => void;
 }
 
 const CANONICAL_LANES: Array<{ lane: LaneName; label: string; desc: string }> = [
@@ -186,8 +187,10 @@ export function PipelineDrawer({
   onPauseAll,
   onResumeAll,
   onAccelerateCloudTagging,
+  onOpenThermalSettings,
 }: PipelineDrawerProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [thermalActionError, setThermalActionError] = useState<string | null>(null);
   const [deadLetterOpen, setDeadLetterOpen] = useState(false);
   const [deadLetterJobs, setDeadLetterJobs] = useState<DeadLetterJobOut[]>([]);
   const [loadingDeadLetter, setLoadingDeadLetter] = useState(false);
@@ -342,6 +345,36 @@ export function PipelineDrawer({
     setBusyKey(key);
     try {
       await fn();
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const nextCpuGpuLimit = thermalStatus ? Math.min(95, thermalStatus.max_cpu_gpu_c + 5) : 95;
+  const canRaiseCpuGpuLimit = thermalStatus !== null && thermalStatus.max_cpu_gpu_c < 95;
+
+  const handleDisableThermalGuard = async () => {
+    setThermalActionError(null);
+    setBusyKey('thermal-disable');
+    try {
+      await apiClient.patchSettings({ thermal_guard_enabled: 'false' });
+      await onRefresh();
+    } catch (err) {
+      setThermalActionError(`Could not disable Thermal Guard: ${String(err)}`);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRaiseThermalLimit = async () => {
+    if (!canRaiseCpuGpuLimit) return;
+    setThermalActionError(null);
+    setBusyKey('thermal-raise');
+    try {
+      await apiClient.patchSettings({ thermal_max_cpu_gpu_c: String(nextCpuGpuLimit) });
+      await onRefresh();
+    } catch (err) {
+      setThermalActionError(`Could not raise limit: ${String(err)}`);
     } finally {
       setBusyKey(null);
     }
@@ -658,7 +691,7 @@ export function PipelineDrawer({
             <div
               data-testid="pipeline-thermal-banner"
               role="status"
-              className="border border-rose-500/50 bg-rose-500/12 p-3 mm-radius space-y-1 text-xs"
+              className="border border-rose-500/50 bg-rose-500/12 p-3 mm-radius space-y-2 text-xs"
             >
               <div className="flex items-start gap-2 font-semibold text-rose-300">
                 <Thermometer className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
@@ -666,8 +699,53 @@ export function PipelineDrawer({
               </div>
               <p className="text-[11px] text-[var(--mm-fg-muted)] pl-6 leading-snug">
                 Heavy background queues are paused to protect your laptop &amp; SSD and will
-                auto-resume once temperatures drop.
+                auto-resume once temperatures drop. You can also toggle or tune limits anytime in{' '}
+                {onOpenThermalSettings ? (
+                  <button
+                    type="button"
+                    data-testid="pipeline-thermal-settings-link"
+                    onClick={onOpenThermalSettings}
+                    className="font-medium text-rose-200 underline underline-offset-2 hover:text-white"
+                  >
+                    Settings → Performance
+                  </button>
+                ) : (
+                  <span className="font-medium text-[var(--mm-fg)]">Settings → Performance</span>
+                )}
+                .
               </p>
+              <div className="flex flex-wrap items-center gap-2 pl-6 pt-0.5">
+                <button
+                  type="button"
+                  data-testid="pipeline-thermal-raise-btn"
+                  disabled={busyKey !== null || !canRaiseCpuGpuLimit}
+                  onClick={() => void handleRaiseThermalLimit()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-rose-400/55 bg-rose-500/20 hover:bg-rose-500/30 text-rose-100 mm-radius transition-colors disabled:opacity-50"
+                >
+                  {busyKey === 'thermal-raise'
+                    ? 'Raising…'
+                    : canRaiseCpuGpuLimit
+                      ? `Raise Limit to ${nextCpuGpuLimit}°C`
+                      : 'Limit at 95°C Max'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="pipeline-thermal-disable-btn"
+                  disabled={busyKey !== null}
+                  onClick={() => void handleDisableThermalGuard()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-border)] hover:border-rose-400/60 bg-[var(--mm-bg)]/85 text-[var(--mm-fg)] hover:text-rose-200 mm-radius transition-colors disabled:opacity-50"
+                >
+                  {busyKey === 'thermal-disable' ? 'Turning Off…' : 'Turn Off Thermal Guard'}
+                </button>
+              </div>
+              {thermalActionError && (
+                <p
+                  data-testid="pipeline-thermal-action-error"
+                  className="text-[11px] text-rose-300 pl-6"
+                >
+                  {thermalActionError}
+                </p>
+              )}
             </div>
           )}
 

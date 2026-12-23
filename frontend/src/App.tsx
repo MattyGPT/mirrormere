@@ -1078,6 +1078,11 @@ function MirrormereShell() {
             syncExecute: false,
           });
         }}
+        onOpenThermalSettings={() => {
+          setPipelineOpen(false);
+          setSettingsInitialTab(4);
+          setSettingsOpen(true);
+        }}
       />
 
       <SettingsView

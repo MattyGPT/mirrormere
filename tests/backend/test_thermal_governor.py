@@ -197,7 +197,11 @@ def test_cpu_gpu_hysteresis_pauses_and_resumes_without_unpausing_user_paused_lan
         with db.write_tx() as wconn:
             jobs_q.pause_lane(wconn, "ocr_cpu")
 
-        current_snap = [ThermalSnapshot(cpu_temp_c=65.0, gpu_temp_c=60.0, nvme_temp_c=40.0, max_compute_temp_c=65.0)]
+        current_snap = [
+            ThermalSnapshot(
+                cpu_temp_c=65.0, gpu_temp_c=60.0, nvme_temp_c=40.0, max_compute_temp_c=65.0
+            )
+        ]
         sup = WorkerSupervisor(
             db,
             cfg,
@@ -207,19 +211,33 @@ def test_cpu_gpu_hysteresis_pauses_and_resumes_without_unpausing_user_paused_lan
             thermal_provider=lambda: current_snap[0],
         )
 
-        # Normal state at 65°C
+        # Normal state at 65°C and at 78°C (below 79°C warm margin for 85°C default ceiling)
         st0 = sup.check_thermals_once(now=10.0)
         assert st0.state == "normal"
+        assert st0.max_cpu_gpu_c == 85
+        assert st0.resume_cpu_gpu_c == 77
         assert st0.paused_lanes == []
 
-        # Cross 78°C ceiling -> throttled; pauses running heavy lanes but NOT ui_urgent/thumbs/ingest_fast
         current_snap[0] = ThermalSnapshot(
-            cpu_temp_c=79.0, gpu_temp_c=71.0, nvme_temp_c=42.0, max_compute_temp_c=79.0
+            cpu_temp_c=78.0, gpu_temp_c=70.0, nvme_temp_c=41.0, max_compute_temp_c=78.0
         )
-        st1 = sup.check_thermals_once(now=15.0)
+        st_boost_ok = sup.check_thermals_once(now=12.0)
+        assert st_boost_ok.state == "normal"
+        assert st_boost_ok.paused_lanes == []
+
+        # 1st reading >= 85°C ceiling -> debounced to warm (does NOT hard-pause queues on a single blip)
+        current_snap[0] = ThermalSnapshot(
+            cpu_temp_c=86.0, gpu_temp_c=74.0, nvme_temp_c=42.0, max_compute_temp_c=86.0
+        )
+        st_tick1 = sup.check_thermals_once(now=15.0)
+        assert st_tick1.state == "warm"
+        assert st_tick1.paused_lanes == []
+
+        # 2nd consecutive reading >= 85°C ceiling -> throttled; pauses running heavy lanes but NOT ui_urgent/thumbs/ingest_fast
+        st1 = sup.check_thermals_once(now=20.0)
         assert st1.state == "throttled"
-        assert "79°C" in (st1.reason or "")
-        assert "70°C" in (st1.reason or "")
+        assert "86°C" in (st1.reason or "")
+        assert "77°C" in (st1.reason or "")
         assert "ocr_cpu" not in st1.paused_lanes  # Was already manually paused!
         expected_thermal_paused = sorted(set(THERMAL_GOVERNED_LANES) - {"ocr_cpu"})
         assert st1.paused_lanes == expected_thermal_paused
@@ -235,19 +253,19 @@ def test_cpu_gpu_hysteresis_pauses_and_resumes_without_unpausing_user_paused_lan
         for lane in THERMAL_GOVERNED_LANES:
             assert states[lane] == "paused_user"
 
-        # Cool to 74°C -> still inside hysteresis band (> 70°C), MUST stay throttled!
+        # Cool to 81°C -> still inside hysteresis band (> 77°C), MUST stay throttled!
         current_snap[0] = ThermalSnapshot(
-            cpu_temp_c=74.0, gpu_temp_c=68.0, nvme_temp_c=42.0, max_compute_temp_c=74.0
+            cpu_temp_c=81.0, gpu_temp_c=72.0, nvme_temp_c=42.0, max_compute_temp_c=81.0
         )
-        st2 = sup.check_thermals_once(now=20.0)
+        st2 = sup.check_thermals_once(now=25.0)
         assert st2.state == "throttled"
         assert st2.paused_lanes == expected_thermal_paused
 
-        # Cool to 70°C (<= 78 - 8) -> exits throttled, auto-resumes thermal-paused lanes ONLY!
+        # Cool to 77°C (<= 85 - 8) -> exits throttled, auto-resumes thermal-paused lanes ONLY!
         current_snap[0] = ThermalSnapshot(
-            cpu_temp_c=70.0, gpu_temp_c=65.0, nvme_temp_c=40.0, max_compute_temp_c=70.0
+            cpu_temp_c=77.0, gpu_temp_c=68.0, nvme_temp_c=40.0, max_compute_temp_c=77.0
         )
-        st3 = sup.check_thermals_once(now=25.0)
+        st3 = sup.check_thermals_once(now=30.0)
         assert st3.state == "normal"
         assert st3.paused_lanes == []
 
@@ -259,6 +277,72 @@ def test_cpu_gpu_hysteresis_pauses_and_resumes_without_unpausing_user_paused_lan
         for lane in expected_thermal_paused:
             assert states_after[lane] == "running"
         assert states_after["ocr_cpu"] == "paused_user"  # User manual pause preserved!
+    finally:
+        db.close()
+
+
+def test_cpu_gpu_single_spike_debounce_and_raise_limit_immediate_resume(
+    tmp_path: Path,
+) -> None:
+    db, cfg = _make_env(tmp_path)
+    try:
+        # Pure evaluation debounce check: 1 hot tick stays warm; 2 consecutive hot ticks throttle
+        hot_snap = ThermalSnapshot(
+            cpu_temp_c=87.0, gpu_temp_c=70.0, nvme_temp_c=42.0, max_compute_temp_c=87.0
+        )
+        assert evaluate_thermal_state(hot_snap, compute_hot_ticks=1)[0] == "warm"
+        assert evaluate_thermal_state(hot_snap, compute_hot_ticks=2)[0] == "throttled"
+
+        current_snap = [hot_snap]
+        sup = WorkerSupervisor(
+            db,
+            cfg,
+            enable_watchers=False,
+            apply_nice=False,
+            health_provider=lambda: _ac_health(on_ac=True),
+            thermal_provider=lambda: current_snap[0],
+        )
+
+        # Brief 1-tick Ryzen turbo spike (87°C) followed by 74°C NEVER pauses lanes
+        st_spike1 = sup.check_thermals_once(now=10.0)
+        assert st_spike1.state == "warm"
+        assert st_spike1.paused_lanes == []
+
+        current_snap[0] = ThermalSnapshot(
+            cpu_temp_c=74.0, gpu_temp_c=65.0, nvme_temp_c=42.0, max_compute_temp_c=74.0
+        )
+        st_cool = sup.check_thermals_once(now=15.0)
+        assert st_cool.state == "normal"
+        assert st_cool.paused_lanes == []
+
+        # Another isolated 87°C spike still debounces because streak reset to 0
+        current_snap[0] = hot_snap
+        st_spike2 = sup.check_thermals_once(now=20.0)
+        assert st_spike2.state == "warm"
+        assert st_spike2.paused_lanes == []
+
+        # Sustained 2nd consecutive tick at 87°C enters throttled & pauses heavy lanes
+        st_sustained = sup.check_thermals_once(now=25.0)
+        assert st_sustained.state == "throttled"
+        assert sorted(st_sustained.paused_lanes) == sorted(THERMAL_GOVERNED_LANES)
+
+        # Raising thermal_max_cpu_gpu_c from 85 -> 90 immediately clears throttled hold & resumes lanes!
+        with db.write_tx() as wconn:
+            settings_q.patch_settings(wconn, {"thermal_max_cpu_gpu_c": "90"})
+        assert sup.reload_settings_if_changed() is True
+        assert sup.runtime_config.thermal_max_cpu_gpu_c == 90
+        assert sup.thermal_state == "warm"  # 87°C >= 90 - 6 = 84°C warm zone, not throttled
+        assert sup.last_thermal_status is not None
+        assert sup.last_thermal_status.max_cpu_gpu_c == 90
+        assert sup.last_thermal_status.resume_cpu_gpu_c == 82
+        assert sup.last_thermal_status.paused_lanes == []
+
+        with db.read_conn() as rconn:
+            for lane in THERMAL_GOVERNED_LANES:
+                row = rconn.execute(
+                    "SELECT state FROM pipeline_lanes WHERE lane = ?", (lane,)
+                ).fetchone()
+                assert str(row["state"]) == "running"
     finally:
         db.close()
 
@@ -318,28 +402,28 @@ def test_nvme_ssd_protection_pauses_even_when_cpu_is_cool_and_resumes_at_52c(
 
         # Dual-sensor hysteresis: if BOTH CPU and SSD were hot, stays throttled until BOTH cool
         st_both, _ = evaluate_thermal_state(
-            ThermalSnapshot(cpu_temp_c=80.0, nvme_temp_c=60.0, max_compute_temp_c=80.0),
+            ThermalSnapshot(cpu_temp_c=87.0, nvme_temp_c=60.0, max_compute_temp_c=87.0),
             previous_state="normal",
             guard_enabled=True,
-            max_cpu_gpu_c=78,
+            max_cpu_gpu_c=85,
             max_nvme_c=58,
         )
         assert st_both == "throttled"
-        # CPU cooled to 68°C, SSD still 54°C (> 52°C) -> stays throttled
+        # CPU cooled to 75°C, SSD still 54°C (> 52°C) -> stays throttled
         st_still, _ = evaluate_thermal_state(
-            ThermalSnapshot(cpu_temp_c=68.0, nvme_temp_c=54.0, max_compute_temp_c=68.0),
+            ThermalSnapshot(cpu_temp_c=75.0, nvme_temp_c=54.0, max_compute_temp_c=75.0),
             previous_state="throttled",
             guard_enabled=True,
-            max_cpu_gpu_c=78,
+            max_cpu_gpu_c=85,
             max_nvme_c=58,
         )
         assert st_still == "throttled"
-        # Both cooled (CPU 68°C <= 70, SSD 51°C <= 52) -> normal
+        # Both cooled (CPU 75°C <= 77, SSD 51°C <= 52) -> normal
         st_clear, _ = evaluate_thermal_state(
-            ThermalSnapshot(cpu_temp_c=68.0, nvme_temp_c=51.0, max_compute_temp_c=68.0),
+            ThermalSnapshot(cpu_temp_c=75.0, nvme_temp_c=51.0, max_compute_temp_c=75.0),
             previous_state="throttled",
             guard_enabled=True,
-            max_cpu_gpu_c=78,
+            max_cpu_gpu_c=85,
             max_nvme_c=58,
         )
         assert st_clear == "normal"
@@ -382,9 +466,9 @@ def test_warm_zone_drops_adaptive_cpu_boost_and_doubles_vlm_cooldown(tmp_path: P
         assert sup.reconcile_adaptive_scaling_once(now=100.0)["face_cpu"] == 6
         assert sup.effective_vlm_cooldown_seconds() == 3.0
 
-        # Enter warm zone (72°C = 78 - 6) -> IMMEDIATELY drops CPU boost to baseline 2 & doubles VLM cooldown to 6.0s
+        # Enter warm zone (80°C >= 85 - 6 = 79°C) -> IMMEDIATELY drops CPU boost to baseline 2 & doubles VLM cooldown to 6.0s
         current_snap[0] = ThermalSnapshot(
-            cpu_temp_c=73.0, gpu_temp_c=66.0, nvme_temp_c=44.0, max_compute_temp_c=73.0
+            cpu_temp_c=80.0, gpu_temp_c=72.0, nvme_temp_c=44.0, max_compute_temp_c=80.0
         )
         now_box[0] = 105.0
         st_warm = sup.check_thermals_once(now=105.0)
@@ -537,20 +621,20 @@ def test_settings_api_thermal_validation_and_pipeline_status_telemetry(tmp_path:
             csrf = boot.json()["csrf_token"]
             headers = {"X-Mirrormere-CSRF": csrf}
 
-            # Default settings appear cleanly in GET /api/settings
+            # Default settings appear cleanly in GET /api/settings (default CPU/GPU ceiling is 85°C)
             res_get = client.get("/api/settings")
             assert res_get.status_code == 200
             body = res_get.json()
             assert body["settings"]["thermal_guard_enabled"] == "true"
-            assert body["settings"]["thermal_max_cpu_gpu_c"] == "78"
+            assert body["settings"]["thermal_max_cpu_gpu_c"] == "85"
             assert body["settings"]["thermal_max_nvme_c"] == "58"
             assert body["settings"]["vlm_cooldown_seconds"] == "3.0"
             v0 = body["settings_version"]
 
-            # Reject out-of-range values with HTTP 400
+            # Reject out-of-range values with HTTP 400 (allowed CPU/GPU range is 60-95°C)
             for bad_patch in (
                 {"thermal_max_cpu_gpu_c": "59"},
-                {"thermal_max_cpu_gpu_c": "91"},
+                {"thermal_max_cpu_gpu_c": "96"},
                 {"thermal_max_cpu_gpu_c": "75.5"},
                 {"thermal_max_nvme_c": "44"},
                 {"thermal_max_nvme_c": "71"},
@@ -561,7 +645,18 @@ def test_settings_api_thermal_validation_and_pipeline_status_telemetry(tmp_path:
                 bad = client.patch("/api/settings", json={"updates": bad_patch}, headers=headers)
                 assert bad.status_code == 400, f"Expected 400 for {bad_patch}, got {bad.status_code}"
 
-            # Valid PATCH persists & bumps settings_version
+            # Upper ceiling 95°C is accepted cleanly
+            max_ok = client.patch(
+                "/api/settings",
+                json={"updates": {"thermal_max_cpu_gpu_c": "95"}},
+                headers=headers,
+            )
+            assert max_ok.status_code == 200
+            assert max_ok.json()["settings"]["thermal_max_cpu_gpu_c"] == "95"
+            v1 = max_ok.json()["settings_version"]
+            assert v1 == v0 + 1
+
+            # Valid PATCH persists custom user value & bumps settings_version (not overwritten by default 85)
             ok = client.patch(
                 "/api/settings",
                 json={
@@ -576,10 +671,11 @@ def test_settings_api_thermal_validation_and_pipeline_status_telemetry(tmp_path:
             )
             assert ok.status_code == 200
             patched = ok.json()
-            assert patched["settings_version"] == v0 + 1
+            assert patched["settings_version"] == v1 + 1
             assert patched["settings"]["thermal_max_cpu_gpu_c"] == "80"
             assert patched["settings"]["thermal_max_nvme_c"] == "56"
             assert patched["settings"]["vlm_cooldown_seconds"] == "4.5"
+            assert client.get("/api/settings").json()["settings"]["thermal_max_cpu_gpu_c"] == "80"
 
             # Publish thermal telemetry via supervisor and inspect GET /api/pipeline/status
             sup = WorkerSupervisor(

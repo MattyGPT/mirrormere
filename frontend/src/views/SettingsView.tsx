@@ -499,8 +499,8 @@ export function SettingsView({
   const pauseOnBattery = boolSetting(settings, 'pause_on_battery', true);
   const thermalGuardEnabled = boolSetting(settings, 'thermal_guard_enabled', true);
   const thermalMaxCpuGpu = Math.min(
-    90,
-    Math.max(60, Math.round(Number(strSetting(settings, 'thermal_max_cpu_gpu_c', '78')) || 78)),
+    95,
+    Math.max(60, Math.round(Number(strSetting(settings, 'thermal_max_cpu_gpu_c', '85')) || 85)),
   );
   const thermalMaxNvme = Math.min(
     70,
@@ -2584,7 +2584,7 @@ export function SettingsView({
                           <input
                             type="range"
                             min={60}
-                            max={90}
+                            max={95}
                             step={1}
                             value={thermalMaxCpuGpu}
                             disabled={!thermalGuardEnabled}

@@ -131,10 +131,10 @@ def expand_setting_aliases(updates: dict[str, str]) -> dict[str, str]:
                 raise ValueError
         except ValueError as exc:
             raise ValueError(
-                "thermal_max_cpu_gpu_c must be an integer between 60 and 90"
+                "thermal_max_cpu_gpu_c must be an integer between 60 and 95"
             ) from exc
-        if not (60 <= int_cpu_gpu <= 90):
-            raise ValueError("thermal_max_cpu_gpu_c must be an integer between 60 and 90")
+        if not (60 <= int_cpu_gpu <= 95):
+            raise ValueError("thermal_max_cpu_gpu_c must be an integer between 60 and 95")
         expanded["thermal_max_cpu_gpu_c"] = str(int_cpu_gpu)
 
     if "thermal_max_nvme_c" in expanded:
@@ -216,7 +216,7 @@ def mirror_setting_aliases(raw_settings: dict[str, str]) -> dict[str, str]:
     mirrored.setdefault("cloud_tag_model", "gemini-3.8-flash")
     mirrored.setdefault("cloud_concurrency", "4")
     mirrored.setdefault("thermal_guard_enabled", "true")
-    mirrored.setdefault("thermal_max_cpu_gpu_c", "78")
+    mirrored.setdefault("thermal_max_cpu_gpu_c", "85")
     mirrored.setdefault("thermal_max_nvme_c", "58")
     mirrored.setdefault("vlm_cooldown_seconds", "3.0")
 

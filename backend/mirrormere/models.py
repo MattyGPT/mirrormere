@@ -506,8 +506,8 @@ class ThermalStatusOut(BaseModel):
     gpu_temp_c: float | None = None
     nvme_temp_c: float | None = None
     max_compute_temp_c: float | None = None
-    max_cpu_gpu_c: int = 78
-    resume_cpu_gpu_c: int = 70
+    max_cpu_gpu_c: int = 85
+    resume_cpu_gpu_c: int = 77
     max_nvme_c: int = 58
     resume_nvme_c: int = 52
     vlm_cooldown_seconds: float = 3.0

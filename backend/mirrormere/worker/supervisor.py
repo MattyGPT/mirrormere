@@ -67,7 +67,10 @@ BATTERY_GOVERNED_LANES: tuple[str, ...] = (
 _BATTERY_PAUSED_LANES: tuple[str, ...] = BATTERY_GOVERNED_LANES
 THERMAL_GOVERNED_LANES: tuple[str, ...] = BATTERY_GOVERNED_LANES
 
+THERMAL_DEFAULT_MAX_CPU_GPU_C = 85
+THERMAL_MAX_CPU_GPU_CEILING_C = 95
 THERMAL_CPU_GPU_HYSTERESIS_C = 8
+THERMAL_CPU_GPU_DEBOUNCE_TICKS = 2
 THERMAL_NVME_HYSTERESIS_C = 6
 THERMAL_WARM_MARGIN_C = 6
 THERMAL_QUIET_MIN_VLM_COOLDOWN_S = 6.0
@@ -163,10 +166,12 @@ def evaluate_thermal_state(
     *,
     previous_state: ThermalStateValue = "normal",
     guard_enabled: bool = True,
-    max_cpu_gpu_c: int = 78,
+    max_cpu_gpu_c: int = THERMAL_DEFAULT_MAX_CPU_GPU_C,
     max_nvme_c: int = 58,
+    compute_hot_ticks: int | None = None,
+    required_compute_hot_ticks: int = THERMAL_CPU_GPU_DEBOUNCE_TICKS,
 ) -> tuple[ThermalStateValue, str | None]:
-    """Evaluate thermal governor state (`normal` | `warm` | `throttled`) with hysteresis."""
+    """Evaluate thermal governor state (`normal` | `warm` | `throttled`) with hysteresis and CPU/GPU spike debounce."""
     if not guard_enabled:
         return "normal", None
 
@@ -178,7 +183,16 @@ def evaluate_thermal_state(
     compute_temp = snapshot.max_compute_temp_c
     nvme_temp = snapshot.nvme_temp_c
 
-    compute_hot = compute_temp is not None and compute_temp >= float(max_cpu_gpu_c)
+    compute_hot_raw = compute_temp is not None and compute_temp >= float(max_cpu_gpu_c)
+    min_ticks = max(1, int(required_compute_hot_ticks))
+    effective_hot_ticks = (
+        (min_ticks if compute_hot_raw else 0)
+        if compute_hot_ticks is None
+        else max(0, int(compute_hot_ticks))
+    )
+    compute_hot = compute_hot_raw and (
+        previous_state == "throttled" or effective_hot_ticks >= min_ticks
+    )
     nvme_hot = nvme_temp is not None and nvme_temp >= float(max_nvme_c)
 
     compute_still_cooling = (
@@ -346,7 +360,7 @@ class WorkerRuntimeConfig:
     pause_on_battery: bool = True
     offline_mode: bool = False
     thermal_guard_enabled: bool = True
-    thermal_max_cpu_gpu_c: int = 78
+    thermal_max_cpu_gpu_c: int = THERMAL_DEFAULT_MAX_CPU_GPU_C
     thermal_max_nvme_c: int = 58
     vlm_cooldown_seconds: float = 3.0
     lane_concurrencies: dict[str, int] = field(default_factory=dict)
@@ -505,6 +519,7 @@ class WorkerSupervisor:
         self._thermal_state: ThermalStateValue = "normal"
         self._thermal_reason: str | None = None
         self._thermal_paused_lanes: set[str] = set()
+        self._thermal_compute_hot_streak: int = 0
         self.last_system_health: SystemHealthOut | None = None
         self.last_thermal_snapshot: ThermalSnapshot | None = None
         self.last_thermal_status: ThermalStatusOut | None = None
@@ -659,12 +674,23 @@ class WorkerSupervisor:
         with self._state_lock:
             cfg = self._runtime_config
             prev_state = self._thermal_state
+            if not cfg.thermal_guard_enabled:
+                self._thermal_compute_hot_streak = 0
+            elif (
+                snapshot.max_compute_temp_c is not None
+                and snapshot.max_compute_temp_c >= float(cfg.thermal_max_cpu_gpu_c)
+            ):
+                self._thermal_compute_hot_streak += 1
+            else:
+                self._thermal_compute_hot_streak = 0
+
             new_state, reason = evaluate_thermal_state(
                 snapshot,
                 previous_state=prev_state,
                 guard_enabled=cfg.thermal_guard_enabled,
                 max_cpu_gpu_c=cfg.thermal_max_cpu_gpu_c,
                 max_nvme_c=cfg.thermal_max_nvme_c,
+                compute_hot_ticks=self._thermal_compute_hot_streak,
             )
             self.last_thermal_snapshot = snapshot
             self._thermal_state = new_state
@@ -914,18 +940,20 @@ class WorkerSupervisor:
                 thermal_max_cpu_gpu_c = max(
                     60,
                     min(
-                        90,
+                        THERMAL_MAX_CPU_GPU_CEILING_C,
                         int(
                             float(
                                 _read_setting_with_aliases(
-                                    rconn, ("thermal_max_cpu_gpu_c",), "78"
+                                    rconn,
+                                    ("thermal_max_cpu_gpu_c",),
+                                    str(THERMAL_DEFAULT_MAX_CPU_GPU_C),
                                 ).strip()
                             )
                         ),
                     ),
                 )
             except ValueError:
-                thermal_max_cpu_gpu_c = 78
+                thermal_max_cpu_gpu_c = THERMAL_DEFAULT_MAX_CPU_GPU_C
             try:
                 thermal_max_nvme_c = max(
                     45,
@@ -1258,7 +1286,9 @@ class WorkerSupervisor:
             quiet_mode = new_cfg.performance_profile.strip().lower() == "quiet"
 
             if not new_cfg.thermal_guard_enabled and (
-                self._thermal_state != "normal" or self._thermal_paused_lanes
+                self._thermal_state != "normal"
+                or self._thermal_paused_lanes
+                or self._thermal_compute_hot_streak > 0
             ):
                 to_resume = sorted(self._thermal_paused_lanes - self._battery_paused_lanes)
                 if to_resume:
@@ -1300,12 +1330,86 @@ class WorkerSupervisor:
                     )
                     new_cfg = self._runtime_config
                 self._thermal_paused_lanes.clear()
+                self._thermal_compute_hot_streak = 0
                 self._thermal_state = "normal"
                 self._thermal_reason = None
                 thermal_status_to_publish = self._build_thermal_status_locked(
                     self.last_thermal_snapshot
                 )
                 self.last_thermal_status = thermal_status_to_publish
+            elif new_cfg.thermal_guard_enabled and (
+                new_cfg.thermal_guard_enabled != old_cfg.thermal_guard_enabled
+                or new_cfg.thermal_max_cpu_gpu_c != old_cfg.thermal_max_cpu_gpu_c
+                or new_cfg.thermal_max_nvme_c != old_cfg.thermal_max_nvme_c
+                or new_cfg.vlm_cooldown_seconds != old_cfg.vlm_cooldown_seconds
+            ):
+                limits_raised = (
+                    new_cfg.thermal_max_cpu_gpu_c > old_cfg.thermal_max_cpu_gpu_c
+                    or new_cfg.thermal_max_nvme_c > old_cfg.thermal_max_nvme_c
+                )
+                if (
+                    self._thermal_state == "throttled"
+                    and limits_raised
+                    and self.last_thermal_snapshot is not None
+                ):
+                    reeval_state, reeval_reason = evaluate_thermal_state(
+                        self.last_thermal_snapshot,
+                        previous_state="normal",
+                        guard_enabled=True,
+                        max_cpu_gpu_c=new_cfg.thermal_max_cpu_gpu_c,
+                        max_nvme_c=new_cfg.thermal_max_nvme_c,
+                    )
+                    self._thermal_state = reeval_state
+                    self._thermal_reason = reeval_reason
+                    if reeval_state != "throttled":
+                        self._thermal_compute_hot_streak = 0
+                        to_resume = sorted(
+                            self._thermal_paused_lanes - self._battery_paused_lanes
+                        )
+                        if to_resume:
+                            with self.db.write_tx() as wconn:
+                                for lane in to_resume:
+                                    wconn.execute(
+                                        """
+                                        UPDATE pipeline_lanes
+                                        SET state = 'running',
+                                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                                        WHERE lane = ? AND state = 'paused_user'
+                                        """,
+                                        (lane,),
+                                    )
+                            updated_states = dict(new_cfg.lane_states)
+                            for lane in to_resume:
+                                if updated_states.get(lane) == "paused_user":
+                                    updated_states[lane] = "running"
+                            self._runtime_config = WorkerRuntimeConfig(
+                                settings_version=new_cfg.settings_version,
+                                llama_base_url=new_cfg.llama_base_url,
+                                vlm_backfill_policy=new_cfg.vlm_backfill_policy,
+                                vlm_pinned_model=new_cfg.vlm_pinned_model,
+                                vlm_allow_model_swap=new_cfg.vlm_allow_model_swap,
+                                vlm_yield_on_busy=new_cfg.vlm_yield_on_busy,
+                                vlm_missing_gps_fallback=new_cfg.vlm_missing_gps_fallback,
+                                proxy_cache_max_gib=new_cfg.proxy_cache_max_gib,
+                                face_cpu_threads=new_cfg.face_cpu_threads,
+                                performance_profile=new_cfg.performance_profile,
+                                pause_on_battery=new_cfg.pause_on_battery,
+                                offline_mode=new_cfg.offline_mode,
+                                thermal_guard_enabled=new_cfg.thermal_guard_enabled,
+                                thermal_max_cpu_gpu_c=new_cfg.thermal_max_cpu_gpu_c,
+                                thermal_max_nvme_c=new_cfg.thermal_max_nvme_c,
+                                vlm_cooldown_seconds=new_cfg.vlm_cooldown_seconds,
+                                lane_concurrencies=new_cfg.lane_concurrencies,
+                                lane_states=updated_states,
+                                manual_lane_overrides=new_cfg.manual_lane_overrides,
+                            )
+                            new_cfg = self._runtime_config
+                        self._thermal_paused_lanes.clear()
+                if self.last_thermal_status is not None or self.last_thermal_snapshot is not None:
+                    thermal_status_to_publish = self._build_thermal_status_locked(
+                        self.last_thermal_snapshot
+                    )
+                    self.last_thermal_status = thermal_status_to_publish
 
             effective_changed = False
             for lane in self.lanes:
@@ -1549,6 +1653,7 @@ class WorkerSupervisor:
         with self._state_lock:
             to_resume = sorted(self._thermal_paused_lanes - self._battery_paused_lanes)
             self._thermal_paused_lanes.clear()
+            self._thermal_compute_hot_streak = 0
             self._thermal_state = "normal"
             self._thermal_reason = None
         if to_resume:

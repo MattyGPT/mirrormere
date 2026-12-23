@@ -93,8 +93,8 @@ describe('Thermal Governor UI (PipelineDrawer & SettingsView)', () => {
         gpu_temp_c: null,
         nvme_temp_c: 44.1,
         max_compute_temp_c: 67.2,
-        max_cpu_gpu_c: 78,
-        resume_cpu_gpu_c: 70,
+        max_cpu_gpu_c: 85,
+        resume_cpu_gpu_c: 77,
         max_nvme_c: 58,
         resume_nvme_c: 52,
         vlm_cooldown_seconds: 3.0,
@@ -130,12 +130,12 @@ describe('Thermal Governor UI (PipelineDrawer & SettingsView)', () => {
       thermal_status: {
         guard_enabled: true,
         state: 'warm',
-        cpu_temp_c: 73.0,
-        gpu_temp_c: 70.0,
+        cpu_temp_c: 80.0,
+        gpu_temp_c: 74.0,
         nvme_temp_c: null,
-        max_compute_temp_c: 73.0,
-        max_cpu_gpu_c: 78,
-        resume_cpu_gpu_c: 70,
+        max_compute_temp_c: 80.0,
+        max_cpu_gpu_c: 85,
+        resume_cpu_gpu_c: 77,
         max_nvme_c: 58,
         resume_nvme_c: 52,
         vlm_cooldown_seconds: 3.0,
@@ -160,7 +160,7 @@ describe('Thermal Governor UI (PipelineDrawer & SettingsView)', () => {
     );
 
     const readout = screen.getByTestId('pipeline-thermal-readout');
-    expect(readout).toHaveTextContent('CPU/GPU 73°C');
+    expect(readout).toHaveTextContent('CPU/GPU 80°C');
     expect(readout).not.toHaveTextContent('SSD');
     expect(readout.className).toContain('text-amber-400');
     expect(screen.getByTestId('pipeline-thermal-warm-indicator')).toHaveTextContent(
@@ -219,8 +219,8 @@ describe('Thermal Governor UI (PipelineDrawer & SettingsView)', () => {
         gpu_temp_c: 60.0,
         nvme_temp_c: 59.0,
         max_compute_temp_c: 65.0,
-        max_cpu_gpu_c: 78,
-        resume_cpu_gpu_c: 70,
+        max_cpu_gpu_c: 85,
+        resume_cpu_gpu_c: 77,
         max_nvme_c: 58,
         resume_nvme_c: 52,
         vlm_cooldown_seconds: 3.0,
@@ -262,6 +262,111 @@ describe('Thermal Governor UI (PipelineDrawer & SettingsView)', () => {
     expect(within(ocrCard).getByText('Paused')).toBeInTheDocument();
   });
 
+  it('Cooling Down banner quick actions raise CPU/GPU limit (capped at 95°C), turn off Thermal Guard, and open Settings → Performance', async () => {
+    const patchSpy = vi
+      .spyOn(apiClient, 'patchSettings')
+      .mockImplementation(async (updates) => ({ settings_version: 9, settings: updates }));
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    const onOpenThermalSettings = vi.fn();
+
+    const makeThrottledStatus = (maxCpuGpu: number) =>
+      buildStatus({
+        thermal_status: {
+          guard_enabled: true,
+          state: 'throttled',
+          cpu_temp_c: 86.0,
+          gpu_temp_c: 72.0,
+          nvme_temp_c: 44.0,
+          max_compute_temp_c: 86.0,
+          max_cpu_gpu_c: maxCpuGpu,
+          resume_cpu_gpu_c: maxCpuGpu - 8,
+          max_nvme_c: 58,
+          resume_nvme_c: 52,
+          vlm_cooldown_seconds: 3.0,
+          effective_vlm_cooldown_seconds: 3.0,
+          paused_lanes: ['face_cpu', 'vlm_local'],
+          reason: `Cooling down — CPU/GPU 86°C (resumes at ${maxCpuGpu - 8}°C)`,
+          captured_at: '2026-12-23T12:00:00Z',
+        },
+      });
+
+    const { rerender } = render(
+      <PipelineDrawer
+        open
+        status={makeThrottledStatus(85)}
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+        onOpenThermalSettings={onOpenThermalSettings}
+      />,
+    );
+
+    const banner = screen.getByTestId('pipeline-thermal-banner');
+    expect(banner).toHaveTextContent('Settings → Performance');
+
+    // Click Raise Limit to 90°C
+    const raiseBtn = screen.getByTestId('pipeline-thermal-raise-btn');
+    expect(raiseBtn).toHaveTextContent('Raise Limit to 90°C');
+    fireEvent.click(raiseBtn);
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith({ thermal_max_cpu_gpu_c: '90' });
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+    });
+
+    // Click Turn Off Thermal Guard
+    const disableBtn = screen.getByTestId('pipeline-thermal-disable-btn');
+    expect(disableBtn).toHaveTextContent('Turn Off Thermal Guard');
+    fireEvent.click(disableBtn);
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith({ thermal_guard_enabled: 'false' });
+      expect(onRefresh).toHaveBeenCalledTimes(2);
+    });
+
+    // Click Settings → Performance helper link
+    fireEvent.click(screen.getByTestId('pipeline-thermal-settings-link'));
+    expect(onOpenThermalSettings).toHaveBeenCalledTimes(1);
+
+    // Cap at 95°C when current limit is 92°C
+    rerender(
+      <PipelineDrawer
+        open
+        status={makeThrottledStatus(92)}
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+      />,
+    );
+    const cappedRaiseBtn = screen.getByTestId('pipeline-thermal-raise-btn');
+    expect(cappedRaiseBtn).toHaveTextContent('Raise Limit to 95°C');
+    fireEvent.click(cappedRaiseBtn);
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith({ thermal_max_cpu_gpu_c: '95' });
+    });
+
+    // Disabled when already at 95°C max
+    rerender(
+      <PipelineDrawer
+        open
+        status={makeThrottledStatus(95)}
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+      />,
+    );
+    const maxBtn = screen.getByTestId('pipeline-thermal-raise-btn');
+    expect(maxBtn).toBeDisabled();
+    expect(maxBtn).toHaveTextContent('Limit at 95°C Max');
+  });
+
   it('SettingsView Performance tab renders and persists Thermal Protection & SSD Safety controls', async () => {
     vi.spyOn(apiClient, 'getSettings').mockResolvedValue({
       settings_version: 7,
@@ -269,7 +374,7 @@ describe('Thermal Governor UI (PipelineDrawer & SettingsView)', () => {
         performance_profile: 'auto',
         pause_on_battery: 'true',
         thermal_guard_enabled: 'true',
-        thermal_max_cpu_gpu_c: '78',
+        thermal_max_cpu_gpu_c: '85',
         thermal_max_nvme_c: '58',
         vlm_cooldown_seconds: '3.0',
       },
@@ -310,16 +415,20 @@ describe('Thermal Governor UI (PipelineDrawer & SettingsView)', () => {
 
     const thermalSection = await screen.findByTestId('settings-thermal-section');
     expect(thermalSection).toHaveTextContent('Thermal Protection & SSD Safety');
-    expect(thermalSection).toHaveTextContent('auto-resumes once cooled to 70°C');
+    expect(thermalSection).toHaveTextContent('auto-resumes once cooled to 77°C');
     expect(thermalSection).toHaveTextContent('auto-resuming at 52°C');
-    expect(screen.getByTestId('thermal-max-cpu-gpu-value')).toHaveTextContent('78°C');
+    expect(screen.getByTestId('thermal-max-cpu-gpu-value')).toHaveTextContent('85°C');
     expect(screen.getByTestId('thermal-max-nvme-value')).toHaveTextContent('58°C');
     expect(screen.getByTestId('vlm-cooldown-seconds-value')).toHaveTextContent('3.0s');
 
-    // Change CPU/GPU ceiling
-    fireEvent.change(screen.getByTestId('thermal-max-cpu-gpu-input'), { target: { value: '82' } });
+    const cpuGpuSlider = screen.getByTestId('thermal-max-cpu-gpu-input');
+    expect(cpuGpuSlider).toHaveAttribute('min', '60');
+    expect(cpuGpuSlider).toHaveAttribute('max', '95');
+
+    // Change CPU/GPU ceiling up to 92°C
+    fireEvent.change(cpuGpuSlider, { target: { value: '92' } });
     await waitFor(() => {
-      expect(patchSpy).toHaveBeenCalledWith({ thermal_max_cpu_gpu_c: '82' });
+      expect(patchSpy).toHaveBeenCalledWith({ thermal_max_cpu_gpu_c: '92' });
     });
 
     // Change NVMe SSD ceiling
