@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import logging
+import re
 import sqlite3
 import time
 from collections.abc import Sequence
@@ -332,6 +333,11 @@ def _proxy_to_jpeg_data_uri(proxy_path: Path) -> str:
     return f"data:image/jpeg;base64,{b64}"
 
 
+_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"^\s*<think\b[^>]*>", re.IGNORECASE)
+_STRAY_CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
+
+
 def _extract_json_content(raw_content: Any) -> str:
     if isinstance(raw_content, list):
         parts = [
@@ -343,10 +349,24 @@ def _extract_json_content(raw_content: Any) -> str:
     else:
         text = str(raw_content or "").strip()
 
-    if text.startswith("<think>"):
-        end_idx = text.find("</think>")
-        if end_idx != -1:
-            text = text[end_idx + len("</think>") :].strip()
+    # Strip closed <think>...</think> blocks (case-insensitive, multiline)
+    text = _THINK_BLOCK_RE.sub("", text).strip()
+
+    # Strip unclosed leading <think> preamble before a fenced block or JSON object
+    if _UNCLOSED_THINK_RE.match(text):
+        fence_idx = text.find("```")
+        brace_idx = text.find("{")
+        if fence_idx != -1 and (brace_idx == -1 or fence_idx < brace_idx):
+            text = text[fence_idx:].strip()
+        elif brace_idx != -1:
+            text = text[brace_idx:].strip()
+
+    # Strip orphaned leading ...</think> preamble if the template injected <think> in prompt
+    close_match = _STRAY_CLOSE_THINK_RE.search(text)
+    if close_match is not None:
+        brace_idx = text.find("{")
+        if brace_idx == -1 or close_match.end() <= brace_idx:
+            text = text[close_match.end() :].strip()
 
     if text.startswith("```"):
         lines = text.splitlines()

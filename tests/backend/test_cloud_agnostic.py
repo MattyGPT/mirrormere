@@ -40,8 +40,10 @@ from mirrormere.worker.handlers.cloud_gemini import (
     CloudJsonResponse,
     GoogleGenAITransport,
     OpenAICompatCloudTransport,
+    _should_disable_openai_thinking,
     build_cloud_transport,
 )
+from mirrormere.worker.handlers.vlm_local import _extract_json_content
 from mirrormere.worker.queue import run_worker_once
 
 
@@ -1195,3 +1197,211 @@ def test_provider_pricing_custom_fallback_and_cloud_ask_openai_compat(tmp_path: 
             assert ledger["estimated_cost_usd"] == pytest.approx(0.002, abs=1e-6)
     finally:
         db.close()
+
+
+# ============================================================================
+# 7. Qwen / DashScope enable_thinking=False, Strict Proxy Fallback & <think> Strip
+# ============================================================================
+
+
+def test_should_disable_openai_thinking_detection() -> None:
+    """Verify Qwen / QwenCloud / DashScope / Aliyuncs detection helper."""
+    assert _should_disable_openai_thinking("https://qwencloudapi.com/v1", "qwen3.7-flash") is True
+    assert (
+        _should_disable_openai_thinking(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1", "custom-model"
+        )
+        is True
+    )
+    assert (
+        _should_disable_openai_thinking("https://openrouter.ai/api/v1", "qwen/qwen3-vl-plus")
+        is True
+    )
+    assert _should_disable_openai_thinking("https://api.openai.com/v1", "gpt-4o-mini") is False
+    assert _should_disable_openai_thinking("https://openrouter.ai/api/v1", "gpt-4.1-mini") is False
+
+
+def test_openai_compat_qwen_disables_thinking_and_non_qwen_omits_it() -> None:
+    """QwenCloud sends enable_thinking=False; OpenAI non-Qwen models omit enable_thinking."""
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": json.dumps({"answer": "ok"})}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            },
+        )
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
+
+        # 1. qwen3.7-flash on qwencloudapi.com -> sends enable_thinking: False
+        qwen_transport = OpenAICompatCloudTransport(
+            "sk-qwen-test",
+            base_url="https://qwencloudapi.com/compatible-mode/v1",
+            http_client=mock_client,
+        )
+        r_qwen = qwen_transport.generate_json(
+            "qwen3.7-flash",
+            "Analyze this photo",
+            [(b"\xff\xd8\xff\xd9", "image/jpeg")],
+            schema,
+        )
+        assert r_qwen.data == {"answer": "ok"}
+        assert len(seen_payloads) == 1
+        assert seen_payloads[0]["enable_thinking"] is False
+        assert seen_payloads[0]["response_format"]["type"] == "json_schema"
+
+        # 2. Non-Qwen model on api.openai.com -> does NOT send enable_thinking
+        seen_payloads.clear()
+        openai_transport = OpenAICompatCloudTransport(
+            "sk-openai-test",
+            base_url="https://api.openai.com/v1",
+            http_client=mock_client,
+        )
+        r_openai = openai_transport.generate_json(
+            "gpt-4o-mini",
+            "Analyze this photo",
+            [(b"\xff\xd8\xff\xd9", "image/jpeg")],
+            schema,
+        )
+        assert r_openai.data == {"answer": "ok"}
+        assert len(seen_payloads) == 1
+        assert "enable_thinking" not in seen_payloads[0]
+        assert seen_payloads[0]["response_format"]["type"] == "json_schema"
+    finally:
+        mock_client.close()
+
+
+def test_openai_compat_qwen_json_object_keeps_thinking_disabled_and_strict_proxy_falls_back() -> None:
+    """DashScope json_object fallback preserves enable_thinking=False; strict proxy strips it on 400/422."""
+    schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
+
+    # Case A: DashScope rejects strict json_schema (400) but accepts json_object + enable_thinking=False
+    seen_dashscope: list[dict[str, Any]] = []
+
+    def dashscope_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_dashscope.append(body)
+        if body.get("response_format", {}).get("type") == "json_schema":
+            return httpx.Response(400, json={"error": {"message": "json_schema unsupported"}})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"answer": "dashscope-ok"}'}}],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 15},
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(dashscope_handler)) as client_ds:
+        t_ds = OpenAICompatCloudTransport(
+            "sk-ds",
+            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+            http_client=client_ds,
+        )
+        res_ds = t_ds.generate_json("qwen3.5-flash", "Tag photo", [], schema)
+        assert res_ds.data == {"answer": "dashscope-ok"}
+        assert len(seen_dashscope) == 2
+        assert seen_dashscope[0]["enable_thinking"] is False
+        assert seen_dashscope[0]["response_format"]["type"] == "json_schema"
+        assert seen_dashscope[1]["enable_thinking"] is False
+        assert seen_dashscope[1]["response_format"]["type"] == "json_object"
+
+    # Case B: Strict third-party proxy rejects unknown top-level key enable_thinking with HTTP 422
+    seen_proxy: list[dict[str, Any]] = []
+
+    def strict_proxy_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_proxy.append(body)
+        if "enable_thinking" in body:
+            return httpx.Response(
+                422, json={"error": {"message": "Unknown parameter: enable_thinking"}}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '<think>brief thought</think>\n{"answer": "proxy-ok"}'
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 90, "completion_tokens": 25},
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(strict_proxy_handler)) as client_px:
+        t_px = OpenAICompatCloudTransport(
+            "sk-proxy",
+            base_url="https://strict-proxy.example.test/v1",
+            http_client=client_px,
+        )
+        res_px = t_px.generate_json("qwen/qwen3-vl-plus", "Tag photo", [], schema)
+        assert res_px.data == {"answer": "proxy-ok"}
+        assert len(seen_proxy) == 3
+        assert seen_proxy[0]["enable_thinking"] is False
+        assert seen_proxy[1]["enable_thinking"] is False
+        assert "enable_thinking" not in seen_proxy[2]
+        assert seen_proxy[2]["response_format"]["type"] == "json_schema"
+
+    # Case C: Strict proxy rejects BOTH enable_thinking (400) AND json_schema (400) -> json_object without enable_thinking
+    seen_both: list[dict[str, Any]] = []
+
+    def strict_both_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_both.append(body)
+        if "enable_thinking" in body or body.get("response_format", {}).get("type") == "json_schema":
+            return httpx.Response(400, json={"error": {"message": "unsupported parameter"}})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"answer": "fallback-both-ok"}'}}],
+                "usage": {"prompt_tokens": 70, "completion_tokens": 12},
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(strict_both_handler)) as client_both:
+        t_both = OpenAICompatCloudTransport(
+            "sk-both",
+            base_url="https://strict-proxy.example.test/v1",
+            http_client=client_both,
+        )
+        res_both = t_both.generate_json("qwen3-vl-plus", "Tag photo", [], schema)
+        assert res_both.data == {"answer": "fallback-both-ok"}
+        assert len(seen_both) == 4
+        assert "enable_thinking" not in seen_both[3]
+        assert seen_both[3]["response_format"]["type"] == "json_object"
+
+
+def test_extract_json_content_strips_think_tags_robustly() -> None:
+    """_extract_json_content handles case-insensitive, multiline, fenced, and unclosed <think> tags."""
+    # Standard closed <think>...</think>
+    assert _extract_json_content('<think>chain of thought</think>\n{"a": 1}') == '{"a": 1}'
+
+    # Case-insensitive & multiline dotall + markdown fence
+    raw_upper = '<THINK>\nLine 1\nLine 2\n</THINK>\n```json\n{"scene_summary": "sunset"}\n```'
+    assert json.loads(_extract_json_content(raw_upper)) == {"scene_summary": "sunset"}
+
+    # Unclosed leading <think> before JSON object
+    raw_unclosed = '<think>still thinking without closing tag\n{"scene_summary": "beach"}'
+    assert json.loads(_extract_json_content(raw_unclosed)) == {"scene_summary": "beach"}
+
+    # Unclosed leading <THINK> before fenced JSON
+    raw_unclosed_fenced = '<THINK>reasoning\n```json\n{"ok": true}\n```'
+    assert json.loads(_extract_json_content(raw_unclosed_fenced)) == {"ok": True}
+
+    # Orphaned closing </think> before JSON object
+    raw_orphan_close = 'prompt-injected think\n</think>\n{"tag": "mountain"}'
+    assert json.loads(_extract_json_content(raw_orphan_close)) == {"tag": "mountain"}
+
+    # Plain JSON containing </think> inside a string value must NOT be corrupted
+    raw_json_literal = '{"ocr_text": "literal </think> tag"}'
+    assert json.loads(_extract_json_content(raw_json_literal)) == {
+        "ocr_text": "literal </think> tag"
+    }

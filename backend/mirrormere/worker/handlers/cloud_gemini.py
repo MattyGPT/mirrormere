@@ -474,6 +474,20 @@ def _normalize_openai_model_entry(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_QWEN_THINKING_BASE_URL_HINTS = (
+    "qwencloud",
+    "dashscope",
+    "aliyuncs",
+)
+
+
+def _should_disable_openai_thinking(base_url: str, model_id: str) -> bool:
+    """Return True when Qwen / QwenCloud / DashScope endpoints should disable chain-of-thought."""
+    low_model = (model_id or "").lower()
+    low_url = (base_url or "").lower()
+    return "qwen" in low_model or any(hint in low_url for hint in _QWEN_THINKING_BASE_URL_HINTS)
+
+
 class OpenAICompatCloudTransport:
     """OpenAI-compatible cloud vision/chat transport (OpenAI, OpenRouter, Groq, Together, custom)."""
 
@@ -560,6 +574,7 @@ class OpenAICompatCloudTransport:
             },
         ]
 
+        disable_thinking = _should_disable_openai_thinking(self._base_url, model_id)
         strict_payload: dict[str, Any] = {
             "model": model_id,
             "temperature": 0.2,
@@ -573,27 +588,40 @@ class OpenAICompatCloudTransport:
                 },
             },
         }
+        fallback_payload: dict[str, Any] = {
+            "model": model_id,
+            "temperature": 0.2,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a precise vision analysis assistant. "
+                        "Respond with a single valid JSON object matching this JSON schema: "
+                        f"{json.dumps(response_schema, separators=(',', ':'))}"
+                    ),
+                },
+                base_messages[1],
+            ],
+            "response_format": {"type": "json_object"},
+        }
 
-        resp = self._request("POST", "/chat/completions", json_body=strict_payload)
-        if resp.status_code in (400, 422):
-            # Clean automatic retry with json_object for providers that don't support strict json_schema
-            fallback_payload: dict[str, Any] = {
-                "model": model_id,
-                "temperature": 0.2,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are a precise vision analysis assistant. "
-                            "Respond with a single valid JSON object matching this JSON schema: "
-                            f"{json.dumps(response_schema, separators=(',', ':'))}"
-                        ),
-                    },
-                    base_messages[1],
-                ],
-                "response_format": {"type": "json_object"},
-            }
-            resp = self._request("POST", "/chat/completions", json_body=fallback_payload)
+        # For Qwen / QwenCloud / DashScope, request enable_thinking=False first so hybrid-thinking
+        # models don't waste output tokens on hidden chain-of-thought. Keep json_schema ->
+        # json_object fallback, and if a strict proxy rejects enable_thinking with HTTP 400/422,
+        # retry cleanly without enable_thinking.
+        attempts: list[dict[str, Any]] = []
+        if disable_thinking:
+            attempts.append({**strict_payload, "enable_thinking": False})
+            attempts.append({**fallback_payload, "enable_thinking": False})
+        attempts.append(strict_payload)
+        attempts.append(fallback_payload)
+
+        resp: httpx.Response | None = None
+        for payload in attempts:
+            resp = self._request("POST", "/chat/completions", json_body=payload)
+            if resp.status_code not in (400, 422):
+                break
+        assert resp is not None
 
         if resp.status_code != 200:
             raise RuntimeError(
