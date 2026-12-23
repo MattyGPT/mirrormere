@@ -4,12 +4,14 @@ import {
   Calendar,
   Check,
   CheckCircle2,
+  ChevronDown,
   Copy,
   Edit3,
   Film,
   Flag,
   FolderCheck,
   FolderInput,
+  FolderOpen,
   FolderPlus,
   Inbox,
   Loader2,
@@ -40,6 +42,10 @@ import {
 } from '../api/inbox';
 import type { AssetSummary } from '../api/types';
 import { deriveFolderName, FolderPickerModal } from '../components/FolderPickerModal';
+import {
+  LibraryFolderPickerModal,
+  type SuggestedFolderOption,
+} from '../components/LibraryFolderPickerModal';
 
 export interface InboxViewProps {
   onOpenAsset: (asset: AssetSummary, list: AssetSummary[]) => void;
@@ -60,6 +66,10 @@ interface GroupSuggestionSummary {
   reason: string;
   alternatives: FolderSuggestion['alternatives'];
 }
+
+type LibraryPickerTarget =
+  | { kind: 'group'; group: InboxEventGroup }
+  | { kind: 'photo'; item: InboxItem; groupId: string };
 
 const PAGE_LIMIT = 120;
 const MONTH_NAMES = [
@@ -224,8 +234,8 @@ export function InboxView({
     Record<number, FolderSuggestion>
   >({});
   const [groupOverrideDrafts, setGroupOverrideDrafts] = useState<Record<string, string>>({});
-  const [editingPhotoOverrideId, setEditingPhotoOverrideId] = useState<number | null>(null);
-  const [photoOverrideDraft, setPhotoOverrideDraft] = useState('');
+  const [newFolderPaths, setNewFolderPaths] = useState<Set<string>>(() => new Set());
+  const [libraryPickerTarget, setLibraryPickerTarget] = useState<LibraryPickerTarget | null>(null);
 
   // Staging & selection state
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
@@ -494,6 +504,8 @@ export function InboxView({
       setStagedTrashIds(new Set());
       setSuggestionsByAssetId({});
       setGroupOverrideDrafts({});
+      setNewFolderPaths(new Set());
+      setLibraryPickerTarget(null);
       setConfirmTrashOpen(false);
       void loadInbox({ libraryId: nextLibId, offset: 0, append: false });
     },
@@ -530,17 +542,36 @@ export function InboxView({
       }
       setExistingFolders(res.existing_folders ?? []);
       const nextMap: Record<number, FolderSuggestion> = {};
+      const nextNewFolders = new Set<string>();
       for (const suggestion of res.suggestions ?? []) {
         nextMap[suggestion.asset_id] = suggestion;
+        if (suggestion.is_new_folder && suggestion.suggested_folder) {
+          nextNewFolders.add(normalizeFolderInput(suggestion.suggested_folder));
+        }
+        for (const alt of suggestion.alternatives ?? []) {
+          if (alt.is_new_folder && alt.folder) {
+            nextNewFolders.add(normalizeFolderInput(alt.folder));
+          }
+        }
       }
       setSuggestionsByAssetId(nextMap);
+      setNewFolderPaths((prev) => {
+        const merged = new Set(prev);
+        for (const folder of res.existing_folders ?? []) {
+          merged.delete(normalizeFolderInput(folder));
+        }
+        for (const folder of nextNewFolders) {
+          merged.add(folder);
+        }
+        return merged;
+      });
 
       // Seed group override drafts with the consensus folder so editing is 1 click away
       setGroupOverrideDrafts((prev) => {
         const updated = { ...prev };
         for (const group of groups) {
           const consensus = summarizeGroupSuggestion(group, nextMap);
-          if (consensus && !updated[group.group_id]) {
+          if (consensus && !(group.group_id in updated)) {
             updated[group.group_id] = consensus.suggested_folder;
           }
         }
@@ -611,12 +642,10 @@ export function InboxView({
   // Staging helpers
   const stageAssetsForFiling = useCallback(
     (entries: Array<{ assetId: number; folder: string }>) => {
-      const valid = entries
-        .map(({ assetId, folder }) => ({
-          assetId,
-          folder: normalizeFolderInput(folder),
-        }))
-        .filter((e) => e.folder.length > 0);
+      const valid = entries.map(({ assetId, folder }) => ({
+        assetId,
+        folder: normalizeFolderInput(folder),
+      }));
       if (valid.length === 0) return;
 
       setStagedFileFolders((prev) => {
@@ -702,12 +731,12 @@ export function InboxView({
   );
 
   const handleApplyFolderToGroup = useCallback(
-    (group: InboxEventGroup, rawFolder: string) => {
-      const cleaned = normalizeFolderInput(rawFolder);
-      if (!cleaned) {
-        showToast('warning', 'Enter or choose a destination folder first.');
+    (group: InboxEventGroup, rawFolder: string | undefined) => {
+      if (rawFolder === undefined) {
+        showToast('warning', 'Choose a destination folder first.');
         return;
       }
+      const cleaned = normalizeFolderInput(rawFolder);
       const entries = group.items
         .filter((item) => !stagedTrashIds.has(item.asset.id))
         .map((item) => ({ assetId: item.asset.id, folder: cleaned }));
@@ -724,9 +753,9 @@ export function InboxView({
       const info = itemByAssetId.get(id);
       if (!info) continue;
       const folder =
-        stagedFileFolders[id] ||
-        suggestionsByAssetId[id]?.suggested_folder ||
-        groupOverrideDrafts[info.groupId] ||
+        (id in stagedFileFolders ? stagedFileFolders[id] : undefined) ??
+        suggestionsByAssetId[id]?.suggested_folder ??
+        groupOverrideDrafts[info.groupId] ??
         fallbackFolderForAsset(info.item.asset);
       entries.push({ assetId: id, folder });
     }
@@ -875,24 +904,113 @@ export function InboxView({
     }
   }, [onLibraryChanged, showToast, stagedTrashIds]);
 
-  const openPhotoOverrideEditor = (item: InboxItem, groupId: string) => {
-    const current =
-      stagedFileFolders[item.asset.id] ||
-      suggestionsByAssetId[item.asset.id]?.suggested_folder ||
-      groupOverrideDrafts[groupId] ||
-      fallbackFolderForAsset(item.asset);
-    setEditingPhotoOverrideId(item.asset.id);
-    setPhotoOverrideDraft(current);
-  };
+  const openGroupFolderPicker = useCallback((group: InboxEventGroup) => {
+    setLibraryPickerTarget({ kind: 'group', group });
+  }, []);
 
-  const commitPhotoOverrideEditor = (assetId: number) => {
-    const cleaned = normalizeFolderInput(photoOverrideDraft);
-    if (cleaned) {
-      stageAssetsForFiling([{ assetId, folder: cleaned }]);
+  const openPhotoFolderPicker = useCallback((item: InboxItem, groupId: string) => {
+    setLibraryPickerTarget({ kind: 'photo', item, groupId });
+  }, []);
+
+  const handleLibraryFolderPicked = useCallback(
+    (folderPath: string, isNewFolder: boolean) => {
+      const target = libraryPickerTarget;
+      if (!target) return;
+      const cleaned = normalizeFolderInput(folderPath);
+
+      setNewFolderPaths((prev) => {
+        const next = new Set(prev);
+        if (isNewFolder && cleaned) {
+          next.add(cleaned);
+        } else if (cleaned) {
+          next.delete(cleaned);
+        }
+        return next;
+      });
+
+      if (target.kind === 'group') {
+        handleApplyFolderToGroup(target.group, cleaned);
+      } else {
+        stageAssetsForFiling([{ assetId: target.item.asset.id, folder: cleaned }]);
+      }
+
+      setLibraryPickerTarget(null);
+    },
+    [handleApplyFolderToGroup, libraryPickerTarget, stageAssetsForFiling],
+  );
+
+  const pickerContext = useMemo(() => {
+    if (!libraryPickerTarget) return null;
+
+    if (libraryPickerTarget.kind === 'group') {
+      const { group } = libraryPickerTarget;
+      const consensus = summarizeGroupSuggestion(group, suggestionsByAssetId);
+      const current =
+        (group.group_id in groupOverrideDrafts
+          ? groupOverrideDrafts[group.group_id]
+          : undefined) ??
+        consensus?.suggested_folder ??
+        '';
+      const suggested: SuggestedFolderOption[] = [];
+      if (consensus) {
+        suggested.push({
+          folder: consensus.suggested_folder,
+          is_new_folder: consensus.is_new_folder,
+          reason: consensus.reason,
+        });
+        for (const alt of consensus.alternatives) {
+          suggested.push({
+            folder: alt.folder,
+            is_new_folder: alt.is_new_folder,
+            reason: alt.reason,
+          });
+        }
+      }
+      return {
+        title: `Choose Folder for "${group.title}"`,
+        currentFolder: current,
+        suggestedFolders: suggested,
+      };
     }
-    setEditingPhotoOverrideId(null);
-    setPhotoOverrideDraft('');
-  };
+
+    const { item, groupId } = libraryPickerTarget;
+    const assetId = item.asset.id;
+    const perPhoto = suggestionsByAssetId[assetId];
+    const groupObj = groups.find((g) => g.group_id === groupId);
+    const consensus = groupObj ? summarizeGroupSuggestion(groupObj, suggestionsByAssetId) : null;
+    const current =
+      (assetId in stagedFileFolders ? stagedFileFolders[assetId] : undefined) ??
+      perPhoto?.suggested_folder ??
+      groupOverrideDrafts[groupId] ??
+      '';
+    const suggested: SuggestedFolderOption[] = [];
+    if (perPhoto) {
+      suggested.push({
+        folder: perPhoto.suggested_folder,
+        is_new_folder: perPhoto.is_new_folder,
+        reason: perPhoto.reason,
+      });
+      for (const alt of perPhoto.alternatives ?? []) {
+        suggested.push({
+          folder: alt.folder,
+          is_new_folder: alt.is_new_folder,
+          reason: alt.reason,
+        });
+      }
+    }
+    if (consensus) {
+      suggested.push({
+        folder: consensus.suggested_folder,
+        is_new_folder: consensus.is_new_folder,
+        reason: consensus.reason,
+      });
+    }
+    return {
+      title: `Choose Folder for ${item.asset.filename}`,
+      currentFolder: current,
+      suggestedFolders: suggested,
+    };
+  }, [groupOverrideDrafts, groups, libraryPickerTarget, stagedFileFolders, suggestionsByAssetId]);
 
   // =========================================================================
   // Loading initial state
@@ -1024,13 +1142,6 @@ export function InboxView({
       data-testid="inbox-view"
       className="flex flex-col h-full w-full overflow-hidden bg-[var(--mm-bg)] text-[var(--mm-fg)]"
     >
-      {/* Shared datalist for folder override autocomplete across all groups & tiles */}
-      <datalist id="inbox-existing-folders">
-        {existingFolders.map((folder) => (
-          <option key={folder} value={folder} />
-        ))}
-      </datalist>
-
       {/* Top Header & Readiness Bar */}
       <header className="shrink-0 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/80 px-4 py-3 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1323,10 +1434,22 @@ export function InboxView({
         ) : (
           visibleGroups.map((group) => {
             const groupSuggestion = summarizeGroupSuggestion(group, suggestionsByAssetId);
-            const draftValue =
-              groupOverrideDrafts[group.group_id] ??
-              groupSuggestion?.suggested_folder ??
-              '';
+            const hasExplicitGroupFolder = group.group_id in groupOverrideDrafts;
+            const effectiveGroupFolder = hasExplicitGroupFolder
+              ? groupOverrideDrafts[group.group_id]
+              : groupSuggestion?.suggested_folder;
+            const isGroupFolderNew = Boolean(
+              effectiveGroupFolder &&
+                (newFolderPaths.has(effectiveGroupFolder) ||
+                  (groupSuggestion?.suggested_folder === effectiveGroupFolder &&
+                    groupSuggestion.is_new_folder)),
+            );
+            const groupFolderDisplay =
+              effectiveGroupFolder === undefined
+                ? null
+                : effectiveGroupFolder === ''
+                  ? `${targetMainLibrary?.name ?? 'Main Library'} (Root)`
+                  : effectiveGroupFolder;
             const groupAssetIds = group.items.map((item) => item.asset.id);
             const allGroupSelected =
               groupAssetIds.length > 0 && groupAssetIds.every((id) => selectedIds.has(id));
@@ -1444,35 +1567,64 @@ export function InboxView({
                       </>
                     ) : (
                       <span className="text-xs text-[var(--mm-fg-muted)]">
-                        Click <strong>Auto-Suggest Folders</strong> or type a destination folder
-                        below.
+                        Click <strong>Auto-Suggest Folders</strong> or choose a destination folder
+                        for this event.
                       </span>
                     )}
                   </div>
 
-                  {/* Override Folder Combobox + Apply to Entire Group */}
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    <input
-                      type="text"
-                      list="inbox-existing-folders"
-                      spellCheck={false}
-                      value={draftValue}
-                      onChange={(e) =>
-                        setGroupOverrideDrafts((prev) => ({
-                          ...prev,
-                          [group.group_id]: e.target.value,
-                        }))
+                  {/* Visual Folder Selector Button + Apply to Entire Group */}
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
+                    <button
+                      type="button"
+                      disabled={!targetMainLibrary}
+                      onClick={() => openGroupFolderPicker(group)}
+                      title={
+                        groupFolderDisplay ??
+                        'Click to browse your main library folders or create a new folder'
                       }
-                      placeholder="Override folder (e.g. 2026/Trips/Coast)…"
-                      aria-label={`Destination folder for ${group.title}`}
-                      data-testid={`group-folder-input-${group.group_id}`}
-                      className="h-7 w-60 max-w-full px-2.5 text-xs font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] mm-radius"
-                    />
+                      aria-label={`Choose destination folder for ${group.title}`}
+                      data-testid={`group-folder-picker-btn-${group.group_id}`}
+                      className="inline-flex items-center justify-between gap-2 h-8 min-w-[230px] max-w-md flex-1 px-2.5 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] disabled:opacity-45 transition-colors mm-radius"
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0 flex-1">
+                        <FolderOpen
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            isGroupFolderNew
+                              ? 'text-emerald-400'
+                              : groupFolderDisplay
+                                ? 'text-[var(--mm-accent)]'
+                                : 'text-[var(--mm-fg-muted)]'
+                          }`}
+                        />
+                        {groupFolderDisplay ? (
+                          <span className="truncate font-mono-tabular text-left">
+                            {groupFolderDisplay}
+                          </span>
+                        ) : (
+                          <span className="truncate text-[var(--mm-fg-muted)] text-left">
+                            Choose destination folder…
+                          </span>
+                        )}
+                        {isGroupFolderNew && (
+                          <span
+                            data-testid={`group-folder-new-badge-${group.group_id}`}
+                            className="px-1.5 py-0.2 text-[9px] font-semibold uppercase tracking-wide border border-emerald-500/45 bg-emerald-500/15 text-emerald-300 rounded shrink-0"
+                          >
+                            NEW
+                          </span>
+                        )}
+                      </span>
+                      <span className="inline-flex items-center gap-0.5 text-[11px] text-[var(--mm-fg-muted)] shrink-0">
+                        <span>Choose…</span>
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      </span>
+                    </button>
                     <button
                       type="button"
                       data-testid={`apply-group-folder-btn-${group.group_id}`}
-                      onClick={() => handleApplyFolderToGroup(group, draftValue)}
-                      className="inline-flex items-center gap-1 h-7 px-2.5 text-xs font-medium border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] hover:border-[var(--mm-accent)] transition-colors mm-radius"
+                      onClick={() => handleApplyFolderToGroup(group, effectiveGroupFolder)}
+                      className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] hover:border-[var(--mm-accent)] transition-colors shrink-0 mm-radius"
                     >
                       <FolderInput className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
                       <span>Apply to Entire Group</span>
@@ -1506,14 +1658,17 @@ export function InboxView({
                   {group.items.map((item) => {
                     const asset = item.asset;
                     const isSelected = selectedIds.has(asset.id);
+                    const hasStagedFolder = asset.id in stagedFileFolders;
                     const stagedFolder = stagedFileFolders[asset.id];
+                    const isStagedFolderNew = Boolean(
+                      stagedFolder && newFolderPaths.has(stagedFolder),
+                    );
                     const isStagedTrash = stagedTrashIds.has(asset.id);
                     const perPhotoSuggestion = suggestionsByAssetId[asset.id];
-                    const isEditingOverride = editingPhotoOverrideId === asset.id;
 
                     const ringClass = isStagedTrash
                       ? 'border-[var(--mm-danger)] ring-1 ring-[var(--mm-danger)]/60'
-                      : stagedFolder
+                      : hasStagedFolder
                         ? 'border-emerald-500/80 ring-1 ring-emerald-500/40'
                         : isSelected
                           ? 'border-[var(--mm-accent)] ring-1 ring-[var(--mm-accent)]/60'
@@ -1647,10 +1802,11 @@ export function InboxView({
                               <button
                                 type="button"
                                 data-testid={`photo-override-btn-${asset.id}`}
-                                title="Override destination folder for this photo"
+                                disabled={!targetMainLibrary}
+                                title="Choose destination folder for this photo"
                                 aria-label={`Override folder for ${asset.filename}`}
-                                onClick={() => openPhotoOverrideEditor(item, group.group_id)}
-                                className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] hover:bg-[var(--mm-bg-elevated)] rounded"
+                                onClick={() => openPhotoFolderPicker(item, group.group_id)}
+                                className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] hover:bg-[var(--mm-bg-elevated)] disabled:opacity-40 rounded"
                               >
                                 <Edit3 className="w-3 h-3" />
                               </button>
@@ -1677,48 +1833,29 @@ export function InboxView({
                             </div>
                           </div>
 
-                          {/* Per-photo inline folder override editor */}
-                          {isEditingOverride && (
-                            <div className="flex items-center gap-1 pt-0.5">
-                              <input
-                                type="text"
-                                list="inbox-existing-folders"
-                                spellCheck={false}
-                                value={photoOverrideDraft}
-                                onChange={(e) => setPhotoOverrideDraft(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') {
-                                    e.preventDefault();
-                                    commitPhotoOverrideEditor(asset.id);
-                                  } else if (e.key === 'Escape') {
-                                    setEditingPhotoOverrideId(null);
-                                  }
-                                }}
-                                aria-label={`Override destination folder for ${asset.filename}`}
-                                data-testid={`photo-override-input-${asset.id}`}
-                                className="min-w-0 flex-1 h-6 px-1.5 text-[10px] font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-accent)] text-[var(--mm-fg)] focus:outline-none rounded"
-                              />
-                              <button
-                                type="button"
-                                data-testid={`photo-override-save-${asset.id}`}
-                                aria-label="Save photo folder override"
-                                onClick={() => commitPhotoOverrideEditor(asset.id)}
-                                className="p-1 bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 rounded"
-                              >
-                                <Check className="w-3 h-3" />
-                              </button>
-                            </div>
-                          )}
-
-                          {/* Staged pill */}
-                          {stagedFolder && !isEditingOverride && (
+                          {/* Staged pill (click folder to re-open Library Folder Picker) */}
+                          {hasStagedFolder && (
                             <div
                               data-testid={`staged-file-pill-${asset.id}`}
                               className="flex items-center justify-between gap-1 px-1.5 py-0.5 bg-emerald-500/12 border border-emerald-500/35 text-emerald-300 rounded"
                             >
-                              <span className="truncate font-mono-tabular text-[10px]">
-                                → {stagedFolder}
-                              </span>
+                              <button
+                                type="button"
+                                data-testid={`photo-folder-badge-btn-${asset.id}`}
+                                disabled={!targetMainLibrary}
+                                title={`Change destination folder (${stagedFolder || 'Library Root'})`}
+                                onClick={() => openPhotoFolderPicker(item, group.group_id)}
+                                className="flex items-center gap-1 min-w-0 flex-1 text-left hover:underline focus:outline-none"
+                              >
+                                <span className="truncate font-mono-tabular text-[10px]">
+                                  → {stagedFolder || 'Library Root'}
+                                </span>
+                                {isStagedFolderNew && (
+                                  <span className="px-1 text-[8px] font-semibold uppercase tracking-wide border border-emerald-400/50 bg-emerald-500/20 text-emerald-200 rounded shrink-0">
+                                    NEW
+                                  </span>
+                                )}
+                              </button>
                               <button
                                 type="button"
                                 aria-label={`Unstage ${asset.filename}`}
@@ -1730,7 +1867,7 @@ export function InboxView({
                             </div>
                           )}
 
-                          {isStagedTrash && !isEditingOverride && (
+                          {isStagedTrash && (
                             <div
                               data-testid={`staged-trash-pill-${asset.id}`}
                               className="flex items-center justify-between gap-1 px-1.5 py-0.5 bg-[var(--mm-danger)]/15 border border-[var(--mm-danger)]/40 text-[var(--mm-danger)] rounded"
@@ -1747,9 +1884,8 @@ export function InboxView({
                             </div>
                           )}
 
-                          {!stagedFolder &&
+                          {!hasStagedFolder &&
                             !isStagedTrash &&
-                            !isEditingOverride &&
                             perPhotoSuggestion && (
                               <button
                                 type="button"
@@ -1905,6 +2041,22 @@ export function InboxView({
         }}
         onClose={() => setFolderPickerOpen(false)}
       />
+
+      {/* Visual Library Folder Picker Modal */}
+      {targetMainLibrary && (
+        <LibraryFolderPickerModal
+          isOpen={libraryPickerTarget !== null}
+          libraryId={targetMainLibrary.id}
+          libraryName={targetMainLibrary.name}
+          libraryRootPath={targetMainLibrary.root_path}
+          currentFolder={pickerContext?.currentFolder ?? ''}
+          existingFolders={existingFolders}
+          suggestedFolders={pickerContext?.suggestedFolders}
+          title={pickerContext?.title}
+          onSelect={handleLibraryFolderPicked}
+          onClose={() => setLibraryPickerTarget(null)}
+        />
+      )}
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient } from '../../api/client';
+import { foldersApi, type FolderTreeResponse } from '../../api/folders';
 import * as inboxApiModule from '../../api/inbox';
 import type {
   InboxEventGroup,
@@ -207,11 +208,95 @@ const SAMPLE_SUGGESTIONS: SuggestFoldersResponse = {
   ],
 };
 
+const SAMPLE_FOLDER_TREE: FolderTreeResponse = {
+  libraries: [
+    {
+      library_id: MAIN_LIB.id,
+      library_name: MAIN_LIB.name,
+      root_path: MAIN_LIB.root_path,
+      direct_count: 12,
+      total_count: 235,
+      cover_asset_id: null,
+      children: [
+        {
+          path: '2026',
+          name: '2026',
+          direct_count: 0,
+          total_count: 155,
+          cover_asset_id: null,
+          children: [
+            {
+              path: '2026/Family',
+              name: 'Family',
+              direct_count: 0,
+              total_count: 90,
+              cover_asset_id: null,
+              children: [
+                {
+                  path: '2026/Family/November 2026',
+                  name: 'November 2026',
+                  direct_count: 90,
+                  total_count: 90,
+                  cover_asset_id: null,
+                  children: [],
+                },
+              ],
+            },
+            {
+              path: '2026/Trips',
+              name: 'Trips',
+              direct_count: 15,
+              total_count: 50,
+              cover_asset_id: null,
+              children: [
+                {
+                  path: '2026/Trips/Coast',
+                  name: 'Coast',
+                  direct_count: 35,
+                  total_count: 35,
+                  cover_asset_id: null,
+                  children: [],
+                },
+              ],
+            },
+            {
+              path: '2026/Business Travel 2026',
+              name: 'Business Travel 2026',
+              direct_count: 15,
+              total_count: 15,
+              cover_asset_id: null,
+              children: [],
+            },
+          ],
+        },
+        {
+          path: '2025',
+          name: '2025',
+          direct_count: 0,
+          total_count: 80,
+          cover_asset_id: null,
+          children: [
+            {
+              path: '2025/Holidays',
+              name: 'Holidays',
+              direct_count: 80,
+              total_count: 80,
+              cover_asset_id: null,
+              children: [],
+            },
+          ],
+        },
+      ],
+    },
+  ],
+};
+
 describe('InboxView', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockedGetInboxItems.mockResolvedValue(POPULATED_RESPONSE);
     mockedSuggestInboxFolders.mockResolvedValue(SAMPLE_SUGGESTIONS);
+    vi.spyOn(foldersApi, 'getFolderTree').mockResolvedValue(SAMPLE_FOLDER_TREE);
   });
 
   it('shows onboarding empty state when no inbox library exists and adds one via native picker', async () => {
@@ -395,24 +480,37 @@ describe('InboxView', () => {
       '2026/Family/December 2026',
     );
 
-    // Override entire group folder
-    const groupInput = screen.getByTestId('group-folder-input-2026-12-20_0');
-    expect(groupInput).toHaveAttribute('spellcheck', 'false');
-    fireEvent.change(groupInput, { target: { value: '2026/Trips/Coast' } });
-    fireEvent.click(screen.getByTestId('apply-group-folder-btn-2026-12-20_0'));
+    // Override entire group folder via visual Library Folder Picker (no manual path typing)
+    fireEvent.click(screen.getByTestId('group-folder-picker-btn-2026-12-20_0'));
+    const picker = await screen.findByTestId('library-folder-picker-modal');
+    const tripsToggle = await within(picker).findByTestId('library-picker-toggle-2026/Trips');
+    fireEvent.click(tripsToggle);
+    fireEvent.click(within(picker).getByTestId('library-picker-node-2026/Trips/Coast'));
+    fireEvent.click(within(picker).getByTestId('library-picker-confirm-btn'));
 
+    expect(screen.queryByTestId('library-folder-picker-modal')).not.toBeInTheDocument();
+    expect(screen.getByTestId('group-folder-picker-btn-2026-12-20_0')).toHaveTextContent(
+      '2026/Trips/Coast',
+    );
     expect(screen.getByTestId('staged-file-pill-501')).toHaveTextContent('2026/Trips/Coast');
     expect(screen.getByTestId('staged-file-pill-502')).toHaveTextContent('2026/Trips/Coast');
 
-    // Per-photo folder override for asset 501
+    // Per-photo folder override for asset 501 via visual Library Folder Picker (+ New Folder)
     fireEvent.click(screen.getByTestId('photo-override-btn-501'));
-    const photoInput = screen.getByTestId('photo-override-input-501');
-    expect(photoInput).toHaveAttribute('spellcheck', 'false');
-    fireEvent.change(photoInput, { target: { value: '2026/Favorites' } });
-    fireEvent.click(screen.getByTestId('photo-override-save-501'));
+    const photoPicker = await screen.findByTestId('library-folder-picker-modal');
+    fireEvent.click(within(photoPicker).getByTestId('library-picker-node-2026'));
+    fireEvent.click(within(photoPicker).getByTestId('library-picker-new-folder-btn'));
+    const newFolderInput = within(photoPicker).getByTestId('library-picker-new-folder-input');
+    expect(newFolderInput).toHaveAttribute('spellcheck', 'false');
+    fireEvent.change(newFolderInput, { target: { value: 'Favorites' } });
+    fireEvent.click(within(photoPicker).getByTestId('library-picker-new-folder-confirm'));
 
     expect(screen.getByTestId('staged-file-pill-501')).toHaveTextContent('2026/Favorites');
     expect(screen.getByTestId('staged-file-pill-502')).toHaveTextContent('2026/Trips/Coast');
+
+    // Apply to Entire Group still resets all photos back to the group's chosen folder
+    fireEvent.click(screen.getByTestId('apply-group-folder-btn-2026-12-20_0'));
+    expect(screen.getByTestId('staged-file-pill-501')).toHaveTextContent('2026/Trips/Coast');
   });
 
   it('defaults filename normalization to OFF and executes atomic File to Main Library', async () => {
@@ -517,12 +615,11 @@ describe('InboxView', () => {
     fireEvent.click(normalizeToggle);
     expect(normalizeToggle).toBeChecked();
 
-    // Stage single photo via per-photo override
+    // Stage single photo via visual Library Folder Picker
     fireEvent.click(screen.getByTestId('photo-override-btn-501'));
-    fireEvent.change(screen.getByTestId('photo-override-input-501'), {
-      target: { value: '2026/Trips' },
-    });
-    fireEvent.click(screen.getByTestId('photo-override-save-501'));
+    const picker = await screen.findByTestId('library-folder-picker-modal');
+    const tripsNode = await within(picker).findByTestId('library-picker-node-2026/Trips');
+    fireEvent.doubleClick(tripsNode);
 
     fireEvent.click(screen.getByTestId('file-to-main-btn'));
 
@@ -591,5 +688,173 @@ describe('InboxView', () => {
     expect(screen.queryByTestId('inbox-tile-503')).not.toBeInTheDocument();
     expect(screen.getByTestId('inbox-tile-501')).toBeInTheDocument();
     expect(onLibraryChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens the visual Folder Picker from an Event Group and selects an existing nested folder without typing', async () => {
+    render(<InboxView onOpenAsset={vi.fn()} />);
+    await screen.findByTestId('inbox-group-2026-12-20_0');
+
+    // Open Folder Picker directly from the group bar (even before running Auto-Suggest)
+    fireEvent.click(screen.getByTestId('group-folder-picker-btn-2026-12-20_0'));
+    const picker = await screen.findByTestId('library-folder-picker-modal');
+
+    // Library root and top-level year folders are shown with photo counts
+    expect(within(picker).getByTestId('library-picker-tree-root')).toHaveTextContent('Main Photos');
+    expect(await within(picker).findByTestId('library-picker-node-2026/Trips')).toHaveTextContent(
+      'Trips',
+    );
+
+    // Expand nested Trips folder and pick Coast
+    fireEvent.click(within(picker).getByTestId('library-picker-toggle-2026/Trips'));
+    const coastNode = within(picker).getByTestId('library-picker-node-2026/Trips/Coast');
+    fireEvent.click(coastNode);
+
+    // Footer shows live destination preview
+    expect(within(picker).getByTestId('library-picker-footer-preview')).toHaveTextContent(
+      'Main Photos / 2026/Trips/Coast',
+    );
+    expect(within(picker).queryByTestId('library-picker-footer-new-badge')).not.toBeInTheDocument();
+
+    fireEvent.click(within(picker).getByTestId('library-picker-confirm-btn'));
+
+    expect(screen.queryByTestId('library-folder-picker-modal')).not.toBeInTheDocument();
+    expect(screen.getByTestId('group-folder-picker-btn-2026-12-20_0')).toHaveTextContent(
+      '2026/Trips/Coast',
+    );
+    expect(screen.getByTestId('staged-file-pill-501')).toHaveTextContent('2026/Trips/Coast');
+    expect(screen.getByTestId('staged-file-pill-502')).toHaveTextContent('2026/Trips/Coast');
+    expect(screen.getByTestId('staged-file-pill-503')).toHaveTextContent('2026/Trips/Coast');
+  });
+
+  it('filters folders in the picker tree and auto-expands matching branches', async () => {
+    render(<InboxView onOpenAsset={vi.fn()} />);
+    await screen.findByTestId('inbox-group-2026-12-20_0');
+
+    fireEvent.click(screen.getByTestId('group-folder-picker-btn-2026-12-20_0'));
+    const picker = await screen.findByTestId('library-folder-picker-modal');
+    await within(picker).findByTestId('library-picker-node-2026/Trips');
+
+    // Deep child "Coast" is collapsed initially
+    expect(
+      within(picker).queryByTestId('library-picker-node-2026/Trips/Coast'),
+    ).not.toBeInTheDocument();
+
+    // Typing in Quick Filter auto-expands matching branch and hides non-matching branches
+    const filterInput = within(picker).getByTestId('library-picker-filter-input');
+    expect(filterInput).toHaveAttribute('spellcheck', 'false');
+    fireEvent.change(filterInput, { target: { value: 'coast' } });
+
+    expect(
+      within(picker).getByTestId('library-picker-node-2026/Trips/Coast'),
+    ).toBeInTheDocument();
+    expect(
+      within(picker).queryByTestId('library-picker-node-2025/Holidays'),
+    ).not.toBeInTheDocument();
+
+    // Double-clicking a filtered result selects it immediately
+    fireEvent.doubleClick(within(picker).getByTestId('library-picker-node-2026/Trips/Coast'));
+    expect(screen.queryByTestId('library-folder-picker-modal')).not.toBeInTheDocument();
+    expect(screen.getByTestId('staged-file-pill-501')).toHaveTextContent('2026/Trips/Coast');
+  });
+
+  it('creates a new subfolder inside a selected parent with live path preview, validation, and NEW badge', async () => {
+    render(<InboxView onOpenAsset={vi.fn()} />);
+    await screen.findByTestId('inbox-group-2026-12-20_0');
+
+    fireEvent.click(screen.getByTestId('group-folder-picker-btn-2026-12-20_0'));
+    const picker = await screen.findByTestId('library-folder-picker-modal');
+
+    // Select parent folder "2026/Business Travel 2026"
+    const parentNode = await within(picker).findByTestId(
+      'library-picker-node-2026/Business Travel 2026',
+    );
+    fireEvent.click(parentNode);
+
+    // Click "+ New Folder"
+    fireEvent.click(within(picker).getByTestId('library-picker-new-folder-btn'));
+    const input = within(picker).getByTestId('library-picker-new-folder-input');
+    expect(input).toHaveAttribute('spellcheck', 'false');
+
+    // Rejects path traversal ("..") and leading/trailing slashes
+    fireEvent.change(input, { target: { value: '../escape' } });
+    expect(within(picker).getByTestId('library-picker-new-folder-error')).toBeInTheDocument();
+    expect(within(picker).getByTestId('library-picker-new-folder-confirm')).toBeDisabled();
+
+    fireEvent.change(input, { target: { value: '/leading-slash' } });
+    expect(within(picker).getByTestId('library-picker-new-folder-error')).toBeInTheDocument();
+
+    // Enter only the short subfolder name -> shows full path preview + NEW badge
+    fireEvent.change(input, { target: { value: 'Boston December 2026' } });
+    expect(within(picker).queryByTestId('library-picker-new-folder-error')).not.toBeInTheDocument();
+    const preview = within(picker).getByTestId('library-picker-new-folder-preview');
+    expect(preview).toHaveTextContent('2026/Business Travel 2026/Boston December 2026');
+    expect(preview).toHaveTextContent('NEW');
+    expect(within(picker).getByTestId('library-picker-footer-new-badge')).toHaveTextContent('NEW');
+
+    // Confirm with Enter key
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(screen.queryByTestId('library-folder-picker-modal')).not.toBeInTheDocument();
+    const groupBtn = screen.getByTestId('group-folder-picker-btn-2026-12-20_0');
+    expect(groupBtn).toHaveTextContent('2026/Business Travel 2026/Boston December 2026');
+    expect(screen.getByTestId('group-folder-new-badge-2026-12-20_0')).toHaveTextContent('NEW');
+    expect(screen.getByTestId('staged-file-pill-501')).toHaveTextContent(
+      '2026/Business Travel 2026/Boston December 2026',
+    );
+    expect(screen.getByTestId('staged-file-pill-501')).toHaveTextContent('NEW');
+  });
+
+  it('opens the Folder Picker for a single-photo override and validates Browse on Disk paths', async () => {
+    const pickSpy = vi
+      .spyOn(apiClient, 'pickDirectory')
+      .mockResolvedValueOnce({
+        status: 'selected',
+        path: '/external/other-drive',
+        suggested_name: 'other-drive',
+        backend: 'zenity',
+      })
+      .mockResolvedValueOnce({
+        status: 'selected',
+        path: '/catalog/photos/2025/Holidays',
+        suggested_name: 'Holidays',
+        backend: 'zenity',
+      });
+
+    render(<InboxView onOpenAsset={vi.fn()} />);
+    await screen.findByTestId('inbox-tile-501');
+
+    // Stage group to 2026/Trips first via Auto-Suggest + suggestion chip inside picker
+    fireEvent.click(screen.getByTestId('auto-suggest-folders-btn'));
+    await screen.findByTestId('accept-suggestion-btn-2026-12-20_0');
+    fireEvent.click(screen.getByTestId('accept-suggestion-btn-2026-12-20_0'));
+
+    // Click staged folder pill on photo 502 to open picker scoped to photo 502
+    fireEvent.click(screen.getByTestId('photo-folder-badge-btn-502'));
+    const picker = await screen.findByTestId('library-folder-picker-modal');
+    expect(picker).toHaveTextContent('IMG_502.JPG');
+
+    // Browse on Disk outside main library -> shows clear inline error
+    fireEvent.click(within(picker).getByTestId('library-picker-browse-disk-btn'));
+    expect(await within(picker).findByTestId('library-picker-disk-error')).toHaveTextContent(
+      /outside "Main Photos"/i,
+    );
+
+    // Browse on Disk inside main library -> converts to relative folder path cleanly
+    fireEvent.click(within(picker).getByTestId('library-picker-browse-disk-btn'));
+    await waitFor(() => {
+      expect(within(picker).getByTestId('library-picker-footer-preview')).toHaveTextContent(
+        'Main Photos / 2025/Holidays',
+      );
+    });
+    expect(within(picker).queryByTestId('library-picker-disk-error')).not.toBeInTheDocument();
+
+    fireEvent.click(within(picker).getByTestId('library-picker-confirm-btn'));
+
+    // Photo 502 updated individually while 501 kept the group folder
+    expect(screen.getByTestId('staged-file-pill-502')).toHaveTextContent('2025/Holidays');
+    expect(screen.getByTestId('staged-file-pill-501')).toHaveTextContent(
+      '2026/Family/December 2026',
+    );
+    pickSpy.mockRestore();
   });
 });
