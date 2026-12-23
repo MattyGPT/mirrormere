@@ -16,6 +16,7 @@ import {
   PanelLeftOpen,
   RefreshCw,
   Search,
+  Share2,
   Star,
   X,
 } from 'lucide-react';
@@ -40,6 +41,7 @@ export interface FoldersViewProps {
   manualCollections?: CollectionOut[];
   onBulkExportXmp?: (assetIds: number[]) => void;
   onBulkRetag?: (assetIds: number[]) => Promise<void> | void;
+  onShareAssets?: (assetIds: number[], title?: string) => void;
 }
 
 interface FolderSelection {
@@ -198,6 +200,7 @@ export function FoldersView({
   manualCollections = [],
   onBulkExportXmp,
   onBulkRetag,
+  onShareAssets,
 }: FoldersViewProps) {
   const [libraries, setLibraries] = useState<LibraryFolderRoot[]>([]);
   const [loadingTree, setLoadingTree] = useState(true);
@@ -997,6 +1000,27 @@ export function FoldersView({
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            {onShareAssets && assets.length > 0 && (
+              <button
+                type="button"
+                data-testid="folder-share-btn"
+                onClick={() => {
+                  const folderTitle =
+                    breadcrumbs[breadcrumbs.length - 1]?.label ||
+                    selectedLibrary?.library_name ||
+                    'Shared Folder';
+                  onShareAssets(
+                    assets.map((a) => a.id),
+                    folderTitle,
+                  );
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 h-7 text-[11px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Share Folder</span>
+              </button>
+            )}
+
             <label className="inline-flex items-center gap-1.5 px-2 h-7 text-[11px] border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/60 mm-radius cursor-pointer">
               <input
                 type="checkbox"
@@ -1448,6 +1472,29 @@ export function FoldersView({
                 </div>
               )}
             </div>
+
+            {onShareAssets && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="bulk-share-btn"
+                onClick={() => {
+                  const ids = Array.from(selectedIds);
+                  const folderLabel = breadcrumbs[breadcrumbs.length - 1]?.label;
+                  const title =
+                    ids.length === 1
+                      ? (assets.find((a) => a.id === ids[0])?.filename ?? 'Shared Photo')
+                      : folderLabel
+                        ? `${folderLabel} (${ids.length} photos)`
+                        : `${ids.length} Selected Photos`;
+                  onShareAssets(ids, title);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <Share2 className="w-3 h-3" />
+                <span>Share</span>
+              </button>
+            )}
 
             <button
               type="button"

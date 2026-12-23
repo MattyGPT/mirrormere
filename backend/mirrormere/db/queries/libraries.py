@@ -10,6 +10,9 @@ from mirrormere.models import LibraryCreate, LibraryOut, LibraryUpdate
 
 def _row_to_library(row: sqlite3.Row) -> LibraryOut:
     keys = set(row.keys())
+    is_inbox = bool(row["is_inbox"]) if "is_inbox" in keys else False
+    raw_role = row["role"] if "role" in keys else None
+    role = str(raw_role) if raw_role in ("main", "inbox") else ("inbox" if is_inbox else "main")
     return LibraryOut(
         id=int(row["id"]),
         name=str(row["name"]),
@@ -18,7 +21,8 @@ def _row_to_library(row: sqlite3.Row) -> LibraryOut:
         is_read_only=bool(row["is_read_only"]),
         allow_in_place_xmp=bool(row["allow_in_place_xmp"]),
         include_videos=bool(row["include_videos"]),
-        is_inbox=bool(row["is_inbox"]) if "is_inbox" in keys else False,
+        is_inbox=is_inbox or role == "inbox",
+        role="inbox" if role == "inbox" else "main",
         settle_seconds=(
             int(row["settle_seconds"])
             if "settle_seconds" in keys and row["settle_seconds"] is not None
@@ -43,6 +47,7 @@ def list_libraries(conn: sqlite3.Connection) -> list[LibraryOut]:
             lib.allow_in_place_xmp,
             lib.include_videos,
             lib.is_inbox,
+            lib.role,
             lib.settle_seconds,
             lib.last_scan_at,
             lib.created_at,
@@ -72,6 +77,7 @@ def get_library(conn: sqlite3.Connection, library_id: int) -> LibraryOut | None:
             lib.allow_in_place_xmp,
             lib.include_videos,
             lib.is_inbox,
+            lib.role,
             lib.settle_seconds,
             lib.last_scan_at,
             lib.created_at,
@@ -92,17 +98,22 @@ def get_library(conn: sqlite3.Connection, library_id: int) -> LibraryOut | None:
 def create_library(conn: sqlite3.Connection, data: LibraryCreate) -> LibraryOut:
     """Register a new strictly read-only photo library root."""
     normalized_root = str(Path(data.root_path).expanduser().resolve())
+    effective_role = (
+        data.role if data.role in ("main", "inbox") else ("inbox" if data.is_inbox else "main")
+    )
+    effective_is_inbox = 1 if effective_role == "inbox" else 0
     cur = conn.execute(
         """
-        INSERT INTO libraries (name, root_path, include_videos, is_inbox, settle_seconds)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO libraries (name, root_path, include_videos, is_inbox, role, settle_seconds)
+        VALUES (?, ?, ?, ?, ?, ?)
         RETURNING id
         """,
         (
             data.name.strip(),
             normalized_root,
             1 if data.include_videos else 0,
-            1 if data.is_inbox else 0,
+            effective_is_inbox,
+            effective_role,
             max(0, int(data.settle_seconds)),
         ),
     )
@@ -117,7 +128,7 @@ def update_library(
     library_id: int,
     data: LibraryUpdate,
 ) -> LibraryOut | None:
-    """Update mutable metadata and Syncthing inbox settings on a configured library."""
+    """Update mutable metadata and Syncthing/Resilio inbox settings on a configured library."""
     existing = get_library(conn, library_id)
     if existing is None:
         return None
@@ -137,9 +148,17 @@ def update_library(
     if data.include_videos is not None:
         updates.append("include_videos = ?")
         params.append(1 if data.include_videos else 0)
-    if data.is_inbox is not None:
+    if data.role is not None:
+        role_val = "inbox" if data.role == "inbox" else "main"
+        updates.append("role = ?")
+        params.append(role_val)
+        updates.append("is_inbox = ?")
+        params.append(1 if role_val == "inbox" else 0)
+    elif data.is_inbox is not None:
         updates.append("is_inbox = ?")
         params.append(1 if data.is_inbox else 0)
+        updates.append("role = ?")
+        params.append("inbox" if data.is_inbox else "main")
     if data.settle_seconds is not None:
         updates.append("settle_seconds = ?")
         params.append(max(0, int(data.settle_seconds)))
@@ -154,8 +173,8 @@ def update_library(
 
 
 def list_inbox_libraries(conn: sqlite3.Connection) -> list[LibraryOut]:
-    """Return all available libraries marked as Syncthing drop-in inboxes."""
-    return [lib for lib in list_libraries(conn) if lib.is_inbox and lib.is_available]
+    """Return all available libraries marked as Syncthing/Resilio drop-in inboxes."""
+    return [lib for lib in list_libraries(conn) if (lib.is_inbox or lib.role == "inbox") and lib.is_available]
 
 
 def delete_library(conn: sqlite3.Connection, library_id: int) -> bool:

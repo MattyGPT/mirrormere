@@ -31,6 +31,7 @@ import {
   hasActiveHybridCriteria,
   SearchCommandBar,
 } from './components/SearchCommandBar';
+import { ShareModal } from './components/ShareModal';
 import { SimilarPhotosModal } from './components/SimilarPhotosModal';
 import { XmpExportModal } from './components/XmpExportModal';
 import { ShortcutOverlay } from './keyboard/ShortcutOverlay';
@@ -39,6 +40,7 @@ import { ThemeProvider, useTheme } from './theme/ThemeProvider';
 import { CollectionsView } from './views/CollectionsView';
 import { DuplicatesView } from './views/DuplicatesView';
 import { FoldersView } from './views/FoldersView';
+import { InboxView } from './views/InboxView';
 import { LoupeView } from './views/LoupeView';
 import { type MapFocusTarget, MapView } from './views/MapView';
 import { OnThisDayView } from './views/OnThisDayView';
@@ -46,6 +48,7 @@ import { PeopleView } from './views/PeopleView';
 import { PhotoBookView } from './views/PhotoBookView';
 import { PipelineDrawer } from './views/PipelineDrawer';
 import { SettingsView } from './views/SettingsView';
+import { SharedLinksView } from './views/SharedLinksView';
 import { type TimelineFilterState, TimelineView } from './views/TimelineView';
 import { TripsView } from './views/TripsView';
 
@@ -106,6 +109,11 @@ function MirrormereShell() {
     assets: AssetSummary[];
   } | null>(null);
   const [bulkXmpAssetIds, setBulkXmpAssetIds] = useState<number[] | null>(null);
+  const [shareModalState, setShareModalState] = useState<{
+    open: boolean;
+    assetIds: number[];
+    defaultTitle?: string;
+  }>({ open: false, assetIds: [] });
   const [peopleUndoSignal, setPeopleUndoSignal] = useState(0);
   const [peopleRefreshSeq, setPeopleRefreshSeq] = useState(0);
   const [collectionsRefreshSeq, setCollectionsRefreshSeq] = useState(0);
@@ -707,10 +715,19 @@ function MirrormereShell() {
     [activeAsset],
   );
 
+  const openShareModal = useCallback((assetIds: number[], defaultTitle?: string) => {
+    if (assetIds.length === 0) return;
+    setShareModalState({ open: true, assetIds, defaultTitle });
+  }, []);
+
   // Router Mode Resolution
   const routerMode: RouterMode = helpOpen
     ? 'help'
-    : settingsOpen || cloudApprovalLaunch !== null || briefingOpen || bulkXmpAssetIds !== null
+    : settingsOpen ||
+        shareModalState.open ||
+        cloudApprovalLaunch !== null ||
+        briefingOpen ||
+        bulkXmpAssetIds !== null
       ? 'settings'
       : askOpen
         ? 'ask'
@@ -878,6 +895,8 @@ function MirrormereShell() {
     onEscape: () => {
       if (helpOpen) {
         setHelpOpen(false);
+      } else if (shareModalState.open) {
+        setShareModalState((prev) => ({ ...prev, open: false }));
       } else if (bulkXmpAssetIds !== null) {
         setBulkXmpAssetIds(null);
       } else if (similarTargetAsset !== null) {
@@ -1013,6 +1032,14 @@ function MirrormereShell() {
   const pipelineActiveCount =
     (pipelineStatus?.counts.running ?? 0) + (pipelineStatus?.counts.queued ?? 0);
 
+  const inboxCount = useMemo(
+    () =>
+      libraries
+        .filter((lib) => lib.role === 'inbox' || Boolean(lib.is_inbox))
+        .reduce((sum, lib) => sum + (lib.asset_count ?? 0), 0),
+    [libraries],
+  );
+
   const availableYears = useMemo(() => {
     const years = new Set<number>();
     for (const b of buckets) {
@@ -1046,6 +1073,7 @@ function MirrormereShell() {
         onOpenHelp={() => setHelpOpen(true)}
         onOpenSettings={() => handleOpenSettings(0)}
         pipelineActiveCount={pipelineActiveCount}
+        inboxCount={inboxCount}
       />
 
       {/* Primary Content Area */}
@@ -1137,6 +1165,7 @@ function MirrormereShell() {
               onAssetsPatched={applyAssetsPatchLocal}
               onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
               onBulkRetag={handleBulkRetag}
+              onShareAssets={openShareModal}
               onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
               initialScrollTop={timelineScrollTopRef.current}
               onScrollTopChange={(scrollTop) => {
@@ -1156,7 +1185,31 @@ function MirrormereShell() {
             manualCollections={manualCollections}
             onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
             onBulkRetag={handleBulkRetag}
+            onShareAssets={openShareModal}
           />
+        )}
+
+        {activeView === 'inbox' && (
+          <InboxView
+            onOpenAsset={(asset, list) => {
+              const targetList = list.length > 0 ? list : [asset];
+              const idx = Math.max(
+                0,
+                targetList.findIndex((a) => a.id === asset.id),
+              );
+              handleOpenLoupeWithAssets(targetList, idx);
+            }}
+            onShareAssets={openShareModal}
+            onLibraryChanged={() => {
+              void refreshLibraries();
+              void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
+              void refreshBuckets(effectiveFilters.libraryId);
+            }}
+          />
+        )}
+
+        {activeView === 'shared_links' && (
+          <SharedLinksView onBack={() => setActiveView('timeline')} />
         )}
 
         {activeView === 'people' && (
@@ -1175,11 +1228,15 @@ function MirrormereShell() {
           <CollectionsView
             onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
             refreshSignal={collectionsRefreshSeq}
+            onShareAssets={openShareModal}
           />
         )}
 
         {activeView === 'trips' && (
-          <TripsView onOpenLoupeWithAssets={handleOpenLoupeWithAssets} />
+          <TripsView
+            onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+            onShareAssets={openShareModal}
+          />
         )}
 
         {activeView === 'map' && (
@@ -1319,6 +1376,7 @@ function MirrormereShell() {
           facesZoomToggleSeq={facesZoomToggleSeq}
           onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
           onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+          onShareAssets={openShareModal}
           onBurstUpdated={() => {
             if (collapseBursts) {
               void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
@@ -1524,6 +1582,19 @@ function MirrormereShell() {
         assetIds={bulkXmpAssetIds ?? []}
         allowInPlaceXmp={bulkXmpAllowInPlace}
         onClose={() => setBulkXmpAssetIds(null)}
+      />
+
+      <ShareModal
+        isOpen={shareModalState.open}
+        assetIds={shareModalState.assetIds}
+        defaultTitle={shareModalState.defaultTitle}
+        onClose={() => setShareModalState((prev) => ({ ...prev, open: false }))}
+        onOpenSharedLinks={() => {
+          setShareModalState((prev) => ({ ...prev, open: false }));
+          setLoupeIndex(null);
+          setLoupeSourceAssets(null);
+          setActiveView('shared_links');
+        }}
       />
     </div>
   );

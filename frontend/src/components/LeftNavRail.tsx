@@ -8,6 +8,8 @@ import {
   FolderTree,
   HelpCircle,
   Images,
+  Inbox,
+  Link2,
   Map as MapIcon,
   MessageSquare,
   Search,
@@ -26,6 +28,7 @@ interface LeftNavRailProps {
   onOpenHelp: () => void;
   onOpenSettings: () => void;
   pipelineActiveCount?: number;
+  inboxCount?: number;
 }
 
 const NAV_ITEMS: Array<{
@@ -36,6 +39,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'timeline', label: 'Timeline', shortcut: 'g t', icon: Images },
   { id: 'folders', label: 'Folders', shortcut: 'g l', icon: FolderTree },
+  { id: 'inbox', label: 'Inbox', shortcut: 'g i', icon: Inbox },
   { id: 'people', label: 'People', shortcut: 'g f', icon: Users },
   { id: 'collections', label: 'Collections', shortcut: 'g c', icon: FolderKanban },
   { id: 'trips', label: 'Trips', shortcut: 'g r', icon: Compass },
@@ -56,6 +60,7 @@ export function LeftNavRail({
   onOpenHelp,
   onOpenSettings,
   pipelineActiveCount = 0,
+  inboxCount = 0,
 }: LeftNavRailProps) {
   const mobileItems = NAV_ITEMS.filter((item) => MOBILE_NAV_IDS.includes(item.id));
 
@@ -97,6 +102,14 @@ export function LeftNavRail({
               }`}
             >
               <Icon className="w-4 h-4" />
+              {item.id === 'inbox' && inboxCount > 0 && (
+                <span
+                  data-testid="nav-inbox-count"
+                  className="absolute top-1 right-1.5 min-w-[16px] h-[15px] px-1 rounded-full bg-[var(--mm-accent)] text-[#11121a] font-mono-tabular text-[9px] font-semibold flex items-center justify-center leading-none"
+                >
+                  {inboxCount > 99 ? '99+' : inboxCount}
+                </span>
+              )}
               <span className="text-[9.5px] font-medium leading-none whitespace-nowrap">
                 {item.id === 'on_this_day' ? 'Memory' : item.label}
               </span>
@@ -105,8 +118,23 @@ export function LeftNavRail({
         })}
       </div>
 
-      {/* Bottom: Ask, Command Search, Pipeline, Help, Settings */}
+      {/* Bottom: Shared Links, Ask, Command Search, Pipeline, Help, Settings */}
       <div className="flex flex-col items-center gap-1.5 w-full px-1 pt-2 border-t border-[var(--mm-border)]/70">
+        <button
+          type="button"
+          onClick={() => onSelectView('shared_links')}
+          aria-label="Shared Links"
+          aria-current={activeView === 'shared_links' ? 'page' : undefined}
+          title="Shared Links (g s)"
+          data-testid="nav-shared-links"
+          className={`w-9 h-8 flex items-center justify-center mm-radius border transition-colors ${
+            activeView === 'shared_links'
+              ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/18 text-[var(--mm-accent)]'
+              : 'border-transparent hover:border-[var(--mm-accent)]/50 text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)]'
+          }`}
+        >
+          <Link2 className="w-4 h-4" />
+        </button>
         {onOpenAsk && (
           <button
             type="button"

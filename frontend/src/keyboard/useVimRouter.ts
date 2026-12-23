@@ -5,13 +5,15 @@ export type RouterMode = 'grid' | 'loupe' | 'settings' | 'help' | 'search' | 'as
 export type NavView =
   | 'timeline'
   | 'folders'
+  | 'inbox'
   | 'people'
   | 'collections'
   | 'trips'
   | 'map'
   | 'books'
   | 'on_this_day'
-  | 'duplicates';
+  | 'duplicates'
+  | 'shared_links';
 
 export interface VimRouterCallbacks {
   mode: RouterMode;
@@ -185,6 +187,16 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         if (key === 'l') {
           event.preventDefault();
           cb.onNavigateView?.('folders');
+          return;
+        }
+        if (key === 'i') {
+          event.preventDefault();
+          cb.onNavigateView?.('inbox');
+          return;
+        }
+        if (key === 's') {
+          event.preventDefault();
+          cb.onNavigateView?.('shared_links');
           return;
         }
         if (key === 'f') {

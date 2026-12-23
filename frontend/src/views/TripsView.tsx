@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Calendar, Compass, Globe, MapPin, RefreshCw } from 'lucide-react';
+import { ArrowLeft, Calendar, Compass, Globe, MapPin, RefreshCw, Share2 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type { AssetSummary, CollectionOut, TripRoutePoint } from '../api/types';
 import { StaticGalleryModal } from '../components/StaticGalleryModal';
@@ -7,6 +7,7 @@ import { TripRouteMap } from '../components/TripRouteMap';
 
 interface TripsViewProps {
   onOpenLoupeWithAssets: (assets: AssetSummary[], index: number) => void;
+  onShareAssets?: (assetIds: number[], title?: string) => void;
 }
 
 function formatDateSpan(start?: string | null, end?: string | null): string {
@@ -29,7 +30,7 @@ function formatDateSpan(start?: string | null, end?: string | null): string {
   return fmt((start ?? end)!);
 }
 
-export function TripsView({ onOpenLoupeWithAssets }: TripsViewProps) {
+export function TripsView({ onOpenLoupeWithAssets, onShareAssets }: TripsViewProps) {
   const [trips, setTrips] = useState<CollectionOut[]>([]);
   const [loading, setLoading] = useState(true);
   const [detecting, setDetecting] = useState(false);
@@ -187,6 +188,22 @@ export function TripsView({ onOpenLoupeWithAssets }: TripsViewProps) {
                 ? `${tripAssets.length.toLocaleString()} of ${tripTotalCount.toLocaleString()} photos`
                 : `${tripAssets.length.toLocaleString()} photos`}
             </span>
+            {onShareAssets && tripAssets.length > 0 && (
+              <button
+                type="button"
+                data-testid="trip-share-btn"
+                onClick={() =>
+                  onShareAssets(
+                    tripAssets.map((a) => a.id),
+                    selectedTrip.trip_location_label || selectedTrip.name,
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 mm-radius"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Share</span>
+              </button>
+            )}
             <button
               type="button"
               data-testid="trip-export-gallery-btn"

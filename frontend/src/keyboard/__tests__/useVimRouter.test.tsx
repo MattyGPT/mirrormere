@@ -190,12 +190,14 @@ describe('useVimRouter', () => {
     for (const [second, expectedView] of [
       ['t', 'timeline'],
       ['l', 'folders'],
+      ['i', 'inbox'],
       ['f', 'people'],
       ['c', 'collections'],
       ['r', 'trips'],
       ['b', 'books'],
       ['o', 'on_this_day'],
       ['d', 'duplicates'],
+      ['s', 'shared_links'],
     ] as const) {
       fireEvent.keyDown(window, { key: 'g' });
       fireEvent.keyDown(window, { key: second });

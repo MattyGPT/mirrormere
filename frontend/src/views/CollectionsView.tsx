@@ -5,6 +5,7 @@ import {
   Globe,
   Pencil,
   Plus,
+  Share2,
   Sparkles,
   Trash2,
   X,
@@ -32,6 +33,7 @@ import {
 interface CollectionsViewProps {
   onOpenLoupeWithAssets: (assets: AssetSummary[], index: number) => void;
   refreshSignal?: number;
+  onShareAssets?: (assetIds: number[], title?: string) => void;
 }
 
 type ExtendedRuleField = SmartRuleField | 'exclude_blinks' | 'exclude_clutter';
@@ -323,7 +325,11 @@ function getGridColumnCount(gridEl: HTMLDivElement | null): number {
   return 2;
 }
 
-export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: CollectionsViewProps) {
+export function CollectionsView({
+  onOpenLoupeWithAssets,
+  refreshSignal = 0,
+  onShareAssets,
+}: CollectionsViewProps) {
   const [collections, setCollections] = useState<CollectionOut[]>([]);
   const [loading, setLoading] = useState(true);
   const [kindFilter, setKindFilter] = useState<'all' | 'manual' | 'smart'>('all');
@@ -1071,6 +1077,23 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
               >
                 <Pencil className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
                 <span>Edit Rules</span>
+              </button>
+            )}
+
+            {onShareAssets && detailAssets.length > 0 && (
+              <button
+                type="button"
+                data-testid="collection-share-btn"
+                onClick={() =>
+                  onShareAssets(
+                    detailAssets.map((a) => a.id),
+                    selectedCollection.name,
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 mm-radius"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Share</span>
               </button>
             )}
 

@@ -723,9 +723,19 @@ export function SettingsView({
                                   <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)]">
                                     Read-Only
                                   </span>
-                                  {lib.is_inbox && (
-                                    <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)]">
-                                      Drop-In
+                                  {lib.role === 'inbox' || lib.is_inbox ? (
+                                    <span
+                                      data-testid={`library-role-badge-${lib.id}`}
+                                      className="px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide rounded border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]"
+                                    >
+                                      INBOX
+                                    </span>
+                                  ) : (
+                                    <span
+                                      data-testid={`library-role-badge-${lib.id}`}
+                                      className="px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide rounded border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)]"
+                                    >
+                                      MAIN
                                     </span>
                                   )}
                                   {lib.asset_count !== undefined && (

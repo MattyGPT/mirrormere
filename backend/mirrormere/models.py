@@ -84,6 +84,9 @@ class ThemeResponse(BaseModel):
     tokens: ThemeTokens = Field(default_factory=ThemeTokens)
 
 
+LibraryRole = Literal["main", "inbox"]
+
+
 class LibraryOut(BaseModel):
     id: int
     name: str
@@ -93,6 +96,7 @@ class LibraryOut(BaseModel):
     allow_in_place_xmp: bool = False
     include_videos: bool = True
     is_inbox: bool = False
+    role: LibraryRole = "main"
     settle_seconds: int = 5
     last_scan_at: str | None = None
     asset_count: int = 0
@@ -104,6 +108,7 @@ class LibraryCreate(BaseModel):
     root_path: str = Field(min_length=1)
     include_videos: bool = True
     is_inbox: bool = False
+    role: LibraryRole | None = None
     settle_seconds: int = Field(default=5, ge=0, le=3600)
 
 
@@ -112,6 +117,7 @@ class LibraryUpdate(BaseModel):
     allow_in_place_xmp: bool | None = None
     include_videos: bool | None = None
     is_inbox: bool | None = None
+    role: LibraryRole | None = None
     settle_seconds: int | None = Field(default=None, ge=0, le=3600)
 
 

@@ -26,6 +26,7 @@ from mirrormere.api.routes import (
     folders,
     frontier,
     fs,
+    inbox,
     libraries,
     map_ocr,
     media,
@@ -34,6 +35,7 @@ from mirrormere.api.routes import (
     pipeline,
     search,
     settings,
+    sharing,
 )
 from mirrormere.api.security import LocalhostSecurityMiddleware, generate_csrf_token
 from mirrormere.api.theme import OmarchyThemeWatcher, load_theme
@@ -208,11 +210,14 @@ def create_app(
     app.include_router(media.router)
     app.include_router(media.api_router)
     app.include_router(fs.router)
+    app.include_router(inbox.router)
     app.include_router(libraries.router)
     app.include_router(pipeline.router)
     app.include_router(settings.router)
+    app.include_router(sharing.router)
+    app.include_router(sharing.public_router)
 
-    # Mount static SPA bundle with index.html fallback (never shadowing /api/* or /media/*)
+    # Mount static SPA bundle with index.html fallback (never shadowing /api/*, /media/*, or /s/*)
     resolved_static = resolve_static_dir(static_dir)
     if resolved_static is not None:
         assets_dir = resolved_static / "assets"
@@ -230,6 +235,8 @@ def create_app(
                 or normalized.startswith("api/")
                 or normalized == "media"
                 or normalized.startswith("media/")
+                or normalized == "s"
+                or normalized.startswith("s/")
             ):
                 raise HTTPException(status_code=404, detail="Not found")
 

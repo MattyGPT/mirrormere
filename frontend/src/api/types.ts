@@ -28,6 +28,7 @@ export interface Library {
   is_read_only?: boolean;
   allow_in_place_xmp?: boolean;
   is_inbox?: boolean;
+  role?: 'main' | 'inbox';
   settle_seconds?: number;
   asset_count?: number;
   last_scan_at?: string | null;

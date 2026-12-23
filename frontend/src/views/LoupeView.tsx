@@ -35,6 +35,7 @@ import {
   RotateCw,
   Save,
   ScanFace,
+  Share2,
   SlidersHorizontal,
   Sparkles,
   Star,
@@ -150,6 +151,7 @@ export interface LoupeViewProps {
   onOpenInFolders?: (libraryId: number, folderPath: string) => void;
   onOpenOnMap?: (lat: number, lon: number, assetId: number) => void;
   onOpenPerson?: (personId: number) => void;
+  onShareAssets?: (assetIds: number[], title?: string) => void;
 }
 
 const GUIDED_LOOK_CHIPS = [
@@ -360,6 +362,7 @@ export function LoupeView({
   onOpenInFolders,
   onOpenOnMap,
   onOpenPerson,
+  onShareAssets,
 }: LoupeViewProps) {
   const handleOpenPerson = onOpenPerson ?? onViewPerson;
   const matchingDetail = detail && detail.id === summary.id ? detail : null;
@@ -2074,6 +2077,25 @@ export function LoupeView({
                 </div>
               )}
             </div>
+          )}
+
+          {onShareAssets && (
+            <button
+              type="button"
+              data-testid="loupe-share-btn"
+              aria-label="Share Photo"
+              title="Share Photo"
+              onClick={() =>
+                onShareAssets(
+                  [asset.id],
+                  asset.filename || asset.captured_at?.slice(0, 10) || 'Shared Photo',
+                )
+              }
+              className="flex items-center gap-1 px-1.5 xl:px-2 py-1 text-xs border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius transition-colors"
+            >
+              <Share2 className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">Share</span>
+            </button>
           )}
 
           <button

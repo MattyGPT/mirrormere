@@ -48,6 +48,7 @@ IGNORED_DIR_NAMES = frozenset(
         "__macosx",
         "system volume information",
         "$recycle.bin",
+        ".sync",
     }
 )
 
@@ -76,6 +77,8 @@ IGNORED_EXTS = frozenset(
         "tmp",
         "part",
         "crdownload",
+        "!sync",
+        "bts",
     }
 )
 
@@ -217,11 +220,13 @@ def is_ignored_dir_name(name: str) -> bool:
 
 
 def is_sync_temp_filename(name: str) -> bool:
-    """Return True for Syncthing and partial sync/download temp filenames."""
+    """Return True for Syncthing, Resilio Sync, and partial sync/download temp filenames."""
     low = name.lower()
     if low.startswith(".syncthing.") or low.startswith("~syncthing~"):
         return True
-    return low.endswith((".syncthing.tmp", ".tmp", ".part", ".crdownload"))
+    if low == ".sync" or low.startswith(".sync."):
+        return True
+    return low.endswith((".syncthing.tmp", ".!sync", ".bts", ".tmp", ".part", ".crdownload"))
 
 
 def is_ignored_file_name(name: str) -> bool:

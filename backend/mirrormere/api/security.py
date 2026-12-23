@@ -95,6 +95,11 @@ def _parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
     return value.lower(), None
 
 
+def _is_public_share_path(path: str) -> bool:
+    """Return True for public shared album routes (/s/{token}*) which use their own token/password/cookie security."""
+    return path == "/s" or path.startswith("/s/")
+
+
 def _host_is_allowed(
     hostname: str,
     port: int | None,
@@ -185,13 +190,21 @@ class LocalhostSecurityMiddleware:
             await _send_json_error(send, 403, "Forbidden Host header")
             return
 
+        is_public_share = _is_public_share_path(path)
+
         # 2. Optional remote/Tailscale bearer authentication on /api/* and /media/*
-        #    (allows / SPA shell, /manifest.webmanifest, /icon.svg, and /assets/* to load)
-        if self.bearer_token is not None and (
-            path == "/api"
-            or path.startswith("/api/")
-            or path == "/media"
-            or path.startswith("/media/")
+        #    (allows / SPA shell, /manifest.webmanifest, /icon.svg, /assets/*, and /s/*
+        #     public shared album links, which enforce their own 24-byte token, expiry,
+        #     revocation, optional password + HttpOnly HMAC cookie, and asset membership)
+        if (
+            not is_public_share
+            and self.bearer_token is not None
+            and (
+                path == "/api"
+                or path.startswith("/api/")
+                or path == "/media"
+                or path.startswith("/media/")
+            )
         ):
             auth_raw = headers.get(b"authorization", b"").decode("latin-1").strip()
             parts = auth_raw.split(None, 1)
@@ -210,7 +223,9 @@ class LocalhostSecurityMiddleware:
                 return
 
         # 3. Mutating request checks: Sec-Fetch-Site, Origin, and CSRF token
-        if method in MUTATING_METHODS:
+        #    Public share unlock forms (POST /s/{token}/unlock) bypass CSRF/bearer checks
+        #    while all /api/* endpoints (including /api/share/* and /api/inbox/*) remain strictly protected.
+        if method in MUTATING_METHODS and not is_public_share:
             sec_fetch_site = headers.get(b"sec-fetch-site")
             if sec_fetch_site is not None:
                 sfs_val = sec_fetch_site.decode("latin-1").strip().lower()

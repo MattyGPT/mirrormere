@@ -17,6 +17,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Share2,
   Sparkles,
   Star,
   Sunrise,
@@ -94,6 +95,7 @@ export interface TimelineViewProps {
   onAssetsPatched?: (assetIds: number[], patch: { rating?: number; flag?: AssetFlag }) => void;
   onBulkExportXmp?: (assetIds: number[]) => void;
   onBulkRetag?: (assetIds: number[]) => Promise<void> | void;
+  onShareAssets?: (assetIds: number[], title?: string) => void;
   onFindSimilar?: (asset: AssetSummary) => void;
   initialScrollTop?: number;
   onScrollTopChange?: (scrollTop: number) => void;
@@ -252,6 +254,7 @@ export function TimelineView({
   onAssetsPatched,
   onBulkExportXmp,
   onBulkRetag,
+  onShareAssets,
   onFindSimilar,
   initialScrollTop,
   onScrollTopChange,
@@ -1831,6 +1834,27 @@ export function TimelineView({
                 </div>
               )}
             </div>
+
+            {/* Share Selected */}
+            {onShareAssets && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="bulk-share-btn"
+                onClick={() => {
+                  const ids = Array.from(selectedIds);
+                  const title =
+                    ids.length === 1
+                      ? (assets.find((a) => a.id === ids[0])?.filename ?? 'Shared Photo')
+                      : `${ids.length} Selected Photos`;
+                  onShareAssets(ids, title);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <Share2 className="w-3 h-3" />
+                <span>Share</span>
+              </button>
+            )}
 
             {/* Export .xmp */}
             <button
