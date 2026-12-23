@@ -162,12 +162,21 @@ def expand_setting_aliases(updates: dict[str, str]) -> dict[str, str]:
             raise ValueError("vlm_cooldown_seconds must be a number between 0.0 and 30.0")
         expanded["vlm_cooldown_seconds"] = f"{round(parsed_cd, 1):.1f}"
 
-    # Normalize cloud provider & concurrency cleanly
+    # Normalize cloud provider & per-task routing + concurrency cleanly
     if "cloud_provider" in expanded:
         norm_provider = expanded["cloud_provider"].strip().lower()
         if norm_provider not in ("gemini", "openai_compat"):
             raise ValueError("cloud_provider must be 'gemini' or 'openai_compat'")
         expanded["cloud_provider"] = norm_provider
+
+    for task_provider_key in ("cloud_provider_tagging", "cloud_provider_reasoning"):
+        if task_provider_key in expanded:
+            norm_tp = expanded[task_provider_key].strip().lower()
+            if norm_tp not in ("", "gemini", "openai_compat"):
+                raise ValueError(
+                    f"{task_provider_key} must be '', 'gemini', or 'openai_compat'"
+                )
+            expanded[task_provider_key] = norm_tp
 
     if "cloud_concurrency" in expanded:
         raw_cc = expanded["cloud_concurrency"].strip()
@@ -215,6 +224,8 @@ def mirror_setting_aliases(raw_settings: dict[str, str]) -> dict[str, str]:
     mirrored.setdefault("likeness_refs_default", "true")
     mirrored.setdefault("xmp_ai_provenance", "true")
     mirrored.setdefault("cloud_provider", "gemini")
+    mirrored.setdefault("cloud_provider_tagging", "")
+    mirrored.setdefault("cloud_provider_reasoning", "")
     mirrored.setdefault("openai_compat_base_url", "https://api.openai.com/v1")
     mirrored.setdefault("openai_compat_model", "gpt-4.1-mini")
     mirrored.setdefault("openai_compat_input_price_per_m", "0.40")

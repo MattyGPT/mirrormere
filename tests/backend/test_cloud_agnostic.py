@@ -1867,3 +1867,211 @@ def test_cloud_concurrency_accepts_1_to_16_and_rejects_17(tmp_path: Path) -> Non
             )
             assert bad_resp.status_code == 400, f"Expected 400 for {bad_val!r}, got {bad_resp.status_code}"
             assert "1 and 16" in bad_resp.text
+
+
+# ============================================================================
+# 9. Per-Task Cloud Provider Routing (Tagging vs Reasoning vs Image Cleanup)
+# ============================================================================
+
+
+def test_per_task_cloud_provider_routing_and_fallback(tmp_path: Path) -> None:
+    """Simultaneous split routing: tagging->openai_compat, reasoning/Ask->gemini, cleanup->gemini, with fallback."""
+    cfg = _make_config(tmp_path)
+    app = create_app(
+        config=cfg,
+        csrf_token="test-csrf-token",
+        use_keyring=False,
+        enable_theme_watcher=False,
+        pipeline_sse_interval_sec=0.0,
+        probe_llama_in_status=False,
+    )
+    headers = {"X-Mirrormere-CSRF": "test-csrf-token"}
+
+    with TestClient(app) as client:
+        db: Database = app.state.db
+        photos_dir = tmp_path / "routing_photos"
+        _, asset_ids = _seed_library_and_assets(
+            db,
+            photos_dir,
+            [
+                {"filename": "r1.jpg", "year": 2025, "month": 9, "day": 1},
+                {"filename": "r2.jpg", "year": 2025, "month": 9, "day": 2},
+            ],
+        )
+        set_secret(
+            GEMINI_API_KEY_NAME,
+            "AIzaSyRoutingGeminiKey000000000000123",
+            data_dir=cfg.data_dir,
+            use_keyring=False,
+        )
+        set_secret(
+            OPENAI_COMPAT_API_KEY_NAME,
+            "sk-routing-openai-key-000000000000456",
+            data_dir=cfg.data_dir,
+            use_keyring=False,
+        )
+
+        # 1. Invalid per-task values are rejected with HTTP 400
+        for key in ("cloud_provider_tagging", "cloud_provider_reasoning"):
+            bad = client.patch(
+                "/api/settings",
+                json={"updates": {key: "anthropic"}},
+                headers=headers,
+            )
+            assert bad.status_code == 400
+            assert key in bad.text
+
+        # 2. Configure simultaneous split routing:
+        #    Bulk Tagging -> openai_compat (qwen3.7-flash)
+        #    Critique / Books / Ask -> gemini (gemini-4-neon)
+        patch_resp = client.patch(
+            "/api/settings",
+            json={
+                "updates": {
+                    "cloud_provider": "gemini",
+                    "cloud_provider_tagging": "openai_compat",
+                    "cloud_provider_reasoning": "gemini",
+                    "openai_compat_model": "qwen3.7-flash",
+                    "cloud_model_reasoning": "gemini-4-neon",
+                }
+            },
+            headers=headers,
+        )
+        assert patch_resp.status_code == 200, patch_resp.text
+        st = patch_resp.json()["settings"]
+        assert st["cloud_provider_tagging"] == "openai_compat"
+        assert st["cloud_provider_reasoning"] == "gemini"
+
+        # 3. Estimate each operation WITHOUT explicit provider -> routed per task!
+        est_tag = client.post(
+            "/api/cloud/estimate",
+            json={"operation_type": "cloud_vlm_tag", "batch_limit": 2},
+            headers=headers,
+        )
+        assert est_tag.status_code == 200
+        assert est_tag.json()["provider"] == "openai_compat"
+        assert est_tag.json()["model_id"] == "qwen3.7-flash"
+
+        for reasoning_op, extra in (
+            ("cloud_edit_propose", {"asset_ids": [asset_ids[0]]}),
+            ("cloud_burst_score", {"asset_ids": asset_ids}),
+            ("cloud_book_curate", {"asset_ids": asset_ids}),
+            ("cloud_ask", {"asset_ids": [], "instruction": "Best photos from September?"}),
+        ):
+            est_r = client.post(
+                "/api/cloud/estimate",
+                json={"operation_type": reasoning_op, **extra},
+                headers=headers,
+            )
+            assert est_r.status_code == 200, est_r.text
+            assert est_r.json()["provider"] == "gemini", f"Wrong provider for {reasoning_op}"
+            assert est_r.json()["model_id"] == "gemini-4-neon"
+
+        # Cleanup & Best Take always route to Gemini
+        est_cleanup = client.post(
+            "/api/cloud/estimate",
+            json={"operation_type": "cloud_cleanup_nano", "asset_ids": [asset_ids[0]]},
+            headers=headers,
+        )
+        assert est_cleanup.status_code == 200
+        assert est_cleanup.json()["provider"] == "gemini"
+
+        est_synth = client.post(
+            "/api/cloud/estimate",
+            json={"operation_type": "cloud_synthesize_best", "asset_ids": asset_ids},
+            headers=headers,
+        )
+        assert est_synth.status_code == 200
+        assert est_synth.json()["provider"] == "gemini"
+
+        # Explicit provider override on request still wins first
+        est_override = client.post(
+            "/api/cloud/estimate",
+            json={
+                "operation_type": "cloud_vlm_tag",
+                "provider": "gemini",
+                "batch_limit": 2,
+            },
+            headers=headers,
+        )
+        assert est_override.status_code == 200
+        assert est_override.json()["provider"] == "gemini"
+
+        # 4. Ask Mirrormere respects cloud_provider_reasoning (both approved & unapproved audit log)
+        with db.write_tx() as conn:
+            settings_q.patch_settings(
+                conn,
+                {
+                    "cloud_provider": "gemini",
+                    "cloud_provider_tagging": "gemini",
+                    "cloud_provider_reasoning": "openai_compat",
+                },
+            )
+            assert edits_q.get_task_cloud_provider(conn, "cloud_vlm_tag") == "gemini"
+            assert edits_q.get_task_cloud_provider(conn, "cloud_ask") == "openai_compat"
+            assert edits_q.get_task_cloud_provider(conn, "cloud_edit_propose") == "openai_compat"
+            assert edits_q.get_task_cloud_provider(conn, "cloud_cleanup_nano") == "gemini"
+
+            ask_ap = edits_q.create_cloud_approval_and_job(
+                conn,
+                CloudApproveRequest(
+                    operation_type="cloud_ask",
+                    instruction="Show September highlights",
+                    user_confirmed=True,
+                ),
+                data_dir=cfg.data_dir,
+                use_keyring=False,
+            )
+            assert ask_ap.provider == "openai_compat"
+
+        mock_transport = _RecordingCloudTransport(input_tokens=600, output_tokens=150)
+        ask_res = run_ask_agent(
+            db,
+            cfg,
+            AskRequest(
+                question="Show September highlights",
+                provider="cloud",
+                approval_id=ask_ap.approval_id,
+            ),
+            cloud_transport=mock_transport,
+        )
+        assert "OpenAI-compatible Ask summary" in ask_res.answer
+
+        # Unapproved Ask logs provider from get_task_cloud_provider(conn, "cloud_ask") -> openai_compat
+        with pytest.raises(edits_q.CloudGuardrailError):
+            run_ask_agent(
+                db,
+                cfg,
+                AskRequest(question="Unapproved question", provider="cloud", approval_id=None),
+                cloud_transport=mock_transport,
+            )
+        with db.read_conn() as rconn:
+            blocked_row = rconn.execute(
+                """
+                SELECT provider, status FROM ai_usage_ledger
+                WHERE operation_type = 'cloud_ask' AND status = 'blocked_unapproved'
+                ORDER BY id DESC LIMIT 1
+                """
+            ).fetchone()
+            assert blocked_row is not None
+            assert blocked_row["provider"] == "openai_compat"
+
+        # 5. Clearing per-task keys ("") falls back cleanly to legacy cloud_provider
+        clear_resp = client.patch(
+            "/api/settings",
+            json={
+                "updates": {
+                    "cloud_provider": "openai_compat",
+                    "cloud_provider_tagging": "",
+                    "cloud_provider_reasoning": "",
+                }
+            },
+            headers=headers,
+        )
+        assert clear_resp.status_code == 200
+        with db.read_conn() as rconn:
+            assert edits_q.get_task_cloud_provider(rconn, "cloud_vlm_tag") == "openai_compat"
+            assert edits_q.get_task_cloud_provider(rconn, "cloud_edit_propose") == "openai_compat"
+            assert edits_q.get_task_cloud_provider(rconn, "cloud_ask") == "openai_compat"
+            assert edits_q.get_task_cloud_provider(rconn, "cloud_cleanup_nano") == "gemini"
+            assert edits_q.get_task_cloud_provider(rconn, "cloud_synthesize_best") == "gemini"

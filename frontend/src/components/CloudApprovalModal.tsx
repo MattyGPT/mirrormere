@@ -58,6 +58,8 @@ interface CloudApprovalModalProps {
   launch: CloudApprovalLaunch | null;
   defaultAttachLikenessRefs?: boolean;
   defaultCloudProvider?: CloudProvider;
+  defaultTagProvider?: CloudProvider;
+  defaultReasoningProvider?: CloudProvider;
   geminiConfigured?: boolean;
   openAiCompatConfigured?: boolean;
   defaultReasoningModel?: string;
@@ -144,10 +146,33 @@ function resolveDefaultModel(
   return defaultReasoningModel;
 }
 
+function resolveInitialProvider(
+  launch: CloudApprovalLaunch | null,
+  defaultCloudProvider: CloudProvider,
+  defaultTagProvider?: CloudProvider,
+  defaultReasoningProvider?: CloudProvider,
+): CloudProvider {
+  if (
+    launch?.operationType === 'cloud_cleanup_nano' ||
+    launch?.operationType === 'cloud_synthesize_best'
+  ) {
+    return 'gemini';
+  }
+  if (launch?.provider) {
+    return launch.provider;
+  }
+  if (launch?.operationType === 'cloud_vlm_tag') {
+    return defaultTagProvider ?? defaultCloudProvider;
+  }
+  return defaultReasoningProvider ?? defaultCloudProvider;
+}
+
 export function CloudApprovalModal({
   launch,
   defaultAttachLikenessRefs = true,
   defaultCloudProvider = 'gemini',
+  defaultTagProvider,
+  defaultReasoningProvider,
   geminiConfigured = false,
   openAiCompatConfigured = false,
   defaultReasoningModel = 'gemini-4-neon',
@@ -168,9 +193,12 @@ export function CloudApprovalModal({
   const launchInstruction =
     (launch?.instructionPrompt ?? launch?.instruction ?? '').trim() || undefined;
 
-  const initialProvider: CloudProvider = isImageOp
-    ? 'gemini'
-    : (launch?.provider ?? defaultCloudProvider);
+  const initialProvider: CloudProvider = resolveInitialProvider(
+    launch,
+    defaultCloudProvider,
+    defaultTagProvider,
+    defaultReasoningProvider,
+  );
 
   const [provider, setProvider] = useState<CloudProvider>(initialProvider);
   const [modelId, setModelId] = useState<string>(
@@ -207,12 +235,12 @@ export function CloudApprovalModal({
 
   useEffect(() => {
     if (!launch) return;
-    const isImg =
-      launch.operationType === 'cloud_cleanup_nano' ||
-      launch.operationType === 'cloud_synthesize_best';
-    const nextProvider: CloudProvider = isImg
-      ? 'gemini'
-      : (launch.provider ?? defaultCloudProvider);
+    const nextProvider: CloudProvider = resolveInitialProvider(
+      launch,
+      defaultCloudProvider,
+      defaultTagProvider,
+      defaultReasoningProvider,
+    );
     setProvider(nextProvider);
     setModelId(
       resolveDefaultModel(
@@ -240,6 +268,8 @@ export function CloudApprovalModal({
     launch,
     defaultAttachLikenessRefs,
     defaultCloudProvider,
+    defaultTagProvider,
+    defaultReasoningProvider,
     defaultReasoningModel,
     defaultTagModel,
     openAiCompatModel,

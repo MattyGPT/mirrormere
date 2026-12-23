@@ -275,12 +275,33 @@ describe('Provider-Agnostic Cloud AI & Bulk Cloud Tagging', () => {
     });
     expect(await screen.findByText('GPT-4.1 Mini')).toBeInTheDocument();
 
-    // Switch active cloud_provider to OpenAI-Compatible API
-    fireEvent.click(screen.getByTestId('cloud-provider-openai_compat'));
+    // Switch Bulk Photo Tagging provider to OpenAI-Compatible while Critique/Books/Ask stays Gemini
+    expect(screen.getByTestId('cloud-routing-image-badge')).toHaveTextContent(
+      'Google Gemini · Nano Banana 3',
+    );
+    expect(screen.getByTestId('cloud-routing-tagging-model')).toHaveTextContent('Gemini 3.8 Flash');
+    expect(screen.getByTestId('cloud-routing-reasoning-model')).toHaveTextContent('Gemini 4 Neon');
+
+    fireEvent.click(screen.getByTestId('cloud-provider-tagging-openai_compat'));
     await waitFor(() => {
-      expect(patchSpy).toHaveBeenCalledWith({ cloud_provider: 'openai_compat' });
+      expect(patchSpy).toHaveBeenCalledWith({ cloud_provider_tagging: 'openai_compat' });
     });
-    expect(screen.getByTestId('cloud-provider-openai_compat')).toHaveAttribute(
+    expect(screen.getByTestId('cloud-provider-tagging-openai_compat')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getByTestId('cloud-provider-reasoning-gemini')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getByTestId('cloud-routing-tagging-model')).toHaveTextContent('gpt-4.1-mini');
+
+    // Switch Photo Critique / Photo Books / Ask Mirrormere provider to OpenAI-Compatible
+    fireEvent.click(screen.getByTestId('cloud-provider-reasoning-openai_compat'));
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith({ cloud_provider_reasoning: 'openai_compat' });
+    });
+    expect(screen.getByTestId('cloud-provider-reasoning-openai_compat')).toHaveAttribute(
       'aria-pressed',
       'true',
     );
@@ -578,6 +599,161 @@ describe('Provider-Agnostic Cloud AI & Bulk Cloud Tagging', () => {
     });
     expect(await within(modal).findByTestId('cloud-approval-success')).toHaveTextContent(
       /Queued 105,548 photos for parallel Cloud AI tagging/i,
+    );
+  });
+
+  it('Settings Cloud AI Task Routing falls back to cloud_provider when per-task keys are unset and Accelerate modal initializes from defaultTagProvider', async () => {
+    vi.spyOn(apiClient, 'getSettings').mockResolvedValue({
+      settings_version: 12,
+      settings: {
+        offline_mode: 'false',
+        cloud_provider: 'openai_compat',
+        cloud_provider_tagging: '',
+        cloud_provider_reasoning: '',
+        cloud_model_reasoning: 'gemini-4-neon',
+        cloud_tag_model: 'gemini-3.8-flash',
+        cloud_model_image: 'gemini-nano-banana-3',
+        cloud_monthly_budget_usd: '50.0',
+        cloud_concurrency: '8',
+        openai_compat_base_url: 'https://qwencloudapi.com/compatible-mode/v1',
+        openai_compat_model: 'qwen3.7-flash',
+      },
+      secrets: {
+        gemini_api_key: { configured: true, hint: 'AIza...99A' },
+        openai_compat_api_key: { configured: true, hint: 'sk-q...11Z' },
+      },
+      hardware_profile: {
+        cpu_cores: 16,
+        ram_gib: 32,
+        gpu_name: 'RTX 4070',
+        vram_mib: 8188,
+        disk_free_gib: 1200,
+      },
+    });
+    vi.spyOn(apiClient, 'getGeoNamesStatus').mockResolvedValue({
+      installed: true,
+      path: '/var/lib/mirrormere/geonames.db',
+      place_count: 100000,
+      has_landmarks: true,
+    });
+    vi.spyOn(apiClient, 'getCloudLedger').mockResolvedValue({
+      month_utc: '2026-12',
+      monthly_spent_usd: 0,
+      monthly_budget_usd: 50,
+      total_calls: 0,
+      blocked_calls: 0,
+      entries: [],
+    });
+    const patchSpy = vi.spyOn(apiClient, 'patchSettings').mockImplementation(async (updates) => ({
+      settings_version: 13,
+      settings: updates,
+    }));
+
+    const { unmount } = render(
+      <ThemeProvider>
+        <SettingsView
+          open
+          initialTab={2}
+          libraries={[]}
+          onClose={vi.fn()}
+          onLibrariesChanged={vi.fn()}
+          onSettingsChanged={vi.fn()}
+        />
+      </ThemeProvider>,
+    );
+
+    // Unset per-task settings inherit fallback cloud_provider='openai_compat' & model badge 'qwen3.7-flash'
+    expect(await screen.findByTestId('cloud-provider-tagging-openai_compat')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getByTestId('cloud-provider-reasoning-openai_compat')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getByTestId('cloud-routing-tagging-model')).toHaveTextContent('qwen3.7-flash');
+    expect(screen.getByTestId('cloud-routing-reasoning-model')).toHaveTextContent('qwen3.7-flash');
+
+    // Switch reasoning row back to Gemini while leaving tagging on OpenAI-Compatible
+    fireEvent.click(screen.getByTestId('cloud-provider-reasoning-gemini'));
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith({ cloud_provider_reasoning: 'gemini' });
+    });
+    expect(screen.getByTestId('cloud-routing-reasoning-model')).toHaveTextContent('Gemini 4 Neon');
+    expect(screen.getByTestId('cloud-routing-tagging-model')).toHaveTextContent('qwen3.7-flash');
+    unmount();
+
+    // Verify CloudApprovalModal initializes cloud_vlm_tag from defaultTagProvider ('openai_compat')
+    // and cloud_edit_propose from defaultReasoningProvider ('gemini')
+    const estSpy = vi.spyOn(apiClient, 'estimateCloud').mockImplementation(async (req) =>
+      makeBulkEstimate({
+        operation_type: req.operation_type,
+        provider: req.provider ?? 'gemini',
+        provider_label:
+          req.provider === 'openai_compat' ? 'OpenAI-Compatible' : 'Google Gemini',
+        model_id:
+          req.model_id ?? (req.provider === 'openai_compat' ? 'qwen3.7-flash' : 'gemini-4-neon'),
+        asset_count: req.operation_type === 'cloud_vlm_tag' ? 500 : 1,
+      }),
+    );
+
+    const { rerender } = render(
+      <CloudApprovalModal
+        launch={{ operationType: 'cloud_vlm_tag', assets: [] }}
+        defaultCloudProvider="gemini"
+        defaultTagProvider="openai_compat"
+        defaultReasoningProvider="gemini"
+        geminiConfigured
+        openAiCompatConfigured
+        defaultReasoningModel="gemini-4-neon"
+        defaultTagModel="gemini-3.8-flash"
+        openAiCompatModel="qwen3.7-flash"
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(estSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_vlm_tag',
+          provider: 'openai_compat',
+          model_id: 'qwen3.7-flash',
+        }),
+      );
+    });
+    expect(screen.getByTestId('cloud-modal-provider-openai_compat')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    // Now open cloud_edit_propose with the same split props -> defaults to Gemini!
+    rerender(
+      <CloudApprovalModal
+        launch={{ operationType: 'cloud_edit_propose', assets: [SAMPLE_ASSET] }}
+        defaultCloudProvider="openai_compat"
+        defaultTagProvider="openai_compat"
+        defaultReasoningProvider="gemini"
+        geminiConfigured
+        openAiCompatConfigured
+        defaultReasoningModel="gemini-4-neon"
+        defaultTagModel="gemini-3.8-flash"
+        openAiCompatModel="qwen3.7-flash"
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(estSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_edit_propose',
+          provider: 'gemini',
+          model_id: 'gemini-4-neon',
+        }),
+      );
+    });
+    expect(screen.getByTestId('cloud-modal-provider-gemini')).toHaveAttribute(
+      'aria-pressed',
+      'true',
     );
   });
 });

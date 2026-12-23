@@ -852,6 +852,25 @@ def get_active_cloud_provider(conn: sqlite3.Connection) -> CloudProvider:
     return normalize_cloud_provider(get_setting(conn, "cloud_provider", "gemini"))
 
 
+def get_task_cloud_provider(
+    conn: sqlite3.Connection,
+    operation_type: str,
+) -> CloudProvider:
+    """Resolve default cloud provider for an operation using per-task routing with cloud_provider fallback."""
+    op = (operation_type or "").strip().lower()
+    if op in ("cloud_cleanup_nano", "cloud_synthesize_best"):
+        return "gemini"
+    if op == "cloud_vlm_tag":
+        raw_tag = (get_setting(conn, "cloud_provider_tagging", "") or "").strip().lower()
+        if raw_tag in ("gemini", "openai_compat"):
+            return normalize_cloud_provider(raw_tag)
+        return get_active_cloud_provider(conn)
+    raw_reasoning = (get_setting(conn, "cloud_provider_reasoning", "") or "").strip().lower()
+    if raw_reasoning in ("gemini", "openai_compat"):
+        return normalize_cloud_provider(raw_reasoning)
+    return get_active_cloud_provider(conn)
+
+
 def get_cloud_provider_label(conn: sqlite3.Connection, provider: CloudProvider) -> str:
     if provider == "gemini":
         return "Google Gemini"
@@ -924,9 +943,7 @@ def _resolve_cloud_provider(
 ) -> CloudProvider:
     if req.provider is not None:
         return normalize_cloud_provider(req.provider)
-    if req.operation_type in ("cloud_cleanup_nano", "cloud_synthesize_best"):
-        return "gemini"
-    return get_active_cloud_provider(conn)
+    return get_task_cloud_provider(conn, req.operation_type)
 
 
 def _resolve_cloud_model_and_tier(

@@ -100,6 +100,8 @@ function MirrormereShell() {
   const [mapOnlineTiles, setMapOnlineTiles] = useState(false);
   const [likenessRefsDefault, setLikenessRefsDefault] = useState(true);
   const [cloudProvider, setCloudProvider] = useState<CloudProvider>('gemini');
+  const [cloudProviderTagging, setCloudProviderTagging] = useState<CloudProvider | ''>('');
+  const [cloudProviderReasoning, setCloudProviderReasoning] = useState<CloudProvider | ''>('');
   const [geminiConfigured, setGeminiConfigured] = useState(false);
   const [openAiCompatConfigured, setOpenAiCompatConfigured] = useState(false);
   const [cloudReasoningModel, setCloudReasoningModel] = useState('gemini-4-neon');
@@ -383,6 +385,16 @@ function MirrormereShell() {
                 }
                 const rawProvider = s.settings?.cloud_provider;
                 setCloudProvider(rawProvider === 'openai_compat' ? 'openai_compat' : 'gemini');
+                const rawTagProv = (s.settings?.cloud_provider_tagging ?? '').trim();
+                setCloudProviderTagging(
+                  rawTagProv === 'openai_compat' || rawTagProv === 'gemini' ? rawTagProv : '',
+                );
+                const rawReasonProv = (s.settings?.cloud_provider_reasoning ?? '').trim();
+                setCloudProviderReasoning(
+                  rawReasonProv === 'openai_compat' || rawReasonProv === 'gemini'
+                    ? rawReasonProv
+                    : '',
+                );
                 if (s.settings?.cloud_model_reasoning) {
                   setCloudReasoningModel(s.settings.cloud_model_reasoning);
                 }
@@ -1000,7 +1012,7 @@ function MirrormereShell() {
           allowInPlaceXmp={Boolean(
             libraries.find((l) => l.id === activeLoupeSummary.library_id)?.allow_in_place_xmp,
           )}
-          cloudProvider={cloudProvider}
+          cloudProvider={cloudProviderReasoning || cloudProvider}
           lastCloudApproval={lastCloudApproval}
           onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
           facesZoomToggleSeq={facesZoomToggleSeq}
@@ -1114,6 +1126,14 @@ function MirrormereShell() {
               updated.cloud_provider === 'openai_compat' ? 'openai_compat' : 'gemini',
             );
           }
+          if (updated.cloud_provider_tagging !== undefined) {
+            const v = updated.cloud_provider_tagging.trim();
+            setCloudProviderTagging(v === 'openai_compat' || v === 'gemini' ? v : '');
+          }
+          if (updated.cloud_provider_reasoning !== undefined) {
+            const v = updated.cloud_provider_reasoning.trim();
+            setCloudProviderReasoning(v === 'openai_compat' || v === 'gemini' ? v : '');
+          }
           if (updated.cloud_model_reasoning !== undefined) {
             setCloudReasoningModel(updated.cloud_model_reasoning || 'gemini-4-neon');
           }
@@ -1149,6 +1169,8 @@ function MirrormereShell() {
         launch={cloudApprovalLaunch}
         defaultAttachLikenessRefs={likenessRefsDefault}
         defaultCloudProvider={cloudProvider}
+        defaultTagProvider={cloudProviderTagging || cloudProvider}
+        defaultReasoningProvider={cloudProviderReasoning || cloudProvider}
         geminiConfigured={geminiConfigured}
         openAiCompatConfigured={openAiCompatConfigured}
         defaultReasoningModel={cloudReasoningModel}

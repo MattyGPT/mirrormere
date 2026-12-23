@@ -38,6 +38,7 @@ import type {
 import { FolderPickerModal, deriveFolderName } from '../components/FolderPickerModal';
 import { type ThemeMode, useTheme } from '../theme/ThemeProvider';
 import {
+  formatCloudModelName,
   formatCloudOperation,
   formatCloudStatus,
   formatPerfProfile,
@@ -477,9 +478,29 @@ export function SettingsView({
     strSetting(settings, 'cloud_provider', 'gemini') === 'openai_compat'
       ? 'openai_compat'
       : 'gemini';
+  const rawTaggingProvider = strSetting(settings, 'cloud_provider_tagging', '').trim();
+  const cloudProviderTagging: CloudProvider =
+    rawTaggingProvider === 'openai_compat' || rawTaggingProvider === 'gemini'
+      ? rawTaggingProvider
+      : cloudProvider;
+  const rawReasoningProvider = strSetting(settings, 'cloud_provider_reasoning', '').trim();
+  const cloudProviderReasoning: CloudProvider =
+    rawReasoningProvider === 'openai_compat' || rawReasoningProvider === 'gemini'
+      ? rawReasoningProvider
+      : cloudProvider;
   const reasoningModel = strSetting(settings, 'cloud_model_reasoning', 'gemini-4-neon');
   const cloudTagModel = strSetting(settings, 'cloud_tag_model', 'gemini-3.8-flash');
   const imageModel = strSetting(settings, 'cloud_model_image', 'gemini-nano-banana-3');
+  const effectiveOpenAiModel =
+    openaiModelDraft.trim() || strSetting(settings, 'openai_compat_model', 'gpt-4.1-mini');
+  const effectiveTaggingModelLabel =
+    cloudProviderTagging === 'openai_compat'
+      ? effectiveOpenAiModel
+      : formatCloudModelName(cloudTagModel);
+  const effectiveReasoningModelLabel =
+    cloudProviderReasoning === 'openai_compat'
+      ? effectiveOpenAiModel
+      : formatCloudModelName(reasoningModel);
   const cloudConcurrency = Math.min(
     16,
     Math.max(1, Number(strSetting(settings, 'cloud_concurrency', '4')) || 4),
@@ -1212,63 +1233,162 @@ export function SettingsView({
                       </p>
                     </div>
 
-                    {/* Active Cloud AI Provider Selector */}
+                    {/* Cloud AI Task Routing */}
                     <div
                       data-testid="cloud-provider-selector"
-                      className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2.5"
+                      className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3"
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="font-medium">Active Cloud AI Provider</div>
-                        <div
-                          role="group"
-                          aria-label="Active Cloud AI Provider"
-                          className="inline-flex p-0.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
-                        >
-                          <button
-                            type="button"
-                            aria-pressed={cloudProvider === 'gemini'}
-                            data-testid="cloud-provider-gemini"
-                            disabled={savingKey !== null}
-                            onClick={() =>
-                              void patchSettings(
-                                { cloud_provider: 'gemini' },
-                                'Active Cloud AI provider set to Google Gemini',
-                              )
-                            }
-                            className={`px-3 py-1 text-[11px] font-medium mm-radius transition-colors ${
-                              cloudProvider === 'gemini'
-                                ? 'bg-[var(--mm-accent)] text-[#11121a]'
-                                : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
-                            }`}
+                      <div>
+                        <div className="font-medium">Cloud AI Task Routing</div>
+                        <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5 leading-snug">
+                          Use Google Gemini and an OpenAI-Compatible endpoint at the same time by
+                          choosing which provider handles each task.
+                        </p>
+                      </div>
+
+                      <div className="divide-y divide-[var(--mm-border)]/60">
+                        {/* Row 1: Bulk Photo Tagging */}
+                        <div className="py-2.5 first:pt-0 flex flex-wrap items-center justify-between gap-2">
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-medium">Bulk Photo Tagging</span>
+                              <span
+                                data-testid="cloud-routing-tagging-model"
+                                className="px-1.5 py-0.5 text-[10px] font-mono-tabular rounded border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)]"
+                              >
+                                {effectiveTaggingModelLabel}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                              Accelerate AI Tagging batches across untagged photos.
+                            </div>
+                          </div>
+                          <div
+                            role="group"
+                            aria-label="Bulk Photo Tagging provider"
+                            className="inline-flex p-0.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius shrink-0"
                           >
-                            Google Gemini
-                          </button>
-                          <button
-                            type="button"
-                            aria-pressed={cloudProvider === 'openai_compat'}
-                            data-testid="cloud-provider-openai_compat"
-                            disabled={savingKey !== null}
-                            onClick={() =>
-                              void patchSettings(
-                                { cloud_provider: 'openai_compat' },
-                                'Active Cloud AI provider set to OpenAI-Compatible API',
-                              )
-                            }
-                            className={`px-3 py-1 text-[11px] font-medium mm-radius transition-colors ${
-                              cloudProvider === 'openai_compat'
-                                ? 'bg-[var(--mm-accent)] text-[#11121a]'
-                                : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
-                            }`}
+                            <button
+                              type="button"
+                              aria-pressed={cloudProviderTagging === 'gemini'}
+                              data-testid="cloud-provider-tagging-gemini"
+                              disabled={savingKey !== null}
+                              onClick={() =>
+                                void patchSettings(
+                                  { cloud_provider_tagging: 'gemini' },
+                                  'Bulk Photo Tagging routed to Google Gemini',
+                                )
+                              }
+                              className={`px-2.5 py-1 text-[11px] font-medium mm-radius transition-colors ${
+                                cloudProviderTagging === 'gemini'
+                                  ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                                  : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                              }`}
+                            >
+                              Google Gemini
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={cloudProviderTagging === 'openai_compat'}
+                              data-testid="cloud-provider-tagging-openai_compat"
+                              disabled={savingKey !== null}
+                              onClick={() =>
+                                void patchSettings(
+                                  { cloud_provider_tagging: 'openai_compat' },
+                                  'Bulk Photo Tagging routed to OpenAI-Compatible API',
+                                )
+                              }
+                              className={`px-2.5 py-1 text-[11px] font-medium mm-radius transition-colors ${
+                                cloudProviderTagging === 'openai_compat'
+                                  ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                                  : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                              }`}
+                            >
+                              OpenAI-Compatible
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Row 2: Photo Critique, Photo Books & Ask Mirrormere */}
+                        <div className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-medium">
+                                Photo Critique, Photo Books &amp; Ask Mirrormere
+                              </span>
+                              <span
+                                data-testid="cloud-routing-reasoning-model"
+                                className="px-1.5 py-0.5 text-[10px] font-mono-tabular rounded border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)]"
+                              >
+                                {effectiveReasoningModelLabel}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                              Edit suggestions, burst picks, book curation, and Ask Mirrormere.
+                            </div>
+                          </div>
+                          <div
+                            role="group"
+                            aria-label="Photo Critique, Photo Books and Ask Mirrormere provider"
+                            className="inline-flex p-0.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius shrink-0"
                           >
-                            OpenAI-Compatible API
-                          </button>
+                            <button
+                              type="button"
+                              aria-pressed={cloudProviderReasoning === 'gemini'}
+                              data-testid="cloud-provider-reasoning-gemini"
+                              disabled={savingKey !== null}
+                              onClick={() =>
+                                void patchSettings(
+                                  { cloud_provider_reasoning: 'gemini' },
+                                  'Critique, Photo Books & Ask Mirrormere routed to Google Gemini',
+                                )
+                              }
+                              className={`px-2.5 py-1 text-[11px] font-medium mm-radius transition-colors ${
+                                cloudProviderReasoning === 'gemini'
+                                  ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                                  : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                              }`}
+                            >
+                              Google Gemini
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={cloudProviderReasoning === 'openai_compat'}
+                              data-testid="cloud-provider-reasoning-openai_compat"
+                              disabled={savingKey !== null}
+                              onClick={() =>
+                                void patchSettings(
+                                  { cloud_provider_reasoning: 'openai_compat' },
+                                  'Critique, Photo Books & Ask Mirrormere routed to OpenAI-Compatible API',
+                                )
+                              }
+                              className={`px-2.5 py-1 text-[11px] font-medium mm-radius transition-colors ${
+                                cloudProviderReasoning === 'openai_compat'
+                                  ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                                  : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                              }`}
+                            >
+                              OpenAI-Compatible
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Row 3: Distraction Cleanup & Best Take */}
+                        <div className="pt-2.5 flex flex-wrap items-center justify-between gap-2">
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="font-medium">Distraction Cleanup &amp; Best Take</div>
+                            <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                              Automatically uses your saved Google Gemini key for generative edits.
+                            </div>
+                          </div>
+                          <span
+                            data-testid="cloud-routing-image-badge"
+                            className="inline-flex items-center px-2.5 py-1 text-[11px] font-medium rounded border border-[var(--mm-accent)]/35 bg-[var(--mm-accent)]/10 text-[var(--mm-accent)] shrink-0"
+                          >
+                            Google Gemini · {formatCloudModelName(imageModel)}
+                          </span>
                         </div>
                       </div>
-                      <p className="text-[11px] text-[var(--mm-fg-muted)] leading-snug">
-                        Used for photo analysis, Ask Mirrormere, photo books, and optional fast
-                        cloud tagging. Image cleanup &amp; Best Take use Google Gemini Nano Banana 3
-                        when a Gemini key is configured.
-                      </p>
                     </div>
 
                     {/* Offline Mode */}

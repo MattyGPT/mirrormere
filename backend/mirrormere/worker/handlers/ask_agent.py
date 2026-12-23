@@ -25,6 +25,7 @@ from mirrormere.db.queries.edits_cloud import (
     DEFAULT_OPENAI_COMPAT_BASE_URL,
     CloudGuardrailError,
     compute_cloud_text_cost_usd,
+    get_task_cloud_provider,
     mark_approval_consumed,
     normalize_cloud_provider,
     record_ai_usage,
@@ -1341,8 +1342,11 @@ def run_ask_agent(
                 ok = False
                 block_reason = "blocked_unapproved"
 
-            cloud_provider = normalize_cloud_provider(
-                str((approval or {}).get("provider") or "gemini")
+            approval_provider = (approval or {}).get("provider")
+            cloud_provider = (
+                normalize_cloud_provider(str(approval_provider))
+                if approval_provider
+                else get_task_cloud_provider(wconn, "cloud_ask")
             )
             if not ok:
                 status_val: CloudLedgerStatus = (
