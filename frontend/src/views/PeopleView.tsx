@@ -236,6 +236,8 @@ export function PeopleView({
   const [busy, setBusy] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [savingPersonIds, setSavingPersonIds] = useState<number[]>([]);
+  const [pendingClusterIds, setPendingClusterIds] = useState<number[]>([]);
+  const pendingClusterIdsRef = useRef<Set<number>>(new Set());
   const optimisticIdSeqRef = useRef(0);
 
   // Merge multi-select state
@@ -327,6 +329,21 @@ export function PeopleView({
           ? prev
           : [...prev, personId]
         : prev.filter((id) => id !== personId),
+    );
+  }, []);
+
+  const markClusterPending = useCallback((clusterId: number, pending: boolean) => {
+    if (pending) {
+      pendingClusterIdsRef.current.add(clusterId);
+    } else {
+      pendingClusterIdsRef.current.delete(clusterId);
+    }
+    setPendingClusterIds((prev) =>
+      pending
+        ? prev.includes(clusterId)
+          ? prev
+          : [...prev, clusterId]
+        : prev.filter((id) => id !== clusterId),
     );
   }, []);
 
@@ -609,6 +626,7 @@ export function PeopleView({
     const fromHidden = Boolean(options.fromHidden);
     const name = (clusterNameDrafts[cluster.id] ?? '').trim();
     if (!name) return;
+    if (pendingClusterIdsRef.current.has(cluster.id)) return;
     const explicitType = clusterEntityDrafts[cluster.id];
     const effectiveType = explicitType ?? cluster.entity_type;
     const sampleFaceIds = getClusterSampleFaceIds(cluster);
@@ -641,6 +659,7 @@ export function PeopleView({
     // 0ms optimistic update: immediately move cluster into Named People & Pets
     setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
     markPersonSaving(tempId, true);
+    markClusterPending(cluster.id, true);
     inFlightMutationsRef.current += 1;
     if (fromHidden) {
       setHiddenClusters((prev) => prev.filter((c) => c.id !== cluster.id));
@@ -773,6 +792,7 @@ export function PeopleView({
         showToast(formatted.text, 'error');
       }
     } finally {
+      markClusterPending(cluster.id, false);
       inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
       flushPendingSilentRefresh();
     }
@@ -780,12 +800,17 @@ export function PeopleView({
 
   const handleAssignClusterToExisting = async (
     cluster: FaceClusterOut,
-    options: { fromHidden?: boolean } = {},
+    options: { fromHidden?: boolean; targetPersonId?: number } = {},
   ) => {
     const fromHidden = Boolean(options.fromHidden);
-    const rawId = clusterAssignDrafts[cluster.id];
+    const hasExplicitTarget = options.targetPersonId !== undefined;
+    const rawId = hasExplicitTarget
+      ? String(options.targetPersonId)
+      : clusterAssignDrafts[cluster.id];
     if (!rawId) return;
-    const targetPersonId = Number(rawId);
+    const targetPersonId = hasExplicitTarget ? options.targetPersonId! : Number(rawId);
+    if (!Number.isFinite(targetPersonId) || targetPersonId <= 0) return;
+    if (pendingClusterIdsRef.current.has(cluster.id)) return;
     const prevTarget = overviewRef.current?.people.find((p) => p.id === targetPersonId) ?? null;
     const sampleFaceIds = getClusterSampleFaceIds(cluster);
     const payload: { person_id: number; sample_face_ids?: number[] } = {
@@ -796,8 +821,11 @@ export function PeopleView({
     }
 
     // 0ms optimistic update: immediately hide cluster & bump target person's counts
-    setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
+    if (!hasExplicitTarget) {
+      setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
+    }
     markPersonSaving(targetPersonId, true);
+    markClusterPending(cluster.id, true);
     inFlightMutationsRef.current += 1;
     if (fromHidden) {
       setHiddenClusters((prev) => prev.filter((c) => c.id !== cluster.id));
@@ -886,7 +914,9 @@ export function PeopleView({
           void loadHiddenClusters({ silent: true });
         }
       } else {
-        setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: rawId }));
+        if (!hasExplicitTarget) {
+          setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: rawId }));
+        }
         if (fromHidden) {
           setHiddenClusters((prev) => upsertCluster(prev, cluster));
           setHiddenTotalCount((prev) => prev + 1);
@@ -930,16 +960,19 @@ export function PeopleView({
         showToast(formatted.text, 'error');
       }
     } finally {
+      markClusterPending(cluster.id, false);
       inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
       flushPendingSilentRefresh();
     }
   };
 
   const handleIgnoreCluster = async (clusterId: number) => {
+    if (pendingClusterIdsRef.current.has(clusterId)) return;
     const ignoredCluster = overviewRef.current?.clusters.find((c) => c.id === clusterId) ?? null;
     const sampleFaceIds = ignoredCluster ? getClusterSampleFaceIds(ignoredCluster) : [];
 
     // 0ms optimistic update: immediately hide ignored cluster & increment Hidden Groups count
+    markClusterPending(clusterId, true);
     inFlightMutationsRef.current += 1;
     if (showHiddenGroupsRef.current && ignoredCluster) {
       setHiddenClusters((prev) => upsertCluster(prev, ignoredCluster));
@@ -1020,15 +1053,18 @@ export function PeopleView({
         showToast(formatted.text, 'error');
       }
     } finally {
+      markClusterPending(clusterId, false);
       inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
       flushPendingSilentRefresh();
     }
   };
 
   const handleRestoreCluster = async (cluster: FaceClusterOut) => {
+    if (pendingClusterIdsRef.current.has(cluster.id)) return;
     const sampleFaceIds = getClusterSampleFaceIds(cluster);
 
     // 0ms optimistic update: remove from Hidden list, decrement hidden count, insert into Unnamed Face Groups
+    markClusterPending(cluster.id, true);
     inFlightMutationsRef.current += 1;
     setHiddenClusters((prev) => prev.filter((c) => c.id !== cluster.id));
     setHiddenTotalCount((prev) => Math.max(0, prev - 1));
@@ -1105,9 +1141,59 @@ export function PeopleView({
         showToast(formatted.text, 'error');
       }
     } finally {
+      markClusterPending(cluster.id, false);
       inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
       flushPendingSilentRefresh();
     }
+  };
+
+  const renderMaybeSuggestionPill = (
+    cluster: FaceClusterOut,
+    options: { fromHidden?: boolean } = {},
+  ) => {
+    const { fromHidden = false } = options;
+    if (!cluster.suggested_person_name) return null;
+    if (cluster.suggested_person_id == null) {
+      return (
+        <span className="px-1.5 py-0.5 text-[10px] rounded border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)]">
+          Maybe {cluster.suggested_person_name}
+        </span>
+      );
+    }
+    const suggestedPersonId = cluster.suggested_person_id;
+    const itemLabel =
+      cluster.entity_type === 'pet'
+        ? cluster.face_count === 1
+          ? 'photo'
+          : 'photos'
+        : cluster.face_count === 1
+          ? 'face'
+          : 'faces';
+    const actionLabel = `Assign all ${cluster.face_count} ${itemLabel} to ${cluster.suggested_person_name}`;
+    const isPending = busy !== null || pendingClusterIds.includes(cluster.id);
+    return (
+      <button
+        type="button"
+        data-testid={
+          fromHidden
+            ? `hidden-cluster-maybe-btn-${cluster.id}`
+            : `cluster-maybe-btn-${cluster.id}`
+        }
+        disabled={isPending}
+        title={actionLabel}
+        aria-label={actionLabel}
+        onClick={() =>
+          void handleAssignClusterToExisting(cluster, {
+            fromHidden,
+            targetPersonId: suggestedPersonId,
+          })
+        }
+        className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)] hover:bg-[var(--mm-warning)]/20 hover:border-[var(--mm-warning)] focus:outline-none focus:ring-1 focus:ring-[var(--mm-warning)] cursor-pointer transition disabled:opacity-50 disabled:cursor-not-allowed"
+      >
+        <UserCheck className="w-3 h-3 shrink-0" />
+        <span>Maybe {cluster.suggested_person_name}</span>
+      </button>
+    );
   };
 
   const handleRecluster = async () => {
@@ -2325,10 +2411,11 @@ export function PeopleView({
                               <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
                                 {cluster.face_count} {cluster.entity_type === 'pet' ? 'photos' : 'faces'}
                               </span>
+                              {renderMaybeSuggestionPill(cluster, { fromHidden: true })}
                             </div>
                             <button
                               type="button"
-                              disabled={busy !== null}
+                              disabled={busy !== null || pendingClusterIds.includes(cluster.id)}
                               data-testid={`restore-cluster-${cluster.id}`}
                               aria-label={`Restore group ${cluster.id}`}
                               onClick={() => void handleRestoreCluster(cluster)}
@@ -2416,7 +2503,11 @@ export function PeopleView({
                               />
                               <button
                                 type="submit"
-                                disabled={!(clusterNameDrafts[cluster.id] ?? '').trim() || busy !== null}
+                                disabled={
+                                  !(clusterNameDrafts[cluster.id] ?? '').trim() ||
+                                  busy !== null ||
+                                  pendingClusterIds.includes(cluster.id)
+                                }
                                 className="inline-flex items-center gap-1 h-7 px-2.5 font-medium bg-[var(--mm-accent)] text-[#11121a] disabled:opacity-40 mm-radius"
                               >
                                 <UserPlus className="w-3 h-3" />
@@ -2448,7 +2539,11 @@ export function PeopleView({
                                 </select>
                                 <button
                                   type="button"
-                                  disabled={!clusterAssignDrafts[cluster.id] || busy !== null}
+                                  disabled={
+                                    !clusterAssignDrafts[cluster.id] ||
+                                    busy !== null ||
+                                    pendingClusterIds.includes(cluster.id)
+                                  }
                                   onClick={() =>
                                     void handleAssignClusterToExisting(cluster, {
                                       fromHidden: true,
@@ -2641,7 +2736,7 @@ export function PeopleView({
                         className="border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/65 p-3.5 mm-radius space-y-3"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 text-xs">
+                          <div className="flex items-center gap-2 text-xs flex-wrap">
                             <span className="font-semibold">Group #{cluster.id}</span>
                             {cluster.entity_type === 'pet' && (
                               <span
@@ -2655,15 +2750,11 @@ export function PeopleView({
                             <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
                               {cluster.face_count} {cluster.entity_type === 'pet' ? 'photos' : 'faces'}
                             </span>
-                            {cluster.suggested_person_name && (
-                              <span className="px-1.5 py-0.5 text-[10px] rounded border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)]">
-                                Maybe {cluster.suggested_person_name}
-                              </span>
-                            )}
+                            {renderMaybeSuggestionPill(cluster)}
                           </div>
                           <button
                             type="button"
-                            disabled={busy !== null}
+                            disabled={busy !== null || pendingClusterIds.includes(cluster.id)}
                             onClick={() => void handleIgnoreCluster(cluster.id)}
                             className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-danger)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] mm-radius"
                           >
@@ -2750,7 +2841,11 @@ export function PeopleView({
                             />
                             <button
                               type="submit"
-                              disabled={!(clusterNameDrafts[cluster.id] ?? '').trim() || busy !== null}
+                              disabled={
+                                !(clusterNameDrafts[cluster.id] ?? '').trim() ||
+                                busy !== null ||
+                                pendingClusterIds.includes(cluster.id)
+                              }
                               className="inline-flex items-center gap-1 h-7 px-2.5 font-medium bg-[var(--mm-accent)] text-[#11121a] disabled:opacity-40 mm-radius"
                             >
                               <UserPlus className="w-3 h-3" />
@@ -2782,7 +2877,11 @@ export function PeopleView({
                               </select>
                               <button
                                 type="button"
-                                disabled={!clusterAssignDrafts[cluster.id] || busy !== null}
+                                disabled={
+                                  !clusterAssignDrafts[cluster.id] ||
+                                  busy !== null ||
+                                  pendingClusterIds.includes(cluster.id)
+                                }
                                 onClick={() => void handleAssignClusterToExisting(cluster)}
                                 className="inline-flex items-center gap-1 h-7 px-2 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] disabled:opacity-40 mm-radius"
                               >

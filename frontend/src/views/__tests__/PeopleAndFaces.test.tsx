@@ -988,4 +988,183 @@ describe('Milestone 3 People & Face Management UI', () => {
       sample_face_ids: [8103],
     });
   });
+
+  it('turns the Maybe <Name> pill into a 1-click optimistic assign button on Unnamed and Hidden groups with Ctrl+Z undo and error rollback', async () => {
+    const overview: PeopleOverviewResponse = {
+      people: [PERSON_EVIE, PERSON_MATT],
+      clusters: [
+        {
+          id: 51,
+          entity_type: 'person',
+          face_count: 7,
+          representative_face_id: 5102,
+          sample_faces: [
+            { ...SAMPLE_FACE_UNKNOWN, id: 5101, cluster_id: 51, crop_url: '/media/face/5101' },
+          ],
+          suggested_person_id: 1,
+          suggested_person_name: 'Evie',
+          suggestion_confidence: 0.74,
+        },
+        {
+          id: 52,
+          entity_type: 'person',
+          face_count: 4,
+          sample_faces: [
+            { ...SAMPLE_FACE_UNKNOWN, id: 5201, cluster_id: 52, crop_url: '/media/face/5201' },
+          ],
+          suggested_person_id: 2,
+          suggested_person_name: 'Matt',
+          suggestion_confidence: 0.66,
+        },
+        {
+          id: 53,
+          entity_type: 'person',
+          face_count: 2,
+          sample_faces: [
+            { ...SAMPLE_FACE_UNKNOWN, id: 5301, cluster_id: 53, crop_url: '/media/face/5301' },
+          ],
+          suggested_person_id: null,
+          suggested_person_name: 'Evie',
+          suggestion_confidence: 0.61,
+        },
+      ],
+      ignored_cluster_count: 1,
+      latest_undo_batch_uuid: null,
+      stats: {
+        total_faces: 85,
+        assigned_faces: 72,
+        suggested_faces: 2,
+        unnamed_clusters: 3,
+        named_people: 2,
+        ignored_clusters: 1,
+      },
+    };
+
+    const hiddenCluster = {
+      id: 809,
+      entity_type: 'person' as const,
+      face_count: 3,
+      representative_face_id: 8901,
+      sample_faces: [
+        { ...SAMPLE_FACE_IGNORED, id: 8901, cluster_id: 809, crop_url: '/media/face/8901' },
+      ],
+      suggested_person_id: 1,
+      suggested_person_name: 'Evie',
+      suggestion_confidence: 0.71,
+    };
+
+    vi.spyOn(apiClient, 'getPeople').mockResolvedValue(overview);
+    vi.spyOn(apiClient, 'getIgnoredClusters').mockResolvedValue({
+      clusters: [hiddenCluster],
+      total_count: 1,
+      limit: 24,
+      offset: 0,
+    });
+
+    let resolveUnnamed!: (val: { person: PersonSummaryOut; batch_uuid: string }) => void;
+    const unnamedPromise = new Promise<{ person: PersonSummaryOut; batch_uuid: string }>((res) => {
+      resolveUnnamed = res;
+    });
+
+    const nameClusterSpy = vi
+      .spyOn(apiClient, 'nameCluster')
+      .mockReturnValueOnce(unnamedPromise)
+      .mockRejectedValueOnce(new Error('500 Assign Failed'))
+      .mockResolvedValueOnce({
+        person: {
+          ...PERSON_EVIE,
+          face_count: 52,
+          asset_count: 47,
+        },
+        batch_uuid: 'batch-maybe-hidden-809',
+      });
+
+    const undoSpy = vi.spyOn(apiClient, 'undoFaceAction').mockResolvedValue({
+      undone_batch_uuid: 'batch-maybe-51',
+      action_type: 'name_cluster',
+      affected_faces: 7,
+      affected_people: 1,
+    });
+
+    render(<PeopleWithCtrlZHarness />);
+
+    // 1. Cluster #51 renders an interactive Maybe Evie button; cluster #53 (null suggested_person_id) stays non-interactive
+    const maybeEvieBtn = await screen.findByRole('button', {
+      name: 'Assign all 7 faces to Evie',
+    });
+    expect(maybeEvieBtn).toHaveTextContent('Maybe Evie');
+    expect(maybeEvieBtn).toHaveAttribute('title', 'Assign all 7 faces to Evie');
+    expect(
+      within(screen.getByTestId('cluster-card-53')).queryByRole('button', {
+        name: /Assign all 2 faces to Evie/i,
+      }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId('cluster-card-53')).toHaveTextContent('Maybe Evie');
+
+    // Click Maybe Evie -> 0ms optimistic removal & count bump + Saving indicator
+    fireEvent.click(maybeEvieBtn);
+    expect(screen.queryByTestId('cluster-card-51')).not.toBeInTheDocument();
+    const evieCard = screen.getByTestId('person-card-1');
+    expect(evieCard).toHaveTextContent('45 photos');
+    expect(within(evieCard).getByTestId('person-saving-indicator')).toHaveTextContent('Saving…');
+
+    expect(nameClusterSpy).toHaveBeenCalledWith(51, {
+      person_id: 1,
+      sample_face_ids: [5101, 5102],
+    });
+
+    // Resolve server response -> authoritative count, clears Saving, enables Ctrl+Z undo
+    resolveUnnamed({
+      person: {
+        ...PERSON_EVIE,
+        face_count: 49,
+        asset_count: 44,
+      },
+      batch_uuid: 'batch-maybe-51',
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('person-card-1')).toHaveTextContent('44 photos');
+      expect(screen.queryByTestId('person-saving-indicator')).not.toBeInTheDocument();
+      expect(screen.getByTestId('people-toast')).toHaveTextContent('Added face group to "Evie"');
+    });
+
+    // Ctrl+Z triggers undo for batch-maybe-51
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    await waitFor(() => {
+      expect(undoSpy).toHaveBeenCalledWith('batch-maybe-51');
+    });
+
+    // 2. Click Maybe Matt on cluster #52 -> fails and rolls back cleanly without polluting dropdown draft
+    const maybeMattBtn = await screen.findByRole('button', {
+      name: 'Assign all 4 faces to Matt',
+    });
+    fireEvent.click(maybeMattBtn);
+    expect(screen.queryByTestId('cluster-card-52')).not.toBeInTheDocument();
+    expect(screen.getByTestId('person-card-2')).toHaveTextContent('31 photos');
+
+    expect(await screen.findByTestId('cluster-card-52')).toBeInTheDocument();
+    expect(screen.getByTestId('person-card-2')).toHaveTextContent('27 photos');
+    expect(screen.getByLabelText('Assign cluster 52 to existing person')).toHaveValue('');
+    expect(screen.getByTestId('people-toast')).toHaveTextContent(/Failed to assign group/i);
+
+    // 3. Open Hidden Groups and 1-click assign via Maybe Evie button on hidden cluster #809
+    fireEvent.click(screen.getByTestId('toggle-hidden-groups-btn'));
+    const hiddenMaybeBtn = await screen.findByRole('button', {
+      name: 'Assign all 3 faces to Evie',
+    });
+    expect(hiddenMaybeBtn).toHaveTextContent('Maybe Evie');
+
+    fireEvent.click(hiddenMaybeBtn);
+    expect(screen.queryByTestId('hidden-cluster-card-809')).not.toBeInTheDocument();
+    expect(screen.getByTestId('hidden-groups-count')).toHaveTextContent('0');
+
+    await waitFor(() => {
+      expect(nameClusterSpy).toHaveBeenLastCalledWith(809, {
+        person_id: 1,
+        sample_face_ids: [8901],
+      });
+      expect(screen.getByTestId('person-card-1')).toHaveTextContent('47 photos');
+    });
+  });
 });
