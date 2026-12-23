@@ -29,6 +29,7 @@ from mirrormere.db.queries.edits_cloud import (
     mark_approval_consumed,
     normalize_cloud_provider,
     record_ai_usage,
+    resolve_openai_compat_reasoning_model,
     validate_cloud_approval,
 )
 from mirrormere.db.queries.search import hybrid_search
@@ -1348,6 +1349,15 @@ def run_ask_agent(
                 if approval_provider
                 else get_task_cloud_provider(wconn, "cloud_ask")
             )
+            default_provider_model = (
+                resolve_openai_compat_reasoning_model(wconn)
+                if cloud_provider == "openai_compat"
+                else (
+                    get_setting(wconn, "cloud_model_default")
+                    or get_setting(wconn, "cloud_model_reasoning")
+                    or DEFAULT_CLOUD_ASK_MODEL
+                )
+            )
             if not ok:
                 status_val: CloudLedgerStatus = (
                     block_reason
@@ -1358,7 +1368,7 @@ def run_ask_agent(
                 model_for_log = (
                     str(approval["model_id"])
                     if approval is not None and approval.get("model_id")
-                    else DEFAULT_CLOUD_ASK_MODEL
+                    else default_provider_model
                 )
                 msg = (
                     "Global Offline Mode is enabled; cloud Ask Mirrormere is blocked."
@@ -1382,7 +1392,7 @@ def run_ask_agent(
                 guardrail_error = CloudGuardrailError(code, msg)
             else:
                 assert approval is not None
-                cloud_model_id = str(approval.get("model_id") or DEFAULT_CLOUD_ASK_MODEL)
+                cloud_model_id = str(approval.get("model_id") or default_provider_model)
 
         if guardrail_error is not None:
             raise guardrail_error

@@ -12,6 +12,7 @@ import {
   CloudApprovalModal,
 } from '../../components/CloudApprovalModal';
 import { ThemeProvider } from '../../theme/ThemeProvider';
+import { clearCloudModelsCache } from '../../utils/cloudModels';
 import { formatCloudOperation, formatJobType } from '../../utils/labels';
 import { PipelineDrawer } from '../PipelineDrawer';
 import { SettingsView } from '../SettingsView';
@@ -138,6 +139,7 @@ function PipelineToCloudModalHarness({ status }: { status: PipelineStatusRespons
 }
 
 afterEach(() => {
+  clearCloudModelsCache();
   vi.restoreAllMocks();
 });
 
@@ -754,6 +756,399 @@ describe('Provider-Agnostic Cloud AI & Bulk Cloud Tagging', () => {
     expect(screen.getByTestId('cloud-modal-provider-gemini')).toHaveAttribute(
       'aria-pressed',
       'true',
+    );
+  });
+
+  it('CloudApprovalModal renders Fast / Normal and Strong presets, fetched vision dropdown, caching, refresh, and Custom model ID with spellCheck=false for OpenAI-Compatible & Gemini', async () => {
+    const refreshModelsSpy = vi
+      .spyOn(apiClient, 'refreshCloudModels')
+      .mockImplementation(async (req) => {
+        if (req?.provider === 'openai_compat') {
+          return {
+            models: [
+              {
+                id: 'qwen3.7-flash',
+                display_name: 'Qwen 3.7 Flash',
+                supports_vision: true,
+                supports_image_gen: false,
+              },
+              {
+                id: 'qwen3.7-plus',
+                display_name: 'Qwen 3.7 Plus',
+                supports_vision: true,
+                supports_image_gen: false,
+              },
+              {
+                id: 'qwen3.8-max',
+                display_name: 'Qwen 3.8 Max',
+                supports_vision: true,
+                supports_image_gen: false,
+              },
+              {
+                id: 'qwen4-max',
+                display_name: 'Qwen 4 Max',
+                supports_vision: true,
+                supports_image_gen: false,
+              },
+              {
+                id: 'text-embedding-v3',
+                display_name: 'Text Embedding v3',
+                supports_vision: false,
+                supports_image_gen: false,
+              },
+            ],
+          };
+        }
+        return {
+          models: [
+            {
+              id: 'gemini-3.8-flash',
+              display_name: 'Gemini 3.8 Flash',
+              supports_vision: true,
+              supports_image_gen: false,
+            },
+            {
+              id: 'gemini-4-neon',
+              display_name: 'Gemini 4 Neon',
+              supports_vision: true,
+              supports_image_gen: false,
+            },
+            {
+              id: 'gemini-4-ultra-preview',
+              display_name: 'Gemini 4 Ultra Preview',
+              supports_vision: true,
+              supports_image_gen: false,
+            },
+            {
+              id: 'gemini-nano-banana-3',
+              display_name: 'Nano Banana 3',
+              supports_vision: true,
+              supports_image_gen: true,
+            },
+          ],
+        };
+      });
+
+    const priceByModel: Record<string, number> = {
+      'qwen3.7-flash': 0.0005,
+      'qwen3.7-plus': 0.0021,
+      'qwen4-max': 0.0084,
+      'custom/vision-xl': 0.0099,
+      'gemini-4-neon': 0.012,
+      'gemini-3.8-flash': 0.0025,
+    };
+
+    const estSpy = vi.spyOn(apiClient, 'estimateCloud').mockImplementation(async (req) => {
+      const m = req.model_id ?? 'qwen3.7-flash';
+      return {
+        operation_type: req.operation_type,
+        provider: req.provider ?? 'openai_compat',
+        provider_label:
+          req.provider === 'gemini' ? 'Google Gemini' : 'OpenAI-Compatible',
+        model_id: m,
+        asset_count: 1,
+        asset_ids: [301],
+        proxy_tier: 'vlm_1024',
+        max_proxy_long_edge: 1024,
+        estimated_payload_mb: 0.14,
+        estimated_input_tokens: 1500,
+        estimated_output_tokens: 600,
+        estimated_cost_usd: priceByModel[m] ?? 0.005,
+        monthly_spent_usd: 0,
+        monthly_budget_usd: 25,
+        remaining_budget_usd: 25,
+        would_exceed_budget: false,
+        offline_mode: false,
+        api_key_configured: true,
+        exif_stripped: true,
+        pricing_note: m,
+      };
+    });
+
+    const { rerender } = render(
+      <CloudApprovalModal
+        launch={{ operationType: 'cloud_edit_propose', assets: [SAMPLE_ASSET] }}
+        defaultCloudProvider="openai_compat"
+        geminiConfigured
+        openAiCompatConfigured
+        defaultReasoningModel="gemini-4-neon"
+        defaultTagModel="gemini-3.8-flash"
+        openAiCompatModel="qwen3.7-flash"
+        openAiCompatReasoningModel=""
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Wait for fetched vision models and smart-detected Strong preset (qwen4-max > qwen3.8-max > qwen3.7-plus)
+    await waitFor(() => {
+      expect(refreshModelsSpy).toHaveBeenCalledWith({
+        provider: 'openai_compat',
+        base_url: undefined,
+      });
+    });
+
+    const fastPill = screen.getByTestId('cloud-model-preset-fast');
+    const strongPill = screen.getByTestId('cloud-model-preset-strong');
+    expect(fastPill).toHaveTextContent('Fast / Normal');
+    expect(fastPill).toHaveTextContent('qwen3.7-flash');
+    expect(fastPill).toHaveAttribute('aria-pressed', 'true');
+    expect(strongPill).toHaveTextContent('Strong');
+    expect(strongPill).toHaveTextContent('qwen4-max');
+    expect(strongPill).toHaveAttribute('aria-pressed', 'false');
+
+    // Vision dropdown includes fetched vision models and excludes non-vision embedding model
+    const modelSelect = screen.getByTestId('cloud-model-select') as HTMLSelectElement;
+    const optionValues = Array.from(modelSelect.options).map((o) => o.value);
+    expect(optionValues).toContain('qwen3.7-flash');
+    expect(optionValues).toContain('qwen4-max');
+    expect(optionValues).toContain('qwen3.7-plus');
+    expect(optionValues).not.toContain('text-embedding-v3');
+    expect(optionValues).toContain('__custom_model__');
+
+    // Click Strong pill -> selects qwen4-max & refreshes cost estimate immediately
+    fireEvent.click(strongPill);
+    await waitFor(() => {
+      expect(estSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          provider: 'openai_compat',
+          model_id: 'qwen4-max',
+        }),
+      );
+    });
+    expect(strongPill).toHaveAttribute('aria-pressed', 'true');
+    expect(fastPill).toHaveAttribute('aria-pressed', 'false');
+    expect(await screen.findByTestId('cloud-estimated-cost')).toHaveTextContent('$0.0084');
+
+    // Choose another fetched vision model from dropdown -> updates estimate
+    fireEvent.change(modelSelect, { target: { value: 'qwen3.7-plus' } });
+    await waitFor(() => {
+      expect(estSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          provider: 'openai_compat',
+          model_id: 'qwen3.7-plus',
+        }),
+      );
+    });
+    expect(await screen.findByTestId('cloud-estimated-cost')).toHaveTextContent('$0.0021');
+
+    // Choose "Custom model ID…" -> reveals input with spellCheck=false & debounces estimate
+    fireEvent.change(modelSelect, { target: { value: '__custom_model__' } });
+    const customInput = screen.getByTestId('cloud-model-custom-input') as HTMLInputElement;
+    expect(customInput.getAttribute('spellcheck')).toBe('false');
+    fireEvent.change(customInput, { target: { value: 'custom/vision-xl' } });
+    await waitFor(() => {
+      expect(estSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          provider: 'openai_compat',
+          model_id: 'custom/vision-xl',
+        }),
+      );
+    });
+    expect(await screen.findByTestId('cloud-estimated-cost')).toHaveTextContent('$0.0099');
+
+    // Manual Refresh button forces re-fetch for active provider
+    const callsBeforeRefresh = refreshModelsSpy.mock.calls.length;
+    fireEvent.click(screen.getByTestId('cloud-model-refresh-btn'));
+    await waitFor(() => {
+      expect(refreshModelsSpy.mock.calls.length).toBe(callsBeforeRefresh + 1);
+    });
+
+    // Switch provider to Google Gemini -> renders Gemini Fast/Strong pills & fetched Gemini vision models
+    fireEvent.click(screen.getByTestId('cloud-modal-provider-gemini'));
+    await waitFor(() => {
+      expect(refreshModelsSpy).toHaveBeenCalledWith({
+        provider: 'gemini',
+        base_url: undefined,
+      });
+    });
+    expect(screen.getByTestId('cloud-model-preset-strong')).toHaveTextContent('Gemini 4 Neon');
+    expect(screen.getByTestId('cloud-model-preset-strong')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getByTestId('cloud-model-preset-fast')).toHaveTextContent('Gemini 3.8 Flash');
+
+    const geminiOptions = Array.from(
+      (screen.getByTestId('cloud-model-select') as HTMLSelectElement).options,
+    ).map((o) => o.value);
+    expect(geminiOptions).toContain('gemini-4-ultra-preview');
+    expect(geminiOptions).not.toContain('gemini-nano-banana-3');
+
+    // Click Fast / Normal on Gemini -> switches to gemini-3.8-flash and refreshes cost
+    fireEvent.click(screen.getByTestId('cloud-model-preset-fast'));
+    await waitFor(() => {
+      expect(estSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          provider: 'gemini',
+          model_id: 'gemini-3.8-flash',
+        }),
+      );
+    });
+    expect(await screen.findByTestId('cloud-estimated-cost')).toHaveTextContent('$0.0025');
+
+    // Re-opening modal with OpenAI-Compatible uses cached models without extra network fetch
+    const callsBeforeReopen = refreshModelsSpy.mock.calls.length;
+    rerender(
+      <CloudApprovalModal
+        launch={{ operationType: 'cloud_book_curate', assets: [SAMPLE_ASSET] }}
+        defaultCloudProvider="openai_compat"
+        geminiConfigured
+        openAiCompatConfigured
+        openAiCompatModel="qwen3.7-flash"
+        openAiCompatReasoningModel="qwen4-max"
+        onClose={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(estSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_book_curate',
+          provider: 'openai_compat',
+          model_id: 'qwen4-max',
+        }),
+      );
+    });
+    expect(refreshModelsSpy.mock.calls.length).toBe(callsBeforeReopen);
+
+    // Nano Banana 3 image cleanup skips Fast/Strong preset pills
+    rerender(
+      <CloudApprovalModal
+        launch={{ operationType: 'cloud_cleanup_nano', assets: [SAMPLE_ASSET] }}
+        defaultCloudProvider="gemini"
+        geminiConfigured
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('cloud-model-tier-pills')).not.toBeInTheDocument();
+  });
+
+  it('SettingsView saves openai_compat_reasoning_model via dropdown & custom input and reflects it in Cloud AI Task Routing badge', async () => {
+    vi.spyOn(apiClient, 'getSettings').mockResolvedValue({
+      settings_version: 14,
+      settings: {
+        offline_mode: 'false',
+        cloud_provider: 'openai_compat',
+        cloud_provider_tagging: 'openai_compat',
+        cloud_provider_reasoning: 'openai_compat',
+        cloud_model_reasoning: 'gemini-4-neon',
+        cloud_tag_model: 'gemini-3.8-flash',
+        cloud_model_image: 'gemini-nano-banana-3',
+        cloud_monthly_budget_usd: '50.0',
+        cloud_concurrency: '8',
+        openai_compat_base_url: 'https://qwencloudapi.com/compatible-mode/v1',
+        openai_compat_model: 'qwen3.7-flash',
+        openai_compat_reasoning_model: '',
+      },
+      secrets: {
+        gemini_api_key: { configured: true, hint: 'AIza...99A' },
+        openai_compat_api_key: { configured: true, hint: 'sk-q...11Z' },
+      },
+      hardware_profile: {
+        cpu_cores: 16,
+        ram_gib: 32,
+        gpu_name: 'RTX 4070',
+        vram_mib: 8188,
+        disk_free_gib: 1200,
+      },
+    });
+    vi.spyOn(apiClient, 'getGeoNamesStatus').mockResolvedValue({
+      installed: true,
+      path: '/var/lib/mirrormere/geonames.db',
+      place_count: 100000,
+      has_landmarks: true,
+    });
+    vi.spyOn(apiClient, 'getCloudLedger').mockResolvedValue({
+      month_utc: '2026-12',
+      monthly_spent_usd: 0,
+      monthly_budget_usd: 50,
+      total_calls: 0,
+      blocked_calls: 0,
+      entries: [],
+    });
+    vi.spyOn(apiClient, 'refreshCloudModels').mockResolvedValue({
+      models: [
+        {
+          id: 'qwen3.7-flash',
+          display_name: 'Qwen 3.7 Flash',
+          supports_vision: true,
+          supports_image_gen: false,
+        },
+        {
+          id: 'qwen4-max',
+          display_name: 'Qwen 4 Max',
+          supports_vision: true,
+          supports_image_gen: false,
+        },
+      ],
+    });
+    const patchSpy = vi.spyOn(apiClient, 'patchSettings').mockImplementation(async (updates) => ({
+      settings_version: 15,
+      settings: updates,
+    }));
+
+    render(
+      <ThemeProvider>
+        <SettingsView
+          open
+          initialTab={2}
+          libraries={[]}
+          onClose={vi.fn()}
+          onLibrariesChanged={vi.fn()}
+          onSettingsChanged={vi.fn()}
+        />
+      </ThemeProvider>,
+    );
+
+    // Initially unset strong model falls back to Bulk Tagging Model in Task Routing badge
+    expect(await screen.findByTestId('cloud-routing-tagging-model')).toHaveTextContent(
+      'qwen3.7-flash',
+    );
+    expect(screen.getByTestId('cloud-routing-reasoning-model')).toHaveTextContent(
+      'qwen3.7-flash',
+    );
+
+    // Fetch models so Strong Model dropdown populates
+    fireEvent.click(screen.getByTestId('openai-compat-fetch-models'));
+    const strongSelect = (await screen.findByTestId(
+      'openai-compat-reasoning-model-select',
+    )) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(Array.from(strongSelect.options).map((o) => o.value)).toContain('qwen4-max');
+    });
+
+    // Pick qwen4-max from Photo Review & Strong Model dropdown
+    fireEvent.change(strongSelect, { target: { value: 'qwen4-max' } });
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith({
+        openai_compat_reasoning_model: 'qwen4-max',
+      });
+    });
+    expect(screen.getByTestId('cloud-routing-reasoning-model')).toHaveTextContent('qwen4-max');
+    expect(screen.getByTestId('cloud-routing-tagging-model')).toHaveTextContent('qwen3.7-flash');
+
+    // Custom input has spellCheck=false and saves custom strong model
+    const strongInput = screen.getByTestId(
+      'openai-compat-reasoning-model-input',
+    ) as HTMLInputElement;
+    expect(strongInput.getAttribute('spellcheck')).toBe('false');
+    fireEvent.change(strongInput, { target: { value: 'qwen3.8-max' } });
+    fireEvent.click(screen.getByTestId('openai-compat-save-reasoning-model'));
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith({
+        openai_compat_reasoning_model: 'qwen3.8-max',
+      });
+    });
+    expect(screen.getByTestId('cloud-routing-reasoning-model')).toHaveTextContent('qwen3.8-max');
+
+    // Reset back to "Same as Bulk Tagging Model"
+    fireEvent.change(strongSelect, { target: { value: '' } });
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith({
+        openai_compat_reasoning_model: '',
+      });
+    });
+    expect(screen.getByTestId('cloud-routing-reasoning-model')).toHaveTextContent(
+      'qwen3.7-flash',
     );
   });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -6,22 +6,32 @@ import {
   DollarSign,
   Info,
   KeyRound,
+  RefreshCw,
   ScanFace,
   ShieldCheck,
   Sparkles,
   WifiOff,
   X,
+  Zap,
 } from 'lucide-react';
 import { ApiError, apiClient } from '../api/client';
 import type {
   AssetSummary,
   CloudApprovalOut,
   CloudEstimateResponse,
+  CloudModelOption,
   CloudOperationType,
   CloudOutputResolution,
   CloudProvider,
   LikenessReferenceOut,
 } from '../api/types';
+import {
+  filterVisionModels,
+  formatCloudModelOptionLabel,
+  getCachedCloudModels,
+  resolveProviderTierPresets,
+  setCachedCloudModels,
+} from '../utils/cloudModels';
 import {
   formatCloudModelName,
   formatCloudProvider,
@@ -65,6 +75,7 @@ interface CloudApprovalModalProps {
   defaultReasoningModel?: string;
   defaultTagModel?: string;
   openAiCompatModel?: string;
+  openAiCompatReasoningModel?: string;
   availableYears?: number[];
   onClose: () => void;
   onApproved?: (approval: CloudApprovalResult) => void;
@@ -74,6 +85,8 @@ const REASONING_MODELS = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-3.8-flash'
 const TAG_MODELS = ['gemini-3.8-flash', 'gemini-4-neon', 'gemini-4-carbon'];
 const IMAGE_MODELS = ['gemini-nano-banana-3', 'gemini-3-pro-image'];
 const BATCH_SIZE_OPTIONS = [100, 500, 2500, 5000, 10000] as const;
+const CUSTOM_MODEL_OPTION = '__custom_model__';
+const CUSTOM_MODEL_DEBOUNCE_MS = 250;
 
 const PROVIDER_SWITCHABLE_OPS = new Set<CloudOperationType>([
   'cloud_vlm_tag',
@@ -133,12 +146,16 @@ function resolveDefaultModel(
   defaultReasoningModel: string,
   defaultTagModel: string,
   openAiCompatModel: string,
+  openAiCompatReasoningModel: string,
 ): string {
   if (op === 'cloud_cleanup_nano' || op === 'cloud_synthesize_best') {
     return 'gemini-nano-banana-3';
   }
   if (provider === 'openai_compat') {
-    return openAiCompatModel;
+    if (op === 'cloud_vlm_tag') {
+      return openAiCompatModel;
+    }
+    return openAiCompatReasoningModel.trim() || openAiCompatModel;
   }
   if (op === 'cloud_vlm_tag') {
     return defaultTagModel;
@@ -178,6 +195,7 @@ export function CloudApprovalModal({
   defaultReasoningModel = 'gemini-4-neon',
   defaultTagModel = 'gemini-3.8-flash',
   openAiCompatModel = '',
+  openAiCompatReasoningModel = '',
   availableYears = [],
   onClose,
   onApproved,
@@ -208,8 +226,16 @@ export function CloudApprovalModal({
       defaultReasoningModel,
       defaultTagModel,
       openAiCompatModel,
+      openAiCompatReasoningModel,
     ),
   );
+  const [customModelMode, setCustomModelMode] = useState<boolean>(false);
+  const customModelModeRef = useRef<boolean>(false);
+  const [fetchedModels, setFetchedModels] = useState<CloudModelOption[]>(
+    () => getCachedCloudModels(initialProvider) ?? [],
+  );
+  const [loadingModels, setLoadingModels] = useState<boolean>(false);
+  const modelsReqIdRef = useRef<number>(0);
   const [batchLimit, setBatchLimit] = useState<number>(launch?.batchLimit ?? 500);
   const [allRemaining, setAllRemaining] = useState<boolean>(Boolean(launch?.allRemaining));
   const [yearFilter, setYearFilter] = useState<number | null>(launch?.yearFilter ?? null);
@@ -241,7 +267,10 @@ export function CloudApprovalModal({
       defaultTagProvider,
       defaultReasoningProvider,
     );
+    customModelModeRef.current = false;
+    setCustomModelMode(false);
     setProvider(nextProvider);
+    setFetchedModels(getCachedCloudModels(nextProvider) ?? []);
     setModelId(
       resolveDefaultModel(
         launch.operationType,
@@ -249,6 +278,7 @@ export function CloudApprovalModal({
         defaultReasoningModel,
         defaultTagModel,
         openAiCompatModel,
+        openAiCompatReasoningModel,
       ),
     );
     setBatchLimit(launch.batchLimit ?? 500);
@@ -273,62 +303,135 @@ export function CloudApprovalModal({
     defaultReasoningModel,
     defaultTagModel,
     openAiCompatModel,
+    openAiCompatReasoningModel,
+  ]);
+
+  const activeProviderForEffects: CloudProvider = isImageOp ? 'gemini' : provider;
+  const activeProviderConfigured =
+    activeProviderForEffects === 'openai_compat' ? openAiCompatConfigured : geminiConfigured;
+  const estimateAllowsModelFetch = Boolean(
+    estimate && !estimate.offline_mode && estimate.api_key_configured,
+  );
+
+  const loadProviderModels = useCallback(
+    async (targetProvider: CloudProvider, forceRefresh: boolean) => {
+      if (!forceRefresh) {
+        const cached = getCachedCloudModels(targetProvider);
+        if (cached) {
+          setFetchedModels(cached);
+          return;
+        }
+      }
+      const reqId = ++modelsReqIdRef.current;
+      setLoadingModels(true);
+      try {
+        const res = await apiClient.listCloudModels(targetProvider);
+        if (reqId !== modelsReqIdRef.current) return;
+        const models = Array.isArray(res?.models) ? res.models : [];
+        setCachedCloudModels(targetProvider, models);
+        setFetchedModels(models);
+      } catch {
+        // Non-blocking: fall back to configured & built-in models
+      } finally {
+        if (reqId === modelsReqIdRef.current) {
+          setLoadingModels(false);
+        }
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!launch || isImageOp) return;
+    if (estimate?.offline_mode) return;
+    const cached = getCachedCloudModels(activeProviderForEffects);
+    if (cached) {
+      setFetchedModels(cached);
+      return;
+    }
+    setFetchedModels([]);
+    if (!activeProviderConfigured && !estimateAllowsModelFetch) {
+      return;
+    }
+    void loadProviderModels(activeProviderForEffects, false);
+  }, [
+    launch,
+    isImageOp,
+    activeProviderForEffects,
+    activeProviderConfigured,
+    estimateAllowsModelFetch,
+    estimate?.offline_mode,
+    loadProviderModels,
   ]);
 
   useEffect(() => {
     if (!launch) return;
     let cancelled = false;
-    setLoading(true);
     setError(null);
 
-    const effectiveBaseId =
-      launch.operationType === 'cloud_synthesize_best'
-        ? (baseAssetId ?? launch.baseAssetId ?? launch.assets[0]?.id)
-        : undefined;
-    const effectiveProvider: CloudProvider = isImageOp ? 'gemini' : provider;
-    const effectiveModelId =
-      effectiveProvider === 'openai_compat' ? modelId.trim() || undefined : modelId;
+    const runEstimate = () => {
+      if (cancelled) return;
+      setLoading(true);
+      const effectiveBaseId =
+        launch.operationType === 'cloud_synthesize_best'
+          ? (baseAssetId ?? launch.baseAssetId ?? launch.assets[0]?.id)
+          : undefined;
+      const effectiveProvider: CloudProvider = isImageOp ? 'gemini' : provider;
+      const effectiveModelId =
+        effectiveProvider === 'openai_compat'
+          ? modelId.trim() || undefined
+          : modelId.trim() || undefined;
 
-    apiClient
-      .estimateCloud({
-        operation_type: launch.operationType,
-        asset_ids: launch.assets.map((a) => a.id),
-        provider: effectiveProvider,
-        batch_limit: isBulkTagOp && !allRemaining ? batchLimit : undefined,
-        all_remaining: isBulkTagOp && allRemaining ? true : undefined,
-        year_filter: isBulkTagOp ? yearFilter : undefined,
-        collection_id: isBulkTagOp ? launch.collectionId : undefined,
-        base_asset_id: effectiveBaseId,
-        burst_group_id: launch.burstGroupId,
-        book_id: launch.bookId,
-        pseudonymize_people: isBookOp ? pseudonymizePeople : undefined,
-        attach_likeness_refs: isImageOp ? attachLikenessRefs : undefined,
-        model_id: effectiveModelId,
-        instruction: launchInstruction,
-        instruction_prompt: launchInstruction,
-        proposal_id: launch.proposalId,
-        output_resolution: isImageOp ? resolution : undefined,
-      })
-      .then((res) => {
-        if (cancelled) return;
-        setEstimate(res);
-        if (isImageOp && res.likeness_references && res.likeness_references.length > 0) {
-          setDiscoveredRefs(res.likeness_references);
-          setSelectedRefFaceIds((prev) =>
-            prev.length > 0 ? prev : res.likeness_references!.map((r) => r.face_id),
-          );
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setEstimate(null);
-          setError(`Estimate failed: ${String(err)}`);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+      apiClient
+        .estimateCloud({
+          operation_type: launch.operationType,
+          asset_ids: launch.assets.map((a) => a.id),
+          provider: effectiveProvider,
+          batch_limit: isBulkTagOp && !allRemaining ? batchLimit : undefined,
+          all_remaining: isBulkTagOp && allRemaining ? true : undefined,
+          year_filter: isBulkTagOp ? yearFilter : undefined,
+          collection_id: isBulkTagOp ? launch.collectionId : undefined,
+          base_asset_id: effectiveBaseId,
+          burst_group_id: launch.burstGroupId,
+          book_id: launch.bookId,
+          pseudonymize_people: isBookOp ? pseudonymizePeople : undefined,
+          attach_likeness_refs: isImageOp ? attachLikenessRefs : undefined,
+          model_id: effectiveModelId,
+          instruction: launchInstruction,
+          instruction_prompt: launchInstruction,
+          proposal_id: launch.proposalId,
+          output_resolution: isImageOp ? resolution : undefined,
+        })
+        .then((res) => {
+          if (cancelled) return;
+          setEstimate(res);
+          if (isImageOp && res.likeness_references && res.likeness_references.length > 0) {
+            setDiscoveredRefs(res.likeness_references);
+            setSelectedRefFaceIds((prev) =>
+              prev.length > 0 ? prev : res.likeness_references!.map((r) => r.face_id),
+            );
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setEstimate(null);
+            setError(`Estimate failed: ${String(err)}`);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    };
 
+    if (customModelModeRef.current) {
+      const timer = setTimeout(runEstimate, CUSTOM_MODEL_DEBOUNCE_MS);
+      return () => {
+        cancelled = true;
+        clearTimeout(timer);
+      };
+    }
+
+    runEstimate();
     return () => {
       cancelled = true;
     };
@@ -348,9 +451,105 @@ export function CloudApprovalModal({
     baseAssetId,
   ]);
 
+  const activeProvider: CloudProvider = isImageOp ? 'gemini' : provider;
+
+  const visionModels = useMemo(
+    () => filterVisionModels(activeProvider, fetchedModels),
+    [activeProvider, fetchedModels],
+  );
+
+  const tierPresets = useMemo(
+    () =>
+      resolveProviderTierPresets({
+        provider: activeProvider,
+        defaultTagModel,
+        defaultReasoningModel,
+        openAiCompatModel,
+        openAiCompatReasoningModel,
+        visionModels,
+      }),
+    [
+      activeProvider,
+      defaultTagModel,
+      defaultReasoningModel,
+      openAiCompatModel,
+      openAiCompatReasoningModel,
+      visionModels,
+    ],
+  );
+
+  const modelSelectOptions = useMemo(() => {
+    const opts: Array<{ value: string; label: string }> = [];
+    const seen = new Set<string>();
+    const modelMap = new Map(visionModels.map((m) => [m.id, m]));
+
+    const formatWithTag = (id: string, suffix?: string): string => {
+      const found = modelMap.get(id);
+      const base = found
+        ? formatCloudModelOptionLabel(activeProvider, found)
+        : activeProvider === 'gemini'
+          ? formatCloudModelName(id)
+          : id;
+      return suffix ? `${base} · ${suffix}` : base;
+    };
+
+    const addOption = (id: string, suffix?: string) => {
+      const trimmed = id.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      opts.push({ value: trimmed, label: formatWithTag(trimmed, suffix) });
+    };
+
+    if (tierPresets.fastModel) {
+      addOption(tierPresets.fastModel, 'Fast / Normal');
+    }
+    if (tierPresets.strongModel && tierPresets.strongModel !== tierPresets.fastModel) {
+      addOption(tierPresets.strongModel, 'Strong');
+    }
+
+    if (activeProvider === 'gemini') {
+      const builtins = isBulkTagOp ? TAG_MODELS : REASONING_MODELS;
+      for (const m of builtins) {
+        addOption(m);
+      }
+    }
+
+    for (const m of visionModels) {
+      addOption(m.id);
+    }
+
+    const currentTrimmed = modelId.trim();
+    if (currentTrimmed && !customModelMode && !seen.has(currentTrimmed)) {
+      addOption(currentTrimmed);
+    }
+
+    return opts;
+  }, [activeProvider, isBulkTagOp, tierPresets, visionModels, modelId, customModelMode]);
+
   if (!launch) return null;
 
-  const activeProvider: CloudProvider = isImageOp ? 'gemini' : provider;
+  const trimmedModelId = modelId.trim();
+  const activeTier: 'fast' | 'strong' | null = (() => {
+    if (customModelMode || !trimmedModelId) return null;
+    if (
+      tierPresets.fastModel &&
+      tierPresets.strongModel &&
+      tierPresets.fastModel === tierPresets.strongModel
+    ) {
+      if (trimmedModelId === tierPresets.fastModel) {
+        return isBulkTagOp ? 'fast' : 'strong';
+      }
+      return null;
+    }
+    if (tierPresets.strongModel && trimmedModelId === tierPresets.strongModel) {
+      return 'strong';
+    }
+    if (tierPresets.fastModel && trimmedModelId === tierPresets.fastModel) {
+      return 'fast';
+    }
+    return null;
+  })();
+
   const showProviderToggle =
     !isImageOp &&
     PROVIDER_SWITCHABLE_OPS.has(launch.operationType) &&
@@ -362,6 +561,8 @@ export function CloudApprovalModal({
       : Array.from({ length: 12 }, (_, idx) => new Date().getFullYear() - idx);
 
   const handleSelectProvider = (nextProvider: CloudProvider) => {
+    customModelModeRef.current = false;
+    setCustomModelMode(false);
     setProvider(nextProvider);
     setModelId(
       resolveDefaultModel(
@@ -370,8 +571,15 @@ export function CloudApprovalModal({
         defaultReasoningModel,
         defaultTagModel,
         openAiCompatModel,
+        openAiCompatReasoningModel,
       ),
     );
+  };
+
+  const handlePickPresetModel = (nextModel: string) => {
+    customModelModeRef.current = false;
+    setCustomModelMode(false);
+    setModelId(nextModel);
   };
 
   const noUntaggedMatch = isBulkTagOp && estimate !== null && estimate.asset_count === 0;
@@ -499,11 +707,16 @@ export function CloudApprovalModal({
   const providerDisplay =
     estimate?.provider_label ?? formatCloudProvider(estimate?.provider ?? activeProvider);
 
-  const geminiModelChoices = isImageOp
-    ? IMAGE_MODELS
-    : isBulkTagOp
-      ? TAG_MODELS
-      : REASONING_MODELS;
+  const selectValue = customModelMode
+    ? CUSTOM_MODEL_OPTION
+    : modelSelectOptions.some((o) => o.value === trimmedModelId)
+      ? trimmedModelId
+      : (modelSelectOptions[0]?.value ?? CUSTOM_MODEL_OPTION);
+
+  const presetBadgeLabel = (id: string | null): string => {
+    if (!id) return 'Not set';
+    return activeProvider === 'gemini' ? formatCloudModelName(id) : id;
+  };
 
   return (
     <div
@@ -707,41 +920,25 @@ export function CloudApprovalModal({
           )}
 
           {/* Model & Resolution Selectors */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label className="space-y-1">
-              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">Model</span>
-              {activeProvider === 'openai_compat' ? (
-                <input
-                  type="text"
-                  aria-label="Cloud model"
-                  value={modelId}
-                  onChange={(e) => setModelId(e.target.value)}
-                  disabled={Boolean(approval) || submitting}
-                  placeholder={estimate?.model_id || 'Default OpenAI-Compatible model'}
-                  className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
-                />
-              ) : (
+          {isImageOp ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="space-y-1">
+                <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">Model</span>
                 <select
                   aria-label="Cloud model"
-                  value={
-                    geminiModelChoices.includes(modelId)
-                      ? modelId
-                      : (geminiModelChoices[0] ?? 'gemini-4-neon')
-                  }
+                  value={IMAGE_MODELS.includes(modelId) ? modelId : IMAGE_MODELS[0]}
                   onChange={(e) => setModelId(e.target.value)}
                   disabled={Boolean(approval)}
                   className="w-full h-8 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
                 >
-                  {geminiModelChoices.map((m) => (
+                  {IMAGE_MODELS.map((m) => (
                     <option key={m} value={m}>
                       {formatCloudModelName(m)}
                     </option>
                   ))}
                 </select>
-              )}
-            </label>
+              </label>
 
-            {isImageOp && (
               <label className="space-y-1">
                 <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
                   Output Resolution
@@ -758,8 +955,133 @@ export function CloudApprovalModal({
                   <option value="4K">4K ($0.1130)</option>
                 </select>
               </label>
-            )}
-          </div>
+            </div>
+          ) : (
+            <div className="space-y-2" data-testid="cloud-model-picker">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] uppercase text-[var(--mm-fg-muted)]">Model</span>
+                <button
+                  type="button"
+                  data-testid="cloud-model-refresh-btn"
+                  aria-label="Refresh available models"
+                  disabled={loadingModels || Boolean(approval) || submitting || Boolean(estimate?.offline_mode)}
+                  onClick={() => void loadProviderModels(activeProvider, true)}
+                  title="Refresh vision models from provider"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] border border-[var(--mm-border)] hover:border-[var(--mm-accent)]/60 bg-[var(--mm-bg)] mm-radius disabled:opacity-40 transition-colors"
+                >
+                  <RefreshCw className={`w-3 h-3 ${loadingModels ? 'animate-spin' : ''}`} />
+                  <span>{loadingModels ? 'Refreshing…' : 'Refresh'}</span>
+                </button>
+              </div>
+
+              {/* Quick-Pick Tier Pills: Fast / Normal vs Strong */}
+              <div
+                role="group"
+                aria-label="Model speed and quality presets"
+                data-testid="cloud-model-tier-pills"
+                className="grid grid-cols-2 gap-1.5"
+              >
+                <button
+                  type="button"
+                  data-testid="cloud-model-preset-fast"
+                  aria-pressed={activeTier === 'fast'}
+                  disabled={Boolean(approval) || submitting || !tierPresets.fastModel}
+                  onClick={() => handlePickPresetModel(tierPresets.fastModel)}
+                  className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 border mm-radius text-left transition-colors disabled:opacity-45 ${
+                    activeTier === 'fast'
+                      ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/18 text-[var(--mm-fg)]'
+                      : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/60'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1 font-medium shrink-0">
+                    <Zap className="w-3 h-3 text-[var(--mm-accent)]" />
+                    <span>Fast / Normal</span>
+                  </span>
+                  <span className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)] truncate">
+                    {presetBadgeLabel(tierPresets.fastModel)}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="cloud-model-preset-strong"
+                  aria-pressed={activeTier === 'strong'}
+                  disabled={Boolean(approval) || submitting || !tierPresets.strongModel}
+                  title={
+                    tierPresets.strongModel
+                      ? `Use strong model: ${tierPresets.strongModel}`
+                      : 'Fetch models or set Photo Review & Strong Model in Settings → Cloud AI'
+                  }
+                  onClick={() => {
+                    if (tierPresets.strongModel) {
+                      handlePickPresetModel(tierPresets.strongModel);
+                    }
+                  }}
+                  className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 border mm-radius text-left transition-colors disabled:opacity-45 ${
+                    activeTier === 'strong'
+                      ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/18 text-[var(--mm-fg)]'
+                      : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/60'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1 font-medium shrink-0">
+                    <Sparkles className="w-3 h-3 text-[var(--mm-accent)]" />
+                    <span>Strong</span>
+                  </span>
+                  <span className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)] truncate">
+                    {tierPresets.strongModel
+                      ? presetBadgeLabel(tierPresets.strongModel)
+                      : loadingModels
+                        ? 'Loading…'
+                        : 'Set in Settings'}
+                  </span>
+                </button>
+              </div>
+
+              {/* Vision Model Dropdown + Custom Fallback */}
+              <select
+                aria-label="Cloud model"
+                data-testid="cloud-model-select"
+                value={selectValue}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  if (next === CUSTOM_MODEL_OPTION) {
+                    customModelModeRef.current = true;
+                    setCustomModelMode(true);
+                  } else {
+                    customModelModeRef.current = false;
+                    setCustomModelMode(false);
+                    setModelId(next);
+                  }
+                }}
+                disabled={Boolean(approval) || submitting}
+                className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+              >
+                {modelSelectOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+                <option value={CUSTOM_MODEL_OPTION}>Custom model ID…</option>
+              </select>
+
+              {customModelMode && (
+                <input
+                  type="text"
+                  spellCheck={false}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  aria-label="Custom cloud model ID"
+                  data-testid="cloud-model-custom-input"
+                  value={modelId}
+                  onChange={(e) => setModelId(e.target.value)}
+                  disabled={Boolean(approval) || submitting}
+                  placeholder={estimate?.model_id || 'Enter custom model ID (e.g. qwen4-max)'}
+                  className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-accent)]/70 focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                />
+              )}
+            </div>
+          )}
 
           {isBookOp && (
             <label className="flex items-center gap-2 p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius cursor-pointer">

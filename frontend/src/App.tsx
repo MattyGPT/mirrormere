@@ -107,6 +107,7 @@ function MirrormereShell() {
   const [cloudReasoningModel, setCloudReasoningModel] = useState('gemini-4-neon');
   const [cloudTagModel, setCloudTagModel] = useState('gemini-3.8-flash');
   const [openAiCompatModel, setOpenAiCompatModel] = useState('');
+  const [openAiCompatReasoningModel, setOpenAiCompatReasoningModel] = useState('');
   const [assets, setAssets] = useState<AssetSummary[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -403,6 +404,9 @@ function MirrormereShell() {
                 }
                 if (s.settings?.openai_compat_model !== undefined) {
                   setOpenAiCompatModel(s.settings.openai_compat_model);
+                }
+                if (s.settings?.openai_compat_reasoning_model !== undefined) {
+                  setOpenAiCompatReasoningModel(s.settings.openai_compat_reasoning_model);
                 }
                 setGeminiConfigured(Boolean(s.secrets?.gemini_api_key?.configured));
                 setOpenAiCompatConfigured(Boolean(s.secrets?.openai_compat_api_key?.configured));
@@ -1143,6 +1147,9 @@ function MirrormereShell() {
           if (updated.openai_compat_model !== undefined) {
             setOpenAiCompatModel(updated.openai_compat_model);
           }
+          if (updated.openai_compat_reasoning_model !== undefined) {
+            setOpenAiCompatReasoningModel(updated.openai_compat_reasoning_model);
+          }
           void refreshPipeline();
         }}
         onSecretsChanged={(secrets) => {
@@ -1176,6 +1183,7 @@ function MirrormereShell() {
         defaultReasoningModel={cloudReasoningModel}
         defaultTagModel={cloudTagModel}
         openAiCompatModel={openAiCompatModel}
+        openAiCompatReasoningModel={openAiCompatReasoningModel}
         availableYears={availableYears}
         onClose={() => setCloudApprovalLaunch(null)}
         onApproved={(approved) => {

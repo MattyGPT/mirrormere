@@ -946,6 +946,16 @@ def _resolve_cloud_provider(
     return get_task_cloud_provider(conn, req.operation_type)
 
 
+def resolve_openai_compat_reasoning_model(conn: sqlite3.Connection) -> str:
+    """Return configured OpenAI-compatible strong/reasoning model, falling back to openai_compat_model."""
+    reasoning = (get_setting(conn, "openai_compat_reasoning_model") or "").strip()
+    if reasoning:
+        return reasoning
+    return (
+        get_setting(conn, "openai_compat_model") or DEFAULT_OPENAI_COMPAT_MODEL
+    ).strip() or DEFAULT_OPENAI_COMPAT_MODEL
+
+
 def _resolve_cloud_model_and_tier(
     conn: sqlite3.Connection,
     req: CloudEstimateRequest,
@@ -982,7 +992,7 @@ def _resolve_cloud_model_and_tier(
         return model_id, tier, "1K"
 
     if provider == "openai_compat":
-        default_model = get_setting(conn, "openai_compat_model") or DEFAULT_OPENAI_COMPAT_MODEL
+        default_model = resolve_openai_compat_reasoning_model(conn)
     else:
         default_model = (
             get_setting(conn, "cloud_model_default")

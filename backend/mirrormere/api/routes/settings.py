@@ -178,6 +178,14 @@ def expand_setting_aliases(updates: dict[str, str]) -> dict[str, str]:
                 )
             expanded[task_provider_key] = norm_tp
 
+    if "openai_compat_reasoning_model" in expanded:
+        norm_rm = expanded["openai_compat_reasoning_model"].strip()
+        if len(norm_rm) > 256 or any(ord(ch) < 32 for ch in norm_rm):
+            raise ValueError(
+                "openai_compat_reasoning_model must be a single-line model ID (max 256 chars)"
+            )
+        expanded["openai_compat_reasoning_model"] = norm_rm
+
     if "cloud_concurrency" in expanded:
         raw_cc = expanded["cloud_concurrency"].strip()
         try:
@@ -228,6 +236,7 @@ def mirror_setting_aliases(raw_settings: dict[str, str]) -> dict[str, str]:
     mirrored.setdefault("cloud_provider_reasoning", "")
     mirrored.setdefault("openai_compat_base_url", "https://api.openai.com/v1")
     mirrored.setdefault("openai_compat_model", "gpt-4.1-mini")
+    mirrored.setdefault("openai_compat_reasoning_model", "")
     mirrored.setdefault("openai_compat_input_price_per_m", "0.40")
     mirrored.setdefault("openai_compat_output_price_per_m", "1.60")
     mirrored.setdefault("cloud_tag_model", "gemini-3.8-flash")

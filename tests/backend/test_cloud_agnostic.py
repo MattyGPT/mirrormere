@@ -2075,3 +2075,178 @@ def test_per_task_cloud_provider_routing_and_fallback(tmp_path: Path) -> None:
             assert edits_q.get_task_cloud_provider(rconn, "cloud_ask") == "openai_compat"
             assert edits_q.get_task_cloud_provider(rconn, "cloud_cleanup_nano") == "gemini"
             assert edits_q.get_task_cloud_provider(rconn, "cloud_synthesize_best") == "gemini"
+
+
+def test_openai_compat_reasoning_model_routing_and_fallback(tmp_path: Path) -> None:
+    """openai_compat_reasoning_model applies to critique/books/burst/Ask while bulk tagging uses openai_compat_model, with clean fallback when unset."""
+    cfg = _make_config(tmp_path)
+    photos_dir = tmp_path / "photos"
+    app = create_app(
+        config=cfg,
+        csrf_token="csrf-oai-reasoning-model",
+        use_keyring=False,
+        enable_theme_watcher=False,
+        pipeline_sse_interval_sec=0.0,
+        probe_llama_in_status=False,
+    )
+    headers = {"X-Mirrormere-CSRF": "csrf-oai-reasoning-model"}
+
+    with TestClient(app) as client:
+        db: Database = app.state.db
+        _, asset_ids = _seed_library_and_assets(
+            db,
+            photos_dir,
+            [
+                {"filename": "alpine_01.jpg", "year": 2025, "month": 9, "day": 10},
+                {"filename": "alpine_02.jpg", "year": 2025, "month": 9, "day": 11},
+            ],
+        )
+        set_secret(
+            OPENAI_COMPAT_API_KEY_NAME,
+            "sk-openai-reasoning-test-88",
+            data_dir=cfg.data_dir,
+            use_keyring=False,
+        )
+
+        # Default settings expose empty openai_compat_reasoning_model
+        s0 = client.get("/api/settings")
+        assert s0.status_code == 200
+        assert s0.json()["settings"]["openai_compat_reasoning_model"] == ""
+
+        # Reject invalid multiline control characters
+        bad = client.patch(
+            "/api/settings",
+            json={"updates": {"openai_compat_reasoning_model": "qwen4-max\ninjected"}},
+            headers=headers,
+        )
+        assert bad.status_code == 400
+
+        # Configure distinct fast bulk model + strong reasoning model
+        patch_ok = client.patch(
+            "/api/settings",
+            json={
+                "updates": {
+                    "cloud_provider": "openai_compat",
+                    "cloud_provider_tagging": "openai_compat",
+                    "cloud_provider_reasoning": "openai_compat",
+                    "openai_compat_model": "qwen3.7-flash",
+                    "openai_compat_reasoning_model": "  qwen4-max  ",
+                }
+            },
+            headers=headers,
+        )
+        assert patch_ok.status_code == 200
+        assert patch_ok.json()["settings"]["openai_compat_reasoning_model"] == "qwen4-max"
+
+        # cloud_vlm_tag continues using openai_compat_model (fast)
+        est_tag = client.post(
+            "/api/cloud/estimate",
+            json={"operation_type": "cloud_vlm_tag", "batch_limit": 2},
+            headers=headers,
+        )
+        assert est_tag.status_code == 200
+        assert est_tag.json()["model_id"] == "qwen3.7-flash"
+
+        # Critique, burst, book curation, and Ask all use openai_compat_reasoning_model (strong)
+        for op_type, extra in (
+            ("cloud_edit_propose", {"asset_ids": [asset_ids[0]]}),
+            ("cloud_burst_score", {"asset_ids": asset_ids}),
+            ("cloud_book_curate", {"asset_ids": asset_ids}),
+            ("cloud_ask", {"asset_ids": [], "instruction": "Summarize September photos"}),
+        ):
+            est = client.post(
+                "/api/cloud/estimate",
+                json={"operation_type": op_type, **extra},
+                headers=headers,
+            )
+            assert est.status_code == 200, op_type
+            assert est.json()["model_id"] == "qwen4-max", op_type
+
+        # Ask agent uses openai_compat_reasoning_model on approved run and blocked audit log
+        with db.write_tx() as conn:
+            ask_ap = edits_q.create_cloud_approval_and_job(
+                conn,
+                CloudApproveRequest(
+                    operation_type="cloud_ask",
+                    instruction="Pick sharpest Alpine shot",
+                    user_confirmed=True,
+                ),
+                data_dir=cfg.data_dir,
+                use_keyring=False,
+            )
+            assert ask_ap.model_id == "qwen4-max"
+
+        mock_transport = _RecordingCloudTransport(input_tokens=500, output_tokens=120)
+        ask_res = run_ask_agent(
+            db,
+            cfg,
+            AskRequest(
+                question="Pick sharpest Alpine shot",
+                provider="cloud",
+                approval_id=ask_ap.approval_id,
+            ),
+            cloud_transport=mock_transport,
+        )
+        assert ask_res.provider_used == "cloud:qwen4-max"
+        assert mock_transport.calls[-1]["model_id"] == "qwen4-max"
+
+        with pytest.raises(edits_q.CloudGuardrailError):
+            run_ask_agent(
+                db,
+                cfg,
+                AskRequest(question="Blocked question", provider="cloud", approval_id=None),
+                cloud_transport=mock_transport,
+            )
+        with db.read_conn() as rconn:
+            blocked_row = rconn.execute(
+                """
+                SELECT provider, model_id FROM ai_usage_ledger
+                WHERE operation_type = 'cloud_ask' AND status = 'blocked_unapproved'
+                ORDER BY id DESC LIMIT 1
+                """
+            ).fetchone()
+            assert blocked_row is not None
+            assert blocked_row["provider"] == "openai_compat"
+            assert blocked_row["model_id"] == "qwen4-max"
+
+        # Clearing openai_compat_reasoning_model falls back cleanly to openai_compat_model
+        clear_ok = client.patch(
+            "/api/settings",
+            json={"updates": {"openai_compat_reasoning_model": ""}},
+            headers=headers,
+        )
+        assert clear_ok.status_code == 200
+        assert clear_ok.json()["settings"]["openai_compat_reasoning_model"] == ""
+
+        for op_type, extra in (
+            ("cloud_vlm_tag", {"batch_limit": 2}),
+            ("cloud_edit_propose", {"asset_ids": [asset_ids[0]]}),
+            ("cloud_book_curate", {"asset_ids": asset_ids}),
+            ("cloud_ask", {"asset_ids": [], "instruction": "Fallback Ask check"}),
+        ):
+            est = client.post(
+                "/api/cloud/estimate",
+                json={"operation_type": op_type, **extra},
+                headers=headers,
+            )
+            assert est.status_code == 200, op_type
+            assert est.json()["model_id"] == "qwen3.7-flash", op_type
+
+        with pytest.raises(edits_q.CloudGuardrailError):
+            run_ask_agent(
+                db,
+                cfg,
+                AskRequest(question="Fallback blocked", provider="cloud", approval_id=None),
+                cloud_transport=mock_transport,
+            )
+        with db.read_conn() as rconn:
+            blocked_row2 = rconn.execute(
+                """
+                SELECT model_id FROM ai_usage_ledger
+                WHERE operation_type = 'cloud_ask' AND status = 'blocked_unapproved'
+                ORDER BY id DESC LIMIT 1
+                """
+            ).fetchone()
+            assert blocked_row2 is not None
+            assert blocked_row2["model_id"] == "qwen3.7-flash"
+

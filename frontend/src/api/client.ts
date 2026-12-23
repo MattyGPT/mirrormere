@@ -21,6 +21,7 @@ import type {
   CloudEstimateResponse,
   CloudModelsRefreshRequest,
   CloudModelsRefreshResponse,
+  CloudProvider,
   CloudSpendSummaryResponse,
   CloudUntaggedCountResponse,
   ClusterIgnoreResponse,
@@ -969,6 +970,16 @@ export const apiClient = {
     return request<CloudModelsRefreshResponse>('/api/cloud/models/refresh', {
       method: 'POST',
       body: payload ? JSON.stringify(payload) : undefined,
+    });
+  },
+
+  async listCloudModels(
+    provider?: CloudProvider,
+    baseUrl?: string,
+  ): Promise<CloudModelsRefreshResponse> {
+    return this.refreshCloudModels({
+      provider,
+      base_url: baseUrl,
     });
   },
 

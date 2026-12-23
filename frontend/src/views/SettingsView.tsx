@@ -38,6 +38,11 @@ import type {
 import { FolderPickerModal, deriveFolderName } from '../components/FolderPickerModal';
 import { type ThemeMode, useTheme } from '../theme/ThemeProvider';
 import {
+  filterVisionModels,
+  formatCloudModelOptionLabel,
+  setCachedCloudModels,
+} from '../utils/cloudModels';
+import {
   formatCloudModelName,
   formatCloudOperation,
   formatCloudStatus,
@@ -125,6 +130,7 @@ export function SettingsView({
   const [openaiApiKeyDraft, setOpenaiApiKeyDraft] = useState('');
   const [openaiBaseUrlDraft, setOpenaiBaseUrlDraft] = useState('https://api.openai.com/v1');
   const [openaiModelDraft, setOpenaiModelDraft] = useState('gpt-4.1-mini');
+  const [openaiReasoningModelDraft, setOpenaiReasoningModelDraft] = useState('');
   const [openaiInputPriceDraft, setOpenaiInputPriceDraft] = useState('');
   const [openaiOutputPriceDraft, setOpenaiOutputPriceDraft] = useState('');
   const [budgetDraft, setBudgetDraft] = useState('10.0');
@@ -176,6 +182,9 @@ export function SettingsView({
         );
         setOpenaiModelDraft(
           strSetting(settingsRes.settings, 'openai_compat_model', 'gpt-4.1-mini'),
+        );
+        setOpenaiReasoningModelDraft(
+          (settingsRes.settings.openai_compat_reasoning_model ?? '').trim(),
         );
         setOpenaiInputPriceDraft(settingsRes.settings.openai_compat_input_price_per_m ?? '');
         setOpenaiOutputPriceDraft(settingsRes.settings.openai_compat_output_price_per_m ?? '');
@@ -493,14 +502,19 @@ export function SettingsView({
   const imageModel = strSetting(settings, 'cloud_model_image', 'gemini-nano-banana-3');
   const effectiveOpenAiModel =
     openaiModelDraft.trim() || strSetting(settings, 'openai_compat_model', 'gpt-4.1-mini');
+  const effectiveOpenAiReasoningModel =
+    (data
+      ? openaiReasoningModelDraft.trim()
+      : (settings.openai_compat_reasoning_model ?? '').trim()) || effectiveOpenAiModel;
   const effectiveTaggingModelLabel =
     cloudProviderTagging === 'openai_compat'
       ? effectiveOpenAiModel
       : formatCloudModelName(cloudTagModel);
   const effectiveReasoningModelLabel =
     cloudProviderReasoning === 'openai_compat'
-      ? effectiveOpenAiModel
+      ? effectiveOpenAiReasoningModel
       : formatCloudModelName(reasoningModel);
+  const openaiVisionModels = filterVisionModels('openai_compat', openaiModels);
   const cloudConcurrency = Math.min(
     16,
     Math.max(1, Number(strSetting(settings, 'cloud_concurrency', '4')) || 4),
@@ -1470,10 +1484,12 @@ export function SettingsView({
                               const res = await apiClient.refreshCloudModels({
                                 provider: 'gemini',
                               });
-                              setCloudModels(res.models ?? []);
+                              const fetched = res.models ?? [];
+                              setCloudModels(fetched);
+                              setCachedCloudModels('gemini', fetched);
                               showNotice(
                                 'ok',
-                                `Loaded ${res.models.length} available Gemini models`,
+                                `Loaded ${fetched.length} available Gemini models`,
                               );
                             } catch (err) {
                               showNotice('err', `Refresh models failed: ${String(err)}`);
@@ -1864,10 +1880,16 @@ export function SettingsView({
                         </form>
                       </div>
 
-                      {/* Default Vision Model + Fetch Models */}
-                      <div className="space-y-1.5 pt-2 border-t border-[var(--mm-border)]/60">
+                      {/* Bulk Tagging / Fast Model + Photo Review & Strong Model + Fetch Models */}
+                      <div className="space-y-3 pt-2 border-t border-[var(--mm-border)]/60">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium">Default Vision Model</span>
+                          <div>
+                            <span className="font-medium block">Bulk Tagging / Fast Model</span>
+                            <span className="text-[11px] text-[var(--mm-fg-muted)]">
+                              Fast, low-cost vision model used for bulk photo tagging and as the
+                              default fallback.
+                            </span>
+                          </div>
                           <button
                             type="button"
                             data-testid="openai-compat-fetch-models"
@@ -1879,10 +1901,12 @@ export function SettingsView({
                                   provider: 'openai_compat',
                                   base_url: openaiBaseUrlDraft.trim() || undefined,
                                 });
-                                setOpenaiModels(res.models ?? []);
+                                const fetched = res.models ?? [];
+                                setOpenaiModels(fetched);
+                                setCachedCloudModels('openai_compat', fetched);
                                 showNotice(
                                   'ok',
-                                  `Fetched ${res.models.length} models from endpoint`,
+                                  `Fetched ${fetched.length} models from endpoint`,
                                 );
                               } catch (err) {
                                 showNotice('err', `Fetch models failed: ${String(err)}`);
@@ -1890,7 +1914,7 @@ export function SettingsView({
                                 setRefreshingOpenAiModels(false);
                               }
                             }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius shrink-0"
                           >
                             <RefreshCw
                               className={`w-3 h-3 ${refreshingOpenAiModels ? 'animate-spin' : ''}`}
@@ -1901,6 +1925,10 @@ export function SettingsView({
                         <div className="flex gap-2">
                           <input
                             type="text"
+                            spellCheck={false}
+                            autoComplete="off"
+                            autoCorrect="off"
+                            autoCapitalize="off"
                             aria-label="OpenAI-Compatible Vision Model"
                             value={openaiModelDraft}
                             onChange={(e) => setOpenaiModelDraft(e.target.value)}
@@ -1913,7 +1941,7 @@ export function SettingsView({
                             onClick={() =>
                               void patchSettings(
                                 { openai_compat_model: openaiModelDraft.trim() },
-                                `Default vision model set to ${openaiModelDraft.trim()}`,
+                                `Bulk tagging / fast model set to ${openaiModelDraft.trim()}`,
                               )
                             }
                             className="px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] disabled:opacity-40 mm-radius"
@@ -1922,10 +1950,88 @@ export function SettingsView({
                           </button>
                         </div>
 
+                        {/* Photo Review & Strong Model */}
+                        <div className="space-y-1.5 pt-2 border-t border-[var(--mm-border)]/40">
+                          <div>
+                            <div className="font-medium">Photo Review &amp; Strong Model</div>
+                            <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                              Stronger vision model used for edit suggestions, burst picks, photo
+                              books, and Ask Mirrormere.
+                            </div>
+                          </div>
+                          <select
+                            aria-label="OpenAI-Compatible Strong Model"
+                            data-testid="openai-compat-reasoning-model-select"
+                            value={openaiReasoningModelDraft.trim()}
+                            disabled={savingKey !== null}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setOpenaiReasoningModelDraft(nextVal);
+                              void patchSettings(
+                                { openai_compat_reasoning_model: nextVal },
+                                nextVal
+                                  ? `Photo review & strong model set to ${nextVal}`
+                                  : 'Photo review & strong model set to match Bulk Tagging Model',
+                              );
+                            }}
+                            className="w-full px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                          >
+                            <option value="">
+                              Same as Bulk Tagging Model ({effectiveOpenAiModel})
+                            </option>
+                            {openaiVisionModels.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {formatCloudModelOptionLabel('openai_compat', m)}
+                              </option>
+                            ))}
+                            {openaiReasoningModelDraft.trim() &&
+                              !openaiVisionModels.some(
+                                (m) => m.id === openaiReasoningModelDraft.trim(),
+                              ) && (
+                                <option value={openaiReasoningModelDraft.trim()}>
+                                  {openaiReasoningModelDraft.trim()}
+                                </option>
+                              )}
+                          </select>
+                          <div className="flex gap-2">
+                            <input
+                              type="text"
+                              spellCheck={false}
+                              autoComplete="off"
+                              autoCorrect="off"
+                              autoCapitalize="off"
+                              aria-label="OpenAI-Compatible Strong Model ID"
+                              data-testid="openai-compat-reasoning-model-input"
+                              value={openaiReasoningModelDraft}
+                              onChange={(e) => setOpenaiReasoningModelDraft(e.target.value)}
+                              placeholder={`Optional custom strong model (blank = ${effectiveOpenAiModel})`}
+                              className="flex-1 px-2.5 py-1.5 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                            />
+                            <button
+                              type="button"
+                              data-testid="openai-compat-save-reasoning-model"
+                              disabled={savingKey !== null}
+                              onClick={() => {
+                                const trimmed = openaiReasoningModelDraft.trim();
+                                setOpenaiReasoningModelDraft(trimmed);
+                                void patchSettings(
+                                  { openai_compat_reasoning_model: trimmed },
+                                  trimmed
+                                    ? `Photo review & strong model set to ${trimmed}`
+                                    : 'Photo review & strong model set to match Bulk Tagging Model',
+                                );
+                              }}
+                              className="px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] disabled:opacity-40 mm-radius"
+                            >
+                              Save Strong
+                            </button>
+                          </div>
+                        </div>
+
                         {openaiModels.length > 0 && (
                           <div className="space-y-1 pt-1">
                             <span className="text-[10px] text-[var(--mm-fg-muted)] block">
-                              Fetched Models (click to select)
+                              Fetched Models (click to set Bulk Tagging / Fast Model)
                             </span>
                             <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
                               {openaiModels.map((m) => {
@@ -1938,7 +2044,7 @@ export function SettingsView({
                                       setOpenaiModelDraft(m.id);
                                       void patchSettings(
                                         { openai_compat_model: m.id },
-                                        `Default vision model set to ${m.id}`,
+                                        `Bulk tagging / fast model set to ${m.id}`,
                                       );
                                     }}
                                     className={`w-full text-left flex items-center justify-between px-2 py-1 text-[11px] font-mono-tabular border mm-radius ${
