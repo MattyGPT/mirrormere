@@ -876,6 +876,7 @@ export function PipelineDrawer({
               const paused = isLanePaused(data.state);
               const isThermalPaused = paused && thermalPausedSet.has(meta.lane);
               const expiredQueued = data.expired_queued ?? 0;
+              const cloudCoveredQueued = data.cloud_covered_queued ?? 0;
               const circuit = circuitBadge(
                 data.circuit_state,
                 meta.lane,
@@ -1023,6 +1024,19 @@ export function PipelineDrawer({
                         {expiredQueued.toLocaleString()} queued Cloud AI{' '}
                         {expiredQueued === 1 ? 'task has' : 'tasks have'} an expired approval and
                         will not run until re-approved or cleared.
+                      </span>
+                    </div>
+                  )}
+
+                  {cloudCoveredQueued > 0 && (
+                    <div
+                      data-testid={`pipeline-lane-${meta.lane}-cloud-covered-notice`}
+                      title="These local tagging tasks are already queued or running in Cloud AI and are not double-counted above. If Cloud AI is cancelled, they return to Local AI automatically."
+                      className="flex items-center gap-1.5 pt-0.5 text-[10px] text-[var(--mm-fg-muted)]"
+                    >
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--mm-accent)]/30 bg-[var(--mm-accent)]/10 text-[var(--mm-accent)] font-mono-tabular tabular-nums">
+                        <Sparkles className="w-2.5 h-2.5 shrink-0" />
+                        <span>{cloudCoveredQueued.toLocaleString()} handled by Cloud AI</span>
                       </span>
                     </div>
                   )}

@@ -214,6 +214,7 @@ export interface PipelineLaneStatus {
   circuit_state: 'closed' | 'open' | 'half_open' | string;
   queued: number;
   expired_queued?: number;
+  cloud_covered_queued?: number;
   running: number;
   succeeded?: number;
   failed: number;

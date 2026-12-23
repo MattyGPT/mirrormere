@@ -1119,4 +1119,121 @@ describe('PipelineDrawer & ThemeProvider', () => {
     expect(screen.queryByTestId('dead-letter-retry-all')).not.toBeInTheDocument();
     expect(screen.queryByTestId('dead-letter-dismiss-all')).not.toBeInTheDocument();
   });
+
+  it('shows handled by Cloud AI note on Local AI Tagging when cloud_covered_queued > 0', () => {
+    const dedupedStatus: PipelineStatusResponse = {
+      lanes: [
+        {
+          lane: 'vlm_local',
+          state: 'paused_user',
+          concurrency_limit: 1,
+          circuit_state: 'closed',
+          queued: 2,
+          cloud_covered_queued: 88362,
+          running: 0,
+          succeeded: 17837,
+          failed: 0,
+        },
+        {
+          lane: 'cloud_optin',
+          state: 'running',
+          concurrency_limit: 16,
+          circuit_state: 'closed',
+          queued: 88346,
+          running: 16,
+          succeeded: 21409,
+          failed: 0,
+        },
+      ],
+      counts: {
+        queued: 88348,
+        running: 16,
+        succeeded: 39246,
+        failed: 0,
+        dead_letter: 0,
+      },
+      llama_status: {
+        reachable: true,
+        base_url: 'http://127.0.0.1:1234',
+        loaded_models: [],
+        active_model: null,
+      },
+      offline_mode: false,
+    };
+
+    const { rerender } = render(
+      <PipelineDrawer
+        open
+        status={dedupedStatus}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+        onAccelerateCloudTagging={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('pipeline-count-queued')).toHaveTextContent('88,348');
+    const vlmCard = screen.getByTestId('pipeline-lane-vlm_local');
+    expect(within(vlmCard).getByTestId('pipeline-lane-vlm_local-queued')).toHaveTextContent('2');
+    expect(
+      within(vlmCard).getByTestId('pipeline-lane-vlm_local-cloud-covered-notice'),
+    ).toHaveTextContent('88,362 handled by Cloud AI');
+    expect(within(vlmCard).getByTestId('pipeline-accelerate-cloud-btn')).toBeInTheDocument();
+
+    // When all local tasks are covered (queued === 0), note stays visible and Accelerate CTA hides
+    rerender(
+      <PipelineDrawer
+        open
+        status={{
+          ...dedupedStatus,
+          lanes: [
+            { ...dedupedStatus.lanes[0]!, queued: 0, cloud_covered_queued: 88362 },
+            dedupedStatus.lanes[1]!,
+          ],
+          counts: { ...dedupedStatus.counts, queued: 88346 },
+        }}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+        onAccelerateCloudTagging={vi.fn()}
+      />,
+    );
+
+    expect(
+      within(vlmCard).getByTestId('pipeline-lane-vlm_local-cloud-covered-notice'),
+    ).toHaveTextContent('88,362 handled by Cloud AI');
+    expect(within(vlmCard).queryByTestId('pipeline-accelerate-cloud-btn')).not.toBeInTheDocument();
+
+    // When cloud_covered_queued drops to 0, notice disappears
+    rerender(
+      <PipelineDrawer
+        open
+        status={{
+          ...dedupedStatus,
+          lanes: [
+            { ...dedupedStatus.lanes[0]!, queued: 88364, cloud_covered_queued: 0 },
+            { ...dedupedStatus.lanes[1]!, queued: 0, running: 0 },
+          ],
+          counts: { ...dedupedStatus.counts, queued: 88364, running: 0 },
+        }}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onPauseLane={vi.fn()}
+        onResumeLane={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+        onAccelerateCloudTagging={vi.fn()}
+      />,
+    );
+
+    expect(
+      within(vlmCard).queryByTestId('pipeline-lane-vlm_local-cloud-covered-notice'),
+    ).not.toBeInTheDocument();
+  });
 });

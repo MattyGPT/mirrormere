@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -26,6 +27,127 @@ WORKER_EFFECTIVE_CONCURRENCY_KEY = "worker_effective_concurrency"
 WORKER_EFFECTIVE_CONCURRENCY_TTL_MS = 60_000
 WORKER_THERMAL_STATUS_KEY = "worker_thermal_status"
 WORKER_THERMAL_STATUS_TTL_MS = 60_000
+
+_CLOUD_COVERED_VLM_CACHE_LOCK = threading.Lock()
+_CLOUD_COVERED_VLM_CACHE: dict[tuple[str, int, int, int], tuple[float, int]] = {}
+_CLOUD_COVERED_VLM_CACHE_TTL_SEC = 4.0
+_CLOUD_COVERED_VLM_CACHE_MAX_ENTRIES = 64
+_CLOUD_COVERED_VLM_CACHE_MIN_ROWS = 250
+
+
+def _db_cache_identity(conn: sqlite3.Connection) -> str:
+    """Return a stable per-database identifier for short-lived in-memory query caches."""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+        for row in rows:
+            name = row["name"] if isinstance(row, sqlite3.Row) else row[1]
+            if str(name) == "main":
+                file_path = str(row["file"] if isinstance(row, sqlite3.Row) else row[2])
+                if file_path:
+                    return file_path
+                break
+    except sqlite3.Error:
+        pass
+    return f":memory:{id(conn)}"
+
+
+def _count_cloud_covered_vlm_queued(
+    conn: sqlite3.Connection,
+    *,
+    vlm_local_queued: int,
+    cloud_optin_queued: int,
+    cloud_optin_active: int,
+) -> int:
+    """Count queued `vlm_local` `vlm_tag` jobs already covered by runnable/active `cloud_vlm_tag`.
+
+    Guarded by caller counts (0 ms when either side is empty). Uses `idx_jobs_dequeue`,
+    `idx_ai_approvals_status`, and `idx_jobs_lease_expiry` (with unary `+asset_id` so SQLite
+    never falls back to scanning `idx_jobs_asset`) plus a bounded 4s TTL cache keyed on
+    `(db_id, vlm_local_queued, cloud_optin_queued, cloud_optin_active)` for large queues.
+    """
+    if vlm_local_queued <= 0 or (cloud_optin_queued + cloud_optin_active) <= 0:
+        return 0
+
+    use_cache = (
+        vlm_local_queued + cloud_optin_queued + cloud_optin_active
+        >= _CLOUD_COVERED_VLM_CACHE_MIN_ROWS
+    )
+    cache_key: tuple[str, int, int, int] | None = None
+    now_mono = 0.0
+    if use_cache:
+        cache_key = (
+            _db_cache_identity(conn),
+            vlm_local_queued,
+            cloud_optin_queued,
+            cloud_optin_active,
+        )
+        now_mono = time.monotonic()
+        with _CLOUD_COVERED_VLM_CACHE_LOCK:
+            cached = _CLOUD_COVERED_VLM_CACHE.get(cache_key)
+            if cached is not None and (now_mono - cached[0]) < _CLOUD_COVERED_VLM_CACHE_TTL_SEC:
+                return min(cached[1], vlm_local_queued)
+
+    subqueries: list[str] = []
+    if cloud_optin_queued > 0:
+        subqueries.append(
+            """
+            SELECT asset_id FROM jobs
+            WHERE lane = 'cloud_optin'
+              AND status = 'queued'
+              AND job_type = 'cloud_vlm_tag'
+              AND +asset_id IS NOT NULL
+              AND approval_id IN (
+                  SELECT id FROM ai_approvals
+                  WHERE status = 'approved'
+                    AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+              )
+            """
+        )
+    if cloud_optin_active > 0:
+        subqueries.append(
+            """
+            SELECT asset_id FROM jobs
+            WHERE status IN ('leased', 'running')
+              AND lane = 'cloud_optin'
+              AND job_type = 'cloud_vlm_tag'
+              AND +asset_id IS NOT NULL
+            """
+        )
+
+    cloud_union_sql = "\nUNION ALL\n".join(subqueries)
+    row = conn.execute(
+        f"""
+        SELECT COUNT(*)
+        FROM jobs v
+        WHERE v.lane = 'vlm_local'
+          AND v.status = 'queued'
+          AND v.job_type = 'vlm_tag'
+          AND +v.asset_id IS NOT NULL
+          AND v.asset_id IN (
+              {cloud_union_sql}
+          )
+        """
+    ).fetchone()
+    covered = min(int(row[0]) if row is not None else 0, vlm_local_queued)
+
+    if use_cache and cache_key is not None:
+        with _CLOUD_COVERED_VLM_CACHE_LOCK:
+            if len(_CLOUD_COVERED_VLM_CACHE) >= _CLOUD_COVERED_VLM_CACHE_MAX_ENTRIES:
+                expired_keys = [
+                    k
+                    for k, (ts, _) in _CLOUD_COVERED_VLM_CACHE.items()
+                    if (now_mono - ts) >= _CLOUD_COVERED_VLM_CACHE_TTL_SEC
+                ]
+                for k in expired_keys:
+                    _CLOUD_COVERED_VLM_CACHE.pop(k, None)
+                if len(_CLOUD_COVERED_VLM_CACHE) >= _CLOUD_COVERED_VLM_CACHE_MAX_ENTRIES:
+                    oldest_key = min(
+                        _CLOUD_COVERED_VLM_CACHE.items(), key=lambda kv: kv[1][0]
+                    )[0]
+                    _CLOUD_COVERED_VLM_CACHE.pop(oldest_key, None)
+            _CLOUD_COVERED_VLM_CACHE[cache_key] = (now_mono, covered)
+
+    return covered
 
 
 def current_time_ms() -> int:
@@ -921,7 +1043,8 @@ def get_pipeline_status(
                 ) THEN 1 ELSE 0 END), 0) AS expired_queued_cnt,
             COALESCE(SUM(CASE WHEN j.status IN ('leased', 'running') THEN 1 ELSE 0 END), 0) AS running_cnt,
             COALESCE(SUM(CASE WHEN j.status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded_cnt,
-            COALESCE(SUM(CASE WHEN j.status IN ('failed', 'dead_letter') THEN 1 ELSE 0 END), 0) AS failed_cnt
+            COALESCE(SUM(CASE WHEN j.status = 'failed' THEN 1 ELSE 0 END), 0) AS retrying_cnt,
+            COALESCE(SUM(CASE WHEN j.status = 'dead_letter' THEN 1 ELSE 0 END), 0) AS dead_letter_cnt
         FROM pipeline_lanes pl
         LEFT JOIN jobs j ON j.lane = pl.lane
         GROUP BY pl.lane
@@ -930,6 +1053,8 @@ def get_pipeline_status(
     ).fetchall()
 
     lanes: list[LaneState] = []
+    total_retrying = 0
+    total_dead_letter = 0
     for r in lane_rows:
         lane_name = str(r["lane"])
         lane_state = str(r["state"])
@@ -940,6 +1065,10 @@ def get_pipeline_status(
             eff_val, recorded_base = live_entry
             if recorded_base is None or recorded_base == db_limit:
                 effective_limit = max(1, eff_val)
+        retrying_cnt = int(r["retrying_cnt"])
+        dead_letter_cnt = int(r["dead_letter_cnt"])
+        total_retrying += retrying_cnt
+        total_dead_letter += dead_letter_cnt
         lanes.append(
             LaneState(
                 lane=lane_name,
@@ -953,37 +1082,29 @@ def get_pipeline_status(
                 expired_queued=int(r["expired_queued_cnt"]),
                 running=int(r["running_cnt"]),
                 succeeded=int(r["succeeded_cnt"]),
-                failed=int(r["failed_cnt"]),
+                failed=retrying_cnt + dead_letter_cnt,
             )
         )
 
-    totals = conn.execute(
-        """
-        SELECT
-            COALESCE(SUM(CASE
-                WHEN status = 'queued' AND (
-                    lane != 'cloud_optin'
-                    OR EXISTS (
-                        SELECT 1 FROM ai_approvals ap
-                        WHERE ap.id = jobs.approval_id
-                          AND ap.status = 'approved'
-                          AND (ap.expires_at IS NULL OR ap.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-                    )
-                ) THEN 1 ELSE 0 END), 0) AS queued,
-            COALESCE(SUM(CASE WHEN status IN ('leased', 'running') THEN 1 ELSE 0 END), 0) AS running,
-            COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded,
-            COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
-            COALESCE(SUM(CASE WHEN status = 'dead_letter' THEN 1 ELSE 0 END), 0) AS dead_letter
-        FROM jobs
-        """
-    ).fetchone()
+    vlm_lane = next((lane for lane in lanes if lane.lane == "vlm_local"), None)
+    cloud_lane = next((lane for lane in lanes if lane.lane == "cloud_optin"), None)
+    if vlm_lane is not None and cloud_lane is not None:
+        cloud_covered_vlm_queued = _count_cloud_covered_vlm_queued(
+            conn,
+            vlm_local_queued=vlm_lane.queued,
+            cloud_optin_queued=cloud_lane.queued,
+            cloud_optin_active=cloud_lane.running,
+        )
+        if cloud_covered_vlm_queued > 0:
+            vlm_lane.queued = max(0, vlm_lane.queued - cloud_covered_vlm_queued)
+            vlm_lane.cloud_covered_queued = cloud_covered_vlm_queued
 
     counts = PipelineCounts(
-        queued=int(totals["queued"]),
-        running=int(totals["running"]),
-        succeeded=int(totals["succeeded"]),
-        failed=int(totals["failed"]),
-        dead_letter=int(totals["dead_letter"]),
+        queued=sum(lane.queued for lane in lanes),
+        running=sum(lane.running for lane in lanes),
+        succeeded=sum(lane.succeeded for lane in lanes),
+        failed=total_retrying,
+        dead_letter=total_dead_letter,
     )
 
     if llama_status is None:

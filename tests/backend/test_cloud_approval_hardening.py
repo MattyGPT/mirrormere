@@ -469,3 +469,112 @@ def test_concurrent_final_jobs_mark_bulk_approval_consumed(tmp_path: Path) -> No
             assert final_ap is not None and final_ap["status"] == "consumed"
     finally:
         db.close()
+
+
+def test_pipeline_status_dedupes_vlm_local_queued_covered_by_cloud_vlm_tag(
+    tmp_path: Path,
+) -> None:
+    """Overlapping queued vlm_tag + queued/active cloud_vlm_tag are not double-counted."""
+    cfg = _make_config(tmp_path)
+    db = Database(cfg.catalog_db_path)
+    try:
+        db.migrate(backups_dir=cfg.backups_dir)
+        asset_ids = _seed_assets(db, tmp_path / "photos", 5)
+        set_secret(
+            GEMINI_API_KEY_NAME,
+            "AIzaSyDedupeQueuedTestKey00000000004",
+            data_dir=cfg.data_dir,
+            use_keyring=False,
+        )
+
+        with db.write_tx() as conn:
+            # Queue local vlm_tag for all 5 assets + 1 unrelated thumb job
+            for aid in asset_ids:
+                jobs_q.enqueue_job(
+                    conn,
+                    lane="vlm_local",
+                    job_type="vlm_tag",
+                    dedupe_key=f"vlm_tag:{aid}:v1",
+                    asset_id=aid,
+                    payload={"asset_id": aid},
+                )
+            jobs_q.enqueue_job(
+                conn,
+                lane="thumbs",
+                job_type="thumb_gen",
+                dedupe_key=f"thumb_gen:{asset_ids[0]}",
+                asset_id=asset_ids[0],
+                payload={"asset_id": asset_ids[0]},
+            )
+            # Queue cloud_vlm_tag for assets 0, 1, 2 (leaving assets 3 & 4 local-only)
+            ap = edits_q.create_cloud_approval_and_job(
+                conn,
+                CloudApproveRequest(
+                    operation_type="cloud_vlm_tag",
+                    provider="gemini",
+                    asset_ids=asset_ids[:3],
+                    user_confirmed=True,
+                    sync_execute=False,
+                ),
+                data_dir=cfg.data_dir,
+                use_keyring=False,
+            )
+            # Lease one cloud_vlm_tag job so we verify both queued AND leased/running coverage
+            leased = jobs_q.claim_job(conn, lane="cloud_optin", worker_id="cloud-w1")
+            assert leased is not None
+
+        with db.read_conn() as rconn:
+            st = jobs_q.get_pipeline_status(rconn)
+
+        vlm_lane = next(lane for lane in st.lanes if lane.lane == "vlm_local")
+        cloud_lane = next(lane for lane in st.lanes if lane.lane == "cloud_optin")
+        thumbs_lane = next(lane for lane in st.lanes if lane.lane == "thumbs")
+
+        # 3 of 5 vlm_tag jobs are covered by cloud (2 queued + 1 leased); 2 remain local-only
+        assert vlm_lane.cloud_covered_queued == 3
+        assert vlm_lane.queued == 2
+        assert cloud_lane.queued == 2
+        assert cloud_lane.running == 1
+        assert thumbs_lane.queued == 1
+        # Top-level queued == sum of visible lane queued counts (2 + 2 + 1 = 5), not 8!
+        assert st.counts.queued == sum(lane.queued for lane in st.lanes)
+        assert st.counts.queued == 5
+        assert st.counts.running == 1
+
+        # Expire the cloud approval: expired queued cloud jobs must NOT hide local vlm_tag jobs,
+        # while the already-leased cloud job still covers its 1 asset.
+        with db.write_tx() as conn:
+            expired_ts = (datetime.now(UTC) - timedelta(hours=1)).strftime(
+                "%Y-%m-%dT%H:%M:%S.%f"
+            )[:-3] + "Z"
+            conn.execute(
+                "UPDATE ai_approvals SET expires_at = ? WHERE id = ?",
+                (expired_ts, ap.approval_id),
+            )
+
+        with db.read_conn() as rconn:
+            st_expired = jobs_q.get_pipeline_status(rconn)
+        vlm_exp = next(lane for lane in st_expired.lanes if lane.lane == "vlm_local")
+        cloud_exp = next(lane for lane in st_expired.lanes if lane.lane == "cloud_optin")
+        assert cloud_exp.queued == 0
+        assert cloud_exp.expired_queued == 2
+        assert cloud_exp.running == 1
+        assert vlm_exp.cloud_covered_queued == 1
+        assert vlm_exp.queued == 4
+        assert st_expired.counts.queued == 5  # 4 vlm_local + 0 cloud + 1 thumbs
+
+        # Cancel all cloud jobs -> all 5 local vlm_tag jobs immediately reappear in vlm_local
+        with db.write_tx() as conn:
+            conn.execute(
+                "UPDATE jobs SET status = 'cancelled' WHERE lane = 'cloud_optin' AND approval_id = ?",
+                (ap.approval_id,),
+            )
+
+        with db.read_conn() as rconn:
+            st_cancelled = jobs_q.get_pipeline_status(rconn)
+        vlm_after = next(lane for lane in st_cancelled.lanes if lane.lane == "vlm_local")
+        assert vlm_after.cloud_covered_queued == 0
+        assert vlm_after.queued == 5
+        assert st_cancelled.counts.queued == 6  # 5 vlm_local + 1 thumbs
+    finally:
+        db.close()
