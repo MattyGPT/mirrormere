@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import logging
@@ -580,7 +581,17 @@ def process_vlm_tag(
         raise ValueError("llama-server response missing choices[0]")
     raw_content = choices[0].get("message", {}).get("content")
     json_str = _extract_json_content(raw_content)
-    analysis = VlmPhotoAnalysis.from_vlm_payload(json_str)
+    parsed = json.loads(json_str)
+    if isinstance(parsed, str):
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(parsed)
+    if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+        parsed = parsed[0]
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"llama-server JSON response must be a JSON object (got {type(parsed).__name__})"
+        )
+    analysis = VlmPhotoAnalysis.from_vlm_payload(parsed)
 
     usage = resp_json.get("usage") if isinstance(resp_json.get("usage"), dict) else {}
     prompt_tokens = usage.get("prompt_tokens")

@@ -40,6 +40,7 @@ from mirrormere.worker.handlers.cloud_gemini import (
     CloudJsonResponse,
     GoogleGenAITransport,
     OpenAICompatCloudTransport,
+    _coerce_json_object,
     _should_disable_openai_thinking,
     build_cloud_transport,
 )
@@ -1405,3 +1406,180 @@ def test_extract_json_content_strips_think_tags_robustly() -> None:
     assert json.loads(_extract_json_content(raw_json_literal)) == {
         "ocr_text": "literal </think> tag"
     }
+
+
+def test_openai_compat_unwraps_single_element_array_and_double_encoded_json() -> None:
+    """OpenAICompatCloudTransport unwraps [dict] and double-encoded JSON strings while preserving tokens."""
+    schema = {"type": "object", "properties": {"scene_summary": {"type": "string"}}}
+    vlm_obj = _sample_vlm_payload(summary="Sunset harbor with sailboats")
+    seen_payloads: list[dict[str, Any]] = []
+
+    responses_queue = [
+        # 1. Qwen3.7-flash style: valid VlmPhotoAnalysis object wrapped in a 1-element JSON array
+        {
+            "choices": [
+                {
+                    "message": {
+                        "reasoning_content": "",
+                        "content": json.dumps([vlm_obj]),
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 1345, "completion_tokens": 287},
+        },
+        # 2. Double-encoded JSON object string
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(json.dumps({"scene_summary": "Foggy pine ridge"})),
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 910, "completion_tokens": 115},
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json=responses_queue.pop(0))
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as mock_client:
+        transport = OpenAICompatCloudTransport(
+            "sk-qwen-unwrap",
+            base_url="https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1",
+            http_client=mock_client,
+        )
+
+        # Case 1: 1-element [dict] array unwrapped cleanly with exact token preservation
+        r1 = transport.generate_json(
+            "qwen3.7-flash",
+            "Analyze this photo",
+            [(b"\xff\xd8\xff\xd9", "image/jpeg")],
+            schema,
+        )
+        assert r1.data == vlm_obj
+        assert r1.input_tokens == 1345
+        assert r1.output_tokens == 287
+        assert seen_payloads[0]["enable_thinking"] is False
+        assert (
+            seen_payloads[0]["messages"][0]["content"]
+            == "You are a precise vision analysis assistant. "
+            "Respond strictly with a single valid JSON object (not a JSON array) "
+            "matching the requested schema."
+        )
+
+        # Case 2: Double-encoded JSON object string unwrapped cleanly
+        r2 = transport.generate_json(
+            "qwen3.7-flash",
+            "Analyze this photo",
+            [(b"\xff\xd8\xff\xd9", "image/jpeg")],
+            schema,
+        )
+        assert r2.data == {"scene_summary": "Foggy pine ridge"}
+        assert r2.input_tokens == 910
+        assert r2.output_tokens == 115
+
+
+@pytest.mark.parametrize(
+    ("raw_content", "expected_type"),
+    [
+        ("[]", "list"),
+        ("[{}, {}]", "list"),
+        ("123", "int"),
+    ],
+)
+def test_openai_compat_rejects_invalid_non_object_json_with_type_error(
+    raw_content: str,
+    expected_type: str,
+) -> None:
+    """Empty arrays, multi-element arrays, and scalars raise a type-annotated ValueError."""
+    schema = {"type": "object", "properties": {"scene_summary": {"type": "string"}}}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": raw_content}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 5},
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as mock_client:
+        transport = OpenAICompatCloudTransport(
+            "sk-reject-test",
+            base_url="https://api.openai.com/v1",
+            http_client=mock_client,
+        )
+        with pytest.raises(
+            ValueError,
+            match=rf"OpenAI-compatible JSON response must be a JSON object \(got {expected_type}\)",
+        ):
+            transport.generate_json("gpt-4.1-mini", "Analyze", [], schema)
+
+    # Also verify helper directly for Gemini label and single-level string decoding limit
+    assert _coerce_json_object([{"ok": True}], provider_label="Gemini") == {"ok": True}
+    assert _coerce_json_object('{"ok": true}', provider_label="Gemini") == {"ok": True}
+    with pytest.raises(ValueError, match=r"Gemini JSON response must be a JSON object \(got list\)"):
+        _coerce_json_object([], provider_label="Gemini")
+    with pytest.raises(ValueError, match=r"Gemini JSON response must be a JSON object \(got str\)"):
+        _coerce_json_object('"{\\"too_deep\\": true}"', provider_label="Gemini")
+
+
+def test_vlm_local_unwraps_single_element_array_response(tmp_path: Path) -> None:
+    """Local llama-server vlm_tag handler also unwraps 1-element [dict] arrays cleanly."""
+    cfg = _make_config(tmp_path)
+    db = Database(cfg.catalog_db_path)
+    try:
+        db.migrate(backups_dir=cfg.backups_dir)
+        _, asset_ids = _seed_library_and_assets(
+            db, tmp_path / "photos", [{"filename": "local_qwen.jpg", "has_gps": False}]
+        )
+        aid = asset_ids[0]
+        vlm_obj = _sample_vlm_payload(summary="Local Qwen wrapped in array", with_location=False)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/models":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "qwen/qwen3.5-4b",
+                                "status": {"value": "loaded"},
+                            }
+                        ]
+                    },
+                )
+            if request.url.path == "/slots":
+                return httpx.Response(200, json=[{"id": 0, "is_processing": False}])
+            if request.url.path == "/v1/chat/completions":
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": json.dumps([vlm_obj])}}],
+                        "usage": {"prompt_tokens": 420, "completion_tokens": 110},
+                    },
+                )
+            return httpx.Response(404)
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            with db.write_tx() as wconn:
+                jobs_q.enqueue_job(
+                    wconn,
+                    lane="vlm_local",
+                    job_type="vlm_tag",
+                    dedupe_key=f"vlm_unwrap:{aid}",
+                    asset_id=aid,
+                )
+            assert run_worker_once(db, cfg, lanes=("vlm_local",), http_client=client) == 1
+
+        with db.read_conn() as rconn:
+            ann = rconn.execute(
+                "SELECT scene_summary FROM vlm_annotations WHERE asset_id = ? AND is_active = 1",
+                (aid,),
+            ).fetchone()
+            assert ann is not None
+            assert ann["scene_summary"] == "Local Qwen wrapped in array"
+    finally:
+        db.close()

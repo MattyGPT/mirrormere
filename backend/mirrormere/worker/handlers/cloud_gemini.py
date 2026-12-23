@@ -129,6 +129,25 @@ class CloudTransport(Protocol):
     def test_key(self) -> tuple[bool, str]: ...
 
 
+def _coerce_json_object(parsed: Any, *, provider_label: str, _depth: int = 0) -> dict[str, Any]:
+    """Coerce a parsed JSON payload into a dict, unwrapping 1-element [dict] or one double-encoded string."""
+    if isinstance(parsed, dict):
+        return parsed
+    if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+        return parsed[0]
+    if isinstance(parsed, str) and _depth == 0:
+        try:
+            decoded = json.loads(parsed)
+        except ValueError as exc:
+            raise ValueError(
+                f"{provider_label} JSON response must be a JSON object (got {type(parsed).__name__})"
+            ) from exc
+        return _coerce_json_object(decoded, provider_label=provider_label, _depth=1)
+    raise ValueError(
+        f"{provider_label} JSON response must be a JSON object (got {type(parsed).__name__})"
+    )
+
+
 class GoogleGenAITransport:
     """Default cloud transport backed by the official `google-genai` SDK."""
 
@@ -167,12 +186,12 @@ class GoogleGenAITransport:
             config=config,
         )
         text = _extract_json_content(getattr(resp, "text", None) or "{}")
-        parsed = json.loads(text)
+        parsed = _coerce_json_object(json.loads(text), provider_label="Gemini")
         usage = getattr(resp, "usage_metadata", None)
         in_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
         out_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
         return CloudJsonResponse(
-            data=parsed if isinstance(parsed, dict) else {},
+            data=parsed,
             input_tokens=in_tok,
             output_tokens=out_tok,
             http_status=200,
@@ -565,7 +584,8 @@ class OpenAICompatCloudTransport:
                 "role": "system",
                 "content": (
                     "You are a precise vision analysis assistant. "
-                    "Respond strictly with valid JSON matching the requested schema."
+                    "Respond strictly with a single valid JSON object (not a JSON array) "
+                    "matching the requested schema."
                 ),
             },
             {
@@ -634,9 +654,10 @@ class OpenAICompatCloudTransport:
             raise ValueError("OpenAI-compatible response missing choices[0]")
         raw_content = choices[0].get("message", {}).get("content")
         cleaned = _extract_json_content(raw_content)
-        parsed = json.loads(cleaned)
-        if not isinstance(parsed, dict):
-            raise ValueError("OpenAI-compatible JSON response must be a JSON object")
+        parsed = _coerce_json_object(
+            json.loads(cleaned),
+            provider_label="OpenAI-compatible",
+        )
 
         usage = resp_json.get("usage") if isinstance(resp_json.get("usage"), dict) else {}
         in_tok = int(usage.get("prompt_tokens") or 0)
