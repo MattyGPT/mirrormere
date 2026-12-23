@@ -234,12 +234,33 @@ export interface LlamaStatus {
   active_model: string | null;
 }
 
+export type ThermalState = 'normal' | 'warm' | 'throttled';
+
+export interface ThermalStatusOut {
+  guard_enabled: boolean;
+  state: ThermalState;
+  cpu_temp_c: number | null;
+  gpu_temp_c: number | null;
+  nvme_temp_c: number | null;
+  max_compute_temp_c: number | null;
+  max_cpu_gpu_c: number;
+  resume_cpu_gpu_c: number;
+  max_nvme_c: number;
+  resume_nvme_c: number;
+  vlm_cooldown_seconds: number;
+  effective_vlm_cooldown_seconds: number;
+  paused_lanes: string[];
+  reason: string | null;
+  captured_at: string | null;
+}
+
 export interface PipelineStatusResponse {
   lanes: PipelineLaneStatus[];
   counts: PipelineCounts;
   llama_status: LlamaStatus;
   offline_mode: boolean;
   system_health?: SystemHealthOut | null;
+  thermal_status?: ThermalStatusOut | null;
 }
 
 export interface SecretStatus {

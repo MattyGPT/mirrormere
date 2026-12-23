@@ -15,6 +15,7 @@ import {
   RotateCcw,
   Server,
   Sparkles,
+  Thermometer,
   Trash2,
   WifiOff,
   X,
@@ -25,6 +26,7 @@ import type {
   LaneName,
   PipelineLaneStatus,
   PipelineStatusResponse,
+  ThermalStatusOut,
 } from '../api/types';
 import { FlashNumber } from '../components/FlashNumber';
 import { formatErrorCode, formatJobType, formatLaneLabel } from '../utils/labels';
@@ -93,12 +95,45 @@ function isLanePaused(state: string): boolean {
   return state !== 'running';
 }
 
-function pausedBadgeLabel(state: string, lane: string): string {
+function pausedBadgeLabel(state: string, lane: string, isThermalPaused = false): string {
+  if (isThermalPaused) return 'Cooling Down';
   if (state === 'paused_offline') return 'Paused (Offline)';
   if (state === 'paused_circuit_breaker') {
     return lane === 'vlm_local' ? 'Waiting for Local AI' : 'Paused (Auto-Retry)';
   }
   return 'Paused';
+}
+
+function formatThermalBannerText(thermal: ThermalStatusOut): string {
+  const parts: string[] = [];
+  if (
+    thermal.nvme_temp_c !== null &&
+    (thermal.nvme_temp_c >= thermal.max_nvme_c || thermal.nvme_temp_c > thermal.resume_nvme_c)
+  ) {
+    parts.push(`SSD ${Math.round(thermal.nvme_temp_c)}°C → resumes at ${thermal.resume_nvme_c}°C`);
+  }
+  if (
+    thermal.max_compute_temp_c !== null &&
+    (thermal.max_compute_temp_c >= thermal.max_cpu_gpu_c ||
+      thermal.max_compute_temp_c > thermal.resume_cpu_gpu_c)
+  ) {
+    parts.push(
+      `CPU/GPU ${Math.round(thermal.max_compute_temp_c)}°C → resumes at ${thermal.resume_cpu_gpu_c}°C`,
+    );
+  }
+  if (parts.length > 0) {
+    return `Thermal Guard: Cooling down (${parts.join(' · ')})`;
+  }
+  if (thermal.reason) {
+    return `Thermal Guard: ${thermal.reason}`;
+  }
+  return 'Thermal Guard: Cooling down — heavy queues paused automatically';
+}
+
+function thermalToneClass(state: ThermalStatusOut['state']): string {
+  if (state === 'throttled') return 'text-rose-400';
+  if (state === 'warm') return 'text-amber-400';
+  return 'text-emerald-400';
 }
 
 function circuitBadge(
@@ -275,6 +310,33 @@ export function PipelineDrawer({
   const hasActiveWork = runningTotal > 0 || queuedTotal > 0;
   const progressPct =
     totalWork > 0 ? Math.min(100, Math.max(0, (doneTotal / totalWork) * 100)) : 0;
+
+  const thermalStatus = status?.thermal_status ?? null;
+  const thermalPausedSet = new Set<string>(
+    thermalStatus?.state === 'throttled' ? (thermalStatus.paused_lanes ?? []) : [],
+  );
+  const thermalReadoutParts: string[] = [];
+  if (thermalStatus?.max_compute_temp_c !== null && thermalStatus?.max_compute_temp_c !== undefined) {
+    thermalReadoutParts.push(`CPU/GPU ${Math.round(thermalStatus.max_compute_temp_c)}°C`);
+  }
+  if (thermalStatus?.nvme_temp_c !== null && thermalStatus?.nvme_temp_c !== undefined) {
+    thermalReadoutParts.push(`SSD ${Math.round(thermalStatus.nvme_temp_c)}°C`);
+  }
+  const thermalTooltipParts: string[] = [];
+  if (thermalStatus?.cpu_temp_c !== null && thermalStatus?.cpu_temp_c !== undefined) {
+    thermalTooltipParts.push(`CPU ${thermalStatus.cpu_temp_c.toFixed(1)}°C`);
+  }
+  if (thermalStatus?.gpu_temp_c !== null && thermalStatus?.gpu_temp_c !== undefined) {
+    thermalTooltipParts.push(`GPU ${thermalStatus.gpu_temp_c.toFixed(1)}°C`);
+  }
+  if (thermalStatus?.nvme_temp_c !== null && thermalStatus?.nvme_temp_c !== undefined) {
+    thermalTooltipParts.push(`NVMe SSD ${thermalStatus.nvme_temp_c.toFixed(1)}°C`);
+  }
+  const hasThermalCardInfo =
+    thermalStatus !== null &&
+    (thermalReadoutParts.length > 0 ||
+      thermalStatus.state === 'warm' ||
+      thermalStatus.state === 'throttled');
 
   const runAction = async (key: string, fn: () => Promise<void> | void) => {
     setBusyKey(key);
@@ -591,35 +653,79 @@ export function PipelineDrawer({
             </div>
           )}
 
-          {/* System Health Strip */}
-          {status?.system_health && (
+          {/* Thermal Guard Cooling Down Banner */}
+          {thermalStatus?.state === 'throttled' && (
+            <div
+              data-testid="pipeline-thermal-banner"
+              role="status"
+              className="border border-rose-500/50 bg-rose-500/12 p-3 mm-radius space-y-1 text-xs"
+            >
+              <div className="flex items-start gap-2 font-semibold text-rose-300">
+                <Thermometer className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                <span>{formatThermalBannerText(thermalStatus)}</span>
+              </div>
+              <p className="text-[11px] text-[var(--mm-fg-muted)] pl-6 leading-snug">
+                Heavy background queues are paused to protect your laptop &amp; SSD and will
+                auto-resume once temperatures drop.
+              </p>
+            </div>
+          )}
+
+          {/* System Health & Live Thermals Strip */}
+          {(status?.system_health || hasThermalCardInfo) && (
             <div
               data-testid="pipeline-system-health"
               className="border border-[var(--mm-border)] bg-[var(--mm-bg)]/80 p-3 mm-radius space-y-2 text-[11px]"
             >
-              <div className="flex items-center justify-between font-mono-tabular">
-                <span className="inline-flex items-center gap-1">
-                  {status.system_health.on_ac_power ? (
-                    <BatteryCharging className="w-3.5 h-3.5 text-[var(--mm-success)]" />
-                  ) : (
-                    <BatteryWarning className="w-3.5 h-3.5 text-[var(--mm-warning)]" />
-                  )}
-                  <span>
-                    {status.system_health.on_ac_power
-                      ? 'Plugged In'
-                      : `Battery${status.system_health.battery_pct !== null ? ` ${status.system_health.battery_pct}%` : ''}`}
+              {status?.system_health && (
+                <div className="flex items-center justify-between gap-2 font-mono-tabular">
+                  <span className="inline-flex items-center gap-1">
+                    {status.system_health.on_ac_power ? (
+                      <BatteryCharging className="w-3.5 h-3.5 text-[var(--mm-success)]" />
+                    ) : (
+                      <BatteryWarning className="w-3.5 h-3.5 text-[var(--mm-warning)]" />
+                    )}
+                    <span>
+                      {status.system_health.on_ac_power
+                        ? 'Plugged In'
+                        : `Battery${status.system_health.battery_pct !== null ? ` ${status.system_health.battery_pct}%` : ''}`}
+                    </span>
                   </span>
-                </span>
-                <span className="inline-flex items-center gap-1 text-[var(--mm-fg-muted)]">
-                  <HardDrive className="w-3 h-3" />
-                  <span>{status.system_health.disk_free_gib.toFixed(0)} GiB free</span>
-                </span>
-                <span className="text-[var(--mm-fg-muted)]">
-                  Memory {status.system_health.ram_used_pct.toFixed(0)}%
-                </span>
-              </div>
+                  <span className="inline-flex items-center gap-1 text-[var(--mm-fg-muted)]">
+                    <HardDrive className="w-3 h-3" />
+                    <span>{status.system_health.disk_free_gib.toFixed(0)} GiB free</span>
+                  </span>
+                  <span className="text-[var(--mm-fg-muted)]">
+                    Memory {status.system_health.ram_used_pct.toFixed(0)}%
+                  </span>
+                </div>
+              )}
 
-              {status.system_health.warnings.length > 0 && (
+              {thermalStatus && (thermalReadoutParts.length > 0 || thermalStatus.state === 'warm') && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--mm-border)]/50 font-mono-tabular">
+                  {thermalReadoutParts.length > 0 && (
+                    <span
+                      data-testid="pipeline-thermal-readout"
+                      title={thermalTooltipParts.join(' · ') || undefined}
+                      className={`inline-flex items-center gap-1 font-medium ${thermalToneClass(thermalStatus.state)}`}
+                    >
+                      <Thermometer className="w-3 h-3 shrink-0" />
+                      <span>{thermalReadoutParts.join(' · ')}</span>
+                    </span>
+                  )}
+                  {thermalStatus.state === 'warm' && (
+                    <span
+                      data-testid="pipeline-thermal-warm-indicator"
+                      title={`Local AI cool-down ${thermalStatus.effective_vlm_cooldown_seconds.toFixed(1)}s · adaptive CPU boost held at baseline`}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-sans font-medium rounded border border-amber-500/45 bg-amber-500/15 text-amber-300"
+                    >
+                      Warm — pacing Local AI
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {status?.system_health && status.system_health.warnings.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
                   {status.system_health.warnings.map((w, idx) => (
                     <span
@@ -690,6 +796,7 @@ export function PipelineDrawer({
                 failed: 0,
               };
               const paused = isLanePaused(data.state);
+              const isThermalPaused = paused && thermalPausedSet.has(meta.lane);
               const expiredQueued = data.expired_queued ?? 0;
               const circuit = circuitBadge(
                 data.circuit_state,
@@ -801,8 +908,18 @@ export function PipelineDrawer({
 
                     <div className="flex items-center gap-1.5 shrink-0">
                       {paused && !circuitOpenPaused && (
-                        <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]">
-                          {pausedBadgeLabel(data.state, meta.lane)}
+                        <span
+                          data-testid={
+                            isThermalPaused ? `pipeline-lane-${meta.lane}-cooling-badge` : undefined
+                          }
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border ${
+                            isThermalPaused
+                              ? 'border-rose-500/50 bg-rose-500/15 text-rose-300'
+                              : 'border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]'
+                          }`}
+                        >
+                          {isThermalPaused && <Thermometer className="w-2.5 h-2.5" />}
+                          {pausedBadgeLabel(data.state, meta.lane, isThermalPaused)}
                         </span>
                       )}
                       {(!paused || data.circuit_state !== 'closed') && (

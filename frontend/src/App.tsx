@@ -476,6 +476,8 @@ function MirrormereShell() {
               : (prev?.offline_mode ?? false),
           system_health:
             payload.system_health !== undefined ? payload.system_health : prev?.system_health,
+          thermal_status:
+            payload.thermal_status !== undefined ? payload.thermal_status : prev?.thermal_status,
         }));
         if (typeof payload.offline_mode === 'boolean') {
           setOfflineMode(payload.offline_mode);

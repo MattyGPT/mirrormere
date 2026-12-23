@@ -120,7 +120,21 @@ def pipeline_status_fingerprint(status: PipelineStatus) -> tuple[Any, ...]:
         status.llama_status.reachable,
         status.llama_status.active_model,
     )
-    return (counts, lanes_summary, llama_summary, status.offline_mode)
+    thermal = status.thermal_status
+    thermal_summary = (
+        (
+            thermal.guard_enabled,
+            thermal.state,
+            round(thermal.cpu_temp_c) if thermal.cpu_temp_c is not None else None,
+            round(thermal.gpu_temp_c) if thermal.gpu_temp_c is not None else None,
+            round(thermal.nvme_temp_c) if thermal.nvme_temp_c is not None else None,
+            tuple(thermal.paused_lanes),
+            thermal.reason,
+        )
+        if thermal is not None
+        else None
+    )
+    return (counts, lanes_summary, llama_summary, status.offline_mode, thermal_summary)
 
 
 def _publish_pipeline_status(app: FastAPI, status: PipelineStatus) -> None:

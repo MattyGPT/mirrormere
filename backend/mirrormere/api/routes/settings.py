@@ -115,11 +115,52 @@ def expand_setting_aliases(updates: dict[str, str]) -> dict[str, str]:
         "pet_reid_enabled",
         "likeness_refs_default",
         "xmp_ai_provenance",
+        "thermal_guard_enabled",
     ):
         if bool_key in expanded:
             expanded[bool_key] = (
                 "true" if expanded[bool_key].strip().lower() in ("true", "1", "yes") else "false"
             )
+
+    if "thermal_max_cpu_gpu_c" in expanded:
+        raw_val = expanded["thermal_max_cpu_gpu_c"].strip()
+        try:
+            parsed_cpu_gpu = float(raw_val)
+            int_cpu_gpu = int(parsed_cpu_gpu)
+            if parsed_cpu_gpu != float(int_cpu_gpu):
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError(
+                "thermal_max_cpu_gpu_c must be an integer between 60 and 90"
+            ) from exc
+        if not (60 <= int_cpu_gpu <= 90):
+            raise ValueError("thermal_max_cpu_gpu_c must be an integer between 60 and 90")
+        expanded["thermal_max_cpu_gpu_c"] = str(int_cpu_gpu)
+
+    if "thermal_max_nvme_c" in expanded:
+        raw_val = expanded["thermal_max_nvme_c"].strip()
+        try:
+            parsed_nvme = float(raw_val)
+            int_nvme = int(parsed_nvme)
+            if parsed_nvme != float(int_nvme):
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError(
+                "thermal_max_nvme_c must be an integer between 45 and 70"
+            ) from exc
+        if not (45 <= int_nvme <= 70):
+            raise ValueError("thermal_max_nvme_c must be an integer between 45 and 70")
+        expanded["thermal_max_nvme_c"] = str(int_nvme)
+
+    if "vlm_cooldown_seconds" in expanded:
+        raw_val = expanded["vlm_cooldown_seconds"].strip()
+        try:
+            parsed_cd = float(raw_val)
+        except ValueError as exc:
+            raise ValueError("vlm_cooldown_seconds must be a number between 0.0 and 30.0") from exc
+        if not (0.0 <= parsed_cd <= 30.0):
+            raise ValueError("vlm_cooldown_seconds must be a number between 0.0 and 30.0")
+        expanded["vlm_cooldown_seconds"] = f"{round(parsed_cd, 1):.1f}"
 
     # Normalize cloud provider & concurrency cleanly
     if "cloud_provider" in expanded:
@@ -174,6 +215,10 @@ def mirror_setting_aliases(raw_settings: dict[str, str]) -> dict[str, str]:
     mirrored.setdefault("openai_compat_output_price_per_m", "1.60")
     mirrored.setdefault("cloud_tag_model", "gemini-3.8-flash")
     mirrored.setdefault("cloud_concurrency", "4")
+    mirrored.setdefault("thermal_guard_enabled", "true")
+    mirrored.setdefault("thermal_max_cpu_gpu_c", "78")
+    mirrored.setdefault("thermal_max_nvme_c", "58")
+    mirrored.setdefault("vlm_cooldown_seconds", "3.0")
 
     return mirrored
 

@@ -488,6 +488,9 @@ class LlamaStatusOut(BaseModel):
     active_model: str | None = None
 
 
+ThermalStateValue = Literal["normal", "warm", "throttled"]
+
+
 class SystemHealthOut(BaseModel):
     on_ac_power: bool = True
     battery_pct: int | None = None
@@ -496,12 +499,31 @@ class SystemHealthOut(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class ThermalStatusOut(BaseModel):
+    guard_enabled: bool = True
+    state: ThermalStateValue = "normal"
+    cpu_temp_c: float | None = None
+    gpu_temp_c: float | None = None
+    nvme_temp_c: float | None = None
+    max_compute_temp_c: float | None = None
+    max_cpu_gpu_c: int = 78
+    resume_cpu_gpu_c: int = 70
+    max_nvme_c: int = 58
+    resume_nvme_c: int = 52
+    vlm_cooldown_seconds: float = 3.0
+    effective_vlm_cooldown_seconds: float = 3.0
+    paused_lanes: list[str] = Field(default_factory=list)
+    reason: str | None = None
+    captured_at: str | None = None
+
+
 class PipelineStatus(BaseModel):
     lanes: list[LaneState]
     counts: PipelineCounts
     llama_status: LlamaStatusOut
     offline_mode: bool
     system_health: SystemHealthOut | None = None
+    thermal_status: ThermalStatusOut | None = None
 
 
 class SettingsResponse(BaseModel):

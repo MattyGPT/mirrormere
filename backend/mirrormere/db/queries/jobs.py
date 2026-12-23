@@ -16,6 +16,7 @@ from mirrormere.models import (
     LlamaStatusOut,
     PipelineCounts,
     PipelineStatus,
+    ThermalStatusOut,
 )
 
 NO_RETRY_BURN_CODES = frozenset({"LLAMA_OFFLINE", "LLAMA_BUSY", "LLAMA_MODEL_MISMATCH"})
@@ -23,6 +24,8 @@ CIRCUIT_TRIP_CODES = frozenset({"LLAMA_OFFLINE", "LLAMA_MODEL_MISMATCH"})
 
 WORKER_EFFECTIVE_CONCURRENCY_KEY = "worker_effective_concurrency"
 WORKER_EFFECTIVE_CONCURRENCY_TTL_MS = 60_000
+WORKER_THERMAL_STATUS_KEY = "worker_thermal_status"
+WORKER_THERMAL_STATUS_TTL_MS = 60_000
 
 
 def current_time_ms() -> int:
@@ -772,6 +775,74 @@ def clear_worker_effective_concurrency(conn: sqlite3.Connection) -> None:
     )
 
 
+def set_worker_thermal_status(
+    conn: sqlite3.Connection,
+    status: ThermalStatusOut,
+    *,
+    pid: int | None = None,
+    now_ms: int | None = None,
+) -> None:
+    """Persist live worker thermal telemetry without bumping settings_version."""
+    ts_ms = current_time_ms() if now_ms is None else int(now_ms)
+    payload: dict[str, Any] = {
+        "updated_at_ms": ts_ms,
+        "thermal": status.model_dump(),
+    }
+    if pid is not None:
+        payload["pid"] = int(pid)
+    conn.execute(
+        """
+        INSERT INTO app_settings (key, value_json, updated_at)
+        VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value_json = excluded.value_json,
+            updated_at = excluded.updated_at
+        """,
+        (WORKER_THERMAL_STATUS_KEY, json.dumps(payload, separators=(",", ":"))),
+    )
+
+
+def clear_worker_thermal_status(conn: sqlite3.Connection) -> None:
+    """Remove persisted live worker thermal telemetry on clean shutdown."""
+    conn.execute(
+        "DELETE FROM app_settings WHERE key = ?",
+        (WORKER_THERMAL_STATUS_KEY,),
+    )
+
+
+def _read_live_thermal_status(
+    conn: sqlite3.Connection,
+    *,
+    now_ms: int | None = None,
+    ttl_ms: int = WORKER_THERMAL_STATUS_TTL_MS,
+) -> ThermalStatusOut | None:
+    """Return fresh live worker thermal status if within TTL, else None."""
+    raw = get_setting(conn, WORKER_THERMAL_STATUS_KEY)
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+
+    updated_at_ms = parsed.get("updated_at_ms")
+    if not isinstance(updated_at_ms, (int, float)):
+        return None
+    now = current_time_ms() if now_ms is None else int(now_ms)
+    if abs(now - int(updated_at_ms)) > max(1, int(ttl_ms)):
+        return None
+
+    raw_thermal = parsed.get("thermal")
+    if not isinstance(raw_thermal, dict):
+        return None
+    try:
+        return ThermalStatusOut.model_validate(raw_thermal)
+    except Exception:
+        return None
+
+
 def _read_live_effective_concurrencies(
     conn: sqlite3.Connection,
     *,
@@ -925,11 +996,14 @@ def get_pipeline_status(
             active_model=None,
         )
 
+    thermal_status = _read_live_thermal_status(conn)
+
     return PipelineStatus(
         lanes=lanes,
         counts=counts,
         llama_status=llama_status,
         offline_mode=is_offline_mode(conn),
+        thermal_status=thermal_status,
     )
 
 

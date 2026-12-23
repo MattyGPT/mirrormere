@@ -189,9 +189,11 @@ def test_face_lane_stays_at_baseline_when_other_cpu_lanes_are_busy(tmp_path: Pat
 def test_idle_peers_ac_boost_hysteresis_and_peer_wakeup_scaledown(tmp_path: Path) -> None:
     db, cfg = _make_env(tmp_path)
     try:
-        # Only face_cpu has work; GPU vlm_local having queued jobs must NOT block CPU idle boost!
+        # Only face_cpu has active work; paused vlm_local must NOT block CPU idle boost!
         _enqueue_dummy_jobs(db, lane="face_cpu", job_type="face_detect", count=50, prefix="boost")
         _enqueue_dummy_jobs(db, lane="vlm_local", job_type="vlm_tag", count=10, prefix="gpu")
+        with db.write_tx() as wconn:
+            jobs_q.pause_lane(wconn, "vlm_local")
 
         now_box = [100.0]
         sup = WorkerSupervisor(

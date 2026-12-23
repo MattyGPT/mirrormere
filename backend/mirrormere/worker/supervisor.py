@@ -21,14 +21,16 @@ from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries.jobs import (
     clear_worker_effective_concurrency,
+    clear_worker_thermal_status,
     current_time_ms,
     heartbeat_job,
     reap_expired_cloud_approvals,
     reap_stale_leases,
     set_worker_effective_concurrency,
+    set_worker_thermal_status,
 )
 from mirrormere.db.queries.settings import get_settings_version
-from mirrormere.models import SystemHealthOut
+from mirrormere.models import SystemHealthOut, ThermalStateValue, ThermalStatusOut
 from mirrormere.ops.backup import get_system_health, run_idle_maintenance
 from mirrormere.worker.handlers.cloud_gemini import CloudTransport
 from mirrormere.worker.handlers.faces import FaceEngine
@@ -39,6 +41,7 @@ from mirrormere.worker.handlers.vlm_local import (
     _read_setting_with_aliases,
 )
 from mirrormere.worker.queue import JobExecutionContext, process_one_job
+from mirrormere.worker.thermals import ThermalSnapshot, read_system_thermals
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,13 @@ BATTERY_GOVERNED_LANES: tuple[str, ...] = (
     "vlm_local",
 )
 _BATTERY_PAUSED_LANES: tuple[str, ...] = BATTERY_GOVERNED_LANES
+THERMAL_GOVERNED_LANES: tuple[str, ...] = BATTERY_GOVERNED_LANES
+
+THERMAL_CPU_GPU_HYSTERESIS_C = 8
+THERMAL_NVME_HYSTERESIS_C = 6
+THERMAL_WARM_MARGIN_C = 6
+THERMAL_QUIET_MIN_VLM_COOLDOWN_S = 6.0
+THERMAL_WARM_MIN_VLM_COOLDOWN_S = 4.0
 
 # CPU-bound background lanes observed for idle-CPU sharing (excludes GPU vlm_local & network cloud_optin)
 ADAPTIVE_CPU_PEER_LANES: tuple[str, ...] = (
@@ -148,6 +158,73 @@ def compute_face_runtime_tuning(
     return tuned_threads, pool_size
 
 
+def evaluate_thermal_state(
+    snapshot: ThermalSnapshot,
+    *,
+    previous_state: ThermalStateValue = "normal",
+    guard_enabled: bool = True,
+    max_cpu_gpu_c: int = 78,
+    max_nvme_c: int = 58,
+) -> tuple[ThermalStateValue, str | None]:
+    """Evaluate thermal governor state (`normal` | `warm` | `throttled`) with hysteresis."""
+    if not guard_enabled:
+        return "normal", None
+
+    resume_cpu_gpu_c = max_cpu_gpu_c - THERMAL_CPU_GPU_HYSTERESIS_C
+    resume_nvme_c = max_nvme_c - THERMAL_NVME_HYSTERESIS_C
+    warm_cpu_gpu_c = max_cpu_gpu_c - THERMAL_WARM_MARGIN_C
+    warm_nvme_c = max_nvme_c - THERMAL_WARM_MARGIN_C
+
+    compute_temp = snapshot.max_compute_temp_c
+    nvme_temp = snapshot.nvme_temp_c
+
+    compute_hot = compute_temp is not None and compute_temp >= float(max_cpu_gpu_c)
+    nvme_hot = nvme_temp is not None and nvme_temp >= float(max_nvme_c)
+
+    compute_still_cooling = (
+        previous_state == "throttled"
+        and compute_temp is not None
+        and compute_temp > float(resume_cpu_gpu_c)
+    )
+    nvme_still_cooling = (
+        previous_state == "throttled"
+        and nvme_temp is not None
+        and nvme_temp > float(resume_nvme_c)
+    )
+
+    if compute_hot or nvme_hot or compute_still_cooling or nvme_still_cooling:
+        parts: list[str] = []
+        if nvme_temp is not None and (nvme_hot or nvme_still_cooling):
+            parts.append(f"SSD {nvme_temp:.0f}°C (resumes at {resume_nvme_c}°C)")
+        if compute_temp is not None and (compute_hot or compute_still_cooling):
+            parts.append(f"CPU/GPU {compute_temp:.0f}°C (resumes at {resume_cpu_gpu_c}°C)")
+        detail = ", ".join(parts) if parts else "temperature ceiling reached"
+        return "throttled", f"Cooling down — {detail}"
+
+    compute_warm = compute_temp is not None and compute_temp >= float(warm_cpu_gpu_c)
+    nvme_warm = nvme_temp is not None and nvme_temp >= float(warm_nvme_c)
+    if compute_warm or nvme_warm:
+        return "warm", "Warm — pacing Local AI & holding CPU boost"
+
+    return "normal", None
+
+
+def compute_effective_vlm_cooldown_seconds(
+    *,
+    base_cooldown_s: float,
+    thermal_state: ThermalStateValue,
+    thermal_guard_enabled: bool,
+    performance_profile: str,
+) -> float:
+    """Compute effective inter-photo cool-down delay for Local AI (`vlm_local`)."""
+    effective = max(0.0, min(30.0, float(base_cooldown_s)))
+    if performance_profile.strip().lower() == "quiet":
+        effective = max(effective, THERMAL_QUIET_MIN_VLM_COOLDOWN_S)
+    if thermal_guard_enabled and thermal_state == "warm":
+        effective = max(effective * 2.0, THERMAL_WARM_MIN_VLM_COOLDOWN_S)
+    return round(effective, 2)
+
+
 def compute_adaptive_lane_targets(
     *,
     lanes: Sequence[str],
@@ -158,19 +235,28 @@ def compute_adaptive_lane_targets(
     performance_profile: str,
     manual_overrides: AbstractSet[str] = frozenset(),
     battery_paused_lanes: AbstractSet[str] = frozenset(),
+    thermal_paused_lanes: AbstractSet[str] = frozenset(),
+    thermal_state: str = "normal",
+    vlm_local_active: bool = False,
     cpu_count: int | None = None,
 ) -> dict[str, int]:
     """Compute effective per-lane concurrency targets redistributing idle CPU headroom.
 
-    - Never boosts on battery, in `quiet` performance profile, or for manually overridden /
-      non-running lanes.
+    - Never boosts on battery, in `quiet` performance profile, in `warm`/`throttled`
+      thermal states, when `vlm_local` is actively running (no-double-heat coordination),
+      or for manually overridden / non-running lanes.
     - Never drops a lane below its configured baseline concurrency.
     - Never boosts a lane above its active + queued work demand or CPU-scaled cap.
     """
     targets: dict[str, int] = {
         lane: max(1, int(baseline_concurrencies.get(lane, 1))) for lane in lanes
     }
-    if not on_ac_power or performance_profile.strip().lower() == "quiet":
+    if (
+        not on_ac_power
+        or performance_profile.strip().lower() == "quiet"
+        or thermal_state in ("warm", "throttled")
+        or vlm_local_active
+    ):
         return targets
 
     budget = compute_adaptive_cpu_budget(cpu_count)
@@ -180,7 +266,7 @@ def compute_adaptive_lane_targets(
     for lane in ADAPTIVE_CPU_PEER_LANES:
         if lane_states.get(lane, "running") != "running":
             continue
-        if lane in battery_paused_lanes:
+        if lane in battery_paused_lanes or lane in thermal_paused_lanes:
             continue
         queued_cnt, active_cnt = lane_activity.get(lane, (0, 0))
         if (queued_cnt + active_cnt) > 0:
@@ -259,6 +345,10 @@ class WorkerRuntimeConfig:
     performance_profile: str = "auto"
     pause_on_battery: bool = True
     offline_mode: bool = False
+    thermal_guard_enabled: bool = True
+    thermal_max_cpu_gpu_c: int = 78
+    thermal_max_nvme_c: int = 58
+    vlm_cooldown_seconds: float = 3.0
     lane_concurrencies: dict[str, int] = field(default_factory=dict)
     lane_states: dict[str, str] = field(default_factory=dict)
     manual_lane_overrides: frozenset[str] = field(default_factory=frozenset)
@@ -308,7 +398,7 @@ class _LaneWorkerSlot:
     def _run(self) -> None:
         sup = self._supervisor
         while not self.stop_event.is_set() and not sup.stop_event.is_set():
-            if sup.is_lane_battery_paused(self.lane):
+            if sup.is_lane_battery_paused(self.lane) or sup.is_lane_thermal_paused(self.lane):
                 self.stop_event.wait(min(1.0, sup.poll_interval_s * 4))
                 continue
 
@@ -326,6 +416,8 @@ class _LaneWorkerSlot:
 
             if res is None:
                 self.stop_event.wait(sup.poll_interval_s)
+            elif self.lane == "vlm_local" and res.get("outcome") == "succeeded":
+                sup.wait_vlm_cooldown(self.stop_event)
 
 
 class WorkerSupervisor:
@@ -342,6 +434,7 @@ class WorkerSupervisor:
         reaper_interval_s: float = 30.0,
         heartbeat_interval_s: float = 15.0,
         health_poll_s: float = 30.0,
+        thermal_poll_s: float = 5.0,
         idle_maintenance_interval_s: float = 3600.0,
         enable_watchers: bool = True,
         apply_nice: bool = True,
@@ -356,6 +449,7 @@ class WorkerSupervisor:
         face_engine: FaceEngine | None = None,
         cloud_transport: CloudTransport | None = None,
         health_provider: Callable[[], SystemHealthOut] | None = None,
+        thermal_provider: Callable[[], ThermalSnapshot] | None = None,
         adaptive_scaling: bool = True,
         adaptive_scale_up_delay_s: float = 5.0,
         adaptive_scale_down_hold_s: float = 8.0,
@@ -371,6 +465,7 @@ class WorkerSupervisor:
         self.reaper_interval_s = reaper_interval_s
         self.heartbeat_interval_s = heartbeat_interval_s
         self.health_poll_s = health_poll_s
+        self.thermal_poll_s = max(0.5, float(thermal_poll_s))
         self.idle_maintenance_interval_s = idle_maintenance_interval_s
         self.enable_watchers = enable_watchers
         self.apply_nice = apply_nice
@@ -389,6 +484,9 @@ class WorkerSupervisor:
             if health_provider is not None
             else (lambda: get_system_health(self.config))
         )
+        self._thermal_provider: Callable[[], ThermalSnapshot] = (
+            thermal_provider if thermal_provider is not None else read_system_thermals
+        )
         self.adaptive_scaling = bool(adaptive_scaling)
         self.adaptive_scale_up_delay_s = max(0.0, float(adaptive_scale_up_delay_s))
         self.adaptive_scale_down_hold_s = max(0.0, float(adaptive_scale_down_hold_s))
@@ -404,7 +502,12 @@ class WorkerSupervisor:
         self._slot_counter = 0
         self._on_battery = False
         self._battery_paused_lanes: set[str] = set()
+        self._thermal_state: ThermalStateValue = "normal"
+        self._thermal_reason: str | None = None
+        self._thermal_paused_lanes: set[str] = set()
         self.last_system_health: SystemHealthOut | None = None
+        self.last_thermal_snapshot: ThermalSnapshot | None = None
+        self.last_thermal_status: ThermalStatusOut | None = None
         self._started = False
 
         self._exiftool_pool: ExifToolPool | None = None
@@ -445,6 +548,198 @@ class WorkerSupervisor:
         with self._state_lock:
             return lane in self._battery_paused_lanes
 
+    def is_lane_thermal_paused(self, lane: str) -> bool:
+        with self._state_lock:
+            return lane in self._thermal_paused_lanes
+
+    @property
+    def thermal_state(self) -> ThermalStateValue:
+        with self._state_lock:
+            return self._thermal_state
+
+    def effective_vlm_cooldown_seconds(self) -> float:
+        with self._state_lock:
+            cfg = self._runtime_config
+            return compute_effective_vlm_cooldown_seconds(
+                base_cooldown_s=cfg.vlm_cooldown_seconds,
+                thermal_state=self._thermal_state,
+                thermal_guard_enabled=cfg.thermal_guard_enabled,
+                performance_profile=cfg.performance_profile,
+            )
+
+    def wait_vlm_cooldown(
+        self,
+        slot_stop_event: threading.Event,
+        *,
+        chunk_s: float = 0.25,
+    ) -> float:
+        """Sleep for the effective VLM cool-down interval in small interruptible chunks.
+
+        Returns immediately if `slot_stop_event` or `self.stop_event` is set, or if
+        `vlm_local` becomes paused (by user, battery, or thermal guard).
+        """
+        target_s = self.effective_vlm_cooldown_seconds()
+        if target_s <= 0.0:
+            return 0.0
+
+        step_max = max(0.02, float(chunk_s))
+        started = self._clock()
+        while True:
+            if slot_stop_event.is_set() or self.stop_event.is_set():
+                break
+            with self._state_lock:
+                vlm_state = self._runtime_config.lane_states.get("vlm_local", "running")
+                vlm_paused = (
+                    vlm_state != "running"
+                    or "vlm_local" in self._battery_paused_lanes
+                    or "vlm_local" in self._thermal_paused_lanes
+                )
+            if vlm_paused:
+                break
+
+            target_s = self.effective_vlm_cooldown_seconds()
+            elapsed = self._clock() - started
+            remaining = target_s - elapsed
+            if remaining <= 0.0:
+                break
+            if slot_stop_event.wait(min(step_max, remaining)):
+                break
+
+        return max(0.0, self._clock() - started)
+
+    def _build_thermal_status_locked(self, snapshot: ThermalSnapshot | None) -> ThermalStatusOut:
+        cfg = self._runtime_config
+        snap = snapshot if snapshot is not None else ThermalSnapshot()
+        eff_cd = compute_effective_vlm_cooldown_seconds(
+            base_cooldown_s=cfg.vlm_cooldown_seconds,
+            thermal_state=self._thermal_state,
+            thermal_guard_enabled=cfg.thermal_guard_enabled,
+            performance_profile=cfg.performance_profile,
+        )
+        return ThermalStatusOut(
+            guard_enabled=cfg.thermal_guard_enabled,
+            state=self._thermal_state,
+            cpu_temp_c=snap.cpu_temp_c,
+            gpu_temp_c=snap.gpu_temp_c,
+            nvme_temp_c=snap.nvme_temp_c,
+            max_compute_temp_c=snap.max_compute_temp_c,
+            max_cpu_gpu_c=cfg.thermal_max_cpu_gpu_c,
+            resume_cpu_gpu_c=cfg.thermal_max_cpu_gpu_c - THERMAL_CPU_GPU_HYSTERESIS_C,
+            max_nvme_c=cfg.thermal_max_nvme_c,
+            resume_nvme_c=cfg.thermal_max_nvme_c - THERMAL_NVME_HYSTERESIS_C,
+            vlm_cooldown_seconds=cfg.vlm_cooldown_seconds,
+            effective_vlm_cooldown_seconds=eff_cd,
+            paused_lanes=sorted(self._thermal_paused_lanes),
+            reason=self._thermal_reason,
+            captured_at=snap.captured_at or None,
+        )
+
+    def _publish_thermal_status(self, status: ThermalStatusOut) -> None:
+        try:
+            with self.db.write_tx() as wconn:
+                set_worker_thermal_status(wconn, status, pid=os.getpid())
+        except Exception as exc:
+            logger.debug("Skipping worker_thermal_status publish: %s", exc)
+
+    def _clear_thermal_status(self) -> None:
+        try:
+            with self.db.write_tx() as wconn:
+                clear_worker_thermal_status(wconn)
+        except Exception as exc:
+            logger.debug("Skipping worker_thermal_status clear: %s", exc)
+
+    def check_thermals_once(self, *, now: float | None = None) -> ThermalStatusOut:
+        """Poll host thermal sensors, apply warm/throttled governance with hysteresis, and publish telemetry."""
+        ts = self._clock() if now is None else float(now)
+        self.reload_settings_if_changed()
+        snapshot = self._thermal_provider()
+        lanes_mutated = False
+        state_changed = False
+
+        with self._state_lock:
+            cfg = self._runtime_config
+            prev_state = self._thermal_state
+            new_state, reason = evaluate_thermal_state(
+                snapshot,
+                previous_state=prev_state,
+                guard_enabled=cfg.thermal_guard_enabled,
+                max_cpu_gpu_c=cfg.thermal_max_cpu_gpu_c,
+                max_nvme_c=cfg.thermal_max_nvme_c,
+            )
+            self.last_thermal_snapshot = snapshot
+            self._thermal_state = new_state
+            self._thermal_reason = reason
+            state_changed = new_state != prev_state
+
+            if new_state == "throttled":
+                to_pause: list[str] = []
+                with self.db.write_tx() as wconn:
+                    for lane in THERMAL_GOVERNED_LANES:
+                        if lane in self._thermal_paused_lanes:
+                            continue
+                        if lane in self._battery_paused_lanes:
+                            # Already paused by battery; track thermal hold too so AC restore won't unpause while hot
+                            self._thermal_paused_lanes.add(lane)
+                            continue
+                        row = wconn.execute(
+                            "SELECT state FROM pipeline_lanes WHERE lane = ?",
+                            (lane,),
+                        ).fetchone()
+                        if row is not None and str(row["state"]) == "running":
+                            wconn.execute(
+                                """
+                                UPDATE pipeline_lanes
+                                SET state = 'paused_user',
+                                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                                WHERE lane = ? AND state = 'running'
+                                """,
+                                (lane,),
+                            )
+                            to_pause.append(lane)
+                if to_pause:
+                    self._thermal_paused_lanes.update(to_pause)
+                    lanes_mutated = True
+                    logger.info(
+                        "Thermal guard throttled (%s); auto-paused heavy lanes: %s",
+                        reason or "ceiling reached",
+                        ", ".join(to_pause),
+                    )
+            elif self._thermal_paused_lanes:
+                to_resume = sorted(self._thermal_paused_lanes - self._battery_paused_lanes)
+                if to_resume:
+                    with self.db.write_tx() as wconn:
+                        for lane in to_resume:
+                            wconn.execute(
+                                """
+                                UPDATE pipeline_lanes
+                                SET state = 'running',
+                                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                                WHERE lane = ? AND state = 'paused_user'
+                                """,
+                                (lane,),
+                            )
+                    lanes_mutated = True
+                    logger.info(
+                        "Thermal guard cooled down (state=%s); auto-resumed lanes: %s",
+                        new_state,
+                        ", ".join(to_resume),
+                    )
+                self._thermal_paused_lanes.clear()
+
+            status = self._build_thermal_status_locked(snapshot)
+            self.last_thermal_status = status
+
+        if lanes_mutated:
+            self.reload_settings_if_changed()
+
+        if self.adaptive_scaling and (
+            lanes_mutated or state_changed or status.state in ("warm", "throttled")
+        ):
+            self.reconcile_adaptive_scaling_once(now=ts)
+
+        self._publish_thermal_status(status)
+        return status
+
     def check_system_health_once(self) -> SystemHealthOut:
         """Poll AC/battery health, pause heavy lanes on battery, and auto-resume only battery-paused lanes on AC."""
         self.reload_settings_if_changed()
@@ -462,6 +757,10 @@ class WorkerSupervisor:
                 with self.db.write_tx() as wconn:
                     for lane in BATTERY_GOVERNED_LANES:
                         if lane in self._battery_paused_lanes:
+                            continue
+                        if lane in self._thermal_paused_lanes:
+                            # Already paused by thermal guard; track battery hold too so cool-down won't resume on battery
+                            self._battery_paused_lanes.add(lane)
                             continue
                         row = wconn.execute(
                             "SELECT state FROM pipeline_lanes WHERE lane = ?",
@@ -487,24 +786,25 @@ class WorkerSupervisor:
                         ", ".join(to_pause),
                     )
             elif self._battery_paused_lanes:
-                to_resume = sorted(self._battery_paused_lanes)
-                with self.db.write_tx() as wconn:
-                    for lane in to_resume:
-                        wconn.execute(
-                            """
-                            UPDATE pipeline_lanes
-                            SET state = 'running',
-                                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                            WHERE lane = ? AND state = 'paused_user'
-                            """,
-                            (lane,),
-                        )
+                to_resume = sorted(self._battery_paused_lanes - self._thermal_paused_lanes)
+                if to_resume:
+                    with self.db.write_tx() as wconn:
+                        for lane in to_resume:
+                            wconn.execute(
+                                """
+                                UPDATE pipeline_lanes
+                                SET state = 'running',
+                                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                                WHERE lane = ? AND state = 'paused_user'
+                                """,
+                                (lane,),
+                            )
+                    lanes_mutated = True
+                    logger.info(
+                        "AC power restored or pause_on_battery disabled; auto-resumed lanes: %s",
+                        ", ".join(to_resume),
+                    )
                 self._battery_paused_lanes.clear()
-                lanes_mutated = True
-                logger.info(
-                    "AC power restored or pause_on_battery disabled; auto-resumed lanes: %s",
-                    ", ".join(to_resume),
-                )
 
         if lanes_mutated:
             self.reload_settings_if_changed()
@@ -604,6 +904,61 @@ class WorkerSupervisor:
                 .lower()
                 == "true"
             )
+            thermal_guard_enabled = (
+                _read_setting_with_aliases(rconn, ("thermal_guard_enabled",), "true")
+                .strip()
+                .lower()
+                in ("true", "1", "yes")
+            )
+            try:
+                thermal_max_cpu_gpu_c = max(
+                    60,
+                    min(
+                        90,
+                        int(
+                            float(
+                                _read_setting_with_aliases(
+                                    rconn, ("thermal_max_cpu_gpu_c",), "78"
+                                ).strip()
+                            )
+                        ),
+                    ),
+                )
+            except ValueError:
+                thermal_max_cpu_gpu_c = 78
+            try:
+                thermal_max_nvme_c = max(
+                    45,
+                    min(
+                        70,
+                        int(
+                            float(
+                                _read_setting_with_aliases(
+                                    rconn, ("thermal_max_nvme_c",), "58"
+                                ).strip()
+                            )
+                        ),
+                    ),
+                )
+            except ValueError:
+                thermal_max_nvme_c = 58
+            try:
+                vlm_cooldown_seconds = round(
+                    max(
+                        0.0,
+                        min(
+                            30.0,
+                            float(
+                                _read_setting_with_aliases(
+                                    rconn, ("vlm_cooldown_seconds",), "3.0"
+                                ).strip()
+                            ),
+                        ),
+                    ),
+                    1,
+                )
+            except ValueError:
+                vlm_cooldown_seconds = 3.0
 
             lane_rows = rconn.execute(
                 "SELECT lane, state, concurrency_limit FROM pipeline_lanes ORDER BY lane_order ASC"
@@ -639,6 +994,10 @@ class WorkerSupervisor:
             performance_profile=performance_profile,
             pause_on_battery=pause_on_battery,
             offline_mode=offline_mode,
+            thermal_guard_enabled=thermal_guard_enabled,
+            thermal_max_cpu_gpu_c=thermal_max_cpu_gpu_c,
+            thermal_max_nvme_c=thermal_max_nvme_c,
+            vlm_cooldown_seconds=vlm_cooldown_seconds,
             lane_concurrencies=lane_concurrencies,
             lane_states=lane_states,
             manual_lane_overrides=frozenset(manual_overrides),
@@ -650,7 +1009,8 @@ class WorkerSupervisor:
         return max(1, int(os.cpu_count() or 4))
 
     def _read_cpu_lane_activity(self) -> dict[str, tuple[int, int]]:
-        placeholders = ",".join("?" for _ in ADAPTIVE_CPU_PEER_LANES)
+        observed_lanes = (*ADAPTIVE_CPU_PEER_LANES, "vlm_local")
+        placeholders = ",".join("?" for _ in observed_lanes)
         now_ms = current_time_ms()
         with self.db.read_conn() as rconn:
             rows = rconn.execute(
@@ -664,9 +1024,9 @@ class WorkerSupervisor:
                   AND lane IN ({placeholders})
                 GROUP BY lane
                 """,
-                (now_ms, *ADAPTIVE_CPU_PEER_LANES),
+                (now_ms, *observed_lanes),
             ).fetchall()
-        activity: dict[str, tuple[int, int]] = {lane: (0, 0) for lane in ADAPTIVE_CPU_PEER_LANES}
+        activity: dict[str, tuple[int, int]] = {lane: (0, 0) for lane in observed_lanes}
         for r in rows:
             activity[str(r["lane"])] = (int(r["queued_cnt"]), int(r["active_cnt"]))
         return activity
@@ -740,6 +1100,13 @@ class WorkerSupervisor:
         with self._state_lock:
             cfg = self._runtime_config
             on_ac_snapshot = not self._on_battery
+            thermal_state_snapshot = self._thermal_state
+            vlm_local_active = (
+                cfg.lane_states.get("vlm_local", "running") == "running"
+                and "vlm_local" not in self._battery_paused_lanes
+                and "vlm_local" not in self._thermal_paused_lanes
+                and sum(activity.get("vlm_local", (0, 0))) > 0
+            )
             desired = compute_adaptive_lane_targets(
                 lanes=self.lanes,
                 baseline_concurrencies=cfg.lane_concurrencies,
@@ -749,6 +1116,9 @@ class WorkerSupervisor:
                 performance_profile=cfg.performance_profile,
                 manual_overrides=cfg.manual_lane_overrides,
                 battery_paused_lanes=self._battery_paused_lanes,
+                thermal_paused_lanes=self._thermal_paused_lanes,
+                thermal_state=thermal_state_snapshot,
+                vlm_local_active=vlm_local_active,
                 cpu_count=self._effective_cpu_count(),
             )
 
@@ -757,6 +1127,7 @@ class WorkerSupervisor:
                 for lane in ADAPTIVE_CPU_PEER_LANES
                 if cfg.lane_states.get(lane, "running") == "running"
                 and lane not in self._battery_paused_lanes
+                and lane not in self._thermal_paused_lanes
                 and sum(activity.get(lane, (0, 0))) > 0
             }
 
@@ -776,8 +1147,11 @@ class WorkerSupervisor:
                     immediate = (
                         (not on_ac_snapshot)
                         or cfg.performance_profile.strip().lower() == "quiet"
+                        or thermal_state_snapshot in ("warm", "throttled")
+                        or vlm_local_active
                         or lane in cfg.manual_lane_overrides
                         or lane in self._battery_paused_lanes
+                        or lane in self._thermal_paused_lanes
                         or cfg.lane_states.get(lane, "running") != "running"
                         or want < baseline
                         or other_peer_busy
@@ -785,7 +1159,11 @@ class WorkerSupervisor:
                     if immediate:
                         new_effective[lane] = want
                         self._pending_scale_down_since.pop(lane, None)
-                        if other_peer_busy or (not on_ac_snapshot):
+                        if (
+                            other_peer_busy
+                            or (not on_ac_snapshot)
+                            or thermal_state_snapshot in ("warm", "throttled")
+                        ):
                             self._last_contention_scale_down_at[lane] = ts
                     else:
                         since = self._pending_scale_down_since.setdefault(lane, ts)
@@ -867,6 +1245,7 @@ class WorkerSupervisor:
         """Poll `settings_version` and lane limits; live-update worker config & thread pools if changed."""
         new_cfg = self._load_runtime_config()
         publish_payload: dict[str, tuple[int, int]] | None = None
+        thermal_status_to_publish: ThermalStatusOut | None = None
         on_ac_snapshot = True
         with self._state_lock:
             changed = force or (new_cfg != self._runtime_config)
@@ -877,6 +1256,56 @@ class WorkerSupervisor:
             self._runtime_config = new_cfg
             on_ac_snapshot = not self._on_battery
             quiet_mode = new_cfg.performance_profile.strip().lower() == "quiet"
+
+            if not new_cfg.thermal_guard_enabled and (
+                self._thermal_state != "normal" or self._thermal_paused_lanes
+            ):
+                to_resume = sorted(self._thermal_paused_lanes - self._battery_paused_lanes)
+                if to_resume:
+                    with self.db.write_tx() as wconn:
+                        for lane in to_resume:
+                            wconn.execute(
+                                """
+                                UPDATE pipeline_lanes
+                                SET state = 'running',
+                                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                                WHERE lane = ? AND state = 'paused_user'
+                                """,
+                                (lane,),
+                            )
+                    updated_states = dict(new_cfg.lane_states)
+                    for lane in to_resume:
+                        if updated_states.get(lane) == "paused_user":
+                            updated_states[lane] = "running"
+                    self._runtime_config = WorkerRuntimeConfig(
+                        settings_version=new_cfg.settings_version,
+                        llama_base_url=new_cfg.llama_base_url,
+                        vlm_backfill_policy=new_cfg.vlm_backfill_policy,
+                        vlm_pinned_model=new_cfg.vlm_pinned_model,
+                        vlm_allow_model_swap=new_cfg.vlm_allow_model_swap,
+                        vlm_yield_on_busy=new_cfg.vlm_yield_on_busy,
+                        vlm_missing_gps_fallback=new_cfg.vlm_missing_gps_fallback,
+                        proxy_cache_max_gib=new_cfg.proxy_cache_max_gib,
+                        face_cpu_threads=new_cfg.face_cpu_threads,
+                        performance_profile=new_cfg.performance_profile,
+                        pause_on_battery=new_cfg.pause_on_battery,
+                        offline_mode=new_cfg.offline_mode,
+                        thermal_guard_enabled=new_cfg.thermal_guard_enabled,
+                        thermal_max_cpu_gpu_c=new_cfg.thermal_max_cpu_gpu_c,
+                        thermal_max_nvme_c=new_cfg.thermal_max_nvme_c,
+                        vlm_cooldown_seconds=new_cfg.vlm_cooldown_seconds,
+                        lane_concurrencies=new_cfg.lane_concurrencies,
+                        lane_states=updated_states,
+                        manual_lane_overrides=new_cfg.manual_lane_overrides,
+                    )
+                    new_cfg = self._runtime_config
+                self._thermal_paused_lanes.clear()
+                self._thermal_state = "normal"
+                self._thermal_reason = None
+                thermal_status_to_publish = self._build_thermal_status_locked(
+                    self.last_thermal_snapshot
+                )
+                self.last_thermal_status = thermal_status_to_publish
 
             effective_changed = False
             for lane in self.lanes:
@@ -912,6 +1341,8 @@ class WorkerSupervisor:
 
         if publish_payload is not None:
             self._publish_effective_concurrency(publish_payload, on_ac_power=on_ac_snapshot)
+        if thermal_status_to_publish is not None:
+            self._publish_thermal_status(thermal_status_to_publish)
 
         logger.info(
             "Worker hot-reloaded settings (v%d -> v%d, llama_base_url=%s, lanes=%s)",
@@ -977,6 +1408,7 @@ class WorkerSupervisor:
         now_init = time.monotonic()
         last_reap = now_init
         last_health = 0.0
+        last_thermal = 0.0
         last_maint = now_init
         while not self.stop_event.wait(self.settings_poll_s):
             try:
@@ -991,6 +1423,13 @@ class WorkerSupervisor:
                     self.check_system_health_once()
                 except Exception as exc:
                     logger.warning("System health / battery governance check failed: %s", exc)
+
+            if now - last_thermal >= self.thermal_poll_s:
+                last_thermal = now
+                try:
+                    self.check_thermals_once()
+                except Exception as exc:
+                    logger.warning("Thermal governance check failed: %s", exc)
 
             if self.adaptive_scaling:
                 try:
@@ -1107,7 +1546,29 @@ class WorkerSupervisor:
             self._exiftool_pool.close()
             self._exiftool_pool = None
 
+        with self._state_lock:
+            to_resume = sorted(self._thermal_paused_lanes - self._battery_paused_lanes)
+            self._thermal_paused_lanes.clear()
+            self._thermal_state = "normal"
+            self._thermal_reason = None
+        if to_resume:
+            try:
+                with self.db.write_tx() as wconn:
+                    for lane in to_resume:
+                        wconn.execute(
+                            """
+                            UPDATE pipeline_lanes
+                            SET state = 'running',
+                                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                            WHERE lane = ? AND state = 'paused_user'
+                            """,
+                            (lane,),
+                        )
+            except Exception as exc:
+                logger.debug("Skipping thermal-paused lane resume on stop: %s", exc)
+
         self._clear_effective_concurrency()
+        self._clear_thermal_status()
 
     def run_forever(self) -> None:
         """Start supervisor and block until SIGINT/SIGTERM."""

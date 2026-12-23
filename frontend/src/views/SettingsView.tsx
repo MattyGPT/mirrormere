@@ -15,6 +15,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Thermometer,
   Trash2,
   Upload,
   WifiOff,
@@ -496,6 +497,22 @@ export function SettingsView({
   const mapOnlineTiles = boolSetting(settings, 'map_online_tiles', false);
   const perfProfile = strSetting(settings, 'performance_profile', 'auto');
   const pauseOnBattery = boolSetting(settings, 'pause_on_battery', true);
+  const thermalGuardEnabled = boolSetting(settings, 'thermal_guard_enabled', true);
+  const thermalMaxCpuGpu = Math.min(
+    90,
+    Math.max(60, Math.round(Number(strSetting(settings, 'thermal_max_cpu_gpu_c', '78')) || 78)),
+  );
+  const thermalMaxNvme = Math.min(
+    70,
+    Math.max(45, Math.round(Number(strSetting(settings, 'thermal_max_nvme_c', '58')) || 58)),
+  );
+  const vlmCooldownSeconds = (() => {
+    const raw = settings.vlm_cooldown_seconds;
+    if (raw === undefined || raw === '') return 3.0;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return 3.0;
+    return Math.min(30, Math.max(0, parsed));
+  })();
   const omarchySync = boolSetting(settings, 'omarchy_theme_sync', true);
   const secretState = data?.secrets.gemini_api_key ?? { configured: false, hint: null };
   const openaiSecretState = data?.secrets.openai_compat_api_key ?? { configured: false, hint: null };
@@ -2512,6 +2529,148 @@ export function SettingsView({
                           className="w-4 h-4 accent-[var(--mm-accent)]"
                         />
                       </label>
+                    </div>
+
+                    {/* Thermal Protection & SSD Safety */}
+                    <div
+                      data-testid="settings-thermal-section"
+                      className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3"
+                    >
+                      <div className="flex items-center gap-1.5 font-semibold text-[var(--mm-fg)]">
+                        <Thermometer className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                        <span>Thermal Protection &amp; SSD Safety</span>
+                      </div>
+
+                      <label className="flex items-center justify-between gap-3 cursor-pointer">
+                        <div>
+                          <div className="font-medium">Automatic Thermal Guard</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Protects your laptop and NVMe SSD during long indexing runs by pacing
+                            Local AI when warm and pausing heavy queues until cooled.
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          aria-label="Automatic Thermal Guard"
+                          data-testid="thermal-guard-toggle"
+                          checked={thermalGuardEnabled}
+                          onChange={(e) =>
+                            void patchSettings(
+                              { thermal_guard_enabled: String(e.target.checked) },
+                              `Automatic Thermal Guard ${e.target.checked ? 'enabled' : 'disabled'}`,
+                            )
+                          }
+                          className="w-4 h-4 accent-[var(--mm-accent)]"
+                        />
+                      </label>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[var(--mm-border)]/60">
+                        <label className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="font-medium text-[var(--mm-fg)]">
+                              CPU / GPU Pause Temperature
+                            </span>
+                            <span
+                              data-testid="thermal-max-cpu-gpu-value"
+                              className="font-mono-tabular"
+                            >
+                              {thermalMaxCpuGpu}°C
+                            </span>
+                          </div>
+                          <p className="text-[10px] text-[var(--mm-fg-muted)] leading-snug">
+                            Pauses heavy queues at {thermalMaxCpuGpu}°C and auto-resumes once
+                            cooled to {thermalMaxCpuGpu - 8}°C.
+                          </p>
+                          <input
+                            type="range"
+                            min={60}
+                            max={90}
+                            step={1}
+                            value={thermalMaxCpuGpu}
+                            disabled={!thermalGuardEnabled}
+                            onChange={(e) =>
+                              void patchSettings(
+                                { thermal_max_cpu_gpu_c: e.target.value },
+                                `CPU / GPU pause temperature set to ${e.target.value}°C`,
+                              )
+                            }
+                            aria-label="CPU / GPU Pause Temperature"
+                            data-testid="thermal-max-cpu-gpu-input"
+                            className="w-full accent-[var(--mm-accent)] disabled:opacity-45"
+                          />
+                        </label>
+
+                        <label className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="font-medium text-[var(--mm-fg)]">
+                              NVMe SSD Pause Temperature
+                            </span>
+                            <span
+                              data-testid="thermal-max-nvme-value"
+                              className="font-mono-tabular"
+                            >
+                              {thermalMaxNvme}°C
+                            </span>
+                          </div>
+                          <p className="text-[10px] text-[var(--mm-fg-muted)] leading-snug">
+                            Protects your NVMe drive by pausing at {thermalMaxNvme}°C and
+                            auto-resuming at {thermalMaxNvme - 6}°C.
+                          </p>
+                          <input
+                            type="range"
+                            min={45}
+                            max={70}
+                            step={1}
+                            value={thermalMaxNvme}
+                            disabled={!thermalGuardEnabled}
+                            onChange={(e) =>
+                              void patchSettings(
+                                { thermal_max_nvme_c: e.target.value },
+                                `NVMe SSD pause temperature set to ${e.target.value}°C`,
+                              )
+                            }
+                            aria-label="NVMe SSD Pause Temperature"
+                            data-testid="thermal-max-nvme-input"
+                            className="w-full accent-[var(--mm-accent)] disabled:opacity-45"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="pt-2 border-t border-[var(--mm-border)]/60">
+                        <label className="block space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="font-medium text-[var(--mm-fg)]">
+                              Local AI Cool-Down Pause Between Photos
+                            </span>
+                            <span
+                              data-testid="vlm-cooldown-seconds-value"
+                              className="font-mono-tabular"
+                            >
+                              {vlmCooldownSeconds.toFixed(1)}s
+                            </span>
+                          </div>
+                          <p className="text-[10px] text-[var(--mm-fg-muted)] leading-snug">
+                            Short cool-down gap between GPU tagging jobs so your laptop runs in
+                            cool bursts instead of heat-soaking (automatically doubled when warm).
+                          </p>
+                          <input
+                            type="range"
+                            min={0}
+                            max={30}
+                            step={0.5}
+                            value={vlmCooldownSeconds}
+                            onChange={(e) =>
+                              void patchSettings(
+                                { vlm_cooldown_seconds: Number(e.target.value).toFixed(1) },
+                                `Local AI cool-down pause set to ${Number(e.target.value).toFixed(1)}s`,
+                              )
+                            }
+                            aria-label="Local AI Cool-Down Pause Between Photos"
+                            data-testid="vlm-cooldown-seconds-input"
+                            className="w-full accent-[var(--mm-accent)]"
+                          />
+                        </label>
+                      </div>
                     </div>
                   </div>
                 )}
