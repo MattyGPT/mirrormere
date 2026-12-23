@@ -18,6 +18,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_NEAR_DUP_HAMMING_THRESHOLD = 10
 DEFAULT_BURST_WINDOW_SECONDS = 3.0
 BURST_DHASH_MAX_HAMMING = 16
+RAPID_BURST_WINDOW_SECONDS = 3.0
+RAPID_BURST_HASH_MAX_HAMMING = 18
+RAPID_BURST_MIN_HASH_MAX_HAMMING = 16
 BURST_GROUP_DEBOUNCE_MS = 30_000
 _WRITE_PAIR_BATCH_SIZE = 250
 _WRITE_BURST_BATCH_SIZE = 200
@@ -411,7 +414,7 @@ def _plan_burst_groups(
     rows = conn.execute(
         f"""
         SELECT
-            a.id, a.library_id, a.captured_at_utc, a.dhash_64,
+            a.id, a.library_id, a.captured_at_utc, a.phash_64, a.dhash_64,
             a.sharpness_score, a.rating, a.burst_group_id,
             m.camera_model,
             CASE
@@ -471,7 +474,10 @@ def _plan_burst_groups(
             for f in group:
                 assigned_ids.add(int(f["id"]))
 
-    # 2. Temporal + camera + visual continuity (dhash_64 <= 16) burst grouping
+    # 2. Temporal + camera + visual continuity burst grouping
+    # For rapid shots (<= 3.0s apart, same camera & library), allow slight scene changes
+    # (e.g. a passerby stepping out of frame): accept when min(phash_dist, dhash_dist) <= 16
+    # OR both phash_dist <= 18 and dhash_dist <= 18.
     by_lib_camera: dict[tuple[int, str], list[dict[str, Any]]] = {}
     for f in frames:
         if int(f["id"]) in assigned_ids:
@@ -489,17 +495,38 @@ def _plan_burst_groups(
             prev = current_run[-1]
             prev_ts = prev["ts"]
             cur_ts = cur["ts"]
-            within_time = (
-                prev_ts is not None
-                and cur_ts is not None
-                and 0.0 <= (cur_ts - prev_ts) <= burst_window_seconds
+            delta_s = (cur_ts - prev_ts) if (prev_ts is not None and cur_ts is not None) else None
+            within_time = delta_s is not None and 0.0 <= delta_s <= burst_window_seconds
+
+            p_dist = (
+                hamming_distance_64(int(prev["phash_64"]), int(cur["phash_64"]))
+                if prev.get("phash_64") is not None and cur.get("phash_64") is not None
+                else None
             )
+            d_dist = (
+                hamming_distance_64(int(prev["dhash_64"]), int(cur["dhash_64"]))
+                if prev.get("dhash_64") is not None and cur.get("dhash_64") is not None
+                else None
+            )
+
             visually_continuous = True
-            if prev["dhash_64"] is not None and cur["dhash_64"] is not None:
-                visually_continuous = (
-                    hamming_distance_64(int(prev["dhash_64"]), int(cur["dhash_64"]))
-                    <= BURST_DHASH_MAX_HAMMING
-                )
+            if delta_s is not None and delta_s <= RAPID_BURST_WINDOW_SECONDS:
+                if p_dist is not None and d_dist is not None:
+                    visually_continuous = (
+                        min(p_dist, d_dist) <= RAPID_BURST_MIN_HASH_MAX_HAMMING
+                        or (
+                            p_dist <= RAPID_BURST_HASH_MAX_HAMMING
+                            and d_dist <= RAPID_BURST_HASH_MAX_HAMMING
+                        )
+                    )
+                elif d_dist is not None:
+                    visually_continuous = d_dist <= RAPID_BURST_HASH_MAX_HAMMING
+                elif p_dist is not None:
+                    visually_continuous = p_dist <= RAPID_BURST_HASH_MAX_HAMMING
+            elif d_dist is not None:
+                visually_continuous = d_dist <= BURST_DHASH_MAX_HAMMING
+            elif p_dist is not None:
+                visually_continuous = p_dist <= BURST_DHASH_MAX_HAMMING
 
             if within_time and visually_continuous:
                 current_run.append(cur)
@@ -557,11 +584,12 @@ def _plan_burst_groups(
         if reused_bg_id is not None:
             old_bg = existing_groups[reused_bg_id]
             old_best = old_bg.get("best_asset_id")
+            old_source = str(old_bg.get("selection_source") or "")
             if old_best is not None and int(old_best) in run_ids and (
-                old_bg.get("selection_source") == "user"
+                old_source in ("user", "gemini_burst_score")
             ):
                 best_id = int(old_best)
-                selection_source = "user"
+                selection_source = old_source
 
             # Diff-only: skip UPDATE when nothing on this burst group changed
             changed = (
@@ -682,15 +710,15 @@ def _apply_duplicate_and_burst_plan(
                     ended_at_utc = ?,
                     frame_count = ?,
                     representative_asset_id = CASE
-                        WHEN selection_source = 'user' THEN representative_asset_id
+                        WHEN selection_source IN ('user', 'gemini_burst_score') THEN representative_asset_id
                         ELSE ?
                     END,
                     best_asset_id = CASE
-                        WHEN selection_source = 'user' THEN best_asset_id
+                        WHEN selection_source IN ('user', 'gemini_burst_score') THEN best_asset_id
                         ELSE ?
                     END,
                     selection_source = CASE
-                        WHEN selection_source = 'user' THEN 'user'
+                        WHEN selection_source IN ('user', 'gemini_burst_score') THEN selection_source
                         ELSE ?
                     END,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')

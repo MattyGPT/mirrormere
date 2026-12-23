@@ -41,6 +41,7 @@ import {
   upsertInboxLibrary,
 } from '../api/inbox';
 import type { AssetSummary } from '../api/types';
+import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
 import { deriveFolderName, FolderPickerModal } from '../components/FolderPickerModal';
 import {
   LibraryFolderPickerModal,
@@ -50,6 +51,7 @@ import {
 export interface InboxViewProps {
   onOpenAsset: (asset: AssetSummary, list: AssetSummary[]) => void;
   onShareAssets?: (assetIds: number[], title?: string) => void;
+  onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
   onLibraryChanged?: () => void;
 }
 
@@ -194,6 +196,7 @@ function removeAssetsFromGroups(
 export function InboxView({
   onOpenAsset,
   onShareAssets,
+  onOpenCloudApproval,
   onLibraryChanged,
 }: InboxViewProps) {
   const [inboxLibraries, setInboxLibraries] = useState<InboxLibrary[]>([]);
@@ -783,6 +786,42 @@ export function InboxView({
     onShareAssets(ids, groupTitle || activeInbox?.name || 'Phone Inbox Selection');
   }, [activeInbox?.name, groups, itemByAssetId, onShareAssets, selectedIds]);
 
+  const handlePickBestShotSelected = useCallback(() => {
+    if (!onOpenCloudApproval || selectedIds.size < 2 || selectedIds.size > 12) return;
+    const selectedAssets = allFlatItems
+      .filter((item) => selectedIds.has(item.asset.id))
+      .map((item) => item.asset);
+    if (selectedAssets.length < 2) return;
+    onOpenCloudApproval({
+      operationType: 'cloud_burst_score',
+      assets: selectedAssets,
+      bestShotContext: {
+        source: 'inbox',
+        onStageOthersForTrash: (otherIds) => {
+          stageAssetsForTrash(otherIds);
+          showToast(
+            'success',
+            `Staged ${otherIds.length} other ${otherIds.length === 1 ? 'photo' : 'photos'} for Trash.`,
+          );
+        },
+        onAssetsPatched: (ids, patch) => {
+          if (!patch.flag) return;
+          const idSet = new Set(ids);
+          setGroups((prev) =>
+            prev.map((g) => ({
+              ...g,
+              items: g.items.map((it) =>
+                idSet.has(it.asset.id)
+                  ? { ...it, asset: { ...it.asset, flag: patch.flag! } }
+                  : it,
+              ),
+            })),
+          );
+        },
+      },
+    });
+  }, [allFlatItems, onOpenCloudApproval, selectedIds, showToast, stageAssetsForTrash]);
+
   // Execute atomic File to Main Library
   const handleExecuteFiling = useCallback(async () => {
     if (!targetMainLibrary || stagedFileEntries.length === 0) return;
@@ -1324,6 +1363,18 @@ export function InboxView({
                 <Trash2 className="w-3 h-3" />
                 <span>Stage for Trash</span>
               </button>
+              {onOpenCloudApproval && selectedIds.size >= 2 && selectedIds.size <= 12 && (
+                <button
+                  type="button"
+                  data-testid="inbox-pick-best-shot-btn"
+                  onClick={handlePickBestShotSelected}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 font-medium border border-amber-400/55 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 mm-radius"
+                  title="Ask Cloud AI to compare these photos and pick the best shot"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>Pick Best Shot</span>
+                </button>
+              )}
               {onShareAssets && (
                 <button
                   type="button"

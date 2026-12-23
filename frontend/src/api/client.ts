@@ -16,6 +16,7 @@ import type {
   BrowseDirectoryResponse,
   BurstGroupDetail,
   CloudApprovalOut,
+  CloudApprovalResultResponse,
   CloudApproveRequest,
   CloudEstimateRequest,
   CloudEstimateResponse,
@@ -964,6 +965,12 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  async getCloudApprovalResult(approvalId: number): Promise<CloudApprovalResultResponse> {
+    return request<CloudApprovalResultResponse>(
+      `/api/cloud/approvals/${encodeURIComponent(String(approvalId))}/result`,
+    );
   },
 
   async getCloudLedger(limit = 50): Promise<CloudSpendSummaryResponse> {

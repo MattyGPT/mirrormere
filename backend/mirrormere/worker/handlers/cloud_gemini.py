@@ -1400,9 +1400,10 @@ def execute_cloud_job(
         if job_type == "cloud_burst_score":
             burst_group_id = payload.get("burst_group_id")
             prompt = (
-                "Evaluate these burst frames for sharpness, eyes open, expression, and composition. "
+                "Evaluate these candidate photos for sharpness, eyes open, facial expression, lighting, and composition. "
                 f"Candidate asset_ids in order: {asset_ids}. "
-                "Return JSON choosing the single best_asset_id from the candidate list and a concise pick_reason."
+                "Return JSON choosing the single best_asset_id from the candidate list, a clear 1-3 sentence pick_reason "
+                "explaining why it wins over the other shots, and frame_scores (asset_id, score 0-10, short notes) for each candidate."
             )
             resp = active_transport.generate_json(
                 model_id,
@@ -1412,22 +1413,77 @@ def execute_cloud_job(
             )
             latency_ms = int((time.monotonic() - t0) * 1000)
 
+            allowed_set = set(asset_ids)
             raw_best = resp.data.get("best_asset_id")
-            best_asset_id = int(raw_best) if raw_best is not None else asset_ids[0]
-            if best_asset_id not in set(asset_ids):
+            try:
+                best_asset_id = int(raw_best) if raw_best is not None else asset_ids[0]
+            except (TypeError, ValueError):
                 best_asset_id = asset_ids[0]
-            pick_reason = str(resp.data.get("pick_reason") or "Selected by Gemini burst critique")
+            if best_asset_id not in allowed_set:
+                best_asset_id = asset_ids[0]
+
+            rationale = str(
+                resp.data.get("pick_reason")
+                or resp.data.get("rationale")
+                or "Selected by AI as the best shot"
+            ).strip()[:1000]
+            if not rationale:
+                rationale = "Selected by AI as the best shot"
+
+            raw_scores = resp.data.get("frame_scores")
+            if not isinstance(raw_scores, list):
+                raw_scores = resp.data.get("ranking")
+            ranking: list[dict[str, Any]] = []
+            seen_ranked_ids: set[int] = set()
+            if isinstance(raw_scores, list):
+                for entry in raw_scores:
+                    if not isinstance(entry, dict):
+                        continue
+                    try:
+                        cand_id = int(entry["asset_id"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if cand_id not in allowed_set or cand_id in seen_ranked_ids:
+                        continue
+                    seen_ranked_ids.add(cand_id)
+                    raw_score = entry.get("score")
+                    score_val: float | None = None
+                    if raw_score is not None and not isinstance(raw_score, bool):
+                        with contextlib.suppress(TypeError, ValueError):
+                            score_val = round(float(raw_score), 2)
+                    raw_notes = entry.get("notes") or entry.get("reason")
+                    notes_val = str(raw_notes).strip()[:300] if raw_notes else None
+                    ranking.append(
+                        {
+                            "asset_id": cand_id,
+                            "score": score_val,
+                            "notes": notes_val or None,
+                        }
+                    )
+                ranking.sort(
+                    key=lambda item: (
+                        1 if item["asset_id"] == best_asset_id else 0,
+                        item["score"] if item["score"] is not None else -1.0,
+                    ),
+                    reverse=True,
+                )
 
             with db.write_tx() as wconn:
                 target_bg_id = int(burst_group_id) if burst_group_id is not None else None
-                if target_bg_id is None:
-                    row = wconn.execute(
-                        "SELECT burst_group_id FROM assets WHERE id = ? AND burst_group_id IS NOT NULL",
-                        (best_asset_id,),
-                    ).fetchone()
-                    if row is not None:
-                        target_bg_id = int(row["burst_group_id"])
+                if target_bg_id is None and asset_ids:
+                    placeholders = ",".join("?" for _ in asset_ids)
+                    bg_rows = wconn.execute(
+                        f"SELECT id, burst_group_id FROM assets WHERE id IN ({placeholders})",
+                        asset_ids,
+                    ).fetchall()
+                    if len(bg_rows) == len(allowed_set):
+                        shared_bgs = {r["burst_group_id"] for r in bg_rows}
+                        if len(shared_bgs) == 1:
+                            sole_bg = next(iter(shared_bgs))
+                            if sole_bg is not None:
+                                target_bg_id = int(sole_bg)
 
+                updated_bg_id: int | None = None
                 if target_bg_id is not None:
                     # Verify winner actually belongs to this burst group
                     member = wconn.execute(
@@ -1445,8 +1501,49 @@ def execute_cloud_job(
                                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                             WHERE id = ?
                             """,
-                            (best_asset_id, best_asset_id, pick_reason[:1000], target_bg_id),
+                            (best_asset_id, best_asset_id, rationale, target_bg_id),
                         )
+                        updated_bg_id = target_bg_id
+
+                structured_result: dict[str, Any] = {
+                    "best_asset_id": best_asset_id,
+                    "rationale": rationale,
+                    "ranking": ranking,
+                    "asset_ids": list(asset_ids),
+                    "model_id": model_id,
+                    "provider": provider,
+                    "burst_group_id": updated_bg_id,
+                }
+
+                target_job_id = job_id
+                if target_job_id is None:
+                    jrow = wconn.execute(
+                        "SELECT id FROM jobs WHERE approval_id = ? ORDER BY id DESC LIMIT 1",
+                        (approval_id,),
+                    ).fetchone()
+                    if jrow is not None:
+                        target_job_id = int(jrow["id"])
+                if target_job_id is not None:
+                    jpayload_row = wconn.execute(
+                        "SELECT payload_json FROM jobs WHERE id = ?",
+                        (target_job_id,),
+                    ).fetchone()
+                    merged_payload: dict[str, Any] = {}
+                    if jpayload_row is not None and jpayload_row["payload_json"]:
+                        with contextlib.suppress(json.JSONDecodeError):
+                            parsed_p = json.loads(str(jpayload_row["payload_json"]))
+                            if isinstance(parsed_p, dict):
+                                merged_payload = parsed_p
+                    merged_payload["cloud_result"] = structured_result
+                    wconn.execute(
+                        """
+                        UPDATE jobs
+                        SET payload_json = ?,
+                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        WHERE id = ?
+                        """,
+                        (json.dumps(merged_payload, separators=(",", ":")), target_job_id),
+                    )
 
                 ledger_id = record_ai_usage(
                     wconn,
@@ -1470,9 +1567,14 @@ def execute_cloud_job(
 
             return {
                 "operation_type": job_type,
-                "burst_group_id": target_bg_id,
+                "burst_group_id": updated_bg_id,
                 "best_asset_id": best_asset_id,
-                "pick_reason": pick_reason,
+                "pick_reason": rationale,
+                "rationale": rationale,
+                "ranking": ranking,
+                "asset_ids": list(asset_ids),
+                "model_id": model_id,
+                "provider": provider,
                 "usage_ledger_id": ledger_id,
             }
 

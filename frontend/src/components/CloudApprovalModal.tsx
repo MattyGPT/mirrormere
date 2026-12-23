@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { ApiError, apiClient } from '../api/client';
 import type {
+  AssetFlag,
   AssetSummary,
   CloudApprovalOut,
   CloudEstimateResponse,
@@ -44,6 +45,13 @@ export interface CloudApprovalResult extends CloudApprovalOut {
   instruction_prompt?: string | null;
 }
 
+export interface BestShotLaunchContext {
+  source?: 'loupe' | 'inbox' | 'timeline' | 'folders' | 'duplicates';
+  handlesBestShotReview?: boolean;
+  onStageOthersForTrash?: (otherAssetIds: number[], winnerAssetId: number) => void;
+  onAssetsPatched?: (assetIds: number[], patch: { flag?: AssetFlag }) => void;
+}
+
 export interface CloudApprovalLaunch {
   operationType: CloudOperationType;
   assets: AssetSummary[];
@@ -62,6 +70,7 @@ export interface CloudApprovalLaunch {
   proposalId?: number;
   syncExecute?: boolean;
   initialOutputResolution?: CloudOutputResolution;
+  bestShotContext?: BestShotLaunchContext;
   onCompleted?: (approval: CloudApprovalResult) => void;
 }
 
@@ -98,14 +107,23 @@ const PROVIDER_SWITCHABLE_OPS = new Set<CloudOperationType>([
   'cloud_ask',
 ]);
 
-function operationTitle(op: CloudOperationType, provider: CloudProvider): string {
+function operationTitle(
+  op: CloudOperationType,
+  provider: CloudProvider,
+  hasBurstGroup = false,
+): string {
   switch (op) {
     case 'cloud_vlm_tag':
       return 'Accelerate AI Tagging with Cloud AI';
     case 'cloud_burst_score':
+      if (hasBurstGroup) {
+        return provider === 'openai_compat'
+          ? 'Pick Best Burst Shot (Cloud AI)'
+          : 'Pick Best Burst Shot (Gemini)';
+      }
       return provider === 'openai_compat'
-        ? 'Pick Best Burst Shot (Cloud AI)'
-        : 'Pick Best Burst Shot (Gemini)';
+        ? 'Pick Best Shot (Cloud AI)'
+        : 'Pick Best Shot (Gemini)';
     case 'cloud_edit_propose':
       return provider === 'openai_compat'
         ? 'Suggest Photo Edits (OpenAI-Compatible)'
@@ -743,7 +761,11 @@ export function CloudApprovalModal({
             <div className="flex items-center gap-2">
               <Cloud className="w-4 h-4 text-[var(--mm-accent)] shrink-0" />
               <h2 className="text-sm font-semibold">
-                {operationTitle(launch.operationType, activeProvider)}
+                {operationTitle(
+                  launch.operationType,
+                  activeProvider,
+                  launch.burstGroupId !== undefined && launch.burstGroupId !== null,
+                )}
               </h2>
             </div>
             {isBulkTagOp && (

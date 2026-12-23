@@ -455,6 +455,7 @@ class AssetDetail(AssetSummary):
     ocr_blocks: list[dict[str, Any]] = Field(default_factory=list)
     video_intelligence: VideoIntelligenceOut | None = None
     available_masks: list[AssetMaskOut] = Field(default_factory=list)
+    burst_group: BurstGroupOut | None = None
 
 
 class AssetUpdateRequest(BaseModel):
@@ -636,6 +637,11 @@ class BurstGroupOut(BaseModel):
     captured_start_utc: str
     captured_end_utc: str
     cover_micro_url: str | None = None
+    selection_source: str | None = None
+    gemini_rationale: str | None = None
+
+
+AssetDetail.model_rebuild()
 
 
 class BurstGroupDetail(BaseModel):
@@ -1115,6 +1121,30 @@ class CloudApprovalOut(BaseModel):
     max_proxy_long_edge: int
     variant_id: int | None = None
     variant_url: str | None = None
+
+
+class CloudBurstScoreRankingItem(BaseModel):
+    asset_id: int
+    score: float | None = None
+    notes: str | None = None
+
+
+class CloudBurstScoreResultOut(BaseModel):
+    best_asset_id: int
+    rationale: str
+    ranking: list[CloudBurstScoreRankingItem] = Field(default_factory=list)
+    asset_ids: list[int] = Field(default_factory=list)
+    model_id: str
+    provider: str
+    burst_group_id: int | None = None
+
+
+class CloudApprovalResultResponse(BaseModel):
+    approval_id: int
+    operation_type: str
+    status: Literal["pending", "running", "succeeded", "failed"]
+    error: str | None = None
+    result: CloudBurstScoreResultOut | dict[str, Any] | None = None
 
 
 class OpenAICompatKeyRequest(BaseModel):

@@ -16,6 +16,7 @@ from mirrormere.db.queries import settings as settings_q
 from mirrormere.db.queries.edits_cloud import CloudGuardrailError
 from mirrormere.models import (
     CloudApprovalOut,
+    CloudApprovalResultResponse,
     CloudApproveRequest,
     CloudEstimateRequest,
     CloudEstimateResponse,
@@ -214,6 +215,20 @@ async def approve_cloud_endpoint(request: Request, body: CloudApproveRequest) ->
         return approval.model_copy(update=updates)
 
     return approval
+
+
+@router.get("/api/cloud/approvals/{approval_id}/result", response_model=CloudApprovalResultResponse)
+def get_cloud_approval_result_endpoint(
+    request: Request,
+    approval_id: int,
+) -> CloudApprovalResultResponse:
+    """Return status and structured execution result (e.g. cloud_burst_score winner & rationale) for an approval."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        result = edits_q.get_cloud_approval_result(conn, approval_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"Cloud approval {approval_id} not found")
+    return result
 
 
 @router.get("/api/cloud/ledger", response_model=CloudSpendSummaryResponse)

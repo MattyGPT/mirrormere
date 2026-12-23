@@ -26,7 +26,9 @@ from mirrormere.models import (
     AssetEditsResponse,
     AssetVariantOut,
     CloudApprovalOut,
+    CloudApprovalResultResponse,
     CloudApproveRequest,
+    CloudBurstScoreResultOut,
     CloudEstimateRequest,
     CloudEstimateResponse,
     CloudLedgerEntryOut,
@@ -2134,4 +2136,158 @@ def get_cloud_spend_summary(
         total_calls=int(counts["total_calls"]),
         blocked_calls=int(counts["blocked_calls"]),
         entries=entries,
+    )
+
+
+def get_cloud_approval_result(
+    conn: sqlite3.Connection,
+    approval_id: int,
+) -> CloudApprovalResultResponse | None:
+    """Return execution status and structured result (e.g. cloud_burst_score winner & rationale) for an approval."""
+    ap_row = conn.execute(
+        """
+        SELECT id, operation_type, provider, model_id, asset_ids_json, status
+        FROM ai_approvals
+        WHERE id = ?
+        """,
+        (int(approval_id),),
+    ).fetchone()
+    if ap_row is None:
+        return None
+
+    operation_type = str(ap_row["operation_type"])
+    provider = normalize_cloud_provider(str(ap_row["provider"] or "gemini"))
+    model_id = str(ap_row["model_id"])
+    ap_status = str(ap_row["status"])
+
+    approved_asset_ids: list[int] = []
+    if ap_row["asset_ids_json"]:
+        try:
+            parsed_ids = json.loads(str(ap_row["asset_ids_json"]))
+            if isinstance(parsed_ids, list):
+                approved_asset_ids = [int(x) for x in parsed_ids]
+        except (ValueError, TypeError, json.JSONDecodeError):
+            approved_asset_ids = []
+
+    job_row = conn.execute(
+        """
+        SELECT id, status, payload_json, error_code, last_error
+        FROM jobs
+        WHERE approval_id = ?
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (int(approval_id),),
+    ).fetchone()
+
+    payload: dict[str, Any] = {}
+    if job_row is not None and job_row["payload_json"]:
+        try:
+            parsed_p = json.loads(str(job_row["payload_json"]))
+            if isinstance(parsed_p, dict):
+                payload = parsed_p
+        except json.JSONDecodeError:
+            payload = {}
+
+    status: Literal["pending", "running", "succeeded", "failed"]
+    error: str | None = None
+
+    if job_row is not None:
+        jstatus = str(job_row["status"])
+        if jstatus == "succeeded":
+            status = "succeeded"
+        elif jstatus in ("failed", "dead_letter", "cancelled"):
+            status = "failed"
+            raw_err = job_row["last_error"] or job_row["error_code"]
+            error = str(raw_err) if raw_err else f"Cloud job {jstatus}"
+        elif jstatus in ("leased", "running"):
+            status = "running"
+        else:
+            if ap_status in ("expired", "rejected"):
+                status = "failed"
+                error = f"Cloud approval {ap_status}"
+            elif ap_status == "consumed" and "cloud_result" in payload:
+                status = "succeeded"
+            else:
+                status = "pending"
+    else:
+        if ap_status == "consumed":
+            status = "succeeded"
+        elif ap_status in ("expired", "rejected"):
+            status = "failed"
+            error = f"Cloud approval {ap_status}"
+        else:
+            status = "pending"
+
+    result_obj: CloudBurstScoreResultOut | dict[str, Any] | None = None
+    if status == "succeeded":
+        raw_result = payload.get("cloud_result")
+        if isinstance(raw_result, dict):
+            if operation_type == "cloud_burst_score":
+                result_obj = CloudBurstScoreResultOut.model_validate(
+                    {
+                        "best_asset_id": raw_result["best_asset_id"],
+                        "rationale": str(raw_result.get("rationale") or ""),
+                        "ranking": raw_result.get("ranking") or [],
+                        "asset_ids": raw_result.get("asset_ids") or approved_asset_ids,
+                        "model_id": str(raw_result.get("model_id") or model_id),
+                        "provider": str(raw_result.get("provider") or provider),
+                        "burst_group_id": raw_result.get("burst_group_id"),
+                    }
+                )
+            else:
+                result_obj = raw_result
+        elif operation_type == "cloud_burst_score":
+            # Fallback for legacy approvals completed before cloud_result was stored on jobs.payload_json
+            ledger_row = conn.execute(
+                """
+                SELECT asset_id FROM ai_usage_ledger
+                WHERE approval_id = ? AND status = 'succeeded'
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (int(approval_id),),
+            ).fetchone()
+            best_id: int | None = (
+                int(ledger_row["asset_id"])
+                if ledger_row is not None and ledger_row["asset_id"] is not None
+                else None
+            )
+            bg_id_raw = payload.get("burst_group_id")
+            bg_id = int(bg_id_raw) if bg_id_raw is not None else None
+            rationale_text = "Selected by AI as the best shot"
+            if bg_id is None and best_id is not None:
+                arow = conn.execute(
+                    "SELECT burst_group_id FROM assets WHERE id = ?",
+                    (best_id,),
+                ).fetchone()
+                if arow is not None and arow["burst_group_id"] is not None:
+                    bg_id = int(arow["burst_group_id"])
+            if bg_id is not None:
+                bg_row = conn.execute(
+                    "SELECT best_asset_id, gemini_rationale FROM burst_groups WHERE id = ?",
+                    (bg_id,),
+                ).fetchone()
+                if bg_row is not None:
+                    if best_id is None and bg_row["best_asset_id"] is not None:
+                        best_id = int(bg_row["best_asset_id"])
+                    if bg_row["gemini_rationale"]:
+                        rationale_text = str(bg_row["gemini_rationale"])
+            if best_id is not None:
+                result_obj = CloudBurstScoreResultOut(
+                    best_asset_id=best_id,
+                    rationale=rationale_text,
+                    ranking=[],
+                    asset_ids=approved_asset_ids,
+                    model_id=model_id,
+                    provider=provider,
+                    burst_group_id=bg_id,
+                )
+
+    return CloudApprovalResultResponse(
+        approval_id=int(ap_row["id"]),
+        operation_type=operation_type,
+        status=status,
+        error=error,
+        result=result_obj,
     )

@@ -24,6 +24,7 @@ import {
   Images,
   Info,
   Layers,
+  Loader2,
   Lock,
   MapPin,
   Mic,
@@ -60,6 +61,7 @@ import {
   type AssetVariantOut,
   type BurstFrameItem,
   type BurstGroupDetail,
+  type CloudBurstScoreResult,
   type CloudProvider,
   type CollectionOut,
   DEFAULT_PARAMETRIC_RECIPE,
@@ -77,6 +79,7 @@ import {
   type VideoTranscriptSegmentOut,
 } from '../api/types';
 import { BeforeAfterSlider } from '../components/BeforeAfterSlider';
+import { BestShotReviewModal } from '../components/BestShotReviewModal';
 import type {
   CloudApprovalLaunch,
   CloudApprovalResult,
@@ -372,6 +375,12 @@ export function LoupeView({
   const [fetchedBurst, setFetchedBurst] = useState<BurstGroupDetail | null>(null);
   const [activeBurstFrameId, setActiveBurstFrameId] = useState<number | null>(null);
   const [pickingWinner, setPickingWinner] = useState(false);
+  const [scoringBurstApprovalId, setScoringBurstApprovalId] = useState<number | null>(null);
+  const [bestShotModalState, setBestShotModalState] = useState<{
+    open: boolean;
+    approvalId: number | null;
+    initialResult: CloudBurstScoreResult | null;
+  }>({ open: false, approvalId: null, initialResult: null });
   const [collectionMenuOpen, setCollectionMenuOpen] = useState(false);
   const [collectedNotice, setCollectedNotice] = useState<string | null>(null);
 
@@ -490,7 +499,9 @@ export function LoupeView({
   const [tasteError, setTasteError] = useState<string | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
 
-  const activeBurst = externalBurstDetail ?? fetchedBurst;
+  const activeBurst = fetchedBurst ?? externalBurstDetail;
+  const burstAiRationale =
+    activeBurst?.group.gemini_rationale ?? detail?.burst_group?.gemini_rationale ?? null;
   const activeBurstFrame: BurstFrameItem | null =
     activeBurst && activeBurstFrameId !== null
       ? (activeBurst.frames.find((f) => f.id === activeBurstFrameId) ?? null)
@@ -2630,21 +2641,75 @@ export function LoupeView({
                 })}
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
+                {burstAiRationale && (
+                  <button
+                    type="button"
+                    data-testid="burst-ai-rationale-pill"
+                    onClick={() => {
+                      const bestId =
+                        activeBurst.group.best_asset_id ??
+                        activeBurst.frames.find((f) => f.is_best)?.id ??
+                        activeBurst.frames[0]!.id;
+                      setBestShotModalState({
+                        open: true,
+                        approvalId: null,
+                        initialResult: {
+                          best_asset_id: bestId,
+                          rationale: burstAiRationale,
+                          ranking: [],
+                          asset_ids: activeBurst.frames.map((f) => f.id),
+                          model_id: '',
+                          provider: cloudProvider,
+                          burst_group_id: activeBurst.group.id,
+                        },
+                      });
+                    }}
+                    title={burstAiRationale}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border border-emerald-400/55 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 mm-radius"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>AI Pick · Why?</span>
+                  </button>
+                )}
+
                 {onOpenCloudApproval && (
                   <button
                     type="button"
+                    data-testid="burst-pick-best-cloud-btn"
+                    disabled={scoringBurstApprovalId !== null}
                     onClick={() =>
                       onOpenCloudApproval({
                         operationType: 'cloud_burst_score',
                         assets: activeBurst.frames,
                         burstGroupId: activeBurst.group.id,
+                        bestShotContext: {
+                          source: 'loupe',
+                          handlesBestShotReview: true,
+                        },
+                        onCompleted: (approval) => {
+                          setScoringBurstApprovalId(approval.approval_id);
+                          setBestShotModalState({
+                            open: true,
+                            approvalId: approval.approval_id,
+                            initialResult: null,
+                          });
+                        },
                       })
                     }
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 mm-radius"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 disabled:opacity-60 mm-radius"
                   >
-                    <Cloud className="w-3.5 h-3.5" />
-                    <span>Pick Best Shot with {providerDisplayName}</span>
+                    {scoringBurstApprovalId !== null ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Scoring burst with AI…</span>
+                      </>
+                    ) : (
+                      <>
+                        <Cloud className="w-3.5 h-3.5" />
+                        <span>Pick Best Shot with {providerDisplayName}</span>
+                      </>
+                    )}
                   </button>
                 )}
 
@@ -4518,6 +4583,91 @@ export function LoupeView({
         onSaved={handleVersionSaved}
         onClose={() => setSaveVersionModalOpen(false)}
       />
+      {activeBurst && (
+        <BestShotReviewModal
+          open={bestShotModalState.open}
+          approvalId={bestShotModalState.approvalId}
+          assets={activeBurst.frames}
+          burstGroupId={activeBurst.group.id}
+          initialResult={bestShotModalState.initialResult}
+          sourceContext="loupe"
+          onClose={() => {
+            setBestShotModalState((prev) => ({ ...prev, open: false }));
+            setScoringBurstApprovalId(null);
+          }}
+          onResultReady={(res) => {
+            setScoringBurstApprovalId(null);
+            const targetBgId = res.burst_group_id ?? activeBurst.group.id;
+            void apiClient
+              .getBurstGroup(targetBgId)
+              .then((updated) => {
+                setFetchedBurst(updated);
+                onBurstUpdated?.(updated);
+              })
+              .catch(() => {
+                setFetchedBurst({
+                  group: {
+                    ...activeBurst.group,
+                    best_asset_id: res.best_asset_id,
+                    selection_source: 'gemini_burst_score',
+                    gemini_rationale: res.rationale,
+                  },
+                  frames: activeBurst.frames.map((f) => ({
+                    ...f,
+                    is_best: f.id === res.best_asset_id,
+                  })),
+                });
+              });
+          }}
+          onOpenWinnerInLoupe={(winner) => {
+            setActiveBurstFrameId(winner.id);
+          }}
+          onAssetsPatched={(ids, patch) => {
+            if (!patch.flag) return;
+            const idSet = new Set(ids);
+            setFetchedBurst((prev) => {
+              const base = prev ?? activeBurst;
+              if (!base) return prev;
+              return {
+                ...base,
+                frames: base.frames.map((f) =>
+                  idSet.has(f.id) ? { ...f, flag: patch.flag! } : f,
+                ),
+              };
+            });
+            if (idSet.has(asset.id)) {
+              onFlag(patch.flag);
+            }
+          }}
+          onSynthesizeBest={
+            onOpenCloudApproval
+              ? (winner, allShots, bgId) => {
+                  const ordered = [
+                    winner,
+                    ...allShots.filter((s) => s.id !== winner.id),
+                  ].slice(0, 6);
+                  onOpenCloudApproval({
+                    operationType: 'cloud_synthesize_best',
+                    assets: ordered,
+                    baseAssetId: winner.id,
+                    burstGroupId: bgId ?? activeBurst.group.id,
+                    syncExecute: true,
+                    onCompleted: (approval) => {
+                      if (approval.variant_id && approval.variant_url) {
+                        setSelectedVariantId(approval.variant_id);
+                        setCompareMode('split');
+                        void apiClient
+                          .getAssetEdits(summary.id)
+                          .then(setEditsData)
+                          .catch(() => {});
+                      }
+                    },
+                  });
+                }
+              : undefined
+          }
+        />
+      )}
       {!onFindSimilar && (
         <SimilarPhotosModal
           open={localSimilarOpen}

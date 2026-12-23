@@ -621,7 +621,7 @@ def get_burst_group_detail(
     bg = conn.execute(
         """
         SELECT id, best_asset_id, representative_asset_id, frame_count,
-               started_at_utc, ended_at_utc
+               started_at_utc, ended_at_utc, selection_source, gemini_rationale
         FROM burst_groups
         WHERE id = ?
         """,
@@ -708,6 +708,8 @@ def get_burst_group_detail(
         captured_start_utc=str(bg["started_at_utc"]),
         captured_end_utc=str(bg["ended_at_utc"]),
         cover_micro_url=cover_url,
+        selection_source=str(bg["selection_source"]) if bg["selection_source"] else None,
+        gemini_rationale=str(bg["gemini_rationale"]) if bg["gemini_rationale"] else None,
     )
     return BurstGroupDetail(group=group_out, frames=frames)
 

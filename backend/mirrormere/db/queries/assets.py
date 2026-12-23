@@ -19,6 +19,7 @@ from mirrormere.models import (
     AssetSummary,
     AssetUpdateRequest,
     AssetVlmOut,
+    BurstGroupOut,
     TimelineBucket,
 )
 
@@ -366,6 +367,12 @@ def list_assets(
             a.duration_ms,
             a.burst_group_id,
             COALESCE(bg.frame_count, 1) AS burst_count,
+            bg.best_asset_id AS bg_best_asset_id,
+            bg.representative_asset_id AS bg_representative_asset_id,
+            bg.started_at_utc AS bg_started_at_utc,
+            bg.ended_at_utc AS bg_ended_at_utc,
+            bg.selection_source AS bg_selection_source,
+            bg.gemini_rationale AS bg_gemini_rationale,
             a.sharpness_score,
             a.file_size,
             a.aesthetic_score,
@@ -479,6 +486,12 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
             a.duration_ms,
             a.burst_group_id,
             COALESCE(bg.frame_count, 1) AS burst_count,
+            bg.best_asset_id AS bg_best_asset_id,
+            bg.representative_asset_id AS bg_representative_asset_id,
+            bg.started_at_utc AS bg_started_at_utc,
+            bg.ended_at_utc AS bg_ended_at_utc,
+            bg.selection_source AS bg_selection_source,
+            bg.gemini_rationale AS bg_gemini_rationale,
             a.sharpness_score,
             a.file_size,
             a.aesthetic_score,
@@ -681,6 +694,25 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
 
     has_blinking_face = any(f.is_blinking for f in asset_faces)
 
+    burst_group: BurstGroupOut | None = None
+    if row["burst_group_id"] is not None:
+        bg_best_raw = (
+            row["bg_best_asset_id"]
+            if row["bg_best_asset_id"] is not None
+            else row["bg_representative_asset_id"]
+        )
+        bg_best_int = int(bg_best_raw) if bg_best_raw is not None else None
+        burst_group = BurstGroupOut(
+            id=int(row["burst_group_id"]),
+            best_asset_id=bg_best_int,
+            frame_count=int(row["burst_count"]),
+            captured_start_utc=str(row["bg_started_at_utc"] or row["captured_at_utc"]),
+            captured_end_utc=str(row["bg_ended_at_utc"] or row["captured_at_utc"]),
+            cover_micro_url=f"/media/proxy/{bg_best_int}/micro_320" if bg_best_int is not None else None,
+            selection_source=str(row["bg_selection_source"]) if row["bg_selection_source"] else None,
+            gemini_rationale=str(row["bg_gemini_rationale"]) if row["bg_gemini_rationale"] else None,
+        )
+
     return AssetDetail(
         id=asset_id,
         library_id=int(row["library_id"]),
@@ -741,6 +773,7 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
         ocr_blocks=ocr_blocks,
         video_intelligence=video_intelligence,
         available_masks=available_masks,
+        burst_group=burst_group,
     )
 
 

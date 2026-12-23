@@ -18,6 +18,7 @@ import type {
   TimelineBucket,
 } from './api/types';
 import { AskDrawer } from './components/AskDrawer';
+import { BestShotReviewModal } from './components/BestShotReviewModal';
 import {
   type CloudApprovalLaunch,
   CloudApprovalModal,
@@ -169,6 +170,14 @@ function MirrormereShell() {
   const [compareMode, setCompareMode] = useState<'original' | 'variant' | 'split'>('original');
   const [cloudApprovalLaunch, setCloudApprovalLaunch] = useState<CloudApprovalLaunch | null>(null);
   const [lastCloudApproval, setLastCloudApproval] = useState<CloudApprovalResult | null>(null);
+  const [bestShotReview, setBestShotReview] = useState<{
+    approvalId: number;
+    assets: AssetSummary[];
+    burstGroupId?: number | null;
+    sourceContext?: 'loupe' | 'inbox' | 'timeline' | 'folders' | 'duplicates';
+    onStageOthersForTrash?: (otherAssetIds: number[], winnerAssetId: number) => void;
+    onAssetsPatched?: (assetIds: number[], patch: { flag?: AssetFlag }) => void;
+  } | null>(null);
   const [playToggleSeq, setPlayToggleSeq] = useState(0);
   const [burstStepSignal, setBurstStepSignal] = useState<{ dir: -1 | 1; seq: number } | null>(null);
   const [burstPickSignal, setBurstPickSignal] = useState(0);
@@ -726,6 +735,7 @@ function MirrormereShell() {
     : settingsOpen ||
         shareModalState.open ||
         cloudApprovalLaunch !== null ||
+        bestShotReview !== null ||
         briefingOpen ||
         bulkXmpAssetIds !== null
       ? 'settings'
@@ -903,6 +913,8 @@ function MirrormereShell() {
         setSimilarTargetAsset(null);
       } else if (cloudApprovalLaunch !== null) {
         setCloudApprovalLaunch(null);
+      } else if (bestShotReview !== null) {
+        setBestShotReview(null);
       } else if (briefingOpen) {
         setBriefingOpen(false);
       } else if (askOpen) {
@@ -1166,6 +1178,7 @@ function MirrormereShell() {
               onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
               onBulkRetag={handleBulkRetag}
               onShareAssets={openShareModal}
+              onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
               onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
               initialScrollTop={timelineScrollTopRef.current}
               onScrollTopChange={(scrollTop) => {
@@ -1186,6 +1199,7 @@ function MirrormereShell() {
             onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
             onBulkRetag={handleBulkRetag}
             onShareAssets={openShareModal}
+            onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
           />
         )}
 
@@ -1200,6 +1214,7 @@ function MirrormereShell() {
               handleOpenLoupeWithAssets(targetList, idx);
             }}
             onShareAssets={openShareModal}
+            onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
             onLibraryChanged={() => {
               void refreshLibraries();
               void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
@@ -1565,6 +1580,57 @@ function MirrormereShell() {
         onApproved={(approved) => {
           setLastCloudApproval(approved);
           void refreshPipeline();
+          if (approved.operation_type === 'cloud_burst_score') {
+            const currentLaunch = cloudApprovalLaunch;
+            setCloudApprovalLaunch(null);
+            if (currentLaunch && !currentLaunch.bestShotContext?.handlesBestShotReview) {
+              setBestShotReview({
+                approvalId: approved.approval_id,
+                assets: currentLaunch.assets,
+                burstGroupId: currentLaunch.burstGroupId ?? null,
+                sourceContext: currentLaunch.bestShotContext?.source,
+                onStageOthersForTrash: currentLaunch.bestShotContext?.onStageOthersForTrash,
+                onAssetsPatched: currentLaunch.bestShotContext?.onAssetsPatched,
+              });
+            }
+          }
+        }}
+      />
+
+      <BestShotReviewModal
+        open={bestShotReview !== null}
+        approvalId={bestShotReview?.approvalId ?? null}
+        assets={bestShotReview?.assets ?? []}
+        burstGroupId={bestShotReview?.burstGroupId ?? null}
+        sourceContext={bestShotReview?.sourceContext}
+        onClose={() => setBestShotReview(null)}
+        onOpenWinnerInLoupe={(winner, allShots) => {
+          const ordered = allShots.length > 0 ? allShots : [winner];
+          const winnerIdx = Math.max(
+            0,
+            ordered.findIndex((a) => a.id === winner.id),
+          );
+          handleOpenLoupeWithAssets(ordered, winnerIdx);
+        }}
+        onAssetsPatched={(ids, patch) => {
+          applyAssetsPatchLocal(ids, patch);
+          bestShotReview?.onAssetsPatched?.(ids, patch);
+        }}
+        onStageOthersForTrash={(otherIds, winnerId) => {
+          bestShotReview?.onStageOthersForTrash?.(otherIds, winnerId);
+        }}
+        onSynthesizeBest={(winner, allShots, bgId) => {
+          const ordered = [
+            winner,
+            ...allShots.filter((s) => s.id !== winner.id),
+          ].slice(0, 6);
+          setCloudApprovalLaunch({
+            operationType: 'cloud_synthesize_best',
+            assets: ordered,
+            baseAssetId: winner.id,
+            burstGroupId: bgId ?? undefined,
+            syncExecute: true,
+          });
         }}
       />
 

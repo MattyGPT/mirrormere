@@ -180,6 +180,7 @@ export interface AssetDetail extends AssetSummary {
   ocr_blocks?: OcrBlockOut[];
   video_intelligence?: VideoIntelligenceOut | null;
   available_masks?: AssetMaskOut[];
+  burst_group?: BurstGroupOut | null;
 }
 
 export interface AssetPatchRequest {
@@ -394,6 +395,8 @@ export interface BurstGroupOut {
   captured_start_utc: string | null;
   captured_end_utc: string | null;
   cover_micro_url?: string | null;
+  selection_source?: string | null;
+  gemini_rationale?: string | null;
 }
 
 export interface BurstFrameItem extends AssetSummary {
@@ -982,6 +985,30 @@ export interface CloudApprovalOut {
   enqueued_count?: number;
   variant_id?: number | null;
   variant_url?: string | null;
+}
+
+export interface CloudBurstScoreRankingItem {
+  asset_id: number;
+  score?: number | null;
+  notes?: string | null;
+}
+
+export interface CloudBurstScoreResult {
+  best_asset_id: number;
+  rationale: string;
+  ranking?: CloudBurstScoreRankingItem[];
+  asset_ids: number[];
+  model_id: string;
+  provider: CloudProvider | string;
+  burst_group_id?: number | null;
+}
+
+export interface CloudApprovalResultResponse {
+  approval_id: number;
+  operation_type: CloudOperationType | string;
+  status: 'pending' | 'running' | 'succeeded' | 'failed';
+  error?: string | null;
+  result?: CloudBurstScoreResult | null;
 }
 
 export interface CloudModelsRefreshRequest {

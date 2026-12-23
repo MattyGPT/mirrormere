@@ -34,6 +34,7 @@ import type {
   SearchMode,
   TimelineBucket,
 } from '../api/types';
+import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
 import {
   type ActiveHybridSearch,
   EMPTY_HYBRID_SEARCH,
@@ -96,6 +97,7 @@ export interface TimelineViewProps {
   onBulkExportXmp?: (assetIds: number[]) => void;
   onBulkRetag?: (assetIds: number[]) => Promise<void> | void;
   onShareAssets?: (assetIds: number[], title?: string) => void;
+  onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
   onFindSimilar?: (asset: AssetSummary) => void;
   initialScrollTop?: number;
   onScrollTopChange?: (scrollTop: number) => void;
@@ -255,6 +257,7 @@ export function TimelineView({
   onBulkExportXmp,
   onBulkRetag,
   onShareAssets,
+  onOpenCloudApproval,
   onFindSimilar,
   initialScrollTop,
   onScrollTopChange,
@@ -1834,6 +1837,32 @@ export function TimelineView({
                 </div>
               )}
             </div>
+
+            {/* Pick Best Shot (2-12 selected photos) */}
+            {onOpenCloudApproval && selectedIds.size >= 2 && selectedIds.size <= 12 && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="timeline-pick-best-shot-btn"
+                onClick={() => {
+                  const selectedAssets = assets.filter((a) => selectedIds.has(a.id));
+                  if (selectedAssets.length < 2) return;
+                  onOpenCloudApproval({
+                    operationType: 'cloud_burst_score',
+                    assets: selectedAssets,
+                    bestShotContext: {
+                      source: 'timeline',
+                      onAssetsPatched,
+                    },
+                  });
+                }}
+                title="Ask Cloud AI to compare these selected photos and pick the best shot"
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-amber-400/55 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>Pick Best Shot</span>
+              </button>
+            )}
 
             {/* Share Selected */}
             {onShareAssets && (

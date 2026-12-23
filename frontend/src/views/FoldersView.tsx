@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Search,
   Share2,
+  Sparkles,
   Star,
   X,
 } from 'lucide-react';
@@ -30,6 +31,7 @@ import {
   type LibraryFolderRoot,
 } from '../api/folders';
 import type { AssetFlag, AssetSummary, CollectionOut } from '../api/types';
+import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
 
 export interface FoldersViewProps {
   onOpenAsset?: (asset: AssetSummary, loadedAssets: AssetSummary[]) => void;
@@ -42,6 +44,7 @@ export interface FoldersViewProps {
   onBulkExportXmp?: (assetIds: number[]) => void;
   onBulkRetag?: (assetIds: number[]) => Promise<void> | void;
   onShareAssets?: (assetIds: number[], title?: string) => void;
+  onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
 }
 
 interface FolderSelection {
@@ -201,6 +204,7 @@ export function FoldersView({
   onBulkExportXmp,
   onBulkRetag,
   onShareAssets,
+  onOpenCloudApproval,
 }: FoldersViewProps) {
   const [libraries, setLibraries] = useState<LibraryFolderRoot[]>([]);
   const [loadingTree, setLoadingTree] = useState(true);
@@ -1472,6 +1476,39 @@ export function FoldersView({
                 </div>
               )}
             </div>
+
+            {onOpenCloudApproval && selectedIds.size >= 2 && selectedIds.size <= 12 && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="folders-pick-best-shot-btn"
+                onClick={() => {
+                  const selectedAssets = assets.filter((a) => selectedIds.has(a.id));
+                  if (selectedAssets.length < 2) return;
+                  onOpenCloudApproval({
+                    operationType: 'cloud_burst_score',
+                    assets: selectedAssets,
+                    bestShotContext: {
+                      source: 'folders',
+                      onAssetsPatched: (ids, patch) => {
+                        if (!patch.flag) return;
+                        const idSet = new Set(ids);
+                        setAssets((prev) =>
+                          prev.map((a) =>
+                            idSet.has(a.id) ? { ...a, flag: patch.flag! } : a,
+                          ),
+                        );
+                      },
+                    },
+                  });
+                }}
+                title="Ask Cloud AI to compare these selected photos and pick the best shot"
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-amber-400/55 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>Pick Best Shot</span>
+              </button>
+            )}
 
             {onShareAssets && (
               <button
