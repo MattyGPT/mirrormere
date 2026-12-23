@@ -232,4 +232,14 @@ describe('useVimRouter', () => {
     expect(cbs.onBurstNext).toHaveBeenCalledTimes(1);
     expect(cbs.onBurstPickWinner).toHaveBeenCalledTimes(1);
   });
+
+  it('does not swallow rating, flagging, or grid navigation keys when callbacks are omitted', () => {
+    render(<RouterHarness mode="grid" callbacks={{}} />);
+
+    for (const key of ['0', '5', 'p', 'x', 'u', 'Enter', 'h', 'j', 'k', 'l']) {
+      const ev = new KeyboardEvent('keydown', { key, cancelable: true });
+      window.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+    }
+  });
 });

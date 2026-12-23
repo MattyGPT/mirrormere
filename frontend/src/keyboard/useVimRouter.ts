@@ -253,25 +253,33 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
 
       // Rating 0..5
       if (key >= '0' && key <= '5') {
-        event.preventDefault();
-        cb.onRate?.(Number(key));
+        if (cb.onRate) {
+          event.preventDefault();
+          cb.onRate(Number(key));
+        }
         return;
       }
 
       // Flagging p / x / u
       if (key === 'p') {
-        event.preventDefault();
-        cb.onFlag?.('pick');
+        if (cb.onFlag) {
+          event.preventDefault();
+          cb.onFlag('pick');
+        }
         return;
       }
       if (key === 'x') {
-        event.preventDefault();
-        cb.onFlag?.('reject');
+        if (cb.onFlag) {
+          event.preventDefault();
+          cb.onFlag('reject');
+        }
         return;
       }
       if (key === 'u') {
-        event.preventDefault();
-        cb.onFlag?.('none');
+        if (cb.onFlag) {
+          event.preventDefault();
+          cb.onFlag('none');
+        }
         return;
       }
 
@@ -279,35 +287,49 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         switch (key) {
           case 'h':
           case 'ArrowLeft':
-            event.preventDefault();
-            cb.onMoveLeft?.();
+            if (cb.onMoveLeft) {
+              event.preventDefault();
+              cb.onMoveLeft();
+            }
             return;
           case 'l':
           case 'ArrowRight':
-            event.preventDefault();
-            cb.onMoveRight?.();
+            if (cb.onMoveRight) {
+              event.preventDefault();
+              cb.onMoveRight();
+            }
             return;
           case 'j':
           case 'ArrowDown':
-            event.preventDefault();
-            cb.onMoveDown?.();
+            if (cb.onMoveDown) {
+              event.preventDefault();
+              cb.onMoveDown();
+            }
             return;
           case 'k':
           case 'ArrowUp':
-            event.preventDefault();
-            cb.onMoveUp?.();
+            if (cb.onMoveUp) {
+              event.preventDefault();
+              cb.onMoveUp();
+            }
             return;
           case 'G':
-            event.preventDefault();
-            cb.onJumpBottom?.();
+            if (cb.onJumpBottom) {
+              event.preventDefault();
+              cb.onJumpBottom();
+            }
             return;
           case 'Enter':
-            event.preventDefault();
-            cb.onOpenLoupe?.();
+            if (cb.onOpenLoupe) {
+              event.preventDefault();
+              cb.onOpenLoupe();
+            }
             return;
           case '/':
-            event.preventDefault();
-            cb.onFocusSearch?.();
+            if (cb.onFocusSearch) {
+              event.preventDefault();
+              cb.onFocusSearch();
+            }
             return;
           default:
             return;

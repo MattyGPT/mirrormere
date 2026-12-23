@@ -21,13 +21,21 @@ import type {
   MapClustersResponse,
 } from '../api/types';
 
-interface MapViewProps {
+export interface MapFocusTarget {
+  lat: number;
+  lon: number;
+  assetId?: number;
+}
+
+export interface MapViewProps {
   libraries: Library[];
   offlineMode: boolean;
   mapOnlineTiles: boolean;
   onFilterByBbox: (bbox: string) => void;
   onOpenLoupeWithAssets: (assets: AssetSummary[], index: number) => void;
   onSavedSmartCollection?: () => void;
+  initialFocus?: MapFocusTarget | null;
+  onConsumedInitialFocus?: () => void;
 }
 
 interface ViewportSize {
@@ -168,14 +176,32 @@ export function MapView({
   onFilterByBbox,
   onOpenLoupeWithAssets,
   onSavedSmartCollection,
+  initialFocus = null,
+  onConsumedInitialFocus,
 }: MapViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [viewport, setViewport] = useState<ViewportSize>({ width: 1000, height: 600 });
 
   // Camera state
-  const [centerLat, setCenterLat] = useState<number>(20);
-  const [centerLon, setCenterLon] = useState<number>(0);
-  const [zoom, setZoom] = useState<number>(2);
+  const [centerLat, setCenterLat] = useState<number>(() =>
+    initialFocus ? clamp(initialFocus.lat, -MAX_MERCATOR_LAT, MAX_MERCATOR_LAT) : 20,
+  );
+  const [centerLon, setCenterLon] = useState<number>(() =>
+    initialFocus ? clamp(initialFocus.lon, -180, 180) : 0,
+  );
+  const [zoom, setZoom] = useState<number>(() => (initialFocus ? 11 : 2));
+  const [focusedPin, setFocusedPin] = useState<MapFocusTarget | null>(initialFocus);
+  const consumedFocusRef = useRef<MapFocusTarget | null>(null);
+
+  useEffect(() => {
+    if (!initialFocus || consumedFocusRef.current === initialFocus) return;
+    consumedFocusRef.current = initialFocus;
+    setCenterLat(clamp(initialFocus.lat, -MAX_MERCATOR_LAT, MAX_MERCATOR_LAT));
+    setCenterLon(clamp(initialFocus.lon, -180, 180));
+    setZoom(11);
+    setFocusedPin(initialFocus);
+    onConsumedInitialFocus?.();
+  }, [initialFocus, onConsumedInitialFocus]);
 
   // Filters
   const [libraryId, setLibraryId] = useState<number | null>(null);
@@ -518,6 +544,7 @@ export function MapView({
     setCenterLon(0);
     setZoom(2);
     setSelectedBbox(null);
+    setFocusedPin(null);
   };
 
   const clusters = clusterData?.clusters ?? [];
@@ -849,6 +876,26 @@ export function MapView({
 
         {/* Thumbnail-Circle Cluster & Pin Markers */}
         <div className="absolute inset-0 pointer-events-none">
+          {focusedPin && (() => {
+            const { x, y } = latLonToPx(focusedPin.lat, focusedPin.lon);
+            if (x < -40 || x > viewport.width + 40 || y < -40 || y > viewport.height + 40) {
+              return null;
+            }
+            return (
+              <div
+                data-testid="map-focused-pin"
+                style={{
+                  left: `${x}px`,
+                  top: `${y}px`,
+                  transform: 'translate(-50%, -50%)',
+                }}
+                className="absolute z-15 pointer-events-none flex items-center justify-center"
+              >
+                <span className="w-10 h-10 rounded-full border-2 border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 animate-ping absolute" />
+                <span className="w-3.5 h-3.5 rounded-full border-2 border-white bg-[var(--mm-accent)] shadow-lg" />
+              </div>
+            );
+          })()}
           {clusters.map((cluster) => {
             const { x, y } = latLonToPx(cluster.lat, cluster.lon);
             if (x < -80 || x > viewport.width + 80 || y < -80 || y > viewport.height + 80) {

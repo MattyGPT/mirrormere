@@ -3,7 +3,9 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  FileCode2,
   Film,
+  Flag,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -17,6 +19,7 @@ import {
   Star,
   X,
 } from 'lucide-react';
+import { apiClient } from '../api/client';
 import {
   folderCoverUrl,
   type FolderNode,
@@ -25,12 +28,18 @@ import {
   getFolderTree,
   type LibraryFolderRoot,
 } from '../api/folders';
-import type { AssetSummary } from '../api/types';
+import type { AssetFlag, AssetSummary, CollectionOut } from '../api/types';
 
 export interface FoldersViewProps {
   onOpenAsset?: (asset: AssetSummary, loadedAssets: AssetSummary[]) => void;
   onOpenLoupeWithAssets?: (assets: AssetSummary[], index: number) => void;
   onOpenSettings?: (tab?: number) => void;
+  initialLibraryId?: number | null;
+  initialFolderPath?: string | null;
+  onConsumedInitialFolder?: () => void;
+  manualCollections?: CollectionOut[];
+  onBulkExportXmp?: (assetIds: number[]) => void;
+  onBulkRetag?: (assetIds: number[]) => Promise<void> | void;
 }
 
 interface FolderSelection {
@@ -144,10 +153,51 @@ function isAbortError(err: unknown): boolean {
   return err instanceof DOMException && err.name === 'AbortError';
 }
 
+function normalizeFolderPath(raw: string | null | undefined): string {
+  if (!raw) return '';
+  return raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+function estimateGridColumns(gridEl: HTMLElement | null): number {
+  if (gridEl && gridEl.children.length > 1) {
+    const firstRect = (gridEl.children[0] as HTMLElement).getBoundingClientRect();
+    if (firstRect.width > 0) {
+      let cols = 1;
+      for (let i = 1; i < gridEl.children.length; i += 1) {
+        const rect = (gridEl.children[i] as HTMLElement).getBoundingClientRect();
+        if (Math.abs(rect.top - firstRect.top) < 4) {
+          cols += 1;
+        } else {
+          break;
+        }
+      }
+      if (cols >= 1) return cols;
+    }
+  }
+  const w = typeof window !== 'undefined' ? window.innerWidth : 1024;
+  if (w >= 1280) return 6;
+  if (w >= 1024) return 5;
+  if (w >= 768) return 4;
+  if (w >= 640) return 3;
+  return 2;
+}
+
 export function FoldersView({
   onOpenAsset,
   onOpenLoupeWithAssets,
   onOpenSettings,
+  initialLibraryId = null,
+  initialFolderPath = null,
+  onConsumedInitialFolder,
+  manualCollections = [],
+  onBulkExportXmp,
+  onBulkRetag,
 }: FoldersViewProps) {
   const [libraries, setLibraries] = useState<LibraryFolderRoot[]>([]);
   const [loadingTree, setLoadingTree] = useState(true);
@@ -169,8 +219,23 @@ export function FoldersView({
   const [loadingMore, setLoadingMore] = useState(false);
   const [assetsError, setAssetsError] = useState<string | null>(null);
 
+  // Keyboard focus & multi-select state
+  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+  const [lastClickedIndex, setLastClickedIndex] = useState<number | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
+  const [bulkCollectionOpen, setBulkCollectionOpen] = useState(false);
+  const [fetchedCollections, setFetchedCollections] = useState<CollectionOut[] | null>(null);
+
+  const gridRef = useRef<HTMLDivElement | null>(null);
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
   const assetReqIdRef = useRef(0);
+  const consumedInitialKeyRef = useRef<string | null>(null);
+  const initialLibraryIdRef = useRef(initialLibraryId);
+  const initialFolderPathRef = useRef(initialFolderPath);
+  initialLibraryIdRef.current = initialLibraryId;
+  initialFolderPathRef.current = initialFolderPath;
 
   const loadTree = useCallback(async () => {
     setLoadingTree(true);
@@ -180,15 +245,31 @@ export function FoldersView({
       const libs = res.libraries ?? [];
       setLibraries(libs);
 
+      const hasInitialTarget =
+        initialLibraryIdRef.current != null || initialFolderPathRef.current != null;
+      const targetPath = normalizeFolderPath(initialFolderPathRef.current);
+      const targetLib =
+        (initialLibraryIdRef.current != null
+          ? libs.find((l) => l.library_id === initialLibraryIdRef.current)
+          : null) ?? libs[0];
+
       setExpandedKeys((prev) => {
         const next = new Set(prev);
         for (const lib of libs) {
           next.add(nodeKey(lib.library_id, ''));
         }
+        if (hasInitialTarget && targetLib) {
+          for (const anc of ancestorPaths(targetPath)) {
+            next.add(nodeKey(targetLib.library_id, anc));
+          }
+        }
         return next;
       });
 
       setSelection((prev) => {
+        if (hasInitialTarget && targetLib) {
+          return { libraryId: targetLib.library_id, folderPath: targetPath };
+        }
         if (prev && libs.some((l) => l.library_id === prev.libraryId)) {
           return prev;
         }
@@ -367,6 +448,11 @@ export function FoldersView({
 
   const navigateToFolder = useCallback((libraryId: number, folderPath: string) => {
     setSelection({ libraryId, folderPath });
+    setFocusedIndex(null);
+    setSelectedIds(new Set());
+    setLastClickedIndex(null);
+    setBulkCollectionOpen(false);
+    setBulkFeedback(null);
     setExpandedKeys((prev) => {
       const next = new Set(prev);
       for (const anc of ancestorPaths(folderPath)) {
@@ -376,6 +462,28 @@ export function FoldersView({
     });
   }, []);
 
+  // Deep-link to exact folder (e.g. from Loupe "Show in Folders")
+  useEffect(() => {
+    if (libraries.length === 0) return;
+    if (initialLibraryId == null && initialFolderPath == null) {
+      consumedInitialKeyRef.current = null;
+      return;
+    }
+    const normalizedPath = normalizeFolderPath(initialFolderPath);
+    const key = `${initialLibraryId ?? 'any'}:${normalizedPath}`;
+    if (consumedInitialKeyRef.current === key) return;
+    consumedInitialKeyRef.current = key;
+
+    const targetLib =
+      (initialLibraryId != null
+        ? libraries.find((l) => l.library_id === initialLibraryId)
+        : null) ?? libraries[0];
+    if (!targetLib) return;
+
+    navigateToFolder(targetLib.library_id, normalizedPath);
+    onConsumedInitialFolder?.();
+  }, [libraries, initialLibraryId, initialFolderPath, navigateToFolder, onConsumedInitialFolder]);
+
   const handleOpenPhoto = useCallback(
     (asset: AssetSummary, index: number) => {
       onOpenAsset?.(asset, assets);
@@ -383,6 +491,178 @@ export function FoldersView({
     },
     [assets, onOpenAsset, onOpenLoupeWithAssets],
   );
+
+  // Keyboard grid navigation (h/j/k/l, Arrow keys, Enter, Escape)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEditableTarget(e.target)) return;
+      if (e.key === 'Escape' && selectedIds.size > 0) {
+        setSelectedIds(new Set());
+        setLastClickedIndex(null);
+        setBulkCollectionOpen(false);
+        return;
+      }
+      if (assets.length === 0) return;
+
+      const cols = estimateGridColumns(gridRef.current);
+      if (e.key === 'l' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        setFocusedIndex((prev) => (prev === null ? 0 : Math.min(assets.length - 1, prev + 1)));
+      } else if (e.key === 'h' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setFocusedIndex((prev) => (prev === null ? 0 : Math.max(0, prev - 1)));
+      } else if (e.key === 'j' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        setFocusedIndex((prev) => (prev === null ? 0 : Math.min(assets.length - 1, prev + cols)));
+      } else if (e.key === 'k' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setFocusedIndex((prev) => (prev === null ? 0 : Math.max(0, prev - cols)));
+      } else if (e.key === 'Enter' && focusedIndex !== null) {
+        const target = assets[focusedIndex];
+        if (target) {
+          e.preventDefault();
+          handleOpenPhoto(target, focusedIndex);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [assets, focusedIndex, handleOpenPhoto, selectedIds.size]);
+
+  useEffect(() => {
+    if (focusedIndex === null || !gridRef.current) return;
+    const tile = gridRef.current.children[focusedIndex] as HTMLElement | undefined;
+    if (tile && typeof tile.scrollIntoView === 'function') {
+      tile.scrollIntoView({ block: 'nearest' });
+    }
+  }, [focusedIndex]);
+
+  const toggleAssetSelected = useCallback(
+    (idx: number, shiftKey: boolean) => {
+      const target = assets[idx];
+      if (!target) return;
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (shiftKey) {
+          const anchor = lastClickedIndex ?? focusedIndex ?? idx;
+          const lo = Math.max(0, Math.min(anchor, idx));
+          const hi = Math.min(assets.length - 1, Math.max(anchor, idx));
+          for (let i = lo; i <= hi; i += 1) {
+            const a = assets[i];
+            if (a) next.add(a.id);
+          }
+        } else if (next.has(target.id)) {
+          next.delete(target.id);
+        } else {
+          next.add(target.id);
+        }
+        return next;
+      });
+      setLastClickedIndex(idx);
+      setFocusedIndex(idx);
+      setBulkFeedback(null);
+    },
+    [assets, lastClickedIndex, focusedIndex],
+  );
+
+  const bulkCollectionsList =
+    manualCollections.length > 0 ? manualCollections : (fetchedCollections ?? []);
+
+  const handleToggleBulkCollections = async () => {
+    const nextOpen = !bulkCollectionOpen;
+    setBulkCollectionOpen(nextOpen);
+    if (nextOpen && manualCollections.length === 0 && fetchedCollections === null) {
+      try {
+        const res = await apiClient.getCollections('manual');
+        setFetchedCollections(res.items ?? []);
+      } catch {
+        setFetchedCollections([]);
+      }
+    }
+  };
+
+  const runBulkPatch = async (patch: { rating?: number; flag?: AssetFlag }, label: string) => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    setBulkFeedback(null);
+    try {
+      await Promise.all(ids.map((id) => apiClient.patchAsset(id, patch)));
+      const idSet = new Set(ids);
+      setAssets((prev) =>
+        prev.map((a) =>
+          idSet.has(a.id)
+            ? {
+                ...a,
+                ...(patch.rating !== undefined ? { rating: patch.rating } : {}),
+                ...(patch.flag !== undefined ? { flag: patch.flag } : {}),
+              }
+            : a,
+        ),
+      );
+      setBulkFeedback(`${label} (${ids.length})`);
+    } catch (err) {
+      setBulkFeedback(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const runBulkAddToCollection = async (col: CollectionOut) => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0 || bulkBusy) return;
+    setBulkCollectionOpen(false);
+    setBulkBusy(true);
+    setBulkFeedback(null);
+    try {
+      await apiClient.addCollectionItems(col.id, ids);
+      setBulkFeedback(`Added ${ids.length} to "${col.name}"`);
+    } catch (err) {
+      setBulkFeedback(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const runBulkExportXmp = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0 || bulkBusy) return;
+    if (onBulkExportXmp) {
+      onBulkExportXmp(ids);
+      return;
+    }
+    setBulkBusy(true);
+    setBulkFeedback(null);
+    try {
+      const res = await apiClient.exportXmp({ asset_ids: ids, mode: 'export_bundle' });
+      setBulkFeedback(`Exported ${res.exported_count} .xmp`);
+    } catch (err) {
+      setBulkFeedback(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const runBulkRetag = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    setBulkFeedback(null);
+    try {
+      if (onBulkRetag) {
+        await onBulkRetag(ids);
+      } else {
+        await Promise.all(ids.map((id) => apiClient.retagAssetVlm(id)));
+      }
+      setBulkFeedback(`Queued ${ids.length} for re-tag`);
+    } catch (err) {
+      setBulkFeedback(`Re-tag failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
 
   const isExpanded = (key: string): boolean =>
     expandedKeys.has(key) || autoExpandedKeys.has(key);
@@ -650,7 +930,7 @@ export function FoldersView({
       )}
 
       {/* Right Content Pane */}
-      <section className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+      <section className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden">
         {/* Top Breadcrumb & Controls Bar */}
         <header className="shrink-0 min-h-11 px-3 py-1.5 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/70 flex flex-wrap items-center justify-between gap-2 select-none">
           <div className="flex items-center gap-2 min-w-0">
@@ -855,23 +1135,47 @@ export function FoldersView({
             ) : (
               <>
                 <div
+                  ref={gridRef}
                   data-testid="folder-photo-grid"
                   className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2"
                 >
                   {assets.map((asset, idx) => {
                     const thumbSrc = asset.grid_url || asset.micro_url || folderCoverUrl(asset.id);
                     const isRejected = asset.flag === 'reject';
+                    const isMultiSelected = selectedIds.has(asset.id);
+                    const isFocused = focusedIndex === idx;
 
                     return (
-                      <button
+                      <div
                         key={asset.id}
-                        type="button"
+                        role="button"
+                        tabIndex={0}
                         data-testid={`folder-asset-tile-${asset.id}`}
-                        onClick={() => handleOpenPhoto(asset, idx)}
+                        data-focused={isFocused ? 'true' : 'false'}
+                        data-multi-selected={isMultiSelected ? 'true' : 'false'}
+                        onClick={(e) => {
+                          if (e.shiftKey) {
+                            e.preventDefault();
+                            toggleAssetSelected(idx, true);
+                            return;
+                          }
+                          if (e.ctrlKey || e.metaKey) {
+                            e.preventDefault();
+                            toggleAssetSelected(idx, false);
+                            return;
+                          }
+                          setFocusedIndex(idx);
+                          setLastClickedIndex(idx);
+                          handleOpenPhoto(asset, idx);
+                        }}
                         style={{ backgroundColor: placeholderBg(asset.blurhash_or_color) }}
-                        className={`group relative aspect-square overflow-hidden mm-radius text-left cursor-pointer border border-[var(--mm-border)]/60 hover:border-[var(--mm-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--mm-accent)] transition-[border-color,opacity] ${
-                          isRejected ? 'opacity-45' : 'opacity-100'
-                        }`}
+                        className={`group relative aspect-square overflow-hidden mm-radius text-left cursor-pointer border focus:outline-none transition-[border-color,opacity] ${
+                          isMultiSelected
+                            ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)] z-10'
+                            : isFocused
+                              ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)]/75 z-10'
+                              : 'border-[var(--mm-border)]/60 hover:border-[var(--mm-accent)]'
+                        } ${isRejected ? 'opacity-45' : 'opacity-100'}`}
                       >
                         <img
                           src={thumbSrc}
@@ -881,8 +1185,29 @@ export function FoldersView({
                           className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
                         />
 
-                        {/* Top-left media badges */}
-                        <div className="absolute top-1.5 left-1.5 flex items-center gap-1 pointer-events-none">
+                        {/* Top-left selection checkbox + media badges */}
+                        <div className="absolute top-1.5 left-1.5 z-20 flex items-center gap-1 pointer-events-none">
+                          <button
+                            type="button"
+                            role="checkbox"
+                            aria-checked={isMultiSelected}
+                            aria-label={`Select ${asset.filename}`}
+                            data-testid={`folder-tile-select-${asset.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleAssetSelected(idx, e.shiftKey);
+                            }}
+                            className={`pointer-events-auto w-5 h-5 rounded flex items-center justify-center border shadow transition-opacity ${
+                              isMultiSelected
+                                ? 'opacity-100 bg-[var(--mm-accent)] border-[var(--mm-accent)] text-[#11121a]'
+                                : selectedIds.size > 0
+                                  ? 'opacity-90 bg-black/65 border-white/60 text-transparent hover:border-[var(--mm-accent)]'
+                                  : 'opacity-0 group-hover:opacity-100 focus:opacity-100 bg-black/65 border-white/60 text-transparent hover:border-[var(--mm-accent)]'
+                            }`}
+                          >
+                            <Check className="w-3 h-3 stroke-[3]" />
+                          </button>
+
                           {asset.media_type === 'video' && (
                             <span
                               data-testid={`folder-video-duration-${asset.id}`}
@@ -937,7 +1262,7 @@ export function FoldersView({
                         {/* Bottom Metadata / Rating Strip */}
                         <div
                           className={`absolute inset-x-0 bottom-0 px-2 py-1.5 bg-gradient-to-t from-black/80 via-black/40 to-transparent flex items-end justify-between gap-1 transition-opacity ${
-                            asset.rating > 0
+                            asset.rating > 0 || isFocused
                               ? 'opacity-100'
                               : 'opacity-0 group-hover:opacity-100'
                           }`}
@@ -959,7 +1284,7 @@ export function FoldersView({
                             </span>
                           )}
                         </div>
-                      </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -990,6 +1315,172 @@ export function FoldersView({
             )}
           </section>
         </div>
+
+        {/* Floating Bulk Action Bar */}
+        {selectedIds.size > 0 && (
+          <div
+            role="region"
+            aria-label="Bulk actions"
+            data-testid="bulk-action-bar"
+            className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 max-w-[95%] flex flex-wrap items-center gap-2 px-3 py-2 border border-[var(--mm-accent)]/60 bg-[var(--mm-bg-elevated)]/95 backdrop-blur-xs shadow-2xl mm-radius text-xs"
+          >
+            <span
+              data-testid="bulk-selected-count"
+              className="font-mono-tabular font-semibold text-[var(--mm-accent)] whitespace-nowrap"
+            >
+              {selectedIds.size} selected
+            </span>
+
+            <button
+              type="button"
+              data-testid="bulk-select-all"
+              onClick={() => setSelectedIds(new Set(assets.map((a) => a.id)))}
+              className="px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius whitespace-nowrap"
+            >
+              Select All Loaded
+            </button>
+
+            <button
+              type="button"
+              data-testid="bulk-clear-selection"
+              onClick={() => {
+                setSelectedIds(new Set());
+                setLastClickedIndex(null);
+                setBulkCollectionOpen(false);
+                setBulkFeedback(null);
+              }}
+              className="px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-danger)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] bg-[var(--mm-bg)] mm-radius whitespace-nowrap"
+            >
+              Clear
+            </button>
+
+            <span className="h-4 w-px bg-[var(--mm-border)]" aria-hidden="true" />
+
+            <div className="flex items-center gap-0.5" role="group" aria-label="Bulk rate">
+              {[0, 1, 2, 3, 4, 5].map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  disabled={bulkBusy}
+                  data-testid={`bulk-rate-${r}`}
+                  aria-label={r === 0 ? 'Clear rating for selected' : `Rate selected ${r} stars`}
+                  onClick={() =>
+                    void runBulkPatch({ rating: r }, r === 0 ? 'Cleared rating' : `Rated ${r}★`)
+                  }
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[11px] font-mono-tabular border border-[var(--mm-border)] hover:border-[var(--mm-warning)] hover:text-[var(--mm-warning)] bg-[var(--mm-bg)] mm-radius disabled:opacity-50"
+                >
+                  <span>{r}</span>
+                  {r > 0 && <Star className="w-2.5 h-2.5 fill-current" />}
+                </button>
+              ))}
+            </div>
+
+            <span className="h-4 w-px bg-[var(--mm-border)]" aria-hidden="true" />
+
+            <div className="flex items-center gap-1" role="group" aria-label="Bulk flag">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="bulk-flag-pick"
+                onClick={() => void runBulkPatch({ flag: 'pick' }, 'Picked')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-success)]/50 text-[var(--mm-success)] hover:bg-[var(--mm-success)]/15 bg-[var(--mm-bg)] mm-radius disabled:opacity-50"
+              >
+                <Check className="w-3 h-3" />
+                <span>Pick</span>
+              </button>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="bulk-flag-reject"
+                onClick={() => void runBulkPatch({ flag: 'reject' }, 'Rejected')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15 bg-[var(--mm-bg)] mm-radius disabled:opacity-50"
+              >
+                <X className="w-3 h-3" />
+                <span>Reject</span>
+              </button>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="bulk-flag-none"
+                onClick={() => void runBulkPatch({ flag: 'none' }, 'Unflagged')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] bg-[var(--mm-bg)] mm-radius disabled:opacity-50"
+              >
+                <Flag className="w-3 h-3" />
+                <span>Unflag</span>
+              </button>
+            </div>
+
+            <span className="h-4 w-px bg-[var(--mm-border)]" aria-hidden="true" />
+
+            <div className="relative">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="bulk-add-collection-btn"
+                onClick={() => void handleToggleBulkCollections()}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <FolderPlus className="w-3 h-3 text-[var(--mm-accent)]" />
+                <span>Add to Collection</span>
+              </button>
+              {bulkCollectionOpen && (
+                <div
+                  data-testid="bulk-collection-popover"
+                  className="absolute bottom-full right-0 mb-1.5 w-52 max-h-48 overflow-y-auto z-40 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-xl mm-radius py-1"
+                >
+                  {bulkCollectionsList.length === 0 ? (
+                    <div className="px-3 py-2 text-[11px] text-[var(--mm-fg-muted)]">
+                      No manual collections yet
+                    </div>
+                  ) : (
+                    bulkCollectionsList.map((col) => (
+                      <button
+                        key={col.id}
+                        type="button"
+                        data-testid={`bulk-collection-option-${col.id}`}
+                        onClick={() => void runBulkAddToCollection(col)}
+                        className="w-full px-3 py-1.5 text-left text-xs hover:bg-[var(--mm-bg)] truncate"
+                      >
+                        {col.name}
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={bulkBusy}
+              data-testid="bulk-export-xmp-btn"
+              onClick={() => void runBulkExportXmp()}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50 whitespace-nowrap"
+            >
+              <FileCode2 className="w-3 h-3 text-[var(--mm-accent)]" />
+              <span>Export .xmp</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={bulkBusy}
+              data-testid="bulk-retag-btn"
+              onClick={() => void runBulkRetag()}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw className="w-3 h-3 text-[var(--mm-accent)]" />
+              <span>Re-tag</span>
+            </button>
+
+            {bulkFeedback && (
+              <span
+                data-testid="bulk-feedback"
+                className="text-[11px] text-[var(--mm-success)] font-medium whitespace-nowrap"
+              >
+                {bulkFeedback}
+              </span>
+            )}
+          </div>
+        )}
       </section>
     </div>
   );

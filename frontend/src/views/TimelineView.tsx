@@ -1,25 +1,31 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
-  Activity,
+  Calendar,
   Camera,
   Check,
   Clock,
+  EyeOff,
+  FileCode2,
   Film,
+  Flag,
   FolderPlus,
-  HelpCircle,
   Images,
   Layers,
   MapPin,
+  Minus,
+  Plus,
+  RefreshCw,
   Search,
-  Settings,
   Sparkles,
   Star,
   Sunrise,
   WifiOff,
   X,
 } from 'lucide-react';
+import { apiClient } from '../api/client';
 import type {
+  AssetFlag,
   AssetSummary,
   CollectionOut,
   Library,
@@ -29,11 +35,13 @@ import type {
 } from '../api/types';
 import {
   type ActiveHybridSearch,
+  EMPTY_HYBRID_SEARCH,
   hasActiveHybridCriteria,
 } from '../components/SearchCommandBar';
 import { formatSearchMode, formatTimestampMmSs } from '../utils/labels';
 
 export type QuickFilter = 'all' | 'picks' | 'four_plus' | 'videos' | 'unreviewed';
+export type TileDensity = 'cozy' | 'balanced' | 'dense';
 
 export interface TimelineFilterState {
   quickFilter: QuickFilter;
@@ -43,7 +51,7 @@ export interface TimelineFilterState {
   month: number | null;
 }
 
-interface TimelineViewProps {
+export interface TimelineViewProps {
   assets: AssetSummary[];
   totalCount: number;
   loading: boolean;
@@ -60,11 +68,11 @@ interface TimelineViewProps {
   buckets: TimelineBucket[];
   libraries: Library[];
   offlineMode: boolean;
-  pipelineStatus: PipelineStatusResponse | null;
+  pipelineStatus?: PipelineStatusResponse | null;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
-  onOpenSettings: (tab?: number) => void;
-  onOpenPipeline: () => void;
-  onOpenHelp: () => void;
+  onOpenSettings?: (tab?: number) => void;
+  onOpenPipeline?: () => void;
+  onOpenHelp?: () => void;
   jumpSignal?: { type: 'top' | 'bottom'; seq: number } | null;
   collapseBursts?: boolean;
   onToggleCollapseBursts?: () => void;
@@ -74,21 +82,77 @@ interface TimelineViewProps {
   onOpenAsk?: () => void;
   onOpenBriefing?: () => void;
   onClearHybridSearch?: () => void;
+  onUpdateHybridSearch?: (next: ActiveHybridSearch) => void;
+  peopleList?: Array<{ id: number; name: string }>;
   manualCollections?: CollectionOut[];
   onAddSelectedToCollection?: (collectionId: number, assetId: number) => Promise<void> | void;
+  onBulkAddToCollection?: (collectionId: number, assetIds: number[]) => Promise<void> | void;
+  onBulkPatchAssets?: (
+    assetIds: number[],
+    patch: { rating?: number; flag?: AssetFlag },
+  ) => Promise<void> | void;
+  onAssetsPatched?: (assetIds: number[], patch: { rating?: number; flag?: AssetFlag }) => void;
+  onBulkExportXmp?: (assetIds: number[]) => void;
+  onBulkRetag?: (assetIds: number[]) => Promise<void> | void;
   onFindSimilar?: (asset: AssetSummary) => void;
+  initialScrollTop?: number;
+  onScrollTopChange?: (scrollTop: number) => void;
 }
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const FULL_MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+const TILE_DENSITY_STORAGE_KEY = 'mirrormere.timeline.density';
+const DENSITY_LABELS: Record<TileDensity, string> = {
+  cozy: 'Cozy',
+  balanced: 'Balanced',
+  dense: 'Dense',
+};
 const HORIZONTAL_PADDING_PX = 24; // px-3 (12px left + 12px right)
 const WIDTH_JITTER_THRESHOLD_PX = 2;
 
 let lastMeasuredContainerWidth = 1280;
 
-export function computeTimelineColumns(clientWidth: number): number {
+function readStoredDensity(): TileDensity {
+  try {
+    const raw = window.localStorage.getItem(TILE_DENSITY_STORAGE_KEY);
+    if (raw === 'cozy' || raw === 'balanced' || raw === 'dense') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'balanced';
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+export function computeTimelineColumns(
+  clientWidth: number,
+  density: TileDensity = 'balanced',
+): number {
   const safeWidth = Math.max(320, Math.round(clientWidth));
   const targetTilePx = safeWidth >= 2200 ? 250 : safeWidth >= 1400 ? 220 : 190;
-  return Math.max(2, Math.min(12, Math.floor((safeWidth - HORIZONTAL_PADDING_PX) / targetTilePx)));
+  const base = Math.max(2, Math.min(12, Math.floor((safeWidth - HORIZONTAL_PADDING_PX) / targetTilePx)));
+  if (density === 'cozy') return Math.max(2, base - 2);
+  if (density === 'dense') return Math.min(12, base + 2);
+  return base;
 }
 
 function readScrollerWidth(el: HTMLElement, entry?: ResizeObserverEntry): number {
@@ -169,23 +233,28 @@ export function TimelineView({
   buckets,
   libraries,
   offlineMode,
-  pipelineStatus,
   searchInputRef,
   onOpenSettings,
-  onOpenPipeline,
-  onOpenHelp,
   jumpSignal,
   collapseBursts = false,
   onToggleCollapseBursts,
   activeSearch = null,
   searchMeta = null,
   onOpenCommandSearch,
-  onOpenAsk,
   onOpenBriefing,
   onClearHybridSearch,
+  onUpdateHybridSearch,
+  peopleList = [],
   manualCollections = [],
   onAddSelectedToCollection,
+  onBulkAddToCollection,
+  onBulkPatchAssets,
+  onAssetsPatched,
+  onBulkExportXmp,
+  onBulkRetag,
   onFindSimilar,
+  initialScrollTop,
+  onScrollTopChange,
 }: TimelineViewProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(() => lastMeasuredContainerWidth);
@@ -194,6 +263,10 @@ export function TimelineView({
   const onColumnsChangeRef = useRef(onColumnsChange);
   columnsRef.current = columns;
   onColumnsChangeRef.current = onColumnsChange;
+
+  const [density, setDensity] = useState<TileDensity>(() => readStoredDensity());
+  const densityRef = useRef<TileDensity>(density);
+  densityRef.current = density;
 
   const [hoveredYear, setHoveredYear] = useState<number | null>(null);
   const [collectionMenuOpen, setCollectionMenuOpen] = useState(false);
@@ -204,7 +277,72 @@ export function TimelineView({
     pct: number;
   } | null>(null);
 
+  // Multi-select & bulk action state
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+  const [lastClickedIndex, setLastClickedIndex] = useState<number | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
+  const [bulkCollectionOpen, setBulkCollectionOpen] = useState(false);
+  const [fetchedCollections, setFetchedCollections] = useState<CollectionOut[] | null>(null);
+
+  const restoredScrollRef = useRef(false);
+  const latestScrollTopRef = useRef<number>(initialScrollTop ?? 0);
+  const onScrollTopChangeRef = useRef(onScrollTopChange);
+  onScrollTopChangeRef.current = onScrollTopChange;
+
   const hasScrollContainer = loading || (libraries.length > 0 && assets.length > 0);
+
+  const applyDensity = useCallback((next: TileDensity) => {
+    setDensity(next);
+    densityRef.current = next;
+    try {
+      window.localStorage.setItem(TILE_DENSITY_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+    const nextCols = computeTimelineColumns(containerWidthRef.current, next);
+    if (nextCols !== columnsRef.current) {
+      columnsRef.current = nextCols;
+      onColumnsChangeRef.current(nextCols);
+    }
+  }, []);
+
+  const stepDensity = useCallback(
+    (direction: 'smaller' | 'larger') => {
+      const order: TileDensity[] = ['cozy', 'balanced', 'dense'];
+      const curIdx = order.indexOf(densityRef.current);
+      const nextIdx =
+        direction === 'smaller'
+          ? Math.min(order.length - 1, curIdx + 1)
+          : Math.max(0, curIdx - 1);
+      const next = order[nextIdx];
+      if (next && next !== densityRef.current) {
+        applyDensity(next);
+      }
+    },
+    [applyDensity],
+  );
+
+  // Keyboard shortcuts for Tile Density (- / +) and Escape to clear multi-select
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEditableTarget(e.target)) return;
+      if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        stepDensity('smaller');
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        stepDensity('larger');
+      } else if (e.key === 'Escape' && selectedIds.size > 0) {
+        setSelectedIds(new Set());
+        setLastClickedIndex(null);
+        setBulkCollectionOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [stepDensity, selectedIds.size]);
 
   // Responsive column sizing for 6K@2x HiDPI down to compact laptops.
   // Measure synchronously before paint and always use a consistent width box
@@ -222,7 +360,7 @@ export function TimelineView({
       containerWidthRef.current = measured;
       lastMeasuredContainerWidth = measured;
       setContainerWidth(measured);
-      const nextCols = computeTimelineColumns(measured);
+      const nextCols = computeTimelineColumns(measured, densityRef.current);
       if (nextCols !== columnsRef.current) {
         columnsRef.current = nextCols;
         onColumnsChangeRef.current(nextCols);
@@ -247,6 +385,24 @@ export function TimelineView({
     }
     return undefined;
   }, [hasScrollContainer]);
+
+  // Restore saved scrollTop across view switches
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || restoredScrollRef.current) return;
+    if (initialScrollTop !== undefined && initialScrollTop > 0 && assets.length > 0) {
+      el.scrollTop = initialScrollTop;
+      latestScrollTopRef.current = initialScrollTop;
+      restoredScrollRef.current = true;
+    }
+  }, [initialScrollTop, assets.length, hasScrollContainer]);
+
+  // Report latest scrollTop on unmount
+  useEffect(() => {
+    return () => {
+      onScrollTopChangeRef.current?.(latestScrollTopRef.current);
+    };
+  }, []);
 
   const rowCount = Math.ceil(assets.length / Math.max(1, columns));
   const gap = 8;
@@ -328,36 +484,190 @@ export function TimelineView({
     return list;
   }, [buckets]);
 
-  // Compute background task status indicator state
-  const pipelineIndicator = useMemo(() => {
-    if (!pipelineStatus) {
-      return { color: 'var(--mm-fg-muted)', label: 'Background tasks idle', pulsing: false };
-    }
-    const hasOpenCircuit = pipelineStatus.lanes.some((l) => l.circuit_state === 'open');
-    const running = pipelineStatus.counts.running;
-    const queued = pipelineStatus.counts.queued;
-    const allPaused =
-      pipelineStatus.lanes.length > 0 && pipelineStatus.lanes.every((l) => l.state !== 'running');
+  // Sticky Month/Year HUD derived from top visible virtual row
+  const topVisibleInfo = useMemo(() => {
+    if (assets.length === 0) return null;
+    const firstRowIdx = virtualRows[0]?.index ?? 0;
+    const rowStart = firstRowIdx * Math.max(1, columns);
+    const candidate = assets[rowStart] ?? assets[0];
+    if (!candidate?.captured_at) return null;
+    const d = new Date(candidate.captured_at);
+    if (Number.isNaN(d.getTime())) return null;
+    const monthName = FULL_MONTH_NAMES[d.getUTCMonth()] ?? '';
+    const year = d.getUTCFullYear();
+    return {
+      label: `${monthName} ${year}`,
+      year,
+    };
+  }, [assets, virtualRows, columns]);
 
-    if (hasOpenCircuit) {
-      return {
-        color: 'var(--mm-danger)',
-        label: 'Background task waiting to retry',
-        pulsing: false,
-      };
+  const peopleNameMap = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const p of peopleList) {
+      m.set(p.id, p.name);
     }
-    if (allPaused) {
-      return { color: 'var(--mm-warning)', label: 'Background tasks paused', pulsing: false };
+    return m;
+  }, [peopleList]);
+
+  const emitHybridSearchUpdate = useCallback(
+    (next: ActiveHybridSearch) => {
+      if (onUpdateHybridSearch) {
+        onUpdateHybridSearch(next);
+      } else if (!hasActiveHybridCriteria(next) && onClearHybridSearch) {
+        onClearHybridSearch();
+      }
+    },
+    [onUpdateHybridSearch, onClearHybridSearch],
+  );
+
+  const bestShotsActive = Boolean(
+    activeSearch?.min_aesthetic !== null &&
+      activeSearch?.min_aesthetic !== undefined &&
+      activeSearch.min_aesthetic >= 7,
+  );
+  const hideClutterActive = Boolean(
+    activeSearch?.exclude_clutter && activeSearch?.exclude_blinks,
+  );
+
+  const toggleBestShots = () => {
+    const base = activeSearch ?? EMPTY_HYBRID_SEARCH;
+    emitHybridSearchUpdate({
+      ...base,
+      min_aesthetic: bestShotsActive ? null : 7,
+    });
+  };
+
+  const toggleHideClutter = () => {
+    const base = activeSearch ?? EMPTY_HYBRID_SEARCH;
+    const nextVal = !hideClutterActive;
+    emitHybridSearchUpdate({
+      ...base,
+      exclude_clutter: nextVal,
+      exclude_blinks: nextVal,
+    });
+  };
+
+  // Multi-select helpers
+  const toggleAssetSelected = useCallback(
+    (itemIndex: number, shiftKey: boolean) => {
+      const target = assets[itemIndex];
+      if (!target) return;
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (shiftKey) {
+          const anchor = lastClickedIndex ?? (selectedIndex >= 0 ? selectedIndex : itemIndex);
+          const lo = Math.max(0, Math.min(anchor, itemIndex));
+          const hi = Math.min(assets.length - 1, Math.max(anchor, itemIndex));
+          for (let i = lo; i <= hi; i += 1) {
+            const a = assets[i];
+            if (a) next.add(a.id);
+          }
+        } else if (next.has(target.id)) {
+          next.delete(target.id);
+        } else {
+          next.add(target.id);
+        }
+        return next;
+      });
+      setLastClickedIndex(itemIndex);
+      setBulkFeedback(null);
+    },
+    [assets, lastClickedIndex, selectedIndex],
+  );
+
+  const bulkCollectionsList =
+    manualCollections.length > 0 ? manualCollections : (fetchedCollections ?? []);
+
+  const handleToggleBulkCollections = async () => {
+    const nextOpen = !bulkCollectionOpen;
+    setBulkCollectionOpen(nextOpen);
+    if (nextOpen && manualCollections.length === 0 && fetchedCollections === null) {
+      try {
+        const res = await apiClient.getCollections('manual');
+        setFetchedCollections(res.items ?? []);
+      } catch {
+        setFetchedCollections([]);
+      }
     }
-    if (running > 0 || queued > 0) {
-      return {
-        color: 'var(--mm-accent)',
-        label: `Background tasks active: ${running} running, ${queued} queued`,
-        pulsing: true,
-      };
+  };
+
+  const runBulkPatch = async (patch: { rating?: number; flag?: AssetFlag }, label: string) => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    setBulkFeedback(null);
+    try {
+      if (onBulkPatchAssets) {
+        await onBulkPatchAssets(ids, patch);
+      } else {
+        await Promise.all(ids.map((id) => apiClient.patchAsset(id, patch)));
+        onAssetsPatched?.(ids, patch);
+      }
+      setBulkFeedback(`${label} (${ids.length})`);
+    } catch (err) {
+      setBulkFeedback(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkBusy(false);
     }
-    return { color: 'var(--mm-success)', label: 'Background tasks up to date', pulsing: false };
-  }, [pipelineStatus]);
+  };
+
+  const runBulkAddToCollection = async (col: CollectionOut) => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0 || bulkBusy) return;
+    setBulkCollectionOpen(false);
+    setBulkBusy(true);
+    setBulkFeedback(null);
+    try {
+      if (onBulkAddToCollection) {
+        await onBulkAddToCollection(col.id, ids);
+      } else {
+        await apiClient.addCollectionItems(col.id, ids);
+      }
+      setBulkFeedback(`Added ${ids.length} to "${col.name}"`);
+    } catch (err) {
+      setBulkFeedback(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const runBulkExportXmp = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0 || bulkBusy) return;
+    if (onBulkExportXmp) {
+      onBulkExportXmp(ids);
+      return;
+    }
+    setBulkBusy(true);
+    setBulkFeedback(null);
+    try {
+      const res = await apiClient.exportXmp({ asset_ids: ids, mode: 'export_bundle' });
+      setBulkFeedback(`Exported ${res.exported_count} .xmp`);
+    } catch (err) {
+      setBulkFeedback(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const runBulkRetag = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    setBulkFeedback(null);
+    try {
+      if (onBulkRetag) {
+        await onBulkRetag(ids);
+      } else {
+        await Promise.all(ids.map((id) => apiClient.retagAssetVlm(id)));
+      }
+      setBulkFeedback(`Queued ${ids.length} for re-tag`);
+    } catch (err) {
+      setBulkFeedback(`Re-tag failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
 
   const quickPills: Array<{ id: QuickFilter; label: string }> = [
     { id: 'all', label: 'All' },
@@ -376,20 +686,16 @@ export function TimelineView({
 
   return (
     <div className="flex flex-col h-full w-full bg-[var(--mm-bg)] text-[var(--mm-fg)]">
-      {/* Compact Top Bar */}
+      {/* Compact Top Bar (deduplicated from LeftNavRail) */}
       <header className="shrink-0 h-11 px-3 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/70 flex items-center justify-between gap-2 select-none">
-        {/* Left: Brand + Quick Filter Pills */}
+        {/* Left: Count + Quick Filter Pills + 1-Click Quality Pills */}
         <div className="flex items-center gap-2 min-w-0">
-          <div className="flex items-center gap-1.5 pr-2 border-r border-[var(--mm-border)] shrink-0">
-            <Sparkles className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-            <span className="text-xs font-semibold tracking-tight">Mirrormere</span>
-            <span
-              className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] ml-1"
-              data-testid="total-asset-count"
-            >
-              {totalCount.toLocaleString()}
-            </span>
-          </div>
+          <span
+            className="font-mono-tabular text-[11px] font-semibold text-[var(--mm-fg-muted)] pr-2 border-r border-[var(--mm-border)] shrink-0"
+            data-testid="total-asset-count"
+          >
+            {totalCount.toLocaleString()}
+          </span>
 
           <nav className="flex items-center gap-1 overflow-x-auto" aria-label="Quick filters">
             {quickPills.map((pill) => {
@@ -409,6 +715,40 @@ export function TimelineView({
                 </button>
               );
             })}
+
+            <span className="h-4 w-px bg-[var(--mm-border)] mx-0.5 shrink-0" aria-hidden="true" />
+
+            <button
+              type="button"
+              data-testid="quick-best-shots-pill"
+              aria-pressed={bestShotsActive}
+              onClick={toggleBestShots}
+              title="Show highest quality shots (Quality Score 7+)"
+              className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium mm-radius border transition-colors whitespace-nowrap ${
+                bestShotsActive
+                  ? 'border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
+                  : 'border-transparent text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60'
+              }`}
+            >
+              <Sparkles className="w-3 h-3" />
+              <span>Best Shots</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="quick-hide-clutter-pill"
+              aria-pressed={hideClutterActive}
+              onClick={toggleHideClutter}
+              title="Hide screenshots, clutter, and blinking portraits"
+              className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium mm-radius border transition-colors whitespace-nowrap ${
+                hideClutterActive
+                  ? 'border-[var(--mm-warning)]/60 bg-[var(--mm-warning)]/18 text-[var(--mm-warning)]'
+                  : 'border-transparent text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60'
+              }`}
+            >
+              <EyeOff className="w-3 h-3" />
+              <span>Hide Clutter</span>
+            </button>
           </nav>
 
           {filters.year !== null && (
@@ -427,8 +767,45 @@ export function TimelineView({
           )}
         </div>
 
-        {/* Right: Search, Stack Bursts, Add to Collection, Library Selector, Offline Pill, Pipeline Dot, Help, Settings */}
+        {/* Right: Density, Stack Bursts, Collect, Search, Ctrl+K, Briefing, Library, Offline */}
         <div className="flex items-center gap-2 shrink-0">
+          {/* Tile Density (- / +) */}
+          <div
+            className="inline-flex items-center h-7 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius overflow-hidden"
+            role="group"
+            aria-label="Tile density"
+            data-testid="tile-density-control"
+          >
+            <button
+              type="button"
+              data-testid="tile-density-decrease"
+              aria-label="Smaller tiles (denser grid)"
+              title="Smaller tiles (-)"
+              disabled={density === 'dense'}
+              onClick={() => stepDensity('smaller')}
+              className="px-1.5 h-full text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg-elevated)] disabled:opacity-35 transition-colors"
+            >
+              <Minus className="w-3 h-3" />
+            </button>
+            <span
+              data-testid="tile-density-label"
+              className="px-1.5 text-[10px] font-medium text-[var(--mm-fg-muted)] border-x border-[var(--mm-border)]/70"
+            >
+              {DENSITY_LABELS[density]}
+            </span>
+            <button
+              type="button"
+              data-testid="tile-density-increase"
+              aria-label="Larger tiles (cozier grid)"
+              title="Larger tiles (+)"
+              disabled={density === 'cozy'}
+              onClick={() => stepDensity('larger')}
+              className="px-1.5 h-full text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg-elevated)] disabled:opacity-35 transition-colors"
+            >
+              <Plus className="w-3 h-3" />
+            </button>
+          </div>
+
           {onToggleCollapseBursts && (
             <button
               type="button"
@@ -488,7 +865,7 @@ export function TimelineView({
               onChange={(e) => onFiltersChange({ ...filters, q: e.target.value })}
               placeholder="Search… (/)"
               aria-label="Search photos"
-              className="w-40 sm:w-52 h-7 pl-7 pr-6 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] mm-radius"
+              className="w-36 sm:w-48 h-7 pl-7 pr-6 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] mm-radius"
             />
             {filters.q && (
               <button
@@ -526,19 +903,6 @@ export function TimelineView({
             </button>
           )}
 
-          {onOpenAsk && (
-            <button
-              type="button"
-              onClick={onOpenAsk}
-              data-testid="topbar-ask-button"
-              title="Ask Mirrormere (a)"
-              className="inline-flex items-center gap-1 px-2 h-7 text-[11px] font-medium border border-[var(--mm-accent)]/50 hover:border-[var(--mm-accent)] bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 mm-radius transition-colors"
-            >
-              <Sparkles className="w-3 h-3" />
-              <span>Ask</span>
-            </button>
-          )}
-
           {/* Library Selector */}
           {libraries.length > 0 && (
             <select
@@ -565,7 +929,7 @@ export function TimelineView({
           {offlineMode && (
             <button
               type="button"
-              onClick={() => onOpenSettings(2)}
+              onClick={() => onOpenSettings?.(2)}
               title="Offline Mode active — cloud AI disabled"
               className="flex items-center gap-1 px-2 h-7 text-[11px] font-medium border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)] mm-radius"
             >
@@ -573,122 +937,316 @@ export function TimelineView({
               <span>Offline</span>
             </button>
           )}
-
-          {/* Pipeline Status Indicator */}
-          <button
-            type="button"
-            onClick={onOpenPipeline}
-            title={`${pipelineIndicator.label} (g p)`}
-            aria-label="Open background tasks"
-            className="flex items-center gap-1.5 px-2 h-7 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)]/60 bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius transition-colors"
-          >
-            <span className="relative flex h-2 w-2">
-              {pipelineIndicator.pulsing && (
-                <span
-                  className="animate-ping absolute inline-flex h-full w-full rounded-full opacity-75"
-                  style={{ backgroundColor: pipelineIndicator.color }}
-                />
-              )}
-              <span
-                className="relative inline-flex rounded-full h-2 w-2"
-                style={{ backgroundColor: pipelineIndicator.color }}
-              />
-            </span>
-            <Activity className="w-3.5 h-3.5 text-[var(--mm-fg-muted)]" />
-            {pipelineStatus && pipelineStatus.counts.queued + pipelineStatus.counts.running > 0 && (
-              <span
-                data-testid="topbar-pipeline-count"
-                className="font-mono-tabular tabular-nums text-[11px] text-[var(--mm-fg-muted)]"
-              >
-                {(pipelineStatus.counts.running + pipelineStatus.counts.queued).toLocaleString()}
-              </span>
-            )}
-          </button>
-
-          {/* Shortcut Help (?) */}
-          <button
-            type="button"
-            onClick={onOpenHelp}
-            title="Keyboard shortcuts (?)"
-            aria-label="Keyboard shortcuts"
-            className="p-1.5 h-7 w-7 flex items-center justify-center border border-[var(--mm-border)] hover:border-[var(--mm-accent)]/60 bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius transition-colors"
-          >
-            <HelpCircle className="w-3.5 h-3.5" />
-          </button>
-
-          {/* Settings Gear (,) */}
-          <button
-            type="button"
-            onClick={() => onOpenSettings(0)}
-            title="Settings (, or Ctrl+,)"
-            aria-label="Open Settings"
-            className="p-1.5 h-7 w-7 flex items-center justify-center border border-[var(--mm-border)] hover:border-[var(--mm-accent)]/60 bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius transition-colors"
-          >
-            <Settings className="w-3.5 h-3.5" />
-          </button>
         </div>
       </header>
 
-      {/* Active Hybrid Search Summary Bar */}
+      {/* Active Hybrid Search Summary Bar with Per-Chip × Removal */}
       {activeSearch && hasActiveHybridCriteria(activeSearch) && (
         <div
           data-testid="active-hybrid-search-bar"
           className="shrink-0 px-3 py-1.5 border-b border-[var(--mm-accent)]/35 bg-[var(--mm-accent)]/10 flex items-center justify-between gap-2 text-xs"
         >
-          <div className="flex items-center gap-2 flex-wrap min-w-0">
-            <span className="font-semibold text-[var(--mm-accent)] uppercase text-[10px]">
+          <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+            <span className="font-semibold text-[var(--mm-accent)] uppercase text-[10px] mr-0.5">
               {formatSearchMode(searchMeta?.mode ?? activeSearch.mode)} search
             </span>
+
             {activeSearch.q.trim() && (
-              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
-                &ldquo;{activeSearch.q.trim()}&rdquo;
+              <span
+                data-testid="active-chip-q"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]"
+              >
+                <span>&ldquo;{activeSearch.q.trim()}&rdquo;</span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-q"
+                  aria-label="Remove query filter"
+                  onClick={() => emitHybridSearchUpdate({ ...activeSearch, q: '' })}
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
               </span>
             )}
+
+            {activeSearch.person_ids.map((pid) => {
+              const label = peopleNameMap.get(pid) ?? `Person #${pid}`;
+              return (
+                <span
+                  key={`person-${pid}`}
+                  data-testid={`active-chip-person-${pid}`}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]"
+                >
+                  <span>Person: {label}</span>
+                  <button
+                    type="button"
+                    data-testid={`remove-chip-person-${pid}`}
+                    aria-label={`Remove ${label} filter`}
+                    onClick={() =>
+                      emitHybridSearchUpdate({
+                        ...activeSearch,
+                        person_ids: activeSearch.person_ids.filter((id) => id !== pid),
+                      })
+                    }
+                    className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </span>
+              );
+            })}
+
             {activeSearch.country && (
-              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
-                Country: {activeSearch.country}
+              <span
+                data-testid="active-chip-country"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]"
+              >
+                <span>Country: {activeSearch.country}</span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-country"
+                  aria-label="Remove country filter"
+                  onClick={() => emitHybridSearchUpdate({ ...activeSearch, country: null })}
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
               </span>
             )}
+
             {activeSearch.city && (
-              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
-                City: {activeSearch.city}
+              <span
+                data-testid="active-chip-city"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]"
+              >
+                <span>City: {activeSearch.city}</span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-city"
+                  aria-label="Remove city filter"
+                  onClick={() => emitHybridSearchUpdate({ ...activeSearch, city: null })}
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
               </span>
             )}
+
             {activeSearch.camera && (
-              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
-                Camera: {activeSearch.camera}
+              <span
+                data-testid="active-chip-camera"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]"
+              >
+                <span>Camera: {activeSearch.camera}</span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-camera"
+                  aria-label="Remove camera filter"
+                  onClick={() => emitHybridSearchUpdate({ ...activeSearch, camera: null })}
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
               </span>
             )}
-            {activeSearch.min_rating !== null && (
-              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
-                {activeSearch.min_rating}+ ★
+
+            {activeSearch.lens && (
+              <span
+                data-testid="active-chip-lens"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]"
+              >
+                <span>Lens: {activeSearch.lens}</span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-lens"
+                  aria-label="Remove lens filter"
+                  onClick={() => emitHybridSearchUpdate({ ...activeSearch, lens: null })}
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
               </span>
             )}
+
             {activeSearch.tag && (
-              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
-                #{activeSearch.tag}
+              <span
+                data-testid="active-chip-tag"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]"
+              >
+                <span>#{activeSearch.tag}</span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-tag"
+                  aria-label="Remove tag filter"
+                  onClick={() => emitHybridSearchUpdate({ ...activeSearch, tag: null })}
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
               </span>
             )}
-            {activeSearch.person_ids.length > 0 && (
-              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
-                People: {activeSearch.person_ids.length} selected
+
+            {(activeSearch.year_min !== null || activeSearch.year_max !== null) && (
+              <span
+                data-testid="active-chip-year"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px] font-mono-tabular"
+              >
+                <span>
+                  Year:{' '}
+                  {activeSearch.year_min !== null && activeSearch.year_max !== null
+                    ? activeSearch.year_min === activeSearch.year_max
+                      ? `${activeSearch.year_min}`
+                      : `${activeSearch.year_min}–${activeSearch.year_max}`
+                    : activeSearch.year_min !== null
+                      ? `${activeSearch.year_min}+`
+                      : `≤${activeSearch.year_max}`}
+                </span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-year"
+                  aria-label="Remove year filter"
+                  onClick={() =>
+                    emitHybridSearchUpdate({ ...activeSearch, year_min: null, year_max: null })
+                  }
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
               </span>
             )}
+
+            {activeSearch.min_rating !== null && (
+              <span
+                data-testid="active-chip-rating"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]"
+              >
+                <span>{activeSearch.min_rating}+ ★</span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-rating"
+                  aria-label="Remove rating filter"
+                  onClick={() => emitHybridSearchUpdate({ ...activeSearch, min_rating: null })}
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              </span>
+            )}
+
+            {activeSearch.media_type && (
+              <span
+                data-testid="active-chip-media_type"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]"
+              >
+                <span>Media: {activeSearch.media_type}</span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-media_type"
+                  aria-label="Remove media type filter"
+                  onClick={() => emitHybridSearchUpdate({ ...activeSearch, media_type: null })}
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              </span>
+            )}
+
+            {activeSearch.quality_sharpness && (
+              <span
+                data-testid="active-chip-sharpness"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]"
+              >
+                <span>Sharpness: {activeSearch.quality_sharpness}</span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-sharpness"
+                  aria-label="Remove sharpness filter"
+                  onClick={() =>
+                    emitHybridSearchUpdate({ ...activeSearch, quality_sharpness: null })
+                  }
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              </span>
+            )}
+
+            {activeSearch.quality_exposure && (
+              <span
+                data-testid="active-chip-exposure"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]"
+              >
+                <span>Exposure: {activeSearch.quality_exposure}</span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-exposure"
+                  aria-label="Remove exposure filter"
+                  onClick={() =>
+                    emitHybridSearchUpdate({ ...activeSearch, quality_exposure: null })
+                  }
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              </span>
+            )}
+
             {activeSearch.min_aesthetic !== null && (
-              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
-                Quality {activeSearch.min_aesthetic}+
+              <span
+                data-testid="active-chip-min_aesthetic"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-accent)]/50 text-[var(--mm-accent)] rounded text-[11px]"
+              >
+                <span>Quality {activeSearch.min_aesthetic}+</span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-min_aesthetic"
+                  aria-label="Remove quality score filter"
+                  onClick={() => emitHybridSearchUpdate({ ...activeSearch, min_aesthetic: null })}
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
               </span>
             )}
+
             {activeSearch.exclude_blinks && (
-              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-warning)]/50 text-[var(--mm-warning)] rounded text-[11px]">
-                Blinks Hidden
+              <span
+                data-testid="active-chip-exclude_blinks"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-warning)]/50 text-[var(--mm-warning)] rounded text-[11px]"
+              >
+                <span>Blinks Hidden</span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-exclude_blinks"
+                  aria-label="Remove hide blinks filter"
+                  onClick={() => emitHybridSearchUpdate({ ...activeSearch, exclude_blinks: false })}
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
               </span>
             )}
+
             {activeSearch.exclude_clutter && (
-              <span className="px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]">
-                Clutter Hidden
+              <span
+                data-testid="active-chip-exclude_clutter"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] rounded text-[11px]"
+              >
+                <span>Clutter Hidden</span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-exclude_clutter"
+                  aria-label="Remove hide clutter filter"
+                  onClick={() =>
+                    emitHybridSearchUpdate({ ...activeSearch, exclude_clutter: false })
+                  }
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
               </span>
             )}
+
             {activeSearch.bbox && (
               <span
                 data-testid="timeline-map-area-pill"
@@ -696,8 +1254,18 @@ export function TimelineView({
               >
                 <MapPin className="w-3 h-3" />
                 <span>Map Area</span>
+                <button
+                  type="button"
+                  data-testid="remove-chip-bbox"
+                  aria-label="Remove map area filter"
+                  onClick={() => emitHybridSearchUpdate({ ...activeSearch, bbox: null })}
+                  className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
               </span>
             )}
+
             {searchMeta && (
               <span className="inline-flex items-center gap-1 font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
                 <Clock className="w-3 h-3" />
@@ -715,14 +1283,21 @@ export function TimelineView({
                 Edit / Save Collection
               </button>
             )}
-            {onClearHybridSearch && (
+            {(onClearHybridSearch || onUpdateHybridSearch) && (
               <button
                 type="button"
-                onClick={onClearHybridSearch}
+                data-testid="clear-all-hybrid-search"
+                onClick={() => {
+                  if (onClearHybridSearch) {
+                    onClearHybridSearch();
+                  } else {
+                    emitHybridSearchUpdate(EMPTY_HYBRID_SEARCH);
+                  }
+                }}
                 className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] bg-[var(--mm-bg)] hover:border-[var(--mm-danger)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] rounded"
               >
                 <X className="w-3 h-3" />
-                <span>Clear</span>
+                <span>Clear all</span>
               </button>
             )}
           </div>
@@ -749,7 +1324,7 @@ export function TimelineView({
               </div>
               <button
                 type="button"
-                onClick={() => onOpenSettings(0)}
+                onClick={() => onOpenSettings?.(0)}
                 className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 transition-opacity mm-radius"
               >
                 <FolderPlus className="w-4 h-4" />
@@ -792,6 +1367,11 @@ export function TimelineView({
           /* Virtualized Photo Grid */
           <div
             ref={scrollRef}
+            onScroll={(e) => {
+              const nextTop = e.currentTarget.scrollTop;
+              latestScrollTopRef.current = nextTop;
+              onScrollTopChangeRef.current?.(nextTop);
+            }}
             style={{ scrollbarGutter: 'stable' }}
             className="flex-1 overflow-y-auto overflow-x-hidden px-3 py-3 focus:outline-none"
             data-testid="timeline-grid-scroller"
@@ -836,6 +1416,7 @@ export function TimelineView({
                       {rowItems.map((asset, colOffset) => {
                         const itemIndex = startIndex + colOffset;
                         const isSelected = itemIndex === selectedIndex;
+                        const isMultiSelected = selectedIds.has(asset.id);
                         const isRejected = asset.flag === 'reject';
                         const thumbSrc = asset.grid_url || asset.micro_url;
                         const spriteMeta = asset.video_sprite_meta ?? null;
@@ -865,7 +1446,23 @@ export function TimelineView({
                             tabIndex={-1}
                             data-testid={`asset-tile-${asset.id}`}
                             data-selected={isSelected ? 'true' : 'false'}
-                            onClick={() => onSelectIndex(itemIndex)}
+                            data-multi-selected={isMultiSelected ? 'true' : 'false'}
+                            onClick={(e) => {
+                              if (e.shiftKey) {
+                                e.preventDefault();
+                                toggleAssetSelected(itemIndex, true);
+                                onSelectIndex(itemIndex);
+                                return;
+                              }
+                              if (e.ctrlKey || e.metaKey) {
+                                e.preventDefault();
+                                toggleAssetSelected(itemIndex, false);
+                                onSelectIndex(itemIndex);
+                                return;
+                              }
+                              setLastClickedIndex(itemIndex);
+                              onSelectIndex(itemIndex);
+                            }}
                             onDoubleClick={() => onOpenAsset(itemIndex)}
                             onMouseMove={(e) => {
                               if (!canScrubVideo || !spriteMeta) return;
@@ -892,9 +1489,11 @@ export function TimelineView({
                             }}
                             style={{ backgroundColor: placeholderBg(asset.blurhash_or_color) }}
                             className={`group relative overflow-hidden mm-radius cursor-pointer select-none border transition-[border-color,opacity] duration-150 ${
-                              isSelected
+                              isMultiSelected
                                 ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)] z-10'
-                                : 'border-[var(--mm-border)]/60 hover:border-[var(--mm-fg-muted)]/70'
+                                : isSelected
+                                  ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)]/70 z-10'
+                                  : 'border-[var(--mm-border)]/60 hover:border-[var(--mm-fg-muted)]/70'
                             } ${isRejected ? 'opacity-45' : 'opacity-100'}`}
                           >
                             {thumbSrc ? (
@@ -933,8 +1532,30 @@ export function TimelineView({
                               </div>
                             )}
 
-                            {/* Top-left Media Badges */}
-                            <div className="absolute top-1.5 left-1.5 flex items-center gap-1 pointer-events-none">
+                            {/* Top-left Selection Checkbox + Media Badges */}
+                            <div className="absolute top-1.5 left-1.5 z-20 flex items-center gap-1 pointer-events-none">
+                              <button
+                                type="button"
+                                role="checkbox"
+                                aria-checked={isMultiSelected}
+                                aria-label={`Select ${asset.filename}`}
+                                data-testid={`tile-select-${asset.id}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleAssetSelected(itemIndex, e.shiftKey);
+                                }}
+                                onDoubleClick={(e) => e.stopPropagation()}
+                                className={`pointer-events-auto w-5 h-5 rounded flex items-center justify-center border shadow transition-opacity ${
+                                  isMultiSelected
+                                    ? 'opacity-100 bg-[var(--mm-accent)] border-[var(--mm-accent)] text-[#11121a]'
+                                    : selectedIds.size > 0
+                                      ? 'opacity-90 bg-black/65 border-white/60 text-transparent hover:border-[var(--mm-accent)]'
+                                      : 'opacity-0 group-hover:opacity-100 focus:opacity-100 bg-black/65 border-white/60 text-transparent hover:border-[var(--mm-accent)]'
+                                }`}
+                              >
+                                <Check className="w-3 h-3 stroke-[3]" />
+                              </button>
+
                               {asset.media_type === 'video' && (
                                 <span
                                   data-testid={
@@ -1065,6 +1686,187 @@ export function TimelineView({
           </div>
         )}
 
+        {/* Floating Sticky Month/Year Date HUD */}
+        {topVisibleInfo && (
+          <div
+            data-testid="timeline-sticky-date-hud"
+            aria-live="off"
+            className="pointer-events-none absolute top-2.5 right-20 z-20 inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium bg-[var(--mm-bg-elevated)]/90 backdrop-blur-xs border border-[var(--mm-border)] shadow-md mm-radius text-[var(--mm-fg)]"
+          >
+            <Calendar className="w-3 h-3 text-[var(--mm-accent)]" />
+            <span>{topVisibleInfo.label}</span>
+          </div>
+        )}
+
+        {/* Floating Bulk Action Bar */}
+        {selectedIds.size > 0 && (
+          <div
+            role="region"
+            aria-label="Bulk actions"
+            data-testid="bulk-action-bar"
+            className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 max-w-[95%] flex flex-wrap items-center gap-2 px-3 py-2 border border-[var(--mm-accent)]/60 bg-[var(--mm-bg-elevated)]/95 backdrop-blur-xs shadow-2xl mm-radius text-xs"
+          >
+            <span
+              data-testid="bulk-selected-count"
+              className="font-mono-tabular font-semibold text-[var(--mm-accent)] whitespace-nowrap"
+            >
+              {selectedIds.size} selected
+            </span>
+
+            <button
+              type="button"
+              data-testid="bulk-select-all"
+              onClick={() => setSelectedIds(new Set(assets.map((a) => a.id)))}
+              className="px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius whitespace-nowrap"
+            >
+              Select All Loaded
+            </button>
+
+            <button
+              type="button"
+              data-testid="bulk-clear-selection"
+              onClick={() => {
+                setSelectedIds(new Set());
+                setLastClickedIndex(null);
+                setBulkCollectionOpen(false);
+                setBulkFeedback(null);
+              }}
+              className="px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-danger)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] bg-[var(--mm-bg)] mm-radius whitespace-nowrap"
+            >
+              Clear
+            </button>
+
+            <span className="h-4 w-px bg-[var(--mm-border)]" aria-hidden="true" />
+
+            {/* Quick Rate 0-5 */}
+            <div className="flex items-center gap-0.5" role="group" aria-label="Bulk rate">
+              {[0, 1, 2, 3, 4, 5].map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  disabled={bulkBusy}
+                  data-testid={`bulk-rate-${r}`}
+                  aria-label={r === 0 ? 'Clear rating for selected' : `Rate selected ${r} stars`}
+                  onClick={() => void runBulkPatch({ rating: r }, r === 0 ? 'Cleared rating' : `Rated ${r}★`)}
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[11px] font-mono-tabular border border-[var(--mm-border)] hover:border-[var(--mm-warning)] hover:text-[var(--mm-warning)] bg-[var(--mm-bg)] mm-radius disabled:opacity-50"
+                >
+                  <span>{r}</span>
+                  {r > 0 && <Star className="w-2.5 h-2.5 fill-current" />}
+                </button>
+              ))}
+            </div>
+
+            <span className="h-4 w-px bg-[var(--mm-border)]" aria-hidden="true" />
+
+            {/* Pick / Reject / Unflag */}
+            <div className="flex items-center gap-1" role="group" aria-label="Bulk flag">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="bulk-flag-pick"
+                onClick={() => void runBulkPatch({ flag: 'pick' }, 'Picked')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-success)]/50 text-[var(--mm-success)] hover:bg-[var(--mm-success)]/15 bg-[var(--mm-bg)] mm-radius disabled:opacity-50"
+              >
+                <Check className="w-3 h-3" />
+                <span>Pick</span>
+              </button>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="bulk-flag-reject"
+                onClick={() => void runBulkPatch({ flag: 'reject' }, 'Rejected')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15 bg-[var(--mm-bg)] mm-radius disabled:opacity-50"
+              >
+                <X className="w-3 h-3" />
+                <span>Reject</span>
+              </button>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="bulk-flag-none"
+                onClick={() => void runBulkPatch({ flag: 'none' }, 'Unflagged')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] bg-[var(--mm-bg)] mm-radius disabled:opacity-50"
+              >
+                <Flag className="w-3 h-3" />
+                <span>Unflag</span>
+              </button>
+            </div>
+
+            <span className="h-4 w-px bg-[var(--mm-border)]" aria-hidden="true" />
+
+            {/* Add to Collection Popover */}
+            <div className="relative">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="bulk-add-collection-btn"
+                onClick={() => void handleToggleBulkCollections()}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <FolderPlus className="w-3 h-3 text-[var(--mm-accent)]" />
+                <span>Add to Collection</span>
+              </button>
+              {bulkCollectionOpen && (
+                <div
+                  data-testid="bulk-collection-popover"
+                  className="absolute bottom-full right-0 mb-1.5 w-52 max-h-48 overflow-y-auto z-40 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-xl mm-radius py-1"
+                >
+                  {bulkCollectionsList.length === 0 ? (
+                    <div className="px-3 py-2 text-[11px] text-[var(--mm-fg-muted)]">
+                      No manual collections yet
+                    </div>
+                  ) : (
+                    bulkCollectionsList.map((col) => (
+                      <button
+                        key={col.id}
+                        type="button"
+                        data-testid={`bulk-collection-option-${col.id}`}
+                        onClick={() => void runBulkAddToCollection(col)}
+                        className="w-full px-3 py-1.5 text-left text-xs hover:bg-[var(--mm-bg)] truncate"
+                      >
+                        {col.name}
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Export .xmp */}
+            <button
+              type="button"
+              disabled={bulkBusy}
+              data-testid="bulk-export-xmp-btn"
+              onClick={() => void runBulkExportXmp()}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50 whitespace-nowrap"
+            >
+              <FileCode2 className="w-3 h-3 text-[var(--mm-accent)]" />
+              <span>Export .xmp</span>
+            </button>
+
+            {/* Re-tag */}
+            <button
+              type="button"
+              disabled={bulkBusy}
+              data-testid="bulk-retag-btn"
+              onClick={() => void runBulkRetag()}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw className="w-3 h-3 text-[var(--mm-accent)]" />
+              <span>Re-tag</span>
+            </button>
+
+            {bulkFeedback && (
+              <span
+                data-testid="bulk-feedback"
+                className="text-[11px] text-[var(--mm-success)] font-medium whitespace-nowrap"
+              >
+                {bulkFeedback}
+              </span>
+            )}
+          </div>
+        )}
+
         {/* Right-edge Year/Month Date Scrubber */}
         {bucketsByYear.length > 0 && (
           <aside
@@ -1085,6 +1887,7 @@ export function TimelineView({
 
             {bucketsByYear.map((group) => {
               const yearActive = filters.year === group.year;
+              const scrollActive = topVisibleInfo?.year === group.year;
               const showMonths = yearActive || hoveredYear === group.year;
 
               return (
@@ -1096,6 +1899,7 @@ export function TimelineView({
                 >
                   <button
                     type="button"
+                    data-active-scroll-year={scrollActive ? 'true' : 'false'}
                     onClick={() =>
                       onFiltersChange({
                         ...filters,
@@ -1109,7 +1913,9 @@ export function TimelineView({
                         ? 'bg-[var(--mm-accent)] text-[#11121a] font-semibold'
                         : yearActive
                           ? 'text-[var(--mm-accent)] font-semibold'
-                          : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60'
+                          : scrollActive
+                            ? 'bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] font-semibold'
+                            : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60'
                     }`}
                   >
                     {group.year}

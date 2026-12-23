@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -11,6 +11,7 @@ import {
   ImagePlus,
   Palette,
   Plus,
+  Search,
   Sparkles,
   Trash2,
   X,
@@ -31,12 +32,16 @@ import type {
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
 import {
   formatBookVendorProfile,
+  formatCloudProvider,
   formatCollectionKind,
   formatSpreadTemplate,
 } from '../utils/labels';
 
 interface PhotoBookViewProps {
   onOpenCloudApproval: (launch: CloudApprovalLaunch) => void;
+  cloudProvider?: string | null;
+  initialBookId?: number | null;
+  onConsumedInitialBook?: () => void;
 }
 
 const SIZE_PRESETS = [
@@ -66,7 +71,20 @@ function slotCountForTemplate(template: SpreadTemplate): number {
   return SPREAD_TEMPLATES.find((t) => t.id === template)?.slotCount ?? 1;
 }
 
-export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
+function formatCurateDraftLabel(cloudProvider?: string | null): string {
+  const providerLabel = formatCloudProvider(cloudProvider);
+  if (providerLabel === 'Google Gemini') {
+    return 'Curate Draft with Gemini';
+  }
+  return `Curate Draft with ${providerLabel}`;
+}
+
+export function PhotoBookView({
+  onOpenCloudApproval,
+  cloudProvider,
+  initialBookId,
+  onConsumedInitialBook,
+}: PhotoBookViewProps) {
   const [books, setBooks] = useState<PhotoBookSummaryOut[]>([]);
   const [collections, setCollections] = useState<CollectionOut[]>([]);
   const [loading, setLoading] = useState(true);
@@ -88,11 +106,22 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
   const [spreadCaptionDraft, setSpreadCaptionDraft] = useState('');
   const [pseudonymizePeople, setPseudonymizePeople] = useState(true);
 
-  // Slot Picker Drawer
+  // Inline Delete Confirmation State
+  const [confirmingDeleteBookId, setConfirmingDeleteBookId] = useState<number | null>(null);
+  const [confirmingDeleteSpreadId, setConfirmingDeleteSpreadId] = useState<number | null>(null);
+
+  // Searchable Slot Picker Drawer State
   const [pickingSlotIndex, setPickingSlotIndex] = useState<number | null>(null);
   const [pickerAssets, setPickerAssets] = useState<AssetSummary[]>([]);
+  const [pickerNextCursor, setPickerNextCursor] = useState<string | null>(null);
+  const [pickerTotalCount, setPickerTotalCount] = useState<number>(0);
+  const [pickerQuery, setPickerQuery] = useState('');
+  const [pickerMinRating, setPickerMinRating] = useState<number>(0);
+  const [pickerCollectionId, setPickerCollectionId] = useState<string>('');
   const [pickerVariants, setPickerVariants] = useState<Record<number, AssetVariantOut[]>>({});
   const [loadingPicker, setLoadingPicker] = useState(false);
+  const [loadingMorePicker, setLoadingMorePicker] = useState(false);
+  const pickerRequestSeqRef = useRef(0);
 
   // Export Result & Print Lab Preset
   const [vendorProfile, setVendorProfile] = useState<BookVendorProfile>('standard');
@@ -120,7 +149,7 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
     void loadBooks();
   }, []);
 
-  const syncActiveBook = (detail: PhotoBookDetailOut) => {
+  const syncActiveBook = useCallback((detail: PhotoBookDetailOut) => {
     setActiveBook(detail);
     setNarrativeDraft(detail.narrative_arc_summary ?? '');
     setBooks((prev) => {
@@ -128,28 +157,41 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
       if (!exists) return [detail, ...prev];
       return prev.map((b) => (b.id === detail.id ? detail : b));
     });
-    if (detail.spreads.length > 0) {
-      const keep = detail.spreads.find((s) => s.id === activeSpreadId) ?? detail.spreads[0]!;
-      setActiveSpreadId(keep.id);
-      setChapterDraft(keep.chapter_title ?? '');
-      setSpreadCaptionDraft(keep.caption ?? '');
-    } else {
-      setActiveSpreadId(null);
+    setActiveSpreadId((prevSpreadId) => {
+      if (detail.spreads.length > 0) {
+        const keep = detail.spreads.find((s) => s.id === prevSpreadId) ?? detail.spreads[0]!;
+        setChapterDraft(keep.chapter_title ?? '');
+        setSpreadCaptionDraft(keep.caption ?? '');
+        return keep.id;
+      }
       setChapterDraft('');
       setSpreadCaptionDraft('');
-    }
-  };
+      return null;
+    });
+  }, []);
 
-  const openBook = async (bookId: number) => {
-    setBusy(true);
-    setExportResult(null);
-    try {
-      const detail = await apiClient.getBook(bookId);
-      syncActiveBook(detail);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const openBook = useCallback(
+    async (bookId: number) => {
+      setBusy(true);
+      setExportResult(null);
+      setConfirmingDeleteSpreadId(null);
+      setPickingSlotIndex(null);
+      try {
+        const detail = await apiClient.getBook(bookId);
+        syncActiveBook(detail);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [syncActiveBook],
+  );
+
+  // Deep-link support (e.g., AskDrawer "Open in Photo Books")
+  useEffect(() => {
+    if (initialBookId == null) return;
+    void openBook(initialBookId);
+    onConsumedInitialBook?.();
+  }, [initialBookId, openBook, onConsumedInitialBook]);
 
   const handleCreateBook = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -179,6 +221,7 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
 
   const handleDeleteBook = async (bookId: number) => {
     await apiClient.deleteBook(bookId);
+    setConfirmingDeleteBookId(null);
     setBooks((prev) => prev.filter((b) => b.id !== bookId));
     if (activeBook?.id === bookId) {
       setActiveBook(null);
@@ -193,6 +236,7 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
     setChapterDraft(spread.chapter_title ?? '');
     setSpreadCaptionDraft(spread.caption ?? '');
     setPickingSlotIndex(null);
+    setConfirmingDeleteSpreadId(null);
   };
 
   const handleAddSpread = async (template: SpreadTemplate = '2up_asymmetric') => {
@@ -211,6 +255,7 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
   const handleDeleteSpread = async (spreadId: number) => {
     if (!activeBook) return;
     setBusy(true);
+    setConfirmingDeleteSpreadId(null);
     try {
       const updated = await apiClient.deleteBookSpread(activeBook.id, spreadId);
       syncActiveBook(updated);
@@ -251,20 +296,88 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
     }
   };
 
-  const openSlotPicker = async (slotIndex: number) => {
+  const fetchPickerAssets = useCallback(
+    async (opts: {
+      q: string;
+      minRating: number;
+      collectionId: string;
+      cursor?: string | null;
+      append?: boolean;
+    }) => {
+      const reqId = ++pickerRequestSeqRef.current;
+      if (opts.append) {
+        setLoadingMorePicker(true);
+      } else {
+        setLoadingPicker(true);
+      }
+      try {
+        const res = opts.collectionId
+          ? await apiClient.getCollectionAssets(Number(opts.collectionId), {
+              limit: 60,
+              cursor: opts.cursor ?? undefined,
+            })
+          : await apiClient.getAssets({
+              limit: 60,
+              cursor: opts.cursor ?? undefined,
+              q: opts.q.trim() || undefined,
+              min_rating: opts.minRating > 0 ? opts.minRating : undefined,
+            });
+        if (pickerRequestSeqRef.current !== reqId) return;
+        const incoming = res.items ?? [];
+        setPickerAssets((prev) => {
+          if (!opts.append) return incoming;
+          const seen = new Set(prev.map((a) => a.id));
+          return [...prev, ...incoming.filter((a) => !seen.has(a.id))];
+        });
+        setPickerNextCursor(res.next_cursor ?? null);
+        setPickerTotalCount(res.total_count ?? incoming.length);
+      } catch {
+        if (pickerRequestSeqRef.current !== reqId) return;
+        if (!opts.append) {
+          setPickerAssets([]);
+          setPickerNextCursor(null);
+          setPickerTotalCount(0);
+        }
+      } finally {
+        if (pickerRequestSeqRef.current === reqId) {
+          setLoadingPicker(false);
+          setLoadingMorePicker(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const openSlotPicker = (slotIndex: number) => {
+    const initialColId = activeBook?.source_collection_id
+      ? String(activeBook.source_collection_id)
+      : '';
     setPickingSlotIndex(slotIndex);
-    setLoadingPicker(true);
-    try {
-      const res = activeBook?.source_collection_id
-        ? await apiClient.getCollectionAssets(activeBook.source_collection_id, { limit: 60 })
-        : await apiClient.getAssets({ limit: 60 });
-      setPickerAssets(res.items ?? []);
-    } catch {
-      setPickerAssets([]);
-    } finally {
-      setLoadingPicker(false);
-    }
+    setPickerQuery('');
+    setPickerMinRating(0);
+    setPickerCollectionId(initialColId);
+    setPickerAssets([]);
+    setPickerNextCursor(null);
+    setPickerTotalCount(0);
   };
+
+  // Fetch slot picker photos when drawer opens or filters change
+  useEffect(() => {
+    if (pickingSlotIndex === null) return;
+    const timer = setTimeout(
+      () => {
+        void fetchPickerAssets({
+          q: pickerQuery,
+          minRating: pickerMinRating,
+          collectionId: pickerCollectionId,
+          cursor: null,
+          append: false,
+        });
+      },
+      pickerQuery.trim() ? 180 : 0,
+    );
+    return () => clearTimeout(timer);
+  }, [pickingSlotIndex, pickerQuery, pickerMinRating, pickerCollectionId, fetchPickerAssets]);
 
   const loadVariantsForPickerAsset = async (assetId: number) => {
     if (pickerVariants[assetId]) return;
@@ -313,7 +426,7 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
     }
   };
 
-  const handleCurateWithGemini = async () => {
+  const handleCurateWithCloud = async () => {
     if (!activeBook) return;
     let candidateAssets: AssetSummary[] = [];
     try {
@@ -342,6 +455,24 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
       slotMap.set(sl.slot_index, sl);
     }
 
+    const hasPlacedPhotos = Boolean(activeSpread?.slots.some((s) => s.asset_id != null));
+    const showColorPalette = Boolean(
+      activeSpread && hasPlacedPhotos && activeSpread.dominant_palette.length > 0,
+    );
+
+    // When filtering inside a specific collection, also apply client-side search/rating filtering
+    const visiblePickerAssets = pickerCollectionId
+      ? pickerAssets.filter((a) => {
+          if (pickerMinRating > 0 && (a.rating ?? 0) < pickerMinRating) return false;
+          if (pickerQuery.trim()) {
+            const needle = pickerQuery.trim().toLowerCase();
+            const haystack = `${a.filename} ${a.location_short ?? ''} ${a.scene_summary ?? ''}`.toLowerCase();
+            if (!haystack.includes(needle)) return false;
+          }
+          return true;
+        })
+      : pickerAssets;
+
     return (
       <div
         className="flex flex-col h-full w-full bg-[var(--mm-bg)] text-[var(--mm-fg)]"
@@ -355,6 +486,8 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
               onClick={() => {
                 setActiveBook(null);
                 setExportResult(null);
+                setConfirmingDeleteSpreadId(null);
+                setPickingSlotIndex(null);
               }}
               className="inline-flex items-center gap-1 px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius"
             >
@@ -378,7 +511,7 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
 
           <div className="flex items-center gap-2 shrink-0">
             <label
-              title="Replaces people's real names with Person_A, Person_B before sending to Gemini"
+              title="Replaces people's real names with Person_A, Person_B before sending to Cloud AI"
               className="hidden lg:inline-flex items-center gap-1.5 text-[11px] text-[var(--mm-fg-muted)] cursor-pointer"
             >
               <input
@@ -392,11 +525,12 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
 
             <button
               type="button"
-              onClick={() => void handleCurateWithGemini()}
+              data-testid="book-curate-cloud-btn"
+              onClick={() => void handleCurateWithCloud()}
               className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 mm-radius"
             >
               <Cloud className="w-3.5 h-3.5" />
-              <span>Curate Draft with Gemini</span>
+              <span>{formatCurateDraftLabel(cloudProvider)}</span>
             </button>
 
             <select
@@ -522,6 +656,7 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
             <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
               {activeBook.spreads.map((spread, idx) => {
                 const selected = spread.id === activeSpread?.id;
+                const isConfirmingSpread = confirmingDeleteSpreadId === spread.id;
                 return (
                   <div
                     key={spread.id}
@@ -576,7 +711,7 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
                           disabled={busy}
                           onClick={(e) => {
                             e.stopPropagation();
-                            void handleDeleteSpread(spread.id);
+                            setConfirmingDeleteSpreadId(spread.id);
                           }}
                           aria-label={`Delete spread ${idx + 1}`}
                           className="p-0.5 hover:text-[var(--mm-danger)] disabled:opacity-30"
@@ -585,6 +720,32 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
                         </button>
                       </div>
                     </div>
+
+                    {isConfirmingSpread && (
+                      <div
+                        data-testid={`spread-delete-confirm-${spread.id}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="pt-1.5 mt-1 border-t border-[var(--mm-danger)]/35 flex items-center justify-end gap-1.5"
+                      >
+                        <button
+                          type="button"
+                          data-testid={`spread-cancel-delete-${spread.id}`}
+                          onClick={() => setConfirmingDeleteSpreadId(null)}
+                          className="px-2 py-0.5 text-[10px] border border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`spread-confirm-delete-${spread.id}`}
+                          disabled={busy}
+                          onClick={() => void handleDeleteSpread(spread.id)}
+                          className="px-2 py-0.5 text-[10px] font-medium bg-[var(--mm-danger)] text-[#11121a] hover:opacity-90 mm-radius disabled:opacity-50"
+                        >
+                          Confirm Delete
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -679,7 +840,7 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
                           className={`relative border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60 mm-radius overflow-hidden flex flex-col ${colSpan}`}
                         >
                           <div
-                            onClick={() => void openSlotPicker(idx)}
+                            onClick={() => openSlotPicker(idx)}
                             className="flex-1 relative cursor-pointer group flex items-center justify-center overflow-hidden"
                           >
                             {imgSrc ? (
@@ -752,98 +913,187 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
                   </div>
                 </div>
 
-                {/* Color Harmony Palette Strip */}
-                <div
-                  data-testid="spread-color-harmony"
-                  className="w-full max-w-4xl mx-auto flex items-center justify-between gap-3 px-3 py-2 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60 mm-radius text-xs"
-                >
-                  <div className="flex items-center gap-1.5 text-[11px] text-[var(--mm-fg-muted)]">
-                    <Palette className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-                    <span>Color Harmony Palette</span>
+                {/* Color Harmony Palette Strip (hidden when spread has 0 photos) */}
+                {showColorPalette && (
+                  <div
+                    data-testid="spread-color-harmony"
+                    className="w-full max-w-4xl mx-auto flex items-center justify-between gap-3 px-3 py-2 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60 mm-radius text-xs"
+                  >
+                    <div className="flex items-center gap-1.5 text-[11px] text-[var(--mm-fg-muted)]">
+                      <Palette className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                      <span>Color Harmony Palette</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {activeSpread.dominant_palette.map((hex, i) => (
+                        <div
+                          key={`${hex}-${i}`}
+                          title={hex}
+                          className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--mm-border)] bg-[var(--mm-bg)]"
+                        >
+                          <span
+                            className="w-3 h-3 rounded-sm border border-white/15"
+                            style={{ backgroundColor: hex }}
+                          />
+                          <span className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
+                            {hex}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    {(activeSpread.dominant_palette.length > 0
-                      ? activeSpread.dominant_palette
-                      : ['#1a1b26', '#2f3549', '#7aa2f7', '#9ece6a', '#e0af68']
-                    ).map((hex, i) => (
-                      <div
-                        key={`${hex}-${i}`}
-                        title={hex}
-                        className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--mm-border)] bg-[var(--mm-bg)]"
-                      >
-                        <span
-                          className="w-3 h-3 rounded-sm border border-white/15"
-                          style={{ backgroundColor: hex }}
-                        />
-                        <span className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
-                          {hex}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
+                )}
 
-                {/* Photo Slot Picker Drawer */}
+                {/* Searchable Photo Slot Picker Drawer */}
                 {pickingSlotIndex !== null && (
                   <div
                     data-testid="slot-picker-drawer"
                     className="w-full max-w-4xl mx-auto border border-[var(--mm-accent)]/50 bg-[var(--mm-bg-elevated)] p-3 mm-radius space-y-2.5 text-xs"
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold">
-                        Choose photo for Slot #{pickingSlotIndex + 1}
-                      </span>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold">
+                          Choose photo for Slot #{pickingSlotIndex + 1}
+                        </span>
+                        {!loadingPicker && (
+                          <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+                            {pickerTotalCount > visiblePickerAssets.length
+                              ? `${visiblePickerAssets.length} of ${pickerTotalCount.toLocaleString()}`
+                              : `${visiblePickerAssets.length} photos`}
+                          </span>
+                        )}
+                      </div>
                       <button
                         type="button"
+                        aria-label="Close slot picker"
                         onClick={() => setPickingSlotIndex(null)}
                         className="text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
                       >
                         <X className="w-4 h-4" />
                       </button>
                     </div>
+
+                    {/* Search + Rating + Collection Filter Controls */}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="relative flex-1 min-w-[180px]">
+                        <Search className="w-3.5 h-3.5 text-[var(--mm-fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={pickerQuery}
+                          onChange={(e) => setPickerQuery(e.target.value)}
+                          placeholder="Search photos by keyword, place, filename…"
+                          aria-label="Search photos for slot"
+                          data-testid="slot-picker-search"
+                          className="w-full h-7 pl-8 pr-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                        />
+                      </div>
+
+                      <select
+                        aria-label="Minimum rating"
+                        data-testid="slot-picker-min-rating"
+                        value={pickerMinRating}
+                        onChange={(e) => setPickerMinRating(Number(e.target.value))}
+                        className="h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                      >
+                        <option value={0}>Any rating</option>
+                        <option value={3}>3+ stars</option>
+                        <option value={4}>4+ stars</option>
+                        <option value={5}>5 stars</option>
+                      </select>
+
+                      <select
+                        aria-label="Filter by collection"
+                        data-testid="slot-picker-collection"
+                        value={pickerCollectionId}
+                        onChange={(e) => setPickerCollectionId(e.target.value)}
+                        className="h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius max-w-[200px]"
+                      >
+                        <option value="">All Library</option>
+                        {collections.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name} ({c.asset_count})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
                     {loadingPicker ? (
                       <div className="py-4 text-center font-mono-tabular text-[var(--mm-fg-muted)]">
                         Loading photos…
                       </div>
+                    ) : visiblePickerAssets.length === 0 ? (
+                      <div className="py-4 text-center text-[var(--mm-fg-muted)]">
+                        No matching photos found. Try adjusting search or filters.
+                      </div>
                     ) : (
-                      <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 gap-2 max-h-48 overflow-y-auto">
-                        {pickerAssets.map((a) => {
-                          const variants = pickerVariants[a.id];
-                          return (
-                            <div
-                              key={a.id}
-                              onMouseEnter={() => void loadVariantsForPickerAsset(a.id)}
-                              className="space-y-1"
-                            >
-                              <button
-                                type="button"
-                                onClick={() => void handleAssignSlot(pickingSlotIndex, a.id, null)}
-                                className="w-full aspect-square overflow-hidden mm-radius border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)]"
+                      <div className="space-y-2.5">
+                        <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 gap-2 max-h-56 overflow-y-auto">
+                          {visiblePickerAssets.map((a) => {
+                            const variants = pickerVariants[a.id];
+                            return (
+                              <div
+                                key={a.id}
+                                onMouseEnter={() => void loadVariantsForPickerAsset(a.id)}
+                                className="space-y-1"
                               >
-                                {a.micro_url || a.grid_url ? (
-                                  <img
-                                    src={a.micro_url || a.grid_url || ''}
-                                    alt={a.filename}
-                                    className="w-full h-full object-cover"
-                                  />
-                                ) : (
-                                  <span className="text-[9px] font-mono-tabular">{a.filename}</span>
-                                )}
-                              </button>
-                              {variants && variants.length > 0 && (
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    void handleAssignSlot(pickingSlotIndex, a.id, variants[0]!.id)
-                                  }
-                                  className="w-full py-0.5 text-[9px] font-medium bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] rounded"
+                                  data-testid={`slot-picker-asset-${a.id}`}
+                                  onClick={() => void handleAssignSlot(pickingSlotIndex, a.id, null)}
+                                  className="w-full aspect-square overflow-hidden mm-radius border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)]"
                                 >
-                                  Use Cleaned Copy
+                                  {a.micro_url || a.grid_url ? (
+                                    <img
+                                      src={a.micro_url || a.grid_url || ''}
+                                      alt={a.filename}
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <span className="text-[9px] font-mono-tabular">
+                                      {a.filename}
+                                    </span>
+                                  )}
                                 </button>
-                              )}
-                            </div>
-                          );
-                        })}
+                                {variants && variants.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleAssignSlot(
+                                        pickingSlotIndex,
+                                        a.id,
+                                        variants[0]!.id,
+                                      )
+                                    }
+                                    className="w-full py-0.5 text-[9px] font-medium bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] rounded"
+                                  >
+                                    Use Cleaned Copy
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {pickerNextCursor && (
+                          <div className="flex justify-center pt-1">
+                            <button
+                              type="button"
+                              data-testid="slot-picker-load-more"
+                              disabled={loadingMorePicker}
+                              onClick={() =>
+                                void fetchPickerAssets({
+                                  q: pickerQuery,
+                                  minRating: pickerMinRating,
+                                  collectionId: pickerCollectionId,
+                                  cursor: pickerNextCursor,
+                                  append: true,
+                                })
+                              }
+                              className="px-3 py-1 text-[11px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+                            >
+                              {loadingMorePicker ? 'Loading more…' : 'Load More Photos'}
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -905,7 +1155,7 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
             <p className="text-sm font-medium">No photo books yet</p>
             <p className="text-xs text-[var(--mm-fg-muted)]">
               Design print-ready spreads from any collection or trip with automatic low-resolution
-              (&lt;240 DPI) warnings and optional Gemini story curation.
+              (&lt;240 DPI) warnings and optional Cloud AI story curation.
             </p>
             <button
               type="button"
@@ -918,54 +1168,91 @@ export function PhotoBookView({ onOpenCloudApproval }: PhotoBookViewProps) {
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {books.map((book) => (
-              <div
-                key={book.id}
-                data-testid={`book-card-${book.id}`}
-                onClick={() => void openBook(book.id)}
-                className="group border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)]/70 mm-radius overflow-hidden cursor-pointer transition-colors"
-              >
-                <div className="aspect-[16/10] bg-[var(--mm-bg)] relative flex items-center justify-center overflow-hidden">
-                  {book.cover_url ? (
-                    <img
-                      src={book.cover_url}
-                      alt={book.title}
-                      className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform"
-                    />
-                  ) : (
-                    <BookOpen className="w-8 h-8 text-[var(--mm-fg-muted)] opacity-40" />
-                  )}
+            {books.map((book) => {
+              const isConfirmingBook = confirmingDeleteBookId === book.id;
+              return (
+                <div
+                  key={book.id}
+                  data-testid={`book-card-${book.id}`}
+                  onClick={() => void openBook(book.id)}
+                  className="group border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)]/70 mm-radius overflow-hidden cursor-pointer transition-colors"
+                >
+                  <div className="aspect-[16/10] bg-[var(--mm-bg)] relative flex items-center justify-center overflow-hidden">
+                    {book.cover_url ? (
+                      <img
+                        src={book.cover_url}
+                        alt={book.title}
+                        className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform"
+                      />
+                    ) : (
+                      <BookOpen className="w-8 h-8 text-[var(--mm-fg-muted)] opacity-40" />
+                    )}
 
-                  {book.dpi_warning_count > 0 && (
-                    <span className="absolute top-2 right-2 inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-mono-tabular font-semibold rounded bg-[var(--mm-warning)] text-[#11121a] shadow">
-                      <AlertTriangle className="w-3 h-3" />
-                      {book.dpi_warning_count} &lt;{book.min_print_dpi} DPI
-                    </span>
-                  )}
-                </div>
-
-                <div className="p-3.5 flex items-start justify-between gap-2">
-                  <div className="min-w-0 space-y-1">
-                    <h2 className="text-sm font-semibold truncate">{book.title}</h2>
-                    <div className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
-                      {book.page_width_mm}×{book.page_height_mm}mm · {book.spread_count} spreads ·{' '}
-                      {book.slot_count} photos
-                    </div>
+                    {book.dpi_warning_count > 0 && (
+                      <span className="absolute top-2 right-2 inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-mono-tabular font-semibold rounded bg-[var(--mm-warning)] text-[#11121a] shadow">
+                        <AlertTriangle className="w-3 h-3" />
+                        {book.dpi_warning_count} &lt;{book.min_print_dpi} DPI
+                      </span>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handleDeleteBook(book.id);
-                    }}
-                    aria-label={`Delete ${book.title}`}
-                    className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)]"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+
+                  <div className="p-3.5 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-1">
+                        <h2 className="text-sm font-semibold truncate">{book.title}</h2>
+                        <div className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+                          {book.page_width_mm}×{book.page_height_mm}mm · {book.spread_count} spreads ·{' '}
+                          {book.slot_count} photos
+                        </div>
+                      </div>
+                      {!isConfirmingBook && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmingDeleteBookId(book.id);
+                          }}
+                          aria-label={`Delete ${book.title}`}
+                          className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)]"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    {isConfirmingBook && (
+                      <div
+                        data-testid={`book-delete-confirm-${book.id}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="pt-2 border-t border-[var(--mm-danger)]/35 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <span className="text-[11px] text-[var(--mm-danger)]">
+                          Delete this book?
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`book-cancel-delete-${book.id}`}
+                            onClick={() => setConfirmingDeleteBookId(null)}
+                            className="px-2 py-1 text-[11px] border border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`book-confirm-delete-${book.id}`}
+                            onClick={() => void handleDeleteBook(book.id)}
+                            className="px-2.5 py-1 text-[11px] font-medium bg-[var(--mm-danger)] text-[#11121a] hover:opacity-90 mm-radius"
+                          >
+                            Confirm Delete
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

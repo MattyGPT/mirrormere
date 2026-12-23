@@ -585,6 +585,8 @@ SmartRuleField = Literal[
     "text",
     "bbox",
     "aesthetic_score",
+    "exclude_blinks",
+    "exclude_clutter",
 ]
 SmartRuleOp = Literal["eq", "neq", "gt", "gte", "lt", "lte", "contains", "in"]
 
@@ -964,17 +966,23 @@ class ActiveCloudJobOut(BaseModel):
     started_at: str | None = None
 
 
-RenderDestination = Literal["managed_variant", "alongside_original", "custom_folder"]
+RenderDestination = Literal[
+    "managed_variant",
+    "alongside_original",
+    "custom_folder",
+    "replace_original",
+]
 RenderFormat = Literal["jpeg", "png", "webp"]
 
 
 class RenderVersionRequest(BaseModel):
-    destination: RenderDestination = "managed_variant"
+    destination: RenderDestination = "alongside_original"
     format: RenderFormat = "jpeg"
     quality: int = Field(default=95, ge=60, le=100)
     label: str | None = Field(default=None, max_length=200)
     export_dir: str | None = Field(default=None, max_length=1000)
     append_mirrormere_exif: bool = True
+    confirm_replace_original: bool = False
 
 
 class RenderVersionResponse(BaseModel):
@@ -987,6 +995,7 @@ class RenderVersionResponse(BaseModel):
     height: int
     byte_size: int
     software_tag: str | None = None
+    backup_path: str | None = None
 
 
 class AssetEditsResponse(BaseModel):

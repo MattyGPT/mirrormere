@@ -652,6 +652,131 @@ def test_collections_smart_ast_trips_and_on_this_day(
 
             otd2 = client.get("/api/memories/on-this-day?month=12&day=18").json()
             assert [g["year"] for g in otd2["groups"]] == [2021]
+
+            # 6. Undismiss On This Day memory persists across reloads (CSRF required)
+            assert (
+                client.post(
+                    "/api/memories/on-this-day/undismiss",
+                    json={"memory_key": "2023-12-18"},
+                ).status_code
+                == 403
+            )
+            undis = client.post(
+                "/api/memories/on-this-day/undismiss",
+                json={"memory_key": "2023-12-18"},
+                headers=headers,
+            )
+            assert undis.status_code == 200
+            assert undis.json()["ok"] is True
+            assert undis.json()["removed"] is True
+
+            otd3 = client.get("/api/memories/on-this-day?month=12&day=18").json()
+            assert [g["year"] for g in otd3["groups"]] == [2023, 2021]
+    finally:
+        db.close()
+
+
+def test_smart_collection_exclude_blinks_and_exclude_clutter(tmp_path: Path) -> None:
+    """Smart Collections accept & evaluate exclude_blinks and exclude_clutter rules cleanly."""
+    app, _, db = _make_m2_app(tmp_path)
+    lib_id = _seed_library(db, tmp_path / "photos")
+
+    clean_id = _seed_asset(
+        db,
+        lib_id,
+        rel_path="2025/clean_portrait.jpg",
+        captured_at_utc="2025-06-10T12:00:00Z",
+        year=2025,
+        month=6,
+        day=10,
+        rating=5,
+    )
+    blink_id = _seed_asset(
+        db,
+        lib_id,
+        rel_path="2025/blinking_portrait.jpg",
+        captured_at_utc="2025-06-10T12:01:00Z",
+        year=2025,
+        month=6,
+        day=10,
+        rating=4,
+    )
+    clutter_id = _seed_asset(
+        db,
+        lib_id,
+        rel_path="2025/receipt_screenshot.png",
+        captured_at_utc="2025-06-10T12:02:00Z",
+        year=2025,
+        month=6,
+        day=10,
+        rating=1,
+    )
+
+    from mirrormere.db.queries.faces import ensure_face_model_config
+
+    with db.write_tx() as conn:
+        mc_id = ensure_face_model_config(conn)
+        conn.execute(
+            "UPDATE assets SET is_clutter_candidate = 1 WHERE id = ?",
+            (clutter_id,),
+        )
+        conn.execute(
+            """
+            INSERT INTO face_detections (
+                asset_id, model_config_id, bbox_x, bbox_y, bbox_w, bbox_h,
+                landmarks_5pt_json, det_score, quality_score, embedding_f32, is_blinking
+            )
+            VALUES (?, ?, 0.1, 0.1, 0.2, 0.2, '[]', 0.99, 0.9, ?, 1)
+            """,
+            (blink_id, mc_id, b"\x00" * (512 * 4)),
+        )
+
+    try:
+        with TestClient(app) as client:
+            csrf = client.get("/api/bootstrap").json()["csrf_token"]
+            headers = {CSRF_HEADER: csrf}
+
+            # Exclude both blinks and clutter
+            res = client.post(
+                "/api/collections",
+                json={
+                    "name": "Clean Keepers",
+                    "kind": "smart",
+                    "smart_query_json": {
+                        "match": "all",
+                        "rules": [
+                            {"field": "exclude_blinks", "op": "eq", "value": True},
+                            {"field": "exclude_clutter", "op": "eq", "value": True},
+                        ],
+                    },
+                },
+                headers=headers,
+            )
+            assert res.status_code == 201, res.text
+            col_id = res.json()["id"]
+            assert res.json()["asset_count"] == 1
+
+            items = client.get(f"/api/collections/{col_id}/assets").json()["items"]
+            assert [it["id"] for it in items] == [clean_id]
+
+            # Update rule to only exclude clutter (should include blink_id + clean_id)
+            upd = client.patch(
+                f"/api/collections/{col_id}",
+                json={
+                    "smart_query_json": {
+                        "match": "all",
+                        "rules": [
+                            {"field": "exclude_blinks", "op": "eq", "value": False},
+                            {"field": "exclude_clutter", "op": "eq", "value": True},
+                        ],
+                    }
+                },
+                headers=headers,
+            )
+            assert upd.status_code == 200
+            assert upd.json()["asset_count"] == 2
+            items2 = client.get(f"/api/collections/{col_id}/assets").json()["items"]
+            assert {it["id"] for it in items2} == {clean_id, blink_id}
     finally:
         db.close()
 

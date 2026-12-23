@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Sparkles, X } from 'lucide-react';
 import { apiClient } from './api/client';
 import { MirrormereEventBus } from './api/events';
 import type {
@@ -31,6 +32,7 @@ import {
   SearchCommandBar,
 } from './components/SearchCommandBar';
 import { SimilarPhotosModal } from './components/SimilarPhotosModal';
+import { XmpExportModal } from './components/XmpExportModal';
 import { ShortcutOverlay } from './keyboard/ShortcutOverlay';
 import { type NavView, type RouterMode, useVimRouter } from './keyboard/useVimRouter';
 import { ThemeProvider, useTheme } from './theme/ThemeProvider';
@@ -38,7 +40,7 @@ import { CollectionsView } from './views/CollectionsView';
 import { DuplicatesView } from './views/DuplicatesView';
 import { FoldersView } from './views/FoldersView';
 import { LoupeView } from './views/LoupeView';
-import { MapView } from './views/MapView';
+import { type MapFocusTarget, MapView } from './views/MapView';
 import { OnThisDayView } from './views/OnThisDayView';
 import { PeopleView } from './views/PeopleView';
 import { PhotoBookView } from './views/PhotoBookView';
@@ -93,6 +95,17 @@ function MirrormereShell() {
   const [manualCollections, setManualCollections] = useState<CollectionOut[]>([]);
   const [peopleList, setPeopleList] = useState<PersonSummaryOut[]>([]);
   const [focusedPersonId, setFocusedPersonId] = useState<number | null>(null);
+  const [initialFolderTarget, setInitialFolderTarget] = useState<{
+    libraryId: number;
+    folderPath: string;
+  } | null>(null);
+  const [initialMapFocus, setInitialMapFocus] = useState<MapFocusTarget | null>(null);
+  const [initialBookId, setInitialBookId] = useState<number | null>(null);
+  const [askGridOverride, setAskGridOverride] = useState<{
+    title: string;
+    assets: AssetSummary[];
+  } | null>(null);
+  const [bulkXmpAssetIds, setBulkXmpAssetIds] = useState<number[] | null>(null);
   const [peopleUndoSignal, setPeopleUndoSignal] = useState(0);
   const [peopleRefreshSeq, setPeopleRefreshSeq] = useState(0);
   const [collectionsRefreshSeq, setCollectionsRefreshSeq] = useState(0);
@@ -165,6 +178,7 @@ function MirrormereShell() {
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const assetReqIdRef = useRef(0);
+  const timelineScrollTopRef = useRef(0);
 
   // Debounce inline search text
   useEffect(() => {
@@ -433,8 +447,35 @@ function MirrormereShell() {
   }, [bootstrapping, effectiveFilters.libraryId, refreshBuckets]);
 
   // Loupe active list (either timeline assets or a view-specific list from Collections/Trips/Memories)
-  const activeLoupeList = loupeSourceAssets ?? assets;
+  const displayedTimelineAssets = askGridOverride ? askGridOverride.assets : assets;
+  const displayedTimelineTotal = askGridOverride ? askGridOverride.assets.length : totalCount;
+  const activeLoupeList = loupeSourceAssets ?? displayedTimelineAssets;
   const activeLoupeSummary = loupeIndex !== null ? (activeLoupeList[loupeIndex] ?? null) : null;
+
+  // Auto-paginate Timeline assets while stepping near the end in Loupe
+  useEffect(() => {
+    if (
+      loupeIndex !== null &&
+      loupeSourceAssets === null &&
+      askGridOverride === null &&
+      Boolean(nextCursor) &&
+      !loadingMore &&
+      !loadingAssets &&
+      assets.length > 0 &&
+      loupeIndex >= assets.length - 5
+    ) {
+      void handleLoadMore();
+    }
+  }, [
+    loupeIndex,
+    loupeSourceAssets,
+    askGridOverride,
+    nextCursor,
+    loadingMore,
+    loadingAssets,
+    assets.length,
+    handleLoadMore,
+  ]);
 
   useEffect(() => {
     if (!activeLoupeSummary) {
@@ -571,7 +612,58 @@ function MirrormereShell() {
 
   // Optimistic Rating / Flag Mutation
   const activeAsset =
-    loupeIndex !== null ? (activeLoupeList[loupeIndex] ?? null) : (assets[selectedIndex] ?? null);
+    loupeIndex !== null
+      ? (activeLoupeList[loupeIndex] ?? null)
+      : (displayedTimelineAssets[selectedIndex] ?? null);
+
+  const applyAssetsPatchLocal = useCallback(
+    (assetIds: number[], patch: { rating?: number; flag?: AssetFlag }) => {
+      const idSet = new Set(assetIds);
+      const applyList = (list: AssetSummary[]) =>
+        list.map((item) =>
+          idSet.has(item.id)
+            ? {
+                ...item,
+                rating: patch.rating !== undefined ? patch.rating : item.rating,
+                flag: patch.flag !== undefined ? patch.flag : item.flag,
+              }
+            : item,
+        );
+      setAssets(applyList);
+      setLoupeSourceAssets((prev) => (prev ? applyList(prev) : prev));
+      setAskGridOverride((prev) => (prev ? { ...prev, assets: applyList(prev.assets) } : prev));
+      setLoupeDetail((prev) =>
+        prev && idSet.has(prev.id)
+          ? {
+              ...prev,
+              rating: patch.rating !== undefined ? patch.rating : prev.rating,
+              flag: patch.flag !== undefined ? patch.flag : prev.flag,
+            }
+          : prev,
+      );
+    },
+    [],
+  );
+
+  const handleBulkPatchAssets = useCallback(
+    async (assetIds: number[], patch: { rating?: number; flag?: AssetFlag }) => {
+      if (assetIds.length === 0) return;
+      const prevById = new Map<number, AssetSummary>();
+      for (const item of assets) {
+        if (assetIds.includes(item.id)) prevById.set(item.id, item);
+      }
+      applyAssetsPatchLocal(assetIds, patch);
+      try {
+        await Promise.all(assetIds.map((id) => apiClient.patchAsset(id, patch)));
+      } catch (err) {
+        if (prevById.size > 0) {
+          setAssets((prev) => prev.map((item) => prevById.get(item.id) ?? item));
+        }
+        throw err;
+      }
+    },
+    [assets, applyAssetsPatchLocal],
+  );
 
   const mutateActiveAsset = useCallback(
     async (patch: { rating?: number; flag?: AssetFlag; user_caption?: string }) => {
@@ -592,6 +684,7 @@ function MirrormereShell() {
 
       setAssets(applyPatch);
       setLoupeSourceAssets((prev) => (prev ? applyPatch(prev) : prev));
+      setAskGridOverride((prev) => (prev ? { ...prev, assets: applyPatch(prev.assets) } : prev));
       setLoupeDetail((prev) =>
         prev && prev.id === targetId
           ? {
@@ -617,7 +710,7 @@ function MirrormereShell() {
   // Router Mode Resolution
   const routerMode: RouterMode = helpOpen
     ? 'help'
-    : settingsOpen || cloudApprovalLaunch !== null || briefingOpen
+    : settingsOpen || cloudApprovalLaunch !== null || briefingOpen || bulkXmpAssetIds !== null
       ? 'settings'
       : askOpen
         ? 'ask'
@@ -627,68 +720,94 @@ function MirrormereShell() {
             ? 'loupe'
             : 'grid';
 
+  const canMutateWithHotkeys = activeView === 'timeline' || loupeIndex !== null;
+
   useVimRouter({
     mode: routerMode,
     pipelineOpen,
-    onMoveLeft: () => {
-      if (loupeIndex !== null) {
-        setLoupeIndex((idx) => (idx !== null && idx > 0 ? idx - 1 : idx));
-        if (!loupeSourceAssets) setSelectedIndex((idx) => Math.max(0, idx - 1));
-      } else if (activeView === 'timeline') {
-        setSelectedIndex((idx) => Math.max(0, idx - 1));
-      }
-    },
-    onMoveRight: () => {
-      if (loupeIndex !== null) {
-        setLoupeIndex((idx) =>
-          idx !== null && idx < activeLoupeList.length - 1 ? idx + 1 : idx,
-        );
-        if (!loupeSourceAssets && assets.length > 0) {
-          setSelectedIndex((idx) => Math.min(assets.length - 1, idx + 1));
+    onMoveLeft:
+      loupeIndex !== null || activeView === 'timeline'
+        ? () => {
+            if (loupeIndex !== null) {
+              setLoupeIndex((idx) => (idx !== null && idx > 0 ? idx - 1 : idx));
+              if (!loupeSourceAssets) setSelectedIndex((idx) => Math.max(0, idx - 1));
+            } else if (activeView === 'timeline') {
+              setSelectedIndex((idx) => Math.max(0, idx - 1));
+            }
+          }
+        : undefined,
+    onMoveRight:
+      loupeIndex !== null || activeView === 'timeline'
+        ? () => {
+            if (loupeIndex !== null) {
+              setLoupeIndex((idx) =>
+                idx !== null && idx < activeLoupeList.length - 1 ? idx + 1 : idx,
+              );
+              if (!loupeSourceAssets && displayedTimelineAssets.length > 0) {
+                setSelectedIndex((idx) =>
+                  Math.min(displayedTimelineAssets.length - 1, idx + 1),
+                );
+              }
+            } else if (activeView === 'timeline' && displayedTimelineAssets.length > 0) {
+              setSelectedIndex((idx) => Math.min(displayedTimelineAssets.length - 1, idx + 1));
+            }
+          }
+        : undefined,
+    onMoveUp:
+      activeView === 'timeline'
+        ? () => {
+            setSelectedIndex((idx) => Math.max(0, idx - columns));
+          }
+        : undefined,
+    onMoveDown:
+      activeView === 'timeline'
+        ? () => {
+            if (displayedTimelineAssets.length > 0) {
+              setSelectedIndex((idx) =>
+                Math.min(displayedTimelineAssets.length - 1, idx + columns),
+              );
+            }
+          }
+        : undefined,
+    onJumpTop:
+      activeView === 'timeline'
+        ? () => {
+            setSelectedIndex(0);
+            setJumpSignal((prev) => ({ type: 'top', seq: (prev?.seq ?? 0) + 1 }));
+          }
+        : undefined,
+    onJumpBottom:
+      activeView === 'timeline'
+        ? () => {
+            if (displayedTimelineAssets.length > 0) {
+              setSelectedIndex(displayedTimelineAssets.length - 1);
+              setJumpSignal((prev) => ({ type: 'bottom', seq: (prev?.seq ?? 0) + 1 }));
+            }
+          }
+        : undefined,
+    onOpenLoupe:
+      activeView === 'timeline'
+        ? () => {
+            if (
+              displayedTimelineAssets.length > 0 &&
+              selectedIndex >= 0 &&
+              selectedIndex < displayedTimelineAssets.length
+            ) {
+              setLoupeSourceAssets(askGridOverride ? askGridOverride.assets : null);
+              setLoupeIndex(selectedIndex);
+            }
+          }
+        : undefined,
+    onRate: canMutateWithHotkeys
+      ? (rating) => {
+          void mutateActiveAsset({ rating });
         }
-      } else if (activeView === 'timeline' && assets.length > 0) {
-        setSelectedIndex((idx) => Math.min(assets.length - 1, idx + 1));
-      }
-    },
-    onMoveUp: () => {
-      if (activeView === 'timeline') {
-        setSelectedIndex((idx) => Math.max(0, idx - columns));
-      }
-    },
-    onMoveDown: () => {
-      if (activeView === 'timeline' && assets.length > 0) {
-        setSelectedIndex((idx) => Math.min(assets.length - 1, idx + columns));
-      }
-    },
-    onJumpTop: () => {
-      if (activeView === 'timeline') {
-        setSelectedIndex(0);
-        setJumpSignal((prev) => ({ type: 'top', seq: (prev?.seq ?? 0) + 1 }));
-      }
-    },
-    onJumpBottom: () => {
-      if (activeView === 'timeline' && assets.length > 0) {
-        setSelectedIndex(assets.length - 1);
-        setJumpSignal((prev) => ({ type: 'bottom', seq: (prev?.seq ?? 0) + 1 }));
-      }
-    },
-    onOpenLoupe: () => {
-      if (
-        activeView === 'timeline' &&
-        assets.length > 0 &&
-        selectedIndex >= 0 &&
-        selectedIndex < assets.length
-      ) {
-        setLoupeSourceAssets(null);
-        setLoupeIndex(selectedIndex);
-      }
-    },
-    onRate: (rating) => {
-      void mutateActiveAsset({ rating });
-    },
-    onFlag: (flag) => {
-      void mutateActiveAsset({ flag });
-    },
+      : undefined,
+    onFlag: canMutateWithHotkeys
+      ? (flag) => {
+          void mutateActiveAsset({ flag });
+        }
+      : undefined,
     onFocusSearch: () => {
       if (activeView === 'timeline' && searchInputRef.current) {
         searchInputRef.current.focus();
@@ -759,6 +878,8 @@ function MirrormereShell() {
     onEscape: () => {
       if (helpOpen) {
         setHelpOpen(false);
+      } else if (bulkXmpAssetIds !== null) {
+        setBulkXmpAssetIds(null);
       } else if (similarTargetAsset !== null) {
         setSimilarTargetAsset(null);
       } else if (cloudApprovalLaunch !== null) {
@@ -789,6 +910,7 @@ function MirrormereShell() {
     next: ActiveHybridSearch,
     preview?: SearchResponse | null,
   ) => {
+    setAskGridOverride(null);
     setActiveView('timeline');
     setHybridSearch(next);
     if (preview && hasActiveHybridCriteria(next)) {
@@ -809,6 +931,84 @@ function MirrormereShell() {
     await refreshManualCollections();
     setCollectionsRefreshSeq((s) => s + 1);
   };
+
+  const handleBulkAddToCollection = async (collectionId: number, assetIds: number[]) => {
+    if (assetIds.length === 0) return;
+    await apiClient.addCollectionItems(collectionId, assetIds);
+    await refreshManualCollections();
+    setCollectionsRefreshSeq((s) => s + 1);
+  };
+
+  const handleBulkRetag = async (assetIds: number[]) => {
+    if (assetIds.length === 0) return;
+    await Promise.all(assetIds.map((id) => apiClient.retagAssetVlm(id)));
+    await refreshPipeline();
+  };
+
+  const handleOpenAssetById = async (assetId: number) => {
+    setPipelineOpen(false);
+    const existingIdx = assets.findIndex((a) => a.id === assetId);
+    if (existingIdx >= 0 && askGridOverride === null) {
+      setLoupeSourceAssets(null);
+      setSelectedIndex(existingIdx);
+      setLoupeIndex(existingIdx);
+      return;
+    }
+    try {
+      const detail = await apiClient.getAsset(assetId);
+      handleOpenLoupeWithAssets([detail], 0);
+    } catch {
+      // ignore missing/deleted asset
+    }
+  };
+
+  const handleViewAskAssetsInGrid = async (assetIds: number[], title: string) => {
+    setAskOpen(false);
+    setLoupeIndex(null);
+    setLoupeSourceAssets(null);
+    if (assetIds.length === 0) return;
+
+    const byId = new Map<number, AssetSummary>();
+    for (const item of assets) {
+      byId.set(item.id, item);
+    }
+    const missing = assetIds.filter((id) => !byId.has(id));
+    if (missing.length > 0) {
+      const results = await Promise.allSettled(missing.map((id) => apiClient.getAsset(id)));
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          byId.set(r.value.id, r.value);
+        }
+      }
+    }
+    const ordered = assetIds
+      .map((id) => byId.get(id))
+      .filter((item): item is AssetSummary => item !== undefined);
+    if (ordered.length > 0) {
+      setAskGridOverride({ title, assets: ordered });
+      setSelectedIndex(0);
+      setActiveView('timeline');
+    }
+  };
+
+  const effectiveReasoningProvider: CloudProvider = cloudProviderReasoning || cloudProvider;
+
+  const bulkXmpAllowInPlace = useMemo(() => {
+    if (!bulkXmpAssetIds || bulkXmpAssetIds.length === 0) return false;
+    const libAllow = new Map(libraries.map((l) => [l.id, Boolean(l.allow_in_place_xmp)]));
+    const assetById = new Map(assets.map((a) => [a.id, a]));
+    let matchedAny = false;
+    for (const id of bulkXmpAssetIds) {
+      const a = assetById.get(id);
+      if (a) {
+        matchedAny = true;
+        if (!libAllow.get(a.library_id)) return false;
+      }
+    }
+    return matchedAny
+      ? true
+      : libraries.length > 0 && libraries.every((l) => Boolean(l.allow_in_place_xmp));
+  }, [bulkXmpAssetIds, libraries, assets]);
 
   const pipelineActiveCount =
     (pipelineStatus?.counts.running ?? 0) + (pipelineStatus?.counts.queued ?? 0);
@@ -849,59 +1049,113 @@ function MirrormereShell() {
       />
 
       {/* Primary Content Area */}
-      <main className="flex-1 min-w-0 h-full overflow-hidden pb-14 md:pb-0">
+      <main className="flex-1 min-w-0 h-full overflow-hidden pb-14 md:pb-0 flex flex-col">
+        {activeView === 'timeline' && askGridOverride && (
+          <div
+            data-testid="ask-cited-grid-banner"
+            className="shrink-0 px-3 py-1.5 border-b border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/12 flex items-center justify-between gap-2 text-xs"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Sparkles className="w-3.5 h-3.5 text-[var(--mm-accent)] shrink-0" />
+              <span className="truncate">
+                Showing <strong>{askGridOverride.assets.length}</strong> cited photo
+                {askGridOverride.assets.length === 1 ? '' : 's'} from Ask Mirrormere:{' '}
+                <span className="text-[var(--mm-fg-muted)]">&ldquo;{askGridOverride.title}&rdquo;</span>
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="ask-cited-grid-clear"
+              onClick={() => setAskGridOverride(null)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] hover:border-[var(--mm-accent)] mm-radius shrink-0"
+            >
+              <X className="w-3 h-3" />
+              <span>Return to Timeline</span>
+            </button>
+          </div>
+        )}
+
         {activeView === 'timeline' && (
-          <TimelineView
-            assets={assets}
-            totalCount={totalCount}
-            loading={bootstrapping || loadingAssets}
-            loadingMore={loadingMore}
-            hasMore={Boolean(nextCursor)}
-            selectedIndex={selectedIndex}
-            columns={columns}
-            onColumnsChange={setColumns}
-            onSelectIndex={setSelectedIndex}
-            onOpenAsset={(idx) => {
-              setSelectedIndex(idx);
-              setLoupeSourceAssets(null);
-              setLoupeIndex(idx);
-            }}
-            onLoadMore={handleLoadMore}
-            filters={filters}
-            onFiltersChange={setFilters}
-            buckets={buckets}
-            libraries={libraries}
-            offlineMode={offlineMode}
-            pipelineStatus={pipelineStatus}
-            searchInputRef={searchInputRef}
-            onOpenSettings={handleOpenSettings}
-            onOpenPipeline={() => {
-              setPipelineOpen(true);
-              void refreshPipeline();
-            }}
-            onOpenHelp={() => setHelpOpen(true)}
-            jumpSignal={jumpSignal}
-            collapseBursts={collapseBursts}
-            onToggleCollapseBursts={() => setCollapseBursts((prev) => !prev)}
-            activeSearch={hybridSearch}
-            searchMeta={searchMeta}
-            onOpenCommandSearch={() => setCommandSearchOpen(true)}
-            onOpenAsk={() => setAskOpen(true)}
-            onOpenBriefing={() => setBriefingOpen(true)}
-            onClearHybridSearch={() => {
-              setHybridSearch(EMPTY_HYBRID_SEARCH);
-              setSearchMeta(null);
-            }}
-            manualCollections={manualCollections}
-            onAddSelectedToCollection={handleAddToCollection}
-            onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
-          />
+          <div className="flex-1 min-h-0">
+            <TimelineView
+              assets={displayedTimelineAssets}
+              totalCount={displayedTimelineTotal}
+              loading={askGridOverride ? false : bootstrapping || loadingAssets}
+              loadingMore={askGridOverride ? false : loadingMore}
+              hasMore={askGridOverride ? false : Boolean(nextCursor)}
+              selectedIndex={selectedIndex}
+              columns={columns}
+              onColumnsChange={setColumns}
+              onSelectIndex={setSelectedIndex}
+              onOpenAsset={(idx) => {
+                setSelectedIndex(idx);
+                setLoupeSourceAssets(askGridOverride ? askGridOverride.assets : null);
+                setLoupeIndex(idx);
+              }}
+              onLoadMore={handleLoadMore}
+              filters={filters}
+              onFiltersChange={(next) => {
+                setAskGridOverride(null);
+                setFilters(next);
+              }}
+              buckets={buckets}
+              libraries={libraries}
+              offlineMode={offlineMode}
+              pipelineStatus={pipelineStatus}
+              searchInputRef={searchInputRef}
+              onOpenSettings={handleOpenSettings}
+              onOpenPipeline={() => {
+                setPipelineOpen(true);
+                void refreshPipeline();
+              }}
+              onOpenHelp={() => setHelpOpen(true)}
+              jumpSignal={jumpSignal}
+              collapseBursts={collapseBursts}
+              onToggleCollapseBursts={() => setCollapseBursts((prev) => !prev)}
+              activeSearch={hybridSearch}
+              searchMeta={searchMeta}
+              onOpenCommandSearch={() => setCommandSearchOpen(true)}
+              onOpenAsk={() => setAskOpen(true)}
+              onOpenBriefing={() => setBriefingOpen(true)}
+              onClearHybridSearch={() => {
+                setAskGridOverride(null);
+                setHybridSearch(EMPTY_HYBRID_SEARCH);
+                setSearchMeta(null);
+              }}
+              onUpdateHybridSearch={(next) => {
+                setAskGridOverride(null);
+                setHybridSearch(next);
+                if (!hasActiveHybridCriteria(next)) {
+                  setSearchMeta(null);
+                }
+              }}
+              peopleList={peopleList}
+              manualCollections={manualCollections}
+              onAddSelectedToCollection={handleAddToCollection}
+              onBulkAddToCollection={handleBulkAddToCollection}
+              onBulkPatchAssets={handleBulkPatchAssets}
+              onAssetsPatched={applyAssetsPatchLocal}
+              onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
+              onBulkRetag={handleBulkRetag}
+              onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
+              initialScrollTop={timelineScrollTopRef.current}
+              onScrollTopChange={(scrollTop) => {
+                timelineScrollTopRef.current = scrollTop;
+              }}
+            />
+          </div>
         )}
 
         {activeView === 'folders' && (
           <FoldersView
             onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
             onOpenSettings={handleOpenSettings}
+            initialLibraryId={initialFolderTarget?.libraryId ?? null}
+            initialFolderPath={initialFolderTarget?.folderPath ?? null}
+            onConsumedInitialFolder={() => setInitialFolderTarget(null)}
+            manualCollections={manualCollections}
+            onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
+            onBulkRetag={handleBulkRetag}
           />
         )}
 
@@ -910,6 +1164,7 @@ function MirrormereShell() {
             initialPersonId={focusedPersonId}
             undoSignal={peopleUndoSignal}
             refreshSignal={peopleRefreshSeq}
+            onConsumedInitialPerson={() => setFocusedPersonId(null)}
             onClearInitialPerson={() => setFocusedPersonId(null)}
             onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
             onPeopleChanged={setPeopleList}
@@ -932,7 +1187,10 @@ function MirrormereShell() {
             libraries={libraries}
             offlineMode={offlineMode}
             mapOnlineTiles={mapOnlineTiles}
+            initialFocus={initialMapFocus}
+            onConsumedInitialFocus={() => setInitialMapFocus(null)}
             onFilterByBbox={(bbox) => {
+              setAskGridOverride(null);
               setHybridSearch({ ...EMPTY_HYBRID_SEARCH, bbox });
               setActiveView('timeline');
             }}
@@ -942,7 +1200,12 @@ function MirrormereShell() {
         )}
 
         {activeView === 'books' && (
-          <PhotoBookView onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)} />
+          <PhotoBookView
+            cloudProvider={effectiveReasoningProvider}
+            initialBookId={initialBookId}
+            onConsumedInitialBook={() => setInitialBookId(null)}
+            onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+          />
         )}
 
         {activeView === 'on_this_day' && (
@@ -964,7 +1227,7 @@ function MirrormereShell() {
           detail={loupeDetail}
           loadingDetail={loadingDetail}
           index={loupeIndex}
-          totalCount={loupeSourceAssets ? activeLoupeList.length : totalCount}
+          totalCount={loupeSourceAssets ? activeLoupeList.length : displayedTimelineTotal}
           hasPrev={loupeIndex > 0}
           hasNext={loupeIndex < activeLoupeList.length - 1}
           inspectorOpen={inspectorOpen}
@@ -1006,6 +1269,40 @@ function MirrormereShell() {
             setFocusedPersonId(personId);
             setActiveView('people');
           }}
+          onOpenPerson={(personId) => {
+            setLoupeIndex(null);
+            setLoupeSourceAssets(null);
+            setFocusedPersonId(personId);
+            setActiveView('people');
+          }}
+          onFilterTimeline={(patch) => {
+            setLoupeIndex(null);
+            setLoupeSourceAssets(null);
+            setAskGridOverride(null);
+            setHybridSearch({
+              ...EMPTY_HYBRID_SEARCH,
+              tag: patch.tag ?? null,
+              camera: patch.camera ?? null,
+              lens: patch.lens ?? null,
+              country: patch.country ?? null,
+              city: patch.city ?? null,
+              year_min: patch.year ?? null,
+              year_max: patch.year ?? null,
+            });
+            setActiveView('timeline');
+          }}
+          onOpenInFolders={(libraryId, folderPath) => {
+            setLoupeIndex(null);
+            setLoupeSourceAssets(null);
+            setInitialFolderTarget({ libraryId, folderPath });
+            setActiveView('folders');
+          }}
+          onOpenOnMap={(lat, lon, assetId) => {
+            setLoupeIndex(null);
+            setLoupeSourceAssets(null);
+            setInitialMapFocus({ lat, lon, assetId });
+            setActiveView('map');
+          }}
           onFacesChanged={() => {
             void refreshPeopleList();
           }}
@@ -1016,7 +1313,7 @@ function MirrormereShell() {
           allowInPlaceXmp={Boolean(
             libraries.find((l) => l.id === activeLoupeSummary.library_id)?.allow_in_place_xmp,
           )}
-          cloudProvider={cloudProviderReasoning || cloudProvider}
+          cloudProvider={effectiveReasoningProvider}
           lastCloudApproval={lastCloudApproval}
           onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
           facesZoomToggleSeq={facesZoomToggleSeq}
@@ -1049,17 +1346,23 @@ function MirrormereShell() {
       {/* Ask Mirrormere Conversational Drawer (a) */}
       <AskDrawer
         open={askOpen}
+        cloudProvider={effectiveReasoningProvider}
         onClose={() => setAskOpen(false)}
         onOpenAsset={(list, idx) => {
           setAskOpen(false);
           handleOpenLoupeWithAssets(list, idx);
         }}
+        onViewAssetsInGrid={(assetIds, title) => {
+          void handleViewAskAssetsInGrid(assetIds, title);
+        }}
         onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
         onSavedSmartCollection={() => {
           setCollectionsRefreshSeq((s) => s + 1);
         }}
-        onCreatedBook={() => {
-          // PhotoBookView loads fresh books whenever visited
+        onCreatedBook={(bookId) => {
+          setAskOpen(false);
+          if (bookId != null) setInitialBookId(bookId);
+          setActiveView('books');
         }}
         initialPrompt={askInitialPrompt}
         onConsumeInitialPrompt={() => setAskInitialPrompt(null)}
@@ -1093,6 +1396,21 @@ function MirrormereShell() {
             batchLimit: 500,
             syncExecute: false,
           });
+        }}
+        onOpenCloudAccelerate={() => {
+          setCloudApprovalLaunch({
+            operationType: 'cloud_vlm_tag',
+            assets: [],
+            batchLimit: 500,
+            syncExecute: false,
+          });
+        }}
+        onClearExpiredCloudJobs={async () => {
+          await apiClient.clearExpiredCloudJobs();
+          await refreshPipeline();
+        }}
+        onOpenAssetById={(assetId) => {
+          void handleOpenAssetById(assetId);
         }}
         onOpenThermalSettings={() => {
           setPipelineOpen(false);
@@ -1199,6 +1517,13 @@ function MirrormereShell() {
         onOpenAsset={(list, idx) => {
           handleOpenLoupeWithAssets(list, idx);
         }}
+      />
+
+      <XmpExportModal
+        open={bulkXmpAssetIds !== null}
+        assetIds={bulkXmpAssetIds ?? []}
+        allowInPlaceXmp={bulkXmpAllowInPlace}
+        onClose={() => setBulkXmpAssetIds(null)}
       />
     </div>
   );

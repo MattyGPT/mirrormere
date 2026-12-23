@@ -482,7 +482,9 @@ export type SmartRuleField =
   | 'person'
   | 'text'
   | 'bbox'
-  | 'aesthetic_score';
+  | 'aesthetic_score'
+  | 'exclude_blinks'
+  | 'exclude_clutter';
 
 export type SmartRuleOp = 'eq' | 'neq' | 'gte' | 'lte' | 'contains' | 'in';
 
@@ -843,7 +845,8 @@ export interface AssetEditsResponse {
 export type RenderVersionDestination =
   | 'managed_variant'
   | 'alongside_original'
-  | 'custom_folder';
+  | 'custom_folder'
+  | 'replace_original';
 
 export type RenderVersionFormat = 'jpeg' | 'png' | 'webp';
 
@@ -854,6 +857,7 @@ export interface RenderVersionRequest {
   label?: string | null;
   export_dir?: string | null;
   append_mirrormere_exif?: boolean;
+  confirm_replace_original?: boolean;
 }
 
 export interface RenderVersionResponse {
@@ -866,6 +870,7 @@ export interface RenderVersionResponse {
   height: number;
   byte_size: number;
   software_tag?: string | null;
+  backup_path?: string | null;
 }
 
 export type XmpExportMode = 'export_bundle' | 'sidecar_tree' | 'in_place';

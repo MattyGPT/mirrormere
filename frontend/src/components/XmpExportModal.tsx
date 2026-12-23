@@ -201,6 +201,7 @@ export function XmpExportModal({
                 <input
                   id="xmp-output-dir"
                   type="text"
+                  spellCheck={false}
                   value={outputDir}
                   onChange={(e) => setOutputDir(e.target.value)}
                   placeholder="Choose a folder or leave blank for default…"

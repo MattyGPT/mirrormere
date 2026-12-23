@@ -388,7 +388,7 @@ describe('Guided Cloud Edits, Live Processing State & Save New Version', () => {
     );
   });
 
-  it('SaveVersionModal submits managed_variant, alongside_original, and custom_folder with EXIF preservation and displays software_tag + Download Copy', async () => {
+  it('SaveVersionModal defaults to alongside_original, supports managed_variant/custom_folder/replace_original with confirmation, and displays software_tag + Download Copy', async () => {
     const ensureSaved = vi.fn().mockResolvedValue(undefined);
     const onSaved = vi.fn();
 
@@ -409,18 +409,25 @@ describe('Guided Cloud Edits, Live Processing State & Save New Version', () => {
           created_at: '2026-12-20T00:05:00Z',
         },
         saved_path:
-          req.destination === 'custom_folder'
-            ? `${req.export_dir}/DSC_0812_Mirrormere.jpg`
-            : req.destination === 'alongside_original'
-              ? '/photos/2025/Holidays/DSC_0812_Mirrormere.jpg'
-              : '/data/variants/812/DSC_0812_Mirrormere.jpg',
-        filename: 'DSC_0812_Mirrormere.jpg',
+          req.destination === 'replace_original'
+            ? '/photos/2025/Holidays/DSC_0812.JPG'
+            : req.destination === 'custom_folder'
+              ? `${req.export_dir}/DSC_0812_Mirrormere.jpg`
+              : req.destination === 'alongside_original'
+                ? '/photos/2025/Holidays/DSC_0812_Mirrormere.jpg'
+                : '/data/variants/812/DSC_0812_Mirrormere.jpg',
+        filename:
+          req.destination === 'replace_original' ? 'DSC_0812.JPG' : 'DSC_0812_Mirrormere.jpg',
         destination: req.destination,
         format: req.format,
         width: 4800,
         height: 3200,
         byte_size: 4_120_000,
         software_tag: 'DxO PhotoLab 8; Mirrormere',
+        backup_path:
+          req.destination === 'replace_original'
+            ? '/data/replaced_originals/812/abc123def456_DSC_0812.JPG'
+            : null,
       }));
 
     vi.spyOn(apiClient, 'pickDirectory').mockResolvedValue({
@@ -452,12 +459,17 @@ describe('Guided Cloud Edits, Live Processing State & Save New Version', () => {
     ).toBe('Balanced Festive Candid');
     expect(within(modal).getByTestId('save-version-exif-checkbox')).toBeChecked();
 
-    // 1. Submit managed_variant (default)
+    // Default selected option is "Create new file next to original" (alongside_original)
+    const alongsideCard = within(modal).getByTestId('save-dest-alongside_original');
+    expect(alongsideCard).toHaveTextContent('Default');
+    expect(alongsideCard.querySelector('input[type="radio"]')).toBeChecked();
+
+    // 1. Submit alongside_original (default)
     fireEvent.click(within(modal).getByTestId('save-version-submit-btn'));
     await waitFor(() => {
       expect(ensureSaved).toHaveBeenCalledTimes(1);
       expect(renderSpy).toHaveBeenLastCalledWith(812, {
-        destination: 'managed_variant',
+        destination: 'alongside_original',
         format: 'jpeg',
         quality: 95,
         label: 'Balanced Festive Candid',
@@ -477,17 +489,17 @@ describe('Guided Cloud Edits, Live Processing State & Save New Version', () => {
     );
     expect(onSaved).toHaveBeenCalledTimes(1);
 
-    // 2. Switch to alongside_original + PNG and submit
+    // 2. Switch to managed_variant + PNG and submit
     fireEvent.click(
       within(modal)
-        .getByTestId('save-dest-alongside_original')
+        .getByTestId('save-dest-managed_variant')
         .querySelector('input[type="radio"]')!,
     );
     fireEvent.click(within(modal).getByTestId('save-version-format-png'));
     fireEvent.click(within(modal).getByTestId('save-version-submit-btn'));
     await waitFor(() => {
       expect(renderSpy).toHaveBeenLastCalledWith(812, {
-        destination: 'alongside_original',
+        destination: 'managed_variant',
         format: 'png',
         quality: undefined,
         label: 'Balanced Festive Candid',
@@ -523,6 +535,79 @@ describe('Guided Cloud Edits, Live Processing State & Save New Version', () => {
         append_mirrormere_exif: true,
       });
     });
+
+    // 4. Switch to replace_original -> amber warning banner, format locked to JPEG, explicit checkbox required
+    fireEvent.click(
+      within(modal)
+        .getByTestId('save-dest-replace_original')
+        .querySelector('input[type="radio"]')!,
+    );
+    expect(within(modal).queryByTestId('save-version-reassurance')).not.toBeInTheDocument();
+    expect(within(modal).getByTestId('save-version-replace-warning')).toHaveTextContent(
+      /Replaces DSC_0812\.JPG on disk.*lossless safety backup/i,
+    );
+    expect(within(modal).getByTestId('save-version-format-locked-note')).toHaveTextContent(
+      'Matches original format (JPEG)',
+    );
+    expect(within(modal).getByTestId('save-version-format-png')).toBeDisabled();
+    expect(within(modal).getByTestId('save-version-format-webp')).toBeDisabled();
+
+    const submitBtn = within(modal).getByTestId('save-version-submit-btn');
+    expect(submitBtn).toHaveTextContent('Replace Original File');
+    expect(submitBtn).toBeDisabled();
+
+    // Check explicit confirmation checkbox -> enables submit and sends confirm_replace_original: true
+    fireEvent.click(within(modal).getByTestId('save-version-confirm-replace-checkbox'));
+    expect(submitBtn).not.toBeDisabled();
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(renderSpy).toHaveBeenLastCalledWith(812, {
+        destination: 'replace_original',
+        format: 'jpeg',
+        quality: 95,
+        label: 'Balanced Festive Candid',
+        export_dir: undefined,
+        append_mirrormere_exif: true,
+        confirm_replace_original: true,
+      });
+    });
+
+    expect(await within(modal).findByTestId('save-version-success')).toHaveTextContent(
+      'Replaced DSC_0812.JPG',
+    );
+    expect(within(modal).getByTestId('save-version-backup-path')).toHaveTextContent(
+      'abc123def456_DSC_0812.JPG',
+    );
+  });
+
+  it('SaveVersionModal disables Replace original file for RAW and HEIC originals with clear explanation', () => {
+    const { rerender } = render(
+      <SaveVersionModal
+        open={true}
+        assetId={813}
+        assetFilename="DSC09912.ARW"
+        onClose={vi.fn()}
+      />,
+    );
+
+    const replaceCard = screen.getByTestId('save-dest-replace_original');
+    expect(replaceCard.querySelector('input[type="radio"]')).toBeDisabled();
+    expect(screen.getByTestId('save-dest-replace-disabled-reason')).toHaveTextContent(
+      /RAW\/HEIC originals cannot be replaced in-place/i,
+    );
+
+    rerender(
+      <SaveVersionModal
+        open={true}
+        assetId={814}
+        assetFilename="IMG_4021.HEIC"
+        onClose={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByTestId('save-dest-replace_original').querySelector('input[type="radio"]'),
+    ).toBeDisabled();
   });
 
   it('LoupeView surfaces Save New Version… next to applied suggestion, prefills label, and updates Saved Versions strip with Download link', async () => {

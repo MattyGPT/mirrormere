@@ -214,10 +214,33 @@ describe('Best Take Photo Synthesis & Multi-Photo Duplicate Groups', () => {
     );
     expect(await within(modal).findByTestId('cloud-estimated-cost')).toHaveTextContent('$0.0564');
 
-    // Change resolution to 4K and confirm approval
-    fireEvent.change(within(modal).getByLabelText('Output resolution'), {
-      target: { value: '4K' },
+    // Defaults to 4K while keeping 1K, 2K, 4K selectable
+    const resSelect = within(modal).getByLabelText('Output resolution') as HTMLSelectElement;
+    expect(resSelect.value).toBe('4K');
+    expect(Array.from(resSelect.options).map((o) => o.value)).toEqual(['1K', '2K', '4K']);
+    await waitFor(() => {
+      expect(estSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_synthesize_best',
+          asset_ids: [501, 502, 503],
+          base_asset_id: 501,
+          output_resolution: '4K',
+        }),
+      );
     });
+
+    // Switching to 2K and back to 4K re-estimates cleanly
+    fireEvent.change(resSelect, { target: { value: '2K' } });
+    await waitFor(() => {
+      expect(estSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_synthesize_best',
+          output_resolution: '2K',
+        }),
+      );
+    });
+
+    fireEvent.change(resSelect, { target: { value: '4K' } });
     await waitFor(() => {
       expect(estSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({

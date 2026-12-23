@@ -181,6 +181,7 @@ export function StaticGalleryModal({ open, collection, onClose }: StaticGalleryM
                   id="static-gallery-output-dir"
                   type="text"
                   aria-label="Output Folder"
+                  spellCheck={false}
                   value={outputDir}
                   onChange={(e) => setOutputDir(e.target.value)}
                   placeholder="Choose a folder or leave blank for default…"

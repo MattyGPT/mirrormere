@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
+  CheckCheck,
   Cloud,
   Copy,
   Crown,
@@ -10,12 +11,15 @@ import {
   ShieldCheck,
   Slash,
   Sparkles,
+  Undo2,
   Users,
   Wand2,
+  X,
   ZoomIn,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type {
+  AssetFlag,
   AssetSummary,
   AssetVariantOut,
   DuplicateFilterType,
@@ -32,6 +36,22 @@ import {
 } from '../components/CloudApprovalModal';
 import { FacesZoomStrip } from '../components/FacesZoomStrip';
 import { formatCloudModelName } from '../utils/labels';
+
+const DUPLICATES_PAGE_SIZE = 30;
+
+interface DuplicateUndoItem {
+  group: DuplicateGroupOut;
+  originalIndex: number;
+  kind: 'pick_best' | 'resolve_pairs';
+  bestAssetId?: number;
+  previousBestFlag?: AssetFlag;
+  hiddenAssetIds?: number[];
+  resolveAction?: DuplicateResolveAction;
+}
+
+interface DuplicateUndoState {
+  items: DuplicateUndoItem[];
+}
 
 interface DuplicatesViewProps {
   onOpenLoupeWithAssets?: (list: AssetSummary[], index: number) => void;
@@ -96,11 +116,25 @@ export function DuplicatesView({
   const [filterType, setFilterType] = useState<DuplicateFilterType>('all');
   const [groups, setGroups] = useState<DuplicateGroupOut[]>([]);
   const [totalCount, setTotalCount] = useState(0);
+  const [hasMoreGroups, setHasMoreGroups] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [busyGroupKey, setBusyGroupKey] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [undoState, setUndoState] = useState<DuplicateUndoState | null>(null);
+  const [undoing, setUndoing] = useState(false);
+
+  // Batch "Auto-Keep Recommended (Exact Copies)" state
+  const [confirmAutoKeepExact, setConfirmAutoKeepExact] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
+
+  const loadingMoreRef = useRef(false);
+  const groupsRef = useRef<DuplicateGroupOut[]>([]);
+  groupsRef.current = groups;
+  const feedScrollRef = useRef<HTMLDivElement | null>(null);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
 
   // Per-group interactive state: selected member IDs for synthesis, base framing ID, optional guidance
   const [selectedByGroup, setSelectedByGroup] = useState<Record<string, number[]>>({});
@@ -113,48 +147,122 @@ export function DuplicatesView({
   // Standalone fallback modal when rendered without App-level onOpenCloudApproval
   const [localCloudLaunch, setLocalCloudLaunch] = useState<CloudApprovalLaunch | null>(null);
 
-  const fetchGroups = useCallback(async (type: DuplicateFilterType) => {
-    setLoading(true);
+  const initializeGroupControls = useCallback((loaded: DuplicateGroupOut[]) => {
+    setSelectedByGroup((prev) => {
+      const next: Record<string, number[]> = { ...prev };
+      for (const g of loaded) {
+        if (!next[g.group_key]) {
+          next[g.group_key] = defaultSelectedIdsForGroup(g);
+        }
+      }
+      return next;
+    });
+    setBaseByGroup((prev) => {
+      const next: Record<string, number> = { ...prev };
+      for (const g of loaded) {
+        if (!next[g.group_key]) {
+          next[g.group_key] = g.recommended_best_id ?? g.members[0]?.id ?? 0;
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const fetchGroups = useCallback(
+    async (type: DuplicateFilterType) => {
+      setLoading(true);
+      setLoadingMore(false);
+      loadingMoreRef.current = false;
+      setConfirmAutoKeepExact(false);
+      setErrorMessage(null);
+      try {
+        const res = await apiClient.getDuplicateGroups({
+          type,
+          limit: DUPLICATES_PAGE_SIZE,
+          offset: 0,
+        });
+        const loaded = res.items ?? [];
+        const total = res.total_count ?? loaded.length;
+        setGroups(loaded);
+        setTotalCount(total);
+        setHasMoreGroups(loaded.length < total && loaded.length > 0);
+        initializeGroupControls(loaded);
+      } catch (err) {
+        setGroups([]);
+        setTotalCount(0);
+        setHasMoreGroups(false);
+        setErrorMessage(`Could not load similar photos: ${String(err)}`);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [initializeGroupControls],
+  );
+
+  const handleLoadMore = useCallback(async () => {
+    if (loadingMoreRef.current || loading || !hasMoreGroups) return;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
     setErrorMessage(null);
     try {
-      const res = await apiClient.getDuplicateGroups({ type, limit: 30, offset: 0 });
-      const loaded = res.items ?? [];
-      setGroups(loaded);
-      setTotalCount(res.total_count ?? loaded.length);
-      setSelectedByGroup((prev) => {
-        const next: Record<string, number[]> = { ...prev };
-        for (const g of loaded) {
-          if (!next[g.group_key]) {
-            next[g.group_key] = defaultSelectedIdsForGroup(g);
-          }
-        }
-        return next;
+      const currentGroups = groupsRef.current;
+      const res = await apiClient.getDuplicateGroups({
+        type: filterType,
+        limit: DUPLICATES_PAGE_SIZE,
+        offset: currentGroups.length,
       });
-      setBaseByGroup((prev) => {
-        const next: Record<string, number> = { ...prev };
-        for (const g of loaded) {
-          if (!next[g.group_key]) {
-            next[g.group_key] = g.recommended_best_id ?? g.members[0]?.id ?? 0;
-          }
+      const incoming = res.items ?? [];
+      const seen = new Set(currentGroups.map((g) => g.group_key));
+      const merged = [...currentGroups];
+      for (const item of incoming) {
+        if (!seen.has(item.group_key)) {
+          seen.add(item.group_key);
+          merged.push(item);
         }
-        return next;
-      });
+      }
+      const total = res.total_count ?? merged.length;
+      groupsRef.current = merged;
+      setGroups(merged);
+      setTotalCount(total);
+      setHasMoreGroups(incoming.length > 0 && merged.length < total);
+      initializeGroupControls(incoming);
     } catch (err) {
-      setGroups([]);
-      setTotalCount(0);
-      setErrorMessage(`Could not load similar photos: ${String(err)}`);
+      setErrorMessage(`Could not load more similar photo groups: ${String(err)}`);
     } finally {
-      setLoading(false);
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
     }
-  }, []);
+  }, [filterType, hasMoreGroups, initializeGroupControls, loading]);
 
   useEffect(() => {
     void fetchGroups(filterType);
   }, [filterType, fetchGroups]);
 
+  useEffect(() => {
+    if (loading || loadingMore || !hasMoreGroups) return;
+    if (typeof IntersectionObserver === 'undefined') return;
+    const sentinel = loadMoreSentinelRef.current;
+    if (!sentinel) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void handleLoadMore();
+        }
+      },
+      {
+        root: feedScrollRef.current,
+        rootMargin: '250px',
+      },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [loading, loadingMore, hasMoreGroups, handleLoadMore]);
+
   const handleScanForDuplicates = async () => {
     setScanning(true);
     setStatusMessage(null);
+    setUndoState(null);
     setErrorMessage(null);
     try {
       await apiClient.recomputeBursts({ sync: true });
@@ -224,6 +332,10 @@ export function DuplicatesView({
   ) => {
     setBusyGroupKey(group.group_key);
     setErrorMessage(null);
+    const originalIndex = Math.max(
+      0,
+      groupsRef.current.findIndex((g) => g.group_key === group.group_key),
+    );
     try {
       const res = await apiClient.pickBestInDuplicateGroup({
         asset_ids: group.members.map((m) => m.id),
@@ -234,6 +346,18 @@ export function DuplicatesView({
       setGroups((prev) => prev.filter((g) => g.group_key !== group.group_key));
       setTotalCount((c) => Math.max(0, c - 1));
       const hiddenCount = res.hidden_asset_ids.length;
+      setUndoState({
+        items: [
+          {
+            group,
+            originalIndex,
+            kind: 'pick_best',
+            bestAssetId: bestMember.id,
+            previousBestFlag: bestMember.flag,
+            hiddenAssetIds: res.hidden_asset_ids,
+          },
+        ],
+      });
       setStatusMessage(
         `${labelPrefix} ${bestMember.filename} as Pick and hid ${hiddenCount} redundant ${
           hiddenCount === 1 ? 'copy' : 'copies'
@@ -252,12 +376,26 @@ export function DuplicatesView({
   ) => {
     setBusyGroupKey(group.group_key);
     setErrorMessage(null);
+    const originalIndex = Math.max(
+      0,
+      groupsRef.current.findIndex((g) => g.group_key === group.group_key),
+    );
     try {
       await Promise.all(
         group.pair_ids.map((pairId) => apiClient.resolveDuplicate(pairId, action)),
       );
       setGroups((prev) => prev.filter((g) => g.group_key !== group.group_key));
       setTotalCount((c) => Math.max(0, c - 1));
+      setUndoState({
+        items: [
+          {
+            group,
+            originalIndex,
+            kind: 'resolve_pairs',
+            resolveAction: action,
+          },
+        ],
+      });
       setStatusMessage(
         action === 'keep_both'
           ? 'Kept all photos in this group visible in your catalog.'
@@ -267,6 +405,151 @@ export function DuplicatesView({
       setErrorMessage(`Could not update group: ${String(err)}`);
     } finally {
       setBusyGroupKey(null);
+    }
+  };
+
+  const handleConfirmAutoKeepExact = async () => {
+    const exactTargets = groupsRef.current
+      .map((group, originalIndex) => ({ group, originalIndex }))
+      .filter(({ group }) => group.group_type === 'exact');
+    if (exactTargets.length === 0) {
+      setConfirmAutoKeepExact(false);
+      return;
+    }
+
+    setConfirmAutoKeepExact(false);
+    setErrorMessage(null);
+    setBatchProgress({ done: 0, total: exactTargets.length });
+
+    const undoItems: DuplicateUndoItem[] = [];
+    let totalHidden = 0;
+    let failedCount = 0;
+
+    try {
+      for (let i = 0; i < exactTargets.length; i += 1) {
+        const { group, originalIndex } = exactTargets[i]!;
+        const bestMember =
+          group.members.find((m) => m.id === group.recommended_best_id) ??
+          group.members.find((m) => m.is_recommended) ??
+          group.members[0];
+        if (!bestMember) {
+          setBatchProgress({ done: i + 1, total: exactTargets.length });
+          continue;
+        }
+        try {
+          const res = await apiClient.pickBestInDuplicateGroup({
+            asset_ids: group.members.map((m) => m.id),
+            best_asset_id: bestMember.id,
+            hide_others: true,
+            mark_pick: true,
+          });
+          totalHidden += res.hidden_asset_ids.length;
+          undoItems.push({
+            group,
+            originalIndex,
+            kind: 'pick_best',
+            bestAssetId: bestMember.id,
+            previousBestFlag: bestMember.flag,
+            hiddenAssetIds: res.hidden_asset_ids,
+          });
+          setGroups((prev) => prev.filter((g) => g.group_key !== group.group_key));
+          setTotalCount((c) => Math.max(0, c - 1));
+        } catch {
+          failedCount += 1;
+        } finally {
+          setBatchProgress({ done: i + 1, total: exactTargets.length });
+        }
+      }
+
+      if (undoItems.length > 0) {
+        setUndoState({ items: undoItems });
+        setStatusMessage(
+          `Auto-kept recommended photo across ${undoItems.length} exact copy ${
+            undoItems.length === 1 ? 'group' : 'groups'
+          } and hid ${totalHidden} redundant ${totalHidden === 1 ? 'copy' : 'copies'}. Originals on disk remain untouched.`,
+        );
+      }
+      if (failedCount > 0) {
+        setErrorMessage(
+          `Could not resolve ${failedCount} exact copy ${
+            failedCount === 1 ? 'group' : 'groups'
+          }. Remaining groups are still shown below.`,
+        );
+      }
+    } finally {
+      setBatchProgress(null);
+    }
+  };
+
+  const handleUndoLastAction = async () => {
+    if (!undoState || undoState.items.length === 0 || undoing) return;
+    setUndoing(true);
+    setErrorMessage(null);
+
+    const restoredItems: DuplicateUndoItem[] = [];
+    let failedCount = 0;
+
+    try {
+      for (const item of [...undoState.items].reverse()) {
+        try {
+          if (item.kind === 'pick_best') {
+            for (const hiddenId of item.hiddenAssetIds ?? []) {
+              await apiClient.patchAsset(hiddenId, { is_hidden: false });
+            }
+            if (
+              item.bestAssetId !== undefined &&
+              item.previousBestFlag &&
+              item.previousBestFlag !== 'pick'
+            ) {
+              await apiClient.patchAsset(item.bestAssetId, { flag: item.previousBestFlag });
+            }
+            for (const pairId of item.group.pair_ids) {
+              await apiClient.resolveDuplicate(pairId, 'keep_both');
+            }
+          } else if (item.kind === 'resolve_pairs') {
+            if (item.resolveAction === 'ignore_pair') {
+              for (const pairId of item.group.pair_ids) {
+                await apiClient.resolveDuplicate(pairId, 'keep_both');
+              }
+            }
+          }
+          restoredItems.push(item);
+        } catch {
+          failedCount += 1;
+        }
+      }
+
+      if (restoredItems.length > 0) {
+        const sortedForInsert = [...restoredItems].sort(
+          (a, b) => a.originalIndex - b.originalIndex,
+        );
+        setGroups((prev) => {
+          const seen = new Set(prev.map((g) => g.group_key));
+          const next = [...prev];
+          for (const item of sortedForInsert) {
+            if (seen.has(item.group.group_key)) continue;
+            seen.add(item.group.group_key);
+            const insertAt = Math.min(item.originalIndex, next.length);
+            next.splice(insertAt, 0, item.group);
+          }
+          return next;
+        });
+        setTotalCount((c) => c + restoredItems.length);
+        setUndoState(null);
+        setStatusMessage(
+          `Undid last action — restored ${restoredItems.length} ${
+            restoredItems.length === 1 ? 'group' : 'groups'
+          } and un-hid any hidden copies.`,
+        );
+      }
+
+      if (failedCount > 0) {
+        setErrorMessage(
+          `Could not restore ${failedCount} ${failedCount === 1 ? 'group' : 'groups'}.`,
+        );
+      }
+    } finally {
+      setUndoing(false);
     }
   };
 
@@ -343,6 +626,14 @@ export function DuplicatesView({
     { id: 'near', label: 'Near Duplicates' },
   ];
 
+  const exactGroups = groups.filter((g) => g.group_type === 'exact');
+  const exactRedundantCount = exactGroups.reduce(
+    (sum, g) => sum + Math.max(0, g.members.length - 1),
+    0,
+  );
+  const remainingGroups = Math.max(0, totalCount - groups.length);
+  const isBatchBusy = batchProgress !== null || undoing;
+
   return (
     <div
       className="flex flex-col h-full w-full bg-[var(--mm-bg)] text-[var(--mm-fg)]"
@@ -379,15 +670,30 @@ export function DuplicatesView({
           </div>
         </div>
 
-        <button
-          type="button"
-          disabled={scanning}
-          onClick={() => void handleScanForDuplicates()}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
-          <span>{scanning ? 'Scanning…' : 'Scan for Duplicates'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {!loading && exactGroups.length > 0 && (
+            <button
+              type="button"
+              data-testid="auto-keep-exact-btn"
+              disabled={scanning || isBatchBusy}
+              onClick={() => setConfirmAutoKeepExact((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[var(--mm-warning)]/60 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)] hover:bg-[var(--mm-warning)]/25 disabled:opacity-50 mm-radius"
+            >
+              <CheckCheck className="w-3.5 h-3.5" />
+              <span>Auto-Keep Recommended (Exact Copies · {exactGroups.length})</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={scanning || isBatchBusy}
+            onClick={() => void handleScanForDuplicates()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
+            <span>{scanning ? 'Scanning…' : 'Scan for Duplicates'}</span>
+          </button>
+        </div>
       </header>
 
       {/* Non-Destructive Reassurance Banner */}
@@ -400,20 +706,92 @@ export function DuplicatesView({
         </span>
       </div>
 
-      {/* Feedback Notices */}
+      {/* Inline Confirmation for Auto-Keep Recommended (Exact Copies) */}
+      {confirmAutoKeepExact && exactGroups.length > 0 && (
+        <div
+          data-testid="auto-keep-exact-confirm"
+          className="shrink-0 px-4 py-2.5 border-b border-[var(--mm-warning)]/45 bg-[var(--mm-warning)]/12 text-xs flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="space-y-0.5 text-[var(--mm-fg)]">
+            <div className="font-semibold text-[var(--mm-warning)]">
+              Auto-keep recommended photo for {exactGroups.length} exact copy{' '}
+              {exactGroups.length === 1 ? 'group' : 'groups'}?
+            </div>
+            <div className="text-[11px] text-[var(--mm-fg-muted)]">
+              Marks each exact copy group&apos;s Recommended Best as Pick and hides{' '}
+              {exactRedundantCount} redundant {exactRedundantCount === 1 ? 'copy' : 'copies'} in
+              the catalog. Near duplicates will not be touched, and originals on disk remain
+              untouched.
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="cancel-auto-keep-exact-btn"
+              onClick={() => setConfirmAutoKeepExact(false)}
+              className="px-2.5 py-1 text-xs border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              data-testid="confirm-auto-keep-exact-btn"
+              onClick={() => void handleConfirmAutoKeepExact()}
+              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium bg-[var(--mm-warning)] text-[#11121a] hover:opacity-90 mm-radius"
+            >
+              <CheckCheck className="w-3.5 h-3.5" />
+              <span>Confirm Auto-Keep ({exactGroups.length})</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Batch Progress Notice */}
+      {batchProgress && (
+        <div
+          data-testid="duplicates-batch-progress"
+          className="shrink-0 px-4 py-2 border-b border-[var(--mm-accent)]/35 bg-[var(--mm-accent)]/10 text-xs text-[var(--mm-accent)] font-mono-tabular flex items-center gap-2"
+        >
+          <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+          <span>
+            Resolving exact copy groups: {batchProgress.done} / {batchProgress.total}…
+          </span>
+        </div>
+      )}
+
+      {/* Feedback Notices & Undo Toast */}
       {statusMessage && (
         <div
           data-testid="duplicates-status-notice"
-          className="shrink-0 px-4 py-2 border-b border-[var(--mm-accent)]/35 bg-[var(--mm-accent)]/10 text-xs text-[var(--mm-accent)] flex items-center justify-between gap-2"
+          className="shrink-0 px-4 py-2 border-b border-[var(--mm-accent)]/35 bg-[var(--mm-accent)]/10 text-xs text-[var(--mm-accent)] flex flex-wrap items-center justify-between gap-2"
         >
           <span>{statusMessage}</span>
-          <button
-            type="button"
-            onClick={() => setStatusMessage(null)}
-            className="text-[11px] opacity-80 hover:opacity-100"
-          >
-            Dismiss
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {undoState && undoState.items.length > 0 && (
+              <button
+                type="button"
+                data-testid="duplicates-undo-btn"
+                disabled={undoing}
+                onClick={() => void handleUndoLastAction()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-accent)] hover:bg-[var(--mm-accent)] hover:text-[#11121a] mm-radius disabled:opacity-50 transition-colors"
+              >
+                <Undo2 className="w-3 h-3" />
+                <span>{undoing ? 'Undoing…' : 'Undo'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setStatusMessage(null);
+                setUndoState(null);
+              }}
+              aria-label="Dismiss notice"
+              className="inline-flex items-center gap-0.5 text-[11px] opacity-80 hover:opacity-100"
+            >
+              <span>Dismiss</span>
+              <X className="w-3 h-3" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -424,7 +802,7 @@ export function DuplicatesView({
       )}
 
       {/* Group Feed */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-5">
+      <div ref={feedScrollRef} className="flex-1 overflow-y-auto p-4 space-y-5">
         {loading ? (
           <div className="text-xs font-mono-tabular text-[var(--mm-fg-muted)] py-10 text-center">
             Loading similar photo groups…
@@ -448,7 +826,7 @@ export function DuplicatesView({
           </div>
         ) : (
           groups.map((group) => {
-            const isBusy = busyGroupKey === group.group_key;
+            const isBusy = busyGroupKey === group.group_key || isBatchBusy;
             const selectedIds =
               selectedByGroup[group.group_key] ?? defaultSelectedIdsForGroup(group);
             const selectedCount = selectedIds.length;
@@ -828,6 +1206,34 @@ export function DuplicatesView({
               </article>
             );
           })
+        )}
+
+        {!loading && hasMoreGroups && (
+          <div
+            ref={loadMoreSentinelRef}
+            data-testid="duplicates-load-more-sentinel"
+            className="flex flex-col items-center justify-center gap-2 pt-2 pb-4"
+          >
+            <span
+              data-testid="duplicates-progress"
+              className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]"
+            >
+              Showing {groups.length.toLocaleString()} of {totalCount.toLocaleString()} groups
+            </span>
+            <button
+              type="button"
+              data-testid="load-more-duplicates-btn"
+              disabled={loadingMore || isBatchBusy}
+              onClick={() => void handleLoadMore()}
+              className="px-4 py-1.5 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius transition-colors disabled:opacity-50"
+            >
+              {loadingMore
+                ? 'Loading more groups…'
+                : remainingGroups > 0
+                  ? `Load More Groups (${Math.min(DUPLICATES_PAGE_SIZE, remainingGroups)} of ${remainingGroups.toLocaleString()} remaining)`
+                  : 'Load More Groups'}
+            </button>
+          </div>
         )}
       </div>
 

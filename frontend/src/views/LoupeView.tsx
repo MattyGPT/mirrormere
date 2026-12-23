@@ -18,6 +18,7 @@ import {
   Film,
   FlipHorizontal2,
   FlipVertical2,
+  FolderOpen,
   FolderPlus,
   ImageDown,
   Images,
@@ -41,6 +42,7 @@ import {
   Unlock,
   Upload,
   UserCheck,
+  Users,
   Wand2,
   X,
   ZoomIn,
@@ -97,7 +99,7 @@ import {
   formatVariantType,
 } from '../utils/labels';
 
-interface LoupeViewProps {
+export interface LoupeViewProps {
   summary: AssetSummary;
   detail: AssetDetail | null;
   loadingDetail: boolean;
@@ -137,6 +139,17 @@ interface LoupeViewProps {
   facesZoomToggleSeq?: number;
   onFindSimilar?: (asset: AssetSummary) => void;
   onOpenLoupeWithAssets?: (assets: AssetSummary[], index: number) => void;
+  onFilterTimeline?: (patch: {
+    tag?: string;
+    camera?: string;
+    lens?: string;
+    country?: string;
+    city?: string;
+    year?: number;
+  }) => void;
+  onOpenInFolders?: (libraryId: number, folderPath: string) => void;
+  onOpenOnMap?: (lat: number, lon: number, assetId: number) => void;
+  onOpenPerson?: (personId: number) => void;
 }
 
 const GUIDED_LOOK_CHIPS = [
@@ -263,6 +276,12 @@ function formatBytes(bytes: number | null): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+function getParentFolderPath(relPath: string): string {
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const idx = normalized.lastIndexOf('/');
+  return idx > 0 ? normalized.slice(0, idx) : '';
+}
+
 function formatLocationBadge(source: LocationSource | null): {
   label: string;
   tone: string;
@@ -337,7 +356,12 @@ export function LoupeView({
   facesZoomToggleSeq,
   onFindSimilar,
   onOpenLoupeWithAssets,
+  onFilterTimeline,
+  onOpenInFolders,
+  onOpenOnMap,
+  onOpenPerson,
 }: LoupeViewProps) {
+  const handleOpenPerson = onOpenPerson ?? onViewPerson;
   const matchingDetail = detail && detail.id === summary.id ? detail : null;
   const baseAsset = matchingDetail ?? summary;
   const burstGroupId = baseAsset.burst_group_id ?? null;
@@ -384,6 +408,12 @@ export function LoupeView({
   const [cleanupPrompt, setCleanupPrompt] = useState('');
   const [activeCloudJobs, setActiveCloudJobs] = useState<ActiveCloudJobOut[]>([]);
   const [selectedVariantId, setSelectedVariantId] = useState<number | null>(null);
+  const [cleanupPollState, setCleanupPollState] = useState<{
+    assetId: number;
+    baselineVariantIds: number[];
+    baselineCount: number;
+    startedAt: number;
+  } | null>(null);
 
   // Face Overlay & Popover State
   const [internalFacesOpen, setInternalFacesOpen] = useState(false);
@@ -410,6 +440,23 @@ export function LoupeView({
   const [scanningOcr, setScanningOcr] = useState(false);
   const [ocrError, setOcrError] = useState<string | null>(null);
   const [copiedOcr, setCopiedOcr] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+
+  // Zoom & Pan State (Fit = 1, 100% = 2, 200% = 4)
+  const [zoomLevel, setZoomLevel] = useState<number>(1);
+  const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
+  const panStartRef = useRef<{ x: number; y: number; originX: number; originY: number } | null>(
+    null,
+  );
+  const panMovedRef = useRef(false);
+
+  // Dirty-Edit Auto-Save Toast & Refs
+  const [autoSaveNotice, setAutoSaveNotice] = useState<string | null>(null);
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const lastFlushedKeyRef = useRef<string | null>(null);
+  const compareKeyDownAtRef = useRef<number | null>(null);
 
   // Sprint 2B: Film Looks (LUTs), Local AI Selective Masks & Video Intelligence
   const [luts, setLuts] = useState<LutInfoOut[]>([]);
@@ -455,6 +502,7 @@ export function LoupeView({
   const [captionDraft, setCaptionDraft] = useState<string>(detail?.user_caption ?? '');
   const [savingCaption, setSavingCaption] = useState(false);
   const [captionSaved, setCaptionSaved] = useState(false);
+  const lastSavedCaptionRef = useRef<string>(detail?.user_caption ?? '');
   const [retagging, setRetagging] = useState(false);
   const [retagQueued, setRetagQueued] = useState(false);
 
@@ -528,10 +576,13 @@ export function LoupeView({
     setPlayingLive(false);
     setRetagQueued(false);
     setCaptionSaved(false);
-    setCaptionDraft(detail?.user_caption ?? '');
+    const nextCaption = detail?.user_caption ?? '';
+    setCaptionDraft(nextCaption);
+    lastSavedCaptionRef.current = nextCaption;
     setOcrOverride(null);
     setOcrError(null);
     setCopiedOcr(false);
+    setCopiedPath(false);
     setTranscriptOverride(null);
     setVideoNotice(null);
     setVideoError(null);
@@ -544,6 +595,46 @@ export function LoupeView({
     }
     setGeneratedMasks(initialMasks);
   }, [summary.id, detail?.user_caption, detail?.available_masks]);
+
+  // Reset zoom & pan on asset or burst frame change
+  useEffect(() => {
+    setZoomLevel(1);
+    setPanOffset({ x: 0, y: 0 });
+    setIsPanning(false);
+    panStartRef.current = null;
+    setInternalCompareMode('original');
+  }, [summary.id, activeBurstFrameId]);
+
+  // Standalone & hold-to-peek '\' compare shortcut (works with or without external onSetCompareMode)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== '\\' || e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+      compareKeyDownAtRef.current = Date.now();
+      if (!onSetCompareMode) {
+        e.preventDefault();
+        setInternalCompareMode((m) => (m === 'split' ? 'original' : 'split'));
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key !== '\\') return;
+      const startedAt = compareKeyDownAtRef.current;
+      compareKeyDownAtRef.current = null;
+      if (startedAt !== null && Date.now() - startedAt >= 250) {
+        if (onSetCompareMode) {
+          onSetCompareMode('original');
+        } else {
+          setInternalCompareMode('original');
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [onSetCompareMode]);
 
   // Auto-open Faces Close-Up strip when viewing a Burst
   useEffect(() => {
@@ -588,7 +679,9 @@ export function LoupeView({
   }, [asset.id, summary.id, detail?.faces]);
 
   useEffect(() => {
-    if (!showFacesOverlay && !facesZoomOpen) return;
+    if (!showFacesOverlay && !facesZoomOpen && !(inspectorOpen && !showEditPanel && !isVideo)) {
+      return;
+    }
     if (asset.id === summary.id && detail?.faces) return;
     let cancelled = false;
     setLoadingFaces(true);
@@ -606,7 +699,16 @@ export function LoupeView({
     return () => {
       cancelled = true;
     };
-  }, [showFacesOverlay, facesZoomOpen, asset.id, summary.id, detail?.faces]);
+  }, [
+    showFacesOverlay,
+    facesZoomOpen,
+    inspectorOpen,
+    showEditPanel,
+    isVideo,
+    asset.id,
+    summary.id,
+    detail?.faces,
+  ]);
 
   const updateLocalFace = (updated: FaceDetectionOut) => {
     setFaces((prev) => prev.map((f) => (f.id === updated.id ? updated : f)));
@@ -668,6 +770,19 @@ export function LoupeView({
 
   const visibleFaces = faces.filter((f) => f.assignment_state !== 'ignored_non_face');
   const activeFace = visibleFaces.find((f) => f.id === activeFaceId) ?? null;
+  const inspectorPeople = useMemo(() => {
+    const seen = new Map<number, { id: number; name: string; faceCropUrl: string | null }>();
+    for (const face of visibleFaces) {
+      if (face.person_id != null && face.person_name && !seen.has(face.person_id)) {
+        seen.set(face.person_id, {
+          id: face.person_id,
+          name: face.person_name,
+          faceCropUrl: face.crop_url ?? null,
+        });
+      }
+    }
+    return Array.from(seen.values());
+  }, [visibleFaces]);
 
   // Sync edit stack / variants / proposals from AssetDetail or fetch when Edit Panel opens
   useEffect(() => {
@@ -677,6 +792,7 @@ export function LoupeView({
     setGuidedLookPrompt('');
     setCleanupPrompt('');
     setActiveCloudJobs([]);
+    setCleanupPollState(null);
     setLastAppliedProposalTitle(null);
     setSaveVersionModalOpen(false);
     setEditsData(null);
@@ -737,6 +853,7 @@ export function LoupeView({
       return;
     }
     const statusLower = (approval.status || '').toLowerCase();
+    const isCleanupOp = approval.operation_type === 'cloud_cleanup_nano';
     if (statusLower === 'succeeded' || statusLower === 'failed') {
       void apiClient
         .getAssetEdits(summary.id)
@@ -744,11 +861,27 @@ export function LoupeView({
           setEditsData(res);
           setActiveCloudJobs(res.active_cloud_jobs ?? []);
           if (res.variants.length > 0) {
-            setSelectedVariantId((prev) => prev ?? res.variants[0]!.id);
+            if (isCleanupOp && statusLower === 'succeeded') {
+              const targetId = approval.variant_id ?? res.variants[0]!.id;
+              setSelectedVariantId(targetId);
+              setCompareMode('split');
+              showAutoSaveToast('AI cleanup ready');
+            } else {
+              setSelectedVariantId((prev) => prev ?? res.variants[0]!.id);
+            }
           }
         })
         .catch(() => {});
       return;
+    }
+    if (isCleanupOp) {
+      const currentVariants = editsData?.variants ?? detail?.variants ?? [];
+      setCleanupPollState({
+        assetId: summary.id,
+        baselineVariantIds: currentVariants.map((v) => v.id),
+        baselineCount: currentVariants.length,
+        startedAt: Date.now(),
+      });
     }
     const optimistic: ActiveCloudJobOut = {
       job_id: approval.job_id ?? -Date.now(),
@@ -778,6 +911,55 @@ export function LoupeView({
 
   const hasActiveCloudJobs = activeCloudJobs.length > 0;
 
+  // Live-poll getAssetEdits for async cloud_cleanup_nano until the new variant arrives (up to ~60s)
+  useEffect(() => {
+    if (!cleanupPollState || cleanupPollState.assetId !== summary.id) return;
+    let cancelled = false;
+    let inFlight = false;
+    const { assetId, baselineVariantIds, baselineCount, startedAt } = cleanupPollState;
+
+    const pollCleanup = async () => {
+      if (cancelled || inFlight) return;
+      if (Date.now() - startedAt >= 60_000) {
+        if (!cancelled) setCleanupPollState(null);
+        return;
+      }
+      inFlight = true;
+      try {
+        const refreshed = await apiClient.getAssetEdits(assetId);
+        if (cancelled) return;
+        const newVariant =
+          refreshed.variants.find((v) => !baselineVariantIds.includes(v.id)) ??
+          (refreshed.variants.length > baselineCount ? refreshed.variants[0] : null);
+        if (newVariant) {
+          setEditsData(refreshed);
+          setActiveCloudJobs(refreshed.active_cloud_jobs ?? []);
+          setSelectedVariantId(newVariant.id);
+          setCompareMode('split');
+          setCleanupPollState(null);
+          setEditNotice('AI cleanup ready');
+          showAutoSaveToast('AI cleanup ready');
+        } else if (Date.now() - startedAt >= 60_000) {
+          setCleanupPollState(null);
+        }
+      } catch {
+        // ignore transient polling errors
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void pollCleanup();
+    }, 2500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cleanupPollState, summary.id]);
+
   useEffect(() => {
     if (!showEditPanel || !hasActiveCloudJobs) return;
     let cancelled = false;
@@ -797,6 +979,23 @@ export function LoupeView({
           setEditsData(refreshed);
           setActiveCloudJobs(refreshed.active_cloud_jobs ?? []);
           if (refreshed.variants.length > 0) {
+            if (cleanupPollState && cleanupPollState.assetId === assetId) {
+              const newVariant =
+                refreshed.variants.find(
+                  (v) => !cleanupPollState.baselineVariantIds.includes(v.id),
+                ) ??
+                (refreshed.variants.length > cleanupPollState.baselineCount
+                  ? refreshed.variants[0]
+                  : null);
+              if (newVariant) {
+                setSelectedVariantId(newVariant.id);
+                setCompareMode('split');
+                setCleanupPollState(null);
+                setEditNotice('AI cleanup ready');
+                showAutoSaveToast('AI cleanup ready');
+                return;
+              }
+            }
             setSelectedVariantId((prev) => prev ?? refreshed.variants[0]!.id);
           }
           setEditNotice('Cloud AI finished — suggestions and versions updated');
@@ -816,6 +1015,7 @@ export function LoupeView({
       cancelled = true;
       clearInterval(timer);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showEditPanel, summary.id, hasActiveCloudJobs]);
 
   const activeStack: EditStackOut | null =
@@ -842,6 +1042,146 @@ export function LoupeView({
     () => JSON.stringify(recipeDraft) !== JSON.stringify(savedRecipeBaseline),
     [recipeDraft, savedRecipeBaseline],
   );
+  const hasParametricChanges = useMemo(
+    () => JSON.stringify(recipeDraft) !== JSON.stringify(DEFAULT_PARAMETRIC_RECIPE),
+    [recipeDraft],
+  );
+  const isParametricCompareOriginal = Boolean(
+    !isVideo && !activeVariant && activeCompareMode === 'split',
+  );
+
+  const dirtyEditRef = useRef<{
+    assetId: number;
+    isDirty: boolean;
+    recipe: ParametricRecipe;
+  }>({ assetId: summary.id, isDirty: false, recipe: recipeDraft });
+
+  useEffect(() => {
+    dirtyEditRef.current = {
+      assetId: summary.id,
+      isDirty: isRecipeDirty,
+      recipe: recipeDraft,
+    };
+  }, [summary.id, isRecipeDirty, recipeDraft]);
+
+  const showAutoSaveToast = (msg: string) => {
+    if (!mountedRef.current) return;
+    setAutoSaveNotice(msg);
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setAutoSaveNotice(null);
+    }, 2200);
+  };
+
+  const flushDirtyEditsIfNeeded = (showToast = true) => {
+    const snap = dirtyEditRef.current;
+    if (!snap.isDirty) return;
+    const flushKey = `${snap.assetId}:${JSON.stringify(snap.recipe)}`;
+    if (lastFlushedKeyRef.current === flushKey) return;
+    lastFlushedKeyRef.current = flushKey;
+    void apiClient
+      .saveAssetEdits(snap.assetId, { recipe: snap.recipe })
+      .then(() => {
+        if (showToast) showAutoSaveToast('Edits saved');
+      })
+      .catch(() => {
+        if (lastFlushedKeyRef.current === flushKey) {
+          lastFlushedKeyRef.current = null;
+        }
+      });
+  };
+
+  // Auto-save dirty parametric edits when stepping assets via keyboard or unmounting Loupe
+  useEffect(() => {
+    const currentAssetId = summary.id;
+    return () => {
+      if (dirtyEditRef.current.assetId === currentAssetId && dirtyEditRef.current.isDirty) {
+        flushDirtyEditsIfNeeded(true);
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [summary.id]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleGuardedPrev = () => {
+    flushDirtyEditsIfNeeded(true);
+    onPrev();
+  };
+
+  const handleGuardedNext = () => {
+    flushDirtyEditsIfNeeded(true);
+    onNext();
+  };
+
+  const handleGuardedClose = () => {
+    flushDirtyEditsIfNeeded(false);
+    onClose();
+  };
+
+  const applyZoomLevel = (next: number) => {
+    const clamped = Math.max(1, Math.min(4, Number(next.toFixed(2))));
+    setZoomLevel(clamped);
+    if (clamped <= 1) {
+      setPanOffset({ x: 0, y: 0 });
+    }
+  };
+
+  const handleStageWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (isVideo || playingLive || (activeVariant && activeCompareMode === 'split')) return;
+    if (e.deltaY === 0) return;
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.25 : 0.8;
+    setZoomLevel((prev) => {
+      const raw = prev * factor;
+      const next = raw <= 1.03 ? 1 : Math.min(4, Number(raw.toFixed(2)));
+      if (next <= 1) {
+        setPanOffset({ x: 0, y: 0 });
+      }
+      return next;
+    });
+  };
+
+  const handleMediaPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (zoomLevel <= 1) return;
+    const target = e.target as HTMLElement | null;
+    if (target && target.closest('button, input, textarea, form')) return;
+    e.preventDefault();
+    panStartRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      originX: panOffset.x,
+      originY: panOffset.y,
+    };
+    panMovedRef.current = false;
+    setIsPanning(true);
+  };
+
+  const handleMediaPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const start = panStartRef.current;
+    if (!start) return;
+    const dx = e.clientX - start.x;
+    const dy = e.clientY - start.y;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+      panMovedRef.current = true;
+    }
+    setPanOffset({ x: start.originX + dx, y: start.originY + dy });
+  };
+
+  const handleMediaPointerEnd = () => {
+    panStartRef.current = null;
+    setIsPanning(false);
+  };
 
   const effectiveGuidedPrompt = useMemo(() => {
     const trimmed = guidedLookPrompt.trim();
@@ -1058,9 +1398,9 @@ export function LoupeView({
     const dy = touch.clientY - start.y;
     if (Math.abs(dx) >= 50 && Math.abs(dx) > Math.abs(dy) * 1.2) {
       if (dx < 0 && hasNext) {
-        onNext();
+        handleGuardedNext();
       } else if (dx > 0 && hasPrev) {
-        onPrev();
+        handleGuardedPrev();
       }
     }
   };
@@ -1215,10 +1555,35 @@ export function LoupeView({
     setSavingCaption(true);
     try {
       await onSaveCaption(captionDraft);
+      lastSavedCaptionRef.current = captionDraft;
       setCaptionSaved(true);
       setTimeout(() => setCaptionSaved(false), 1800);
     } finally {
       setSavingCaption(false);
+    }
+  };
+
+  const handleCopyRelPath = async () => {
+    if (!asset.rel_path) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(asset.rel_path);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = asset.rel_path;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedPath(true);
+      setTimeout(() => {
+        if (mountedRef.current) setCopiedPath(false);
+      }, 1800);
+    } catch {
+      // ignore clipboard errors
     }
   };
 
@@ -1300,7 +1665,8 @@ export function LoupeView({
   const isViewingRenderedExport = Boolean(
     variantSelected && activeVariant?.variant_type === 'rendered_export',
   );
-  const stageImageStyle = isViewingRenderedExport ? undefined : previewStyle;
+  const stageImageStyle =
+    isViewingRenderedExport || isParametricCompareOriginal ? undefined : previewStyle;
   const displayCandidates = useMemo(() => {
     if (!variantSelected || !activeVariant?.variant_url) {
       return imageCandidates;
@@ -1439,19 +1805,20 @@ export function LoupeView({
       data-testid="loupe-view"
     >
       {/* Top Loupe Toolbar */}
-      <header className="shrink-0 h-11 px-3 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/85 flex items-center justify-between gap-3 select-none">
-        <div className="flex items-center gap-2 min-w-0">
+      <header className="shrink-0 h-11 px-2.5 xl:px-3 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/85 flex items-center justify-between gap-2 xl:gap-3 select-none">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           <button
             type="button"
-            onClick={onClose}
-            className="flex items-center gap-1.5 px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius"
+            onClick={handleGuardedClose}
+            aria-label="Back to Grid"
+            className="flex items-center gap-1.5 px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius shrink-0"
             title="Back to Grid (Esc)"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Grid</span>
+            <span className="hidden sm:inline">Grid</span>
           </button>
 
-          <span className="text-xs font-medium truncate" title={asset.rel_path}>
+          <span className="text-xs font-medium min-w-0 truncate" title={asset.rel_path}>
             {asset.filename}
           </span>
           <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] shrink-0">
@@ -1460,9 +1827,9 @@ export function LoupeView({
         </div>
 
         {/* Center Curation Controls */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 xl:gap-2 shrink-0">
           {/* Star Rating */}
-          <div className="flex items-center gap-0.5 px-2 py-1 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius">
+          <div className="flex items-center gap-0.5 px-1.5 xl:px-2 py-1 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius">
             {[1, 2, 3, 4, 5].map((star) => (
               <button
                 key={star}
@@ -1489,28 +1856,28 @@ export function LoupeView({
               onClick={() => onFlag(asset.flag === 'pick' ? 'none' : 'pick')}
               aria-label="Flag as Pick"
               title="Pick (p)"
-              className={`px-2 py-1 text-xs border mm-radius flex items-center gap-1 transition-colors ${
+              className={`px-1.5 xl:px-2 py-1 text-xs border mm-radius flex items-center gap-1 transition-colors ${
                 asset.flag === 'pick'
                   ? 'border-[var(--mm-success)] bg-[var(--mm-success)]/20 text-[var(--mm-success)]'
                   : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
               }`}
             >
               <Check className="w-3.5 h-3.5" />
-              <span>Pick</span>
+              <span className="hidden xl:inline">Pick</span>
             </button>
             <button
               type="button"
               onClick={() => onFlag(asset.flag === 'reject' ? 'none' : 'reject')}
               aria-label="Flag as Reject"
               title="Reject (x)"
-              className={`px-2 py-1 text-xs border mm-radius flex items-center gap-1 transition-colors ${
+              className={`px-1.5 xl:px-2 py-1 text-xs border mm-radius flex items-center gap-1 transition-colors ${
                 asset.flag === 'reject'
                   ? 'border-[var(--mm-danger)] bg-[var(--mm-danger)]/20 text-[var(--mm-danger)]'
                   : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
               }`}
             >
               <X className="w-3.5 h-3.5" />
-              <span>Reject</span>
+              <span className="hidden xl:inline">Reject</span>
             </button>
           </div>
 
@@ -1533,7 +1900,7 @@ export function LoupeView({
         </div>
 
         {/* Right: Variant Compare + Edit + Faces Overlay Toggle + Add to Collection + Inspector Toggle */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 xl:gap-1.5 shrink-0">
           {!isVideo && activeVariant && (
             <div
               data-testid="variant-mode-switcher"
@@ -1558,7 +1925,7 @@ export function LoupeView({
                   key={m.id}
                   type="button"
                   onClick={() => setCompareMode(m.id)}
-                  className={`px-2 py-0.5 text-[11px] rounded transition-colors ${
+                  className={`px-1.5 xl:px-2 py-0.5 text-[11px] rounded transition-colors ${
                     activeCompareMode === m.id
                       ? 'bg-[var(--mm-accent)] text-[#11121a] font-medium'
                       : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
@@ -1567,7 +1934,7 @@ export function LoupeView({
                   {m.id === 'split' ? (
                     <span className="inline-flex items-center gap-1">
                       <Columns2 className="w-3 h-3" />
-                      <span>{m.label}</span>
+                      <span className="hidden xl:inline">{m.label}</span>
                     </span>
                   ) : (
                     m.label
@@ -1577,6 +1944,24 @@ export function LoupeView({
             </div>
           )}
 
+          {!isVideo && !activeVariant && hasParametricChanges && (
+            <button
+              type="button"
+              onClick={() => setCompareMode(isParametricCompareOriginal ? 'original' : 'split')}
+              aria-label="Compare Original and Edited"
+              aria-pressed={isParametricCompareOriginal}
+              title="Toggle Original / Edited (\\)"
+              className={`flex items-center gap-1 px-1.5 xl:px-2 py-1 text-xs border mm-radius transition-colors ${
+                isParametricCompareOriginal
+                  ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <Columns2 className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">Compare (\)</span>
+            </button>
+          )}
+
           {!isVideo && (
             <button
               type="button"
@@ -1584,14 +1969,14 @@ export function LoupeView({
               aria-label="Toggle Edit Panel"
               aria-pressed={showEditPanel}
               title="Toggle Photo Edit Panel (e)"
-              className={`flex items-center gap-1 px-2 py-1 text-xs border mm-radius transition-colors ${
+              className={`flex items-center gap-1 px-1.5 xl:px-2 py-1 text-xs border mm-radius transition-colors ${
                 showEditPanel
                   ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
                   : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
               }`}
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span>Edit</span>
+              <span className="hidden xl:inline">Edit</span>
             </button>
           )}
 
@@ -1602,14 +1987,14 @@ export function LoupeView({
               aria-label="Toggle Face Boxes"
               aria-pressed={showFacesOverlay}
               title="Show / Hide Face Boxes (f)"
-              className={`flex items-center gap-1 px-2 py-1 text-xs border mm-radius transition-colors ${
+              className={`flex items-center gap-1 px-1.5 xl:px-2 py-1 text-xs border mm-radius transition-colors ${
                 showFacesOverlay
                   ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
                   : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
               }`}
             >
               <ScanFace className="w-3.5 h-3.5" />
-              <span>Faces</span>
+              <span className="hidden xl:inline">Faces</span>
               {visibleFaces.length > 0 && (
                 <span className="font-mono-tabular text-[10px] opacity-80">
                   {visibleFaces.length}
@@ -1625,14 +2010,14 @@ export function LoupeView({
               aria-label="Faces Close-Up"
               aria-pressed={facesZoomOpen}
               title="Toggle Faces Close-Up strip (z)"
-              className={`flex items-center gap-1 px-2 py-1 text-xs border mm-radius transition-colors ${
+              className={`flex items-center gap-1 px-1.5 xl:px-2 py-1 text-xs border mm-radius transition-colors ${
                 facesZoomOpen
                   ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
                   : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
               }`}
             >
               <ZoomIn className="w-3.5 h-3.5" />
-              <span>Faces Close-Up</span>
+              <span className="hidden xl:inline">Faces Close-Up</span>
             </button>
           )}
 
@@ -1648,10 +2033,10 @@ export function LoupeView({
               }}
               aria-label="Find Similar"
               title="Find Visually Similar Photos"
-              className="flex items-center gap-1 px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius transition-colors"
+              className="flex items-center gap-1 px-1.5 xl:px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius transition-colors"
             >
               <Images className="w-3.5 h-3.5" />
-              <span>Find Similar</span>
+              <span className="hidden xl:inline">Find Similar</span>
             </button>
           )}
 
@@ -1659,11 +2044,15 @@ export function LoupeView({
             <div className="relative">
               <button
                 type="button"
+                aria-label="Add to Collection"
+                title="Add to Collection"
                 onClick={() => setCollectionMenuOpen((o) => !o)}
-                className="flex items-center gap-1 px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+                className="flex items-center gap-1 px-1.5 xl:px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
               >
                 <FolderPlus className="w-3.5 h-3.5" />
-                <span>{collectedNotice ?? 'Add to Collection'}</span>
+                <span className={collectedNotice ? '' : 'hidden xl:inline'}>
+                  {collectedNotice ?? 'Add to Collection'}
+                </span>
               </button>
               {collectionMenuOpen && (
                 <div className="absolute right-0 mt-1 w-48 z-30 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-xl mm-radius py-1">
@@ -1692,14 +2081,14 @@ export function LoupeView({
             onClick={onToggleInspector}
             aria-label="Toggle Inspector"
             title="Toggle Inspector (i)"
-            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs border mm-radius transition-colors ${
+            className={`flex items-center gap-1.5 px-1.5 xl:px-2.5 py-1 text-xs border mm-radius transition-colors ${
               inspectorOpen
                 ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
                 : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
             }`}
           >
             <Info className="w-3.5 h-3.5" />
-            <span>Inspector</span>
+            <span className="hidden xl:inline">Inspector</span>
           </button>
         </div>
       </header>
@@ -1712,18 +2101,68 @@ export function LoupeView({
             data-testid="loupe-stage"
             onTouchStart={handleStageTouchStart}
             onTouchEnd={handleStageTouchEnd}
+            onWheel={handleStageWheel}
             className="flex-1 relative flex items-center justify-center overflow-hidden select-none"
           >
             {/* Prev Button */}
             <button
               type="button"
-              onClick={onPrev}
+              onClick={handleGuardedPrev}
               disabled={!hasPrev}
               aria-label="Previous photo"
               className="absolute left-3 z-10 p-2 rounded-full bg-black/55 hover:bg-black/80 text-white disabled:opacity-20 transition-colors border border-white/10"
             >
               <ChevronLeft className="w-5 h-5" />
             </button>
+
+            {/* Auto-Save Edits / AI Cleanup Ready Toast */}
+            {autoSaveNotice && (
+              <div
+                role="status"
+                data-testid="loupe-autosave-toast"
+                className="absolute top-3 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-medium bg-[var(--mm-bg-elevated)]/95 border border-[var(--mm-success)]/50 text-[var(--mm-success)] shadow-lg rounded-full"
+              >
+                <Check className="w-3 h-3" />
+                <span>{autoSaveNotice}</span>
+              </div>
+            )}
+
+            {/* Generating AI Cleanup Status Pill */}
+            {!autoSaveNotice &&
+              cleanupPollState &&
+              cleanupPollState.assetId === summary.id && (
+                <div
+                  role="status"
+                  data-testid="loupe-cleanup-pending-pill"
+                  className="absolute top-3 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-2 px-3 py-1 text-[11px] font-medium bg-[var(--mm-bg-elevated)]/95 border border-[var(--mm-accent)]/50 text-[var(--mm-accent)] shadow-lg rounded-full"
+                >
+                  <span className="w-2 h-2 rounded-full bg-[var(--mm-accent)] animate-pulse" />
+                  <span>Generating AI cleanup…</span>
+                </div>
+              )}
+
+            {/* Live Parametric Original / Edited Pill Badge */}
+            {!isVideo &&
+              !playingLive &&
+              !activeVariant &&
+              (isParametricCompareOriginal || hasParametricChanges) && (
+                <button
+                  type="button"
+                  data-testid="parametric-compare-badge"
+                  onClick={() =>
+                    setCompareMode(isParametricCompareOriginal ? 'original' : 'split')
+                  }
+                  title="Toggle Original / Edited (\\)"
+                  className={`absolute top-3 left-3 z-20 inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider rounded-full shadow-lg border transition-colors ${
+                    isParametricCompareOriginal
+                      ? 'bg-black/80 text-white border-white/25 hover:border-white/50'
+                      : 'bg-[var(--mm-accent)] text-[#11121a] border-[var(--mm-accent)] hover:opacity-90'
+                  }`}
+                >
+                  <Columns2 className="w-3 h-3" />
+                  <span>{isParametricCompareOriginal ? 'Original' : 'Edited'}</span>
+                </button>
+              )}
 
             {/* Media Renderer */}
             <div className="w-full h-full flex items-center justify-center p-4">
@@ -1776,8 +2215,31 @@ export function LoupeView({
                 />
               ) : displayImageUrl ? (
                 <div
-                  className="relative inline-flex max-w-full max-h-full items-center justify-center"
-                  onClick={() => setActiveFaceId(null)}
+                  data-testid="loupe-zoom-container"
+                  data-zoom-scale={zoomLevel}
+                  onPointerDown={handleMediaPointerDown}
+                  onPointerMove={handleMediaPointerMove}
+                  onPointerUp={handleMediaPointerEnd}
+                  onPointerCancel={handleMediaPointerEnd}
+                  onDoubleClick={() => applyZoomLevel(zoomLevel > 1 ? 1 : 2)}
+                  onClick={() => {
+                    if (!panMovedRef.current) setActiveFaceId(null);
+                  }}
+                  style={{
+                    transform:
+                      zoomLevel > 1
+                        ? `translate3d(${panOffset.x}px, ${panOffset.y}px, 0) scale(${zoomLevel})`
+                        : undefined,
+                    transformOrigin: 'center center',
+                    transition: isPanning ? 'none' : 'transform 140ms ease-out',
+                  }}
+                  className={`relative inline-flex max-w-full max-h-full items-center justify-center ${
+                    zoomLevel > 1
+                      ? isPanning
+                        ? 'cursor-grabbing'
+                        : 'cursor-grab'
+                      : 'cursor-zoom-in'
+                  }`}
                 >
                   {progressiveUnderlayUrl && (
                     <img
@@ -1785,6 +2247,7 @@ export function LoupeView({
                       src={progressiveUnderlayUrl}
                       alt=""
                       aria-hidden="true"
+                      draggable={false}
                       data-testid="loupe-preview-underlay"
                       style={stageImageStyle}
                       onError={() => markImageFailed(progressiveUnderlayUrl)}
@@ -1795,6 +2258,7 @@ export function LoupeView({
                     key={`primary-${asset.id}`}
                     src={displayImageUrl}
                     alt={asset.filename}
+                    draggable={false}
                     style={stageImageStyle}
                     onLoad={() => markImageLoaded(displayImageUrl)}
                     onError={() => markImageFailed(displayImageUrl)}
@@ -1825,6 +2289,7 @@ export function LoupeView({
 
                   {/* Visual Crop Frame Indicator when cropped in Edit mode */}
                   {!isViewingRenderedExport &&
+                    !isParametricCompareOriginal &&
                     showEditPanel &&
                     (recipeDraft.crop_w < 0.999 || recipeDraft.crop_h < 0.999) && (
                       <div
@@ -1952,12 +2417,12 @@ export function LoupeView({
                             <span>Not This Person</span>
                           </button>
                         )}
-                        {activeFace.person_id && onViewPerson && (
+                        {activeFace.person_id && handleOpenPerson && (
                           <button
                             type="button"
                             onClick={() => {
                               const pid = activeFace.person_id;
-                              if (pid) onViewPerson(pid);
+                              if (pid) handleOpenPerson(pid);
                             }}
                             className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-accent)]/50 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/12 rounded"
                           >
@@ -2016,10 +2481,49 @@ export function LoupeView({
               )}
             </div>
 
+            {/* Compact Zoom Controls Pill (Fit / 100% / 200%) */}
+            {!isVideo &&
+              !playingLive &&
+              displayImageUrl &&
+              !(activeVariant && activeCompareMode === 'split') && (
+                <div
+                  data-testid="loupe-zoom-controls"
+                  role="group"
+                  aria-label="Zoom controls"
+                  className="absolute bottom-3 right-3 z-20 flex items-center gap-0.5 p-0.5 bg-black/75 backdrop-blur-xs border border-white/15 rounded-full shadow-lg text-[11px] font-mono-tabular"
+                >
+                  {(
+                    [
+                      { id: 'fit', label: 'Fit', scale: 1 },
+                      { id: '100', label: '100%', scale: 2 },
+                      { id: '200', label: '200%', scale: 4 },
+                    ] as const
+                  ).map((preset) => {
+                    const active = Math.abs(zoomLevel - preset.scale) < 0.05;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-testid={`loupe-zoom-${preset.id}`}
+                        aria-pressed={active}
+                        onClick={() => applyZoomLevel(preset.scale)}
+                        className={`px-2 py-0.5 rounded-full transition-colors ${
+                          active
+                            ? 'bg-[var(--mm-accent)] text-[#11121a] font-semibold'
+                            : 'text-white/80 hover:text-white hover:bg-white/10'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
             {/* Next Button */}
             <button
               type="button"
-              onClick={onNext}
+              onClick={handleGuardedNext}
               disabled={!hasNext}
               aria-label="Next photo"
               className="absolute right-3 z-10 p-2 rounded-full bg-black/55 hover:bg-black/80 text-white disabled:opacity-20 transition-colors border border-white/10"
@@ -2274,7 +2778,15 @@ export function LoupeView({
 
               <label className="block space-y-1">
                 <div className="flex justify-between text-[11px]">
-                  <span className="text-[var(--mm-fg-muted)]">Straighten</span>
+                  <span
+                    className="text-[var(--mm-fg-muted)] cursor-pointer select-none"
+                    title="Double-click to reset Straighten to 0°"
+                    onDoubleClick={() =>
+                      setRecipeDraft((r) => ({ ...r, straighten_deg: 0 }))
+                    }
+                  >
+                    Straighten
+                  </span>
                   <span className="font-mono-tabular">{recipeDraft.straighten_deg.toFixed(1)}°</span>
                 </div>
                 <input
@@ -2286,6 +2798,10 @@ export function LoupeView({
                   onChange={(e) =>
                     setRecipeDraft((r) => ({ ...r, straighten_deg: Number(e.target.value) }))
                   }
+                  onDoubleClick={() =>
+                    setRecipeDraft((r) => ({ ...r, straighten_deg: 0 }))
+                  }
+                  title="Double-click to reset to 0°"
                   aria-label="Straighten"
                   className="w-full accent-[var(--mm-accent)]"
                 />
@@ -2427,7 +2943,15 @@ export function LoupeView({
               {recipeDraft.lut_id && (
                 <label className="block space-y-0.5 pt-1">
                   <div className="flex justify-between text-[11px]">
-                    <span className="text-[var(--mm-fg-muted)]">Look Strength</span>
+                    <span
+                      className="text-[var(--mm-fg-muted)] cursor-pointer select-none"
+                      title="Double-click to reset Look Strength to 100%"
+                      onDoubleClick={() =>
+                        setRecipeDraft((r) => ({ ...r, lut_strength: 1 }))
+                      }
+                    >
+                      Look Strength
+                    </span>
                     <span className="font-mono-tabular">
                       {Math.round((recipeDraft.lut_strength ?? 1) * 100)}%
                     </span>
@@ -2444,6 +2968,10 @@ export function LoupeView({
                         lut_strength: Number(e.target.value) / 100,
                       }))
                     }
+                    onDoubleClick={() =>
+                      setRecipeDraft((r) => ({ ...r, lut_strength: 1 }))
+                    }
+                    title="Double-click to reset to 100%"
                     aria-label="Look Strength"
                     className="w-full accent-[var(--mm-accent)]"
                   />
@@ -2556,7 +3084,15 @@ export function LoupeView({
                         <div className="space-y-1.5">
                           <label className="block space-y-0.5">
                             <div className="flex justify-between text-[10px]">
-                              <span className="text-[var(--mm-fg-muted)]">Exposure</span>
+                              <span
+                                className="text-[var(--mm-fg-muted)] cursor-pointer select-none"
+                                title="Double-click to reset to 0"
+                                onDoubleClick={() =>
+                                  updateMaskAdjustment(mask.mask_type, { exposure_ev: 0 })
+                                }
+                              >
+                                Exposure
+                              </span>
                               <span className="font-mono-tabular">
                                 {mask.exposure_ev.toFixed(1)} EV
                               </span>
@@ -2572,6 +3108,10 @@ export function LoupeView({
                                   exposure_ev: Number(e.target.value),
                                 })
                               }
+                              onDoubleClick={() =>
+                                updateMaskAdjustment(mask.mask_type, { exposure_ev: 0 })
+                              }
+                              title="Double-click to reset to 0"
                               aria-label={`${label} Exposure`}
                               className="w-full accent-[var(--mm-accent)]"
                             />
@@ -2579,7 +3119,15 @@ export function LoupeView({
 
                           <label className="block space-y-0.5">
                             <div className="flex justify-between text-[10px]">
-                              <span className="text-[var(--mm-fg-muted)]">Contrast</span>
+                              <span
+                                className="text-[var(--mm-fg-muted)] cursor-pointer select-none"
+                                title="Double-click to reset to 0"
+                                onDoubleClick={() =>
+                                  updateMaskAdjustment(mask.mask_type, { contrast: 0 })
+                                }
+                              >
+                                Contrast
+                              </span>
                               <span className="font-mono-tabular">{mask.contrast}</span>
                             </div>
                             <input
@@ -2593,6 +3141,10 @@ export function LoupeView({
                                   contrast: Number(e.target.value),
                                 })
                               }
+                              onDoubleClick={() =>
+                                updateMaskAdjustment(mask.mask_type, { contrast: 0 })
+                              }
+                              title="Double-click to reset to 0"
                               aria-label={`${label} Contrast`}
                               className="w-full accent-[var(--mm-accent)]"
                             />
@@ -2600,7 +3152,15 @@ export function LoupeView({
 
                           <label className="block space-y-0.5">
                             <div className="flex justify-between text-[10px]">
-                              <span className="text-[var(--mm-fg-muted)]">Warmth</span>
+                              <span
+                                className="text-[var(--mm-fg-muted)] cursor-pointer select-none"
+                                title="Double-click to reset to 0"
+                                onDoubleClick={() =>
+                                  updateMaskAdjustment(mask.mask_type, { temp_shift: 0 })
+                                }
+                              >
+                                Warmth
+                              </span>
                               <span className="font-mono-tabular">{mask.temp_shift}</span>
                             </div>
                             <input
@@ -2614,6 +3174,10 @@ export function LoupeView({
                                   temp_shift: Number(e.target.value),
                                 })
                               }
+                              onDoubleClick={() =>
+                                updateMaskAdjustment(mask.mask_type, { temp_shift: 0 })
+                              }
+                              title="Double-click to reset to 0"
                               aria-label={`${label} Warmth`}
                               className="w-full accent-[var(--mm-accent)]"
                             />
@@ -2621,7 +3185,15 @@ export function LoupeView({
 
                           <label className="block space-y-0.5">
                             <div className="flex justify-between text-[10px]">
-                              <span className="text-[var(--mm-fg-muted)]">Vibrance</span>
+                              <span
+                                className="text-[var(--mm-fg-muted)] cursor-pointer select-none"
+                                title="Double-click to reset to 0"
+                                onDoubleClick={() =>
+                                  updateMaskAdjustment(mask.mask_type, { vibrance: 0 })
+                                }
+                              >
+                                Vibrance
+                              </span>
                               <span className="font-mono-tabular">{mask.vibrance}</span>
                             </div>
                             <input
@@ -2635,6 +3207,10 @@ export function LoupeView({
                                   vibrance: Number(e.target.value),
                                 })
                               }
+                              onDoubleClick={() =>
+                                updateMaskAdjustment(mask.mask_type, { vibrance: 0 })
+                              }
+                              title="Double-click to reset to 0"
                               aria-label={`${label} Vibrance`}
                               className="w-full accent-[var(--mm-accent)]"
                             />
@@ -2750,7 +3326,14 @@ export function LoupeView({
                   <div key={s.key} className="space-y-0.5">
                     <div className="flex items-center justify-between text-[11px]">
                       <div className="flex items-center gap-1.5">
-                        <label htmlFor={inputId} className="text-[var(--mm-fg-muted)]">
+                        <label
+                          htmlFor={inputId}
+                          title={`Double-click to reset ${s.label} to 0`}
+                          onDoubleClick={() =>
+                            setRecipeDraft((r) => ({ ...r, [s.key]: 0 }))
+                          }
+                          className="text-[var(--mm-fg-muted)] cursor-pointer select-none hover:text-[var(--mm-fg)]"
+                        >
                           {s.label}
                         </label>
                         {lockable && (
@@ -2796,6 +3379,10 @@ export function LoupeView({
                       onChange={(e) =>
                         setRecipeDraft((r) => ({ ...r, [s.key]: Number(e.target.value) }))
                       }
+                      onDoubleClick={() =>
+                        setRecipeDraft((r) => ({ ...r, [s.key]: 0 }))
+                      }
+                      title={`Double-click to reset ${s.label} to 0`}
                       aria-label={s.label}
                       className="w-full accent-[var(--mm-accent)]"
                     />
@@ -3222,9 +3809,47 @@ export function LoupeView({
                   {formatMediaType(asset.media_type)}
                 </span>
               </div>
-              <p className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] break-all">
-                {asset.rel_path}
-              </p>
+              <div className="space-y-1">
+                <p className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] break-all">
+                  {asset.rel_path}
+                </p>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {onOpenInFolders && (
+                    <button
+                      type="button"
+                      data-testid="inspector-show-in-folders-btn"
+                      onClick={() =>
+                        onOpenInFolders(asset.library_id, getParentFolderPath(asset.rel_path))
+                      }
+                      title="Open containing folder in Folders view"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] hover:text-[var(--mm-accent)] mm-radius transition-colors"
+                    >
+                      <FolderOpen className="w-3 h-3 text-[var(--mm-accent)]" />
+                      <span>Show in Folders</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="inspector-copy-path-btn"
+                    aria-label="Copy path"
+                    onClick={() => void handleCopyRelPath()}
+                    title="Copy relative file path"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius transition-colors"
+                  >
+                    {copiedPath ? (
+                      <>
+                        <Check className="w-3 h-3 text-[var(--mm-success)]" />
+                        <span className="text-[var(--mm-success)]">Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        <span>Copy path</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
                 {asset.width && asset.height && (
                   <span>
@@ -3232,9 +3857,66 @@ export function LoupeView({
                   </span>
                 )}
                 {detail && <span>{formatBytes(detail.byte_size)}</span>}
-                {asset.captured_at && <span>{asset.captured_at.replace('T', ' ').slice(0, 19)}</span>}
+                {asset.captured_at &&
+                  (() => {
+                    const formattedDate = asset.captured_at.replace('T', ' ').slice(0, 19);
+                    const captureYear = Number(asset.captured_at.slice(0, 4));
+                    if (onFilterTimeline && Number.isFinite(captureYear) && captureYear > 1900) {
+                      return (
+                        <button
+                          type="button"
+                          data-testid="inspector-date-filter-btn"
+                          onClick={() => onFilterTimeline({ year: captureYear })}
+                          title={`Filter Timeline by ${captureYear}`}
+                          className="hover:underline hover:text-[var(--mm-accent)] transition-colors cursor-pointer"
+                        >
+                          {formattedDate}
+                        </button>
+                      );
+                    }
+                    return <span>{formattedDate}</span>;
+                  })()}
               </div>
             </section>
+
+            {/* People in this photo */}
+            {!isVideo && inspectorPeople.length > 0 && (
+              <section
+                data-testid="inspector-people-section"
+                className="space-y-2 pt-3 border-t border-[var(--mm-border)]"
+              >
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                  <Users className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                  <span>People in this photo</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {inspectorPeople.map((person) => (
+                    <button
+                      key={person.id}
+                      type="button"
+                      data-testid={`inspector-person-pill-${person.id}`}
+                      onClick={() => handleOpenPerson?.(person.id)}
+                      disabled={!handleOpenPerson}
+                      title={`View ${person.name} in People`}
+                      className="inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 text-[11px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] hover:text-[var(--mm-accent)] rounded-full transition-colors disabled:cursor-default"
+                    >
+                      {person.faceCropUrl ? (
+                        <img
+                          src={person.faceCropUrl}
+                          alt=""
+                          className="w-4 h-4 rounded-full object-cover border border-[var(--mm-border)]"
+                        />
+                      ) : (
+                        <span className="w-4 h-4 rounded-full bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] flex items-center justify-center">
+                          <UserCheck className="w-2.5 h-2.5" />
+                        </span>
+                      )}
+                      <span>{person.name}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
 
             {/* Caption Editor */}
             <section className="space-y-1.5 pt-3 border-t border-[var(--mm-border)]">
@@ -3249,16 +3931,34 @@ export function LoupeView({
                 rows={2}
                 value={captionDraft}
                 onChange={(e) => setCaptionDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    if (!savingCaption) void handleSaveCaption();
+                  }
+                }}
+                onBlur={() => {
+                  if (!savingCaption && captionDraft !== lastSavedCaptionRef.current) {
+                    void handleSaveCaption();
+                  }
+                }}
                 placeholder="Add a personal note or caption…"
                 className="w-full px-2.5 py-1.5 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] mm-radius resize-none"
               />
               <div className="flex items-center justify-between">
                 <span className="text-[11px] text-[var(--mm-success)]">
-                  {captionSaved ? 'Saved' : ''}
+                  {captionSaved ? (
+                    'Saved'
+                  ) : (
+                    <span className="text-[10px] text-[var(--mm-fg-muted)]">
+                      Ctrl+Enter to save
+                    </span>
+                  )}
                 </span>
                 <button
                   type="button"
                   disabled={savingCaption}
+                  title="Save Caption (Ctrl+Enter)"
                   onClick={() => void handleSaveCaption()}
                   className="px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
                 >
@@ -3281,16 +3981,50 @@ export function LoupeView({
                   </div>
                   {detail?.metadata ? (
                     <div className="space-y-2 bg-[var(--mm-bg)]/70 border border-[var(--mm-border)]/70 p-2.5 mm-radius">
-                      <div className="text-xs font-medium text-[var(--mm-fg)]">
-                        {[detail.metadata.camera_make, detail.metadata.camera_model]
-                          .filter(Boolean)
-                          .join(' ') || 'Unknown Camera'}
-                      </div>
-                      {detail.metadata.lens_model && (
-                        <div className="text-[11px] text-[var(--mm-fg-muted)]">
-                          {detail.metadata.lens_model}
-                        </div>
-                      )}
+                      {(() => {
+                        const cameraLabel =
+                          [detail.metadata.camera_make, detail.metadata.camera_model]
+                            .filter(Boolean)
+                            .join(' ') || 'Unknown Camera';
+                        const cameraFilterValue =
+                          detail.metadata.camera_model || detail.metadata.camera_make || '';
+                        if (onFilterTimeline && cameraFilterValue) {
+                          return (
+                            <button
+                              type="button"
+                              data-testid="inspector-camera-filter-btn"
+                              onClick={() => onFilterTimeline({ camera: cameraFilterValue })}
+                              title={`Filter Timeline by ${cameraLabel}`}
+                              className="text-left text-xs font-medium text-[var(--mm-fg)] hover:text-[var(--mm-accent)] hover:underline transition-colors cursor-pointer block"
+                            >
+                              {cameraLabel}
+                            </button>
+                          );
+                        }
+                        return (
+                          <div className="text-xs font-medium text-[var(--mm-fg)]">
+                            {cameraLabel}
+                          </div>
+                        );
+                      })()}
+                      {detail.metadata.lens_model &&
+                        (onFilterTimeline ? (
+                          <button
+                            type="button"
+                            data-testid="inspector-lens-filter-btn"
+                            onClick={() =>
+                              onFilterTimeline({ lens: detail.metadata!.lens_model! })
+                            }
+                            title={`Filter Timeline by ${detail.metadata.lens_model}`}
+                            className="text-left text-[11px] text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] hover:underline transition-colors cursor-pointer block"
+                          >
+                            {detail.metadata.lens_model}
+                          </button>
+                        ) : (
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            {detail.metadata.lens_model}
+                          </div>
+                        ))}
                       <div className="grid grid-cols-4 gap-1.5 pt-1 font-mono-tabular text-[11px]">
                         <div className="px-1.5 py-1 bg-[var(--mm-bg-elevated)] rounded text-center">
                           <div className="text-[9px] text-[var(--mm-fg-muted)]">FOCAL</div>
@@ -3316,9 +4050,32 @@ export function LoupeView({
                         </div>
                       </div>
                       {detail.metadata.gps_lat !== null && detail.metadata.gps_lon !== null && (
-                        <div className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)] pt-0.5">
-                          GPS {detail.metadata.gps_lat.toFixed(5)}, {detail.metadata.gps_lon.toFixed(5)}
-                        </div>
+                        onOpenOnMap ? (
+                          <button
+                            type="button"
+                            data-testid="inspector-gps-btn"
+                            onClick={() =>
+                              onOpenOnMap(
+                                detail.metadata!.gps_lat!,
+                                detail.metadata!.gps_lon!,
+                                asset.id,
+                              )
+                            }
+                            title="Show photo location on Map"
+                            className="inline-flex items-center gap-1 font-mono-tabular text-[10px] text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] hover:underline pt-0.5 transition-colors cursor-pointer"
+                          >
+                            <MapPin className="w-3 h-3 text-[var(--mm-accent)] shrink-0" />
+                            <span>
+                              GPS {detail.metadata.gps_lat.toFixed(5)},{' '}
+                              {detail.metadata.gps_lon.toFixed(5)}
+                            </span>
+                          </button>
+                        ) : (
+                          <div className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)] pt-0.5">
+                            GPS {detail.metadata.gps_lat.toFixed(5)},{' '}
+                            {detail.metadata.gps_lon.toFixed(5)}
+                          </div>
+                        )
                       )}
                     </div>
                   ) : (
@@ -3348,7 +4105,61 @@ export function LoupeView({
 
                   {locationParts.length > 0 ? (
                     <div className="bg-[var(--mm-bg)]/70 border border-[var(--mm-border)]/70 p-2.5 mm-radius text-xs text-[var(--mm-fg)]">
-                      {locationParts.join(' › ')}
+                      {onFilterTimeline && detail?.location ? (
+                        (() => {
+                          const locEntries: Array<{
+                            key: string;
+                            value: string;
+                            filter?: { country?: string; city?: string };
+                          }> = [];
+                          if (detail.location.country?.trim()) {
+                            locEntries.push({
+                              key: 'country',
+                              value: detail.location.country.trim(),
+                              filter: { country: detail.location.country.trim() },
+                            });
+                          }
+                          if (detail.location.region?.trim()) {
+                            locEntries.push({
+                              key: 'region',
+                              value: detail.location.region.trim(),
+                            });
+                          }
+                          if (detail.location.city?.trim()) {
+                            locEntries.push({
+                              key: 'city',
+                              value: detail.location.city.trim(),
+                              filter: { city: detail.location.city.trim() },
+                            });
+                          }
+                          if (detail.location.locality?.trim()) {
+                            locEntries.push({
+                              key: 'locality',
+                              value: detail.location.locality.trim(),
+                            });
+                          }
+                          return locEntries.map((entry, idx) => (
+                            <React.Fragment key={entry.key}>
+                              {idx > 0 && ' › '}
+                              {entry.filter ? (
+                                <button
+                                  type="button"
+                                  data-testid={`inspector-location-${entry.key}-btn`}
+                                  onClick={() => onFilterTimeline(entry.filter!)}
+                                  title={`Filter Timeline by ${entry.value}`}
+                                  className="hover:underline hover:text-[var(--mm-accent)] transition-colors cursor-pointer"
+                                >
+                                  {entry.value}
+                                </button>
+                              ) : (
+                                <span>{entry.value}</span>
+                              )}
+                            </React.Fragment>
+                          ));
+                        })()
+                      ) : (
+                        locationParts.join(' › ')
+                      )}
                     </div>
                   ) : (
                     <p className="text-[11px] text-[var(--mm-fg-muted)]">No location resolved.</p>
@@ -3450,14 +4261,27 @@ export function LoupeView({
                       {/* Tag Chips */}
                       {detail.vlm.tags.length > 0 && (
                         <div className="flex flex-wrap gap-1">
-                          {detail.vlm.tags.map((tag) => (
-                            <span
-                              key={tag}
-                              className="px-1.5 py-0.5 text-[10px] bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] text-[var(--mm-fg)] rounded"
-                            >
-                              #{tag}
-                            </span>
-                          ))}
+                          {detail.vlm.tags.map((tag) =>
+                            onFilterTimeline ? (
+                              <button
+                                key={tag}
+                                type="button"
+                                data-testid={`inspector-tag-${tag}`}
+                                onClick={() => onFilterTimeline({ tag })}
+                                title={`Filter Timeline by #${tag}`}
+                                className="px-1.5 py-0.5 text-[10px] bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] text-[var(--mm-fg)] hover:text-[var(--mm-accent)] hover:underline rounded transition-colors cursor-pointer"
+                              >
+                                #{tag}
+                              </button>
+                            ) : (
+                              <span
+                                key={tag}
+                                className="px-1.5 py-0.5 text-[10px] bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] text-[var(--mm-fg)] rounded"
+                              >
+                                #{tag}
+                              </span>
+                            ),
+                          )}
                         </div>
                       )}
 

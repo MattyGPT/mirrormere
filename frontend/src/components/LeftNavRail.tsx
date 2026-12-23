@@ -9,6 +9,7 @@ import {
   HelpCircle,
   Images,
   Map as MapIcon,
+  MessageSquare,
   Search,
   Settings,
   Sparkles,
@@ -63,14 +64,15 @@ export function LeftNavRail({
       <aside
         aria-label="Primary navigation"
         data-testid="left-nav-rail"
-        className="hidden md:flex w-14 shrink-0 h-full border-r border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/85 flex-col items-center justify-between py-2.5 select-none"
+        className="hidden md:flex w-[72px] shrink-0 h-full border-r border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/85 flex-col items-center justify-between py-2.5 select-none"
       >
       {/* Top: Brand + Primary Views */}
-      <div className="flex flex-col items-center gap-1.5 w-full px-1.5">
+      <div className="flex flex-col items-center gap-1.5 w-full px-1">
         <button
           type="button"
           onClick={() => onSelectView('timeline')}
           title="Mirrormere"
+          data-testid="nav-brand-button"
           className="w-9 h-9 mb-1.5 flex items-center justify-center rounded-md border border-[var(--mm-accent)]/35 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)]"
         >
           <Sparkles className="w-4 h-4" />
@@ -95,7 +97,7 @@ export function LeftNavRail({
               }`}
             >
               <Icon className="w-4 h-4" />
-              <span className="text-[9px] font-medium leading-none truncate max-w-full px-0.5">
+              <span className="text-[9.5px] font-medium leading-none whitespace-nowrap">
                 {item.id === 'on_this_day' ? 'Memory' : item.label}
               </span>
             </button>
@@ -104,7 +106,7 @@ export function LeftNavRail({
       </div>
 
       {/* Bottom: Ask, Command Search, Pipeline, Help, Settings */}
-      <div className="flex flex-col items-center gap-1.5 w-full px-1.5 pt-2 border-t border-[var(--mm-border)]/70">
+      <div className="flex flex-col items-center gap-1.5 w-full px-1 pt-2 border-t border-[var(--mm-border)]/70">
         {onOpenAsk && (
           <button
             type="button"
@@ -114,7 +116,7 @@ export function LeftNavRail({
             data-testid="nav-ask-button"
             className="w-9 h-8 flex items-center justify-center mm-radius border border-transparent hover:border-[var(--mm-accent)]/50 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/15 transition-colors"
           >
-            <Sparkles className="w-4 h-4" />
+            <MessageSquare className="w-4 h-4" data-testid="nav-ask-icon" />
           </button>
         )}
         <button
@@ -129,13 +131,22 @@ export function LeftNavRail({
         <button
           type="button"
           onClick={onOpenPipeline}
-          aria-label="Background Tasks"
+          aria-label="Open background tasks"
           title="Background Tasks (g p)"
-          className="relative w-9 h-8 flex items-center justify-center mm-radius border border-transparent hover:border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] transition-colors"
+          data-testid="nav-pipeline-button"
+          className="relative w-full py-1 flex flex-col items-center justify-center gap-0.5 mm-radius border border-transparent hover:border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] transition-colors"
         >
           <Activity className="w-4 h-4" />
           {pipelineActiveCount > 0 && (
-            <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-[var(--mm-accent)]" />
+            <>
+              <span className="absolute top-1 right-2 w-1.5 h-1.5 rounded-full bg-[var(--mm-accent)]" />
+              <span
+                data-testid="topbar-pipeline-count"
+                className="font-mono-tabular tabular-nums text-[9px] leading-none text-[var(--mm-accent)]"
+              >
+                {pipelineActiveCount.toLocaleString()}
+              </span>
+            </>
           )}
         </button>
         <button

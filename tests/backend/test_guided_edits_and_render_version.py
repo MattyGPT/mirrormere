@@ -45,6 +45,7 @@ from mirrormere.worker.handlers.edit_renderer import (
 )
 from mirrormere.worker.handlers.luts import apply_lut_to_rgb
 from mirrormere.worker.handlers.masking import generate_asset_mask
+from mirrormere.worker.handlers.proxies import PROXY_TIERS, ensure_proxy
 from mirrormere.worker.handlers.scanner import reconcile_library
 
 
@@ -950,6 +951,238 @@ def test_render_version_all_destinations_exif_preservation_and_download(tmp_path
             assert orig_path.read_bytes() == orig_bytes
             assert _sha256_file(orig_path) == orig_sha
             assert os.path.exists(orig_path)
+    finally:
+        db.close()
+
+
+def test_render_version_replace_original_safety_backup_and_proxy_invalidation(
+    tmp_path: Path,
+) -> None:
+    """Verify replace_original confirmation gate, RAW/HEIC rejection, atomic replace, lossless backup, catalog & proxy refresh."""
+    app, cfg, db, lib_id, asset_id, orig_path = _setup_stack(
+        tmp_path,
+        software="DxO PhotoLab 8",
+        creator_tool="DxO PhotoLab 8",
+    )
+    orig_bytes = orig_path.read_bytes()
+    orig_sha = _sha256_file(orig_path)
+
+    # Seed .dng and .heic assets in the same library to verify RAW/HEIC protection
+    photos_dir = orig_path.parent
+    dng_path = photos_dir / "studio_raw.dng"
+    dng_path.write_bytes(b"II*\x00fake-dng-payload")
+    heic_path = photos_dir / "iphone_photo.heic"
+    heic_path.write_bytes(b"\x00\x00\x00\x18ftypheicfake-heic-payload")
+
+    with db.write_tx() as wconn:
+        dng_id = int(
+            wconn.execute(
+                """
+                INSERT INTO assets (
+                    library_id, rel_path, dir_path, filename, stem, ext,
+                    media_type, mime_type, file_size, mtime_ns, is_raw,
+                    captured_at_utc, captured_year, captured_month, captured_day
+                )
+                VALUES (?, 'studio_raw.dng', '', 'studio_raw.dng', 'studio_raw', '.dng',
+                        'photo', 'image/x-adobe-dng', ?, ?, 1,
+                        '2025-12-25T18:30:00Z', 2025, 12, 25)
+                RETURNING id
+                """,
+                (lib_id, dng_path.stat().st_size, dng_path.stat().st_mtime_ns),
+            ).fetchone()["id"]
+        )
+        heic_id = int(
+            wconn.execute(
+                """
+                INSERT INTO assets (
+                    library_id, rel_path, dir_path, filename, stem, ext,
+                    media_type, mime_type, file_size, mtime_ns, is_raw,
+                    captured_at_utc, captured_year, captured_month, captured_day
+                )
+                VALUES (?, 'iphone_photo.heic', '', 'iphone_photo.heic', 'iphone_photo', '.heic',
+                        'photo', 'image/heic', ?, ?, 0,
+                        '2025-12-25T18:30:00Z', 2025, 12, 25)
+                RETURNING id
+                """,
+                (lib_id, heic_path.stat().st_size, heic_path.stat().st_mtime_ns),
+            ).fetchone()["id"]
+        )
+
+    # Pre-generate all 4 proxy tiers so we can prove stale proxies are invalidated on disk & DB
+    stale_proxy_paths: dict[str, Path] = {}
+    for tier in PROXY_TIERS:
+        p = ensure_proxy(db, cfg, asset_id, tier)
+        assert p.is_file()
+        stale_proxy_paths[tier] = p
+
+    try:
+        with TestClient(app) as client:
+            csrf = client.get("/api/bootstrap").json()["csrf_token"]
+            headers = {CSRF_HEADER: csrf}
+
+            # 1. Rejected with HTTP 400 unless confirm_replace_original=True
+            r_unconfirmed = client.post(
+                f"/api/assets/{asset_id}/render-version",
+                json={"destination": "replace_original", "format": "jpeg"},
+                headers=headers,
+            )
+            assert r_unconfirmed.status_code == 400
+            assert "confirm_replace_original" in r_unconfirmed.json()["detail"].lower()
+            assert orig_path.read_bytes() == orig_bytes
+
+            # 2. Rejected with HTTP 400 on RAW (.dng) and .heic with clear guidance
+            r_dng = client.post(
+                f"/api/assets/{dng_id}/render-version",
+                json={
+                    "destination": "replace_original",
+                    "format": "jpeg",
+                    "confirm_replace_original": True,
+                },
+                headers=headers,
+            )
+            assert r_dng.status_code == 400
+            assert "create new file next to original" in r_dng.json()["detail"].lower()
+
+            r_heic = client.post(
+                f"/api/assets/{heic_id}/render-version",
+                json={
+                    "destination": "replace_original",
+                    "format": "jpeg",
+                    "confirm_replace_original": True,
+                },
+                headers=headers,
+            )
+            assert r_heic.status_code == 400
+            assert "create new file next to original" in r_heic.json()["detail"].lower()
+
+            # 3. Apply rotation + crop + tone edit so replaced output visibly differs in size & pixels
+            put_res = client.put(
+                f"/api/assets/{asset_id}/edits",
+                json={
+                    "recipe": {
+                        "rotation_90": 90,
+                        "crop_x": 0.1,
+                        "crop_y": 0.1,
+                        "crop_w": 0.5,
+                        "crop_h": 0.5,
+                        "exposure_ev": 0.5,
+                        "contrast": 12.0,
+                    },
+                    "note": "Portrait Crop Replace",
+                },
+                headers=headers,
+            )
+            assert put_res.status_code == 200
+
+            # 4. Execute replace_original (even passing mismatched format='png' -> matched to JPEG!)
+            r_replace = client.post(
+                f"/api/assets/{asset_id}/render-version",
+                json={
+                    "destination": "replace_original",
+                    "format": "png",
+                    "quality": 95,
+                    "label": "Portrait Crop Replace",
+                    "append_mirrormere_exif": True,
+                    "confirm_replace_original": True,
+                },
+                headers=headers,
+            )
+            assert r_replace.status_code == 200, r_replace.text
+            data = r_replace.json()
+
+            assert data["destination"] == "replace_original"
+            assert data["format"] == "jpeg"
+            assert data["filename"] == orig_path.name
+            assert data["saved_path"] == str(orig_path.resolve())
+            assert data["software_tag"] == "DxO PhotoLab 8; Mirrormere"
+
+            # Verify zero-regret safety backup in <data_dir>/replaced_originals/<asset_id>/
+            assert data["backup_path"] is not None
+            backup_path = Path(data["backup_path"])
+            assert backup_path.is_file()
+            assert backup_path.parent == (cfg.data_dir / "replaced_originals" / str(asset_id)).resolve()
+            assert backup_path.name == f"{orig_sha[:12]}_{orig_path.name}"
+            assert backup_path.read_bytes() == orig_bytes
+            assert _sha256_file(backup_path) == orig_sha
+
+            # Verify original file on disk was atomically replaced with valid JPEG & preserved EXIF
+            new_bytes = orig_path.read_bytes()
+            new_sha = _sha256_file(orig_path)
+            assert new_sha != orig_sha
+            assert len(new_bytes) == data["byte_size"]
+            with Image.open(orig_path) as replaced_im:
+                assert replaced_im.format == "JPEG"
+                assert replaced_im.size == (data["width"], data["height"])
+                assert replaced_im.size == (130, 200)  # 400x260 rotated 90deg -> 260x400 -> 50% crop
+
+            tags = _exiftool_json(orig_path)
+            assert tags.get("IFD0:Make") == "Sony"
+            assert tags.get("IFD0:Model") == "ILCE-7M4"
+            assert tags.get("ExifIFD:DateTimeOriginal") == "2025:12:25 18:30:00"
+            assert tags.get("IFD0:Software") == "DxO PhotoLab 8; Mirrormere"
+            assert tags.get("XMP-xmp:CreatorTool") == "DxO PhotoLab 8; Mirrormere"
+
+            # Verify assets row updated (sha256, dimensions, file_size, mtime_ns)
+            with db.read_conn() as conn:
+                a_row = conn.execute(
+                    """
+                    SELECT file_size, sha256, width, height, mtime_ns, phash_64, dhash_64
+                    FROM assets
+                    WHERE id = ?
+                    """,
+                    (asset_id,),
+                ).fetchone()
+                assert a_row is not None
+                assert int(a_row["file_size"]) == orig_path.stat().st_size
+                assert str(a_row["sha256"]) == new_sha
+                assert int(a_row["width"]) == 130
+                assert int(a_row["height"]) == 200
+                assert int(a_row["mtime_ns"]) == orig_path.stat().st_mtime_ns
+                assert a_row["phash_64"] is None
+                assert a_row["dhash_64"] is None
+
+                # Verify stale asset_proxies rows deleted & high-priority thumb_gen enqueued
+                proxy_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM asset_proxies WHERE asset_id = ?",
+                        (asset_id,),
+                    ).fetchone()[0]
+                )
+                assert proxy_count == 0
+
+                thumb_job = conn.execute(
+                    """
+                    SELECT lane, job_type, priority, status, payload_json
+                    FROM jobs
+                    WHERE asset_id = ? AND job_type = 'thumb_gen'
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (asset_id,),
+                ).fetchone()
+                assert thumb_job is not None
+                assert thumb_job["lane"] == "thumbs"
+                assert int(thumb_job["priority"]) == 10
+                assert thumb_job["status"] == "queued"
+
+                # Verify rendered_export variant still recorded cleanly
+                v_row = conn.execute(
+                    "SELECT variant_type, status FROM asset_variants WHERE id = ?",
+                    (data["variant"]["id"],),
+                ).fetchone()
+                assert v_row is not None
+                assert v_row["variant_type"] == "rendered_export"
+                assert v_row["status"] == "accepted"
+
+            # Verify all 4 stale cached proxy files were removed from disk
+            for tier, p in stale_proxy_paths.items():
+                assert not p.exists(), f"Stale proxy {tier} was not removed: {p}"
+
+            # Verify requesting /media/proxy/{asset_id}/micro_320 immediately rebuilds fresh portrait proxy
+            proxy_resp = client.get(f"/media/proxy/{asset_id}/micro_320")
+            assert proxy_resp.status_code == 200
+            assert stale_proxy_paths["micro_320"].is_file()
+            with Image.open(stale_proxy_paths["micro_320"]) as fresh_proxy_im:
+                assert fresh_proxy_im.height > fresh_proxy_im.width
     finally:
         db.close()
 

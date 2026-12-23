@@ -61,6 +61,7 @@ export interface CloudApprovalLaunch {
   instructionPrompt?: string;
   proposalId?: number;
   syncExecute?: boolean;
+  initialOutputResolution?: CloudOutputResolution;
   onCompleted?: (approval: CloudApprovalResult) => void;
 }
 
@@ -76,6 +77,7 @@ interface CloudApprovalModalProps {
   defaultTagModel?: string;
   openAiCompatModel?: string;
   openAiCompatReasoningModel?: string;
+  initialOutputResolution?: CloudOutputResolution;
   availableYears?: number[];
   onClose: () => void;
   onApproved?: (approval: CloudApprovalResult) => void;
@@ -196,6 +198,7 @@ export function CloudApprovalModal({
   defaultTagModel = 'gemini-3.8-flash',
   openAiCompatModel = '',
   openAiCompatReasoningModel = '',
+  initialOutputResolution,
   availableYears = [],
   onClose,
   onApproved,
@@ -239,7 +242,9 @@ export function CloudApprovalModal({
   const [batchLimit, setBatchLimit] = useState<number>(launch?.batchLimit ?? 500);
   const [allRemaining, setAllRemaining] = useState<boolean>(Boolean(launch?.allRemaining));
   const [yearFilter, setYearFilter] = useState<number | null>(launch?.yearFilter ?? null);
-  const [resolution, setResolution] = useState<CloudOutputResolution>('2K');
+  const [resolution, setResolution] = useState<CloudOutputResolution>(
+    launch?.initialOutputResolution ?? initialOutputResolution ?? '4K',
+  );
   const [baseAssetId, setBaseAssetId] = useState<number | null>(
     launch?.baseAssetId ?? launch?.assets[0]?.id ?? null,
   );
@@ -284,7 +289,7 @@ export function CloudApprovalModal({
     setBatchLimit(launch.batchLimit ?? 500);
     setAllRemaining(Boolean(launch.allRemaining));
     setYearFilter(launch.yearFilter ?? null);
-    setResolution('2K');
+    setResolution(launch.initialOutputResolution ?? initialOutputResolution ?? '4K');
     setBaseAssetId(launch.baseAssetId ?? launch.assets[0]?.id ?? null);
     setGuidancePrompt((launch.instructionPrompt ?? launch.instruction ?? '').trim());
     setPseudonymizePeople(launch.pseudonymizePeople ?? true);
@@ -304,6 +309,7 @@ export function CloudApprovalModal({
     defaultTagModel,
     openAiCompatModel,
     openAiCompatReasoningModel,
+    initialOutputResolution,
   ]);
 
   const activeProviderForEffects: CloudProvider = isImageOp ? 'gemini' : provider;

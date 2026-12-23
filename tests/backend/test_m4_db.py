@@ -371,3 +371,132 @@ def test_five_layer_cloud_guardrails_and_append_only_ledger(tmp_path: Path) -> N
             assert len(summary.entries) == 2
     finally:
         db.close()
+
+
+def test_nano_banana_defaults_to_4k_resolution_and_loupe_proxy_tier(tmp_path: Path) -> None:
+    """Both cloud_cleanup_nano and cloud_synthesize_best default to 4K + loupe_2560 while keeping 1K/2K selectable."""
+    import json
+
+    db = _make_m4_db(tmp_path)
+    data_dir = tmp_path / "data"
+    try:
+        set_secret(
+            GEMINI_API_KEY_NAME,
+            "AIzaTestKeyFor4KDefault9988",
+            data_dir=data_dir,
+            use_keyring=False,
+        )
+        with db.write_tx() as conn:
+            lib = libs_q.create_library(
+                conn, LibraryCreate(name="Main", root_path=str(tmp_path / "photos"))
+            )
+            a1 = _insert_asset(conn, lib.id, "2024/A1.jpg")
+            a2 = _insert_asset(conn, lib.id, "2024/A2.jpg")
+            settings_q.patch_settings(
+                conn, {"offline_mode": "false", "cloud_monthly_budget_usd": "25.0"}
+            )
+
+            # 1. cloud_cleanup_nano defaults to 4K + loupe_2560 when output_resolution is None
+            est_cleanup_default = ec_q.estimate_cloud_operation(
+                conn,
+                CloudEstimateRequest(
+                    operation_type="cloud_cleanup_nano",
+                    asset_ids=[a1],
+                    instruction="Remove sign",
+                ),
+                data_dir=data_dir,
+                use_keyring=False,
+            )
+            assert est_cleanup_default.proxy_tier == "loupe_2560"
+            assert est_cleanup_default.max_proxy_long_edge == 2560
+            assert "@ 4K" in est_cleanup_default.pricing_note
+            assert est_cleanup_default.estimated_cost_usd > 0.1130
+
+            ap_cleanup = ec_q.create_cloud_approval_and_job(
+                conn,
+                CloudApproveRequest(
+                    operation_type="cloud_cleanup_nano",
+                    asset_ids=[a1],
+                    instruction="Remove sign",
+                    user_confirmed=True,
+                ),
+                data_dir=data_dir,
+                use_keyring=False,
+            )
+            assert ap_cleanup.proxy_tier == "loupe_2560"
+            cleanup_payload = json.loads(
+                str(
+                    conn.execute(
+                        "SELECT payload_json FROM jobs WHERE id = ?", (ap_cleanup.job_id,)
+                    ).fetchone()["payload_json"]
+                )
+            )
+            assert cleanup_payload["output_resolution"] == "4K"
+
+            # 2. cloud_synthesize_best defaults to 4K + loupe_2560 when output_resolution is None
+            est_synth_default = ec_q.estimate_cloud_operation(
+                conn,
+                CloudEstimateRequest(
+                    operation_type="cloud_synthesize_best",
+                    asset_ids=[a1, a2],
+                    base_asset_id=a1,
+                ),
+                data_dir=data_dir,
+                use_keyring=False,
+            )
+            assert est_synth_default.proxy_tier == "loupe_2560"
+            assert est_synth_default.max_proxy_long_edge == 2560
+            assert "@ 4K" in est_synth_default.pricing_note
+            assert est_synth_default.estimated_cost_usd > 0.1130
+
+            ap_synth = ec_q.create_cloud_approval_and_job(
+                conn,
+                CloudApproveRequest(
+                    operation_type="cloud_synthesize_best",
+                    asset_ids=[a1, a2],
+                    base_asset_id=a1,
+                    user_confirmed=True,
+                ),
+                data_dir=data_dir,
+                use_keyring=False,
+            )
+            assert ap_synth.proxy_tier == "loupe_2560"
+            synth_payload = json.loads(
+                str(
+                    conn.execute(
+                        "SELECT payload_json FROM jobs WHERE id = ?", (ap_synth.job_id,)
+                    ).fetchone()["payload_json"]
+                )
+            )
+            assert synth_payload["output_resolution"] == "4K"
+
+            # 3. Explicit 1K and 2K overrides remain selectable and map proxy_tier appropriately
+            est_1k = ec_q.estimate_cloud_operation(
+                conn,
+                CloudEstimateRequest(
+                    operation_type="cloud_cleanup_nano",
+                    asset_ids=[a1],
+                    output_resolution="1K",
+                ),
+                data_dir=data_dir,
+                use_keyring=False,
+            )
+            assert est_1k.proxy_tier == "vlm_1024"
+            assert "@ 1K" in est_1k.pricing_note
+            assert 0.0336 < est_1k.estimated_cost_usd < 0.0504
+
+            est_2k = ec_q.estimate_cloud_operation(
+                conn,
+                CloudEstimateRequest(
+                    operation_type="cloud_synthesize_best",
+                    asset_ids=[a1, a2],
+                    output_resolution="2K",
+                ),
+                data_dir=data_dir,
+                use_keyring=False,
+            )
+            assert est_2k.proxy_tier == "loupe_2560"
+            assert "@ 2K" in est_2k.pricing_note
+            assert 0.0504 < est_2k.estimated_cost_usd < 0.1130
+    finally:
+        db.close()

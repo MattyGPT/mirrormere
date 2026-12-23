@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import uuid
@@ -40,7 +41,12 @@ from mirrormere.models import (
 )
 from mirrormere.worker.handlers.luts import apply_lut_to_rgb
 from mirrormere.worker.handlers.masking import apply_local_masks_to_rgb
-from mirrormere.worker.handlers.proxies import _RAW_SEMAPHORE, ensure_proxy
+from mirrormere.worker.handlers.proxies import (
+    _RAW_SEMAPHORE,
+    PROXY_TIERS,
+    ensure_proxy,
+    proxy_rel_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +54,13 @@ _FORMAT_EXT: dict[RenderFormat, str] = {
     "jpeg": "jpg",
     "png": "png",
     "webp": "webp",
+}
+
+_REPLACEABLE_EXT_FORMAT: dict[str, RenderFormat] = {
+    ".jpg": "jpeg",
+    ".jpeg": "jpeg",
+    ".png": "png",
+    ".webp": "webp",
 }
 
 _MIRRORMERE_TOKEN_RE = re.compile(r"(?<![a-z0-9])mirrormere(?![a-z0-9])", re.IGNORECASE)
@@ -886,6 +899,130 @@ def _validate_custom_export_dir(export_dir: str | None) -> Path:
     return target
 
 
+def _sha256_file_readonly(path: Path) -> str:
+    """Compute SHA-256 hex digest of a file strictly using O_RDONLY."""
+    digest = hashlib.sha256()
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, open_flags)
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            while True:
+                buf = fh.read(512 * 1024)
+                if not buf:
+                    break
+                digest.update(buf)
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _backup_original_before_replace(
+    config: BootstrapConfig,
+    asset_id: int,
+    orig_path: Path,
+) -> Path:
+    """Atomically back up the untouched original into <data_dir>/replaced_originals/<asset_id>/."""
+    orig_resolved = orig_path.expanduser().resolve()
+    orig_sha = _sha256_file_readonly(orig_resolved)
+    orig_prefix = orig_sha[:12]
+    orig_name = Path(orig_resolved.name).name
+
+    backup_dir = (config.data_dir / "replaced_originals" / str(int(asset_id))).expanduser().resolve()
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup_path = (backup_dir / f"{orig_prefix}_{orig_name}").resolve()
+    if not backup_path.is_relative_to(backup_dir):
+        raise ValueError("Resolved safety backup path escapes backup vault")
+
+    orig_size = orig_resolved.stat().st_size
+    if backup_path.is_file() and backup_path.stat().st_size == orig_size:
+        return backup_path
+
+    tmp_backup = (
+        backup_dir
+        / f".tmp.backup.{uuid.uuid4().hex[:10]}.{os.getpid()}.{threading.get_ident()}.{orig_name}"
+    )
+    try:
+        shutil.copy2(orig_resolved, tmp_backup)
+        # Ensure copied backup bytes are flushed to storage before atomic rename
+        fd = os.open(tmp_backup, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        try:
+            with contextlib.suppress(OSError):
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_backup, backup_path)
+    except Exception:
+        if tmp_backup.exists():
+            with contextlib.suppress(OSError):
+                tmp_backup.unlink()
+        raise
+
+    if not backup_path.is_file() or backup_path.stat().st_size != orig_size:
+        raise RuntimeError(f"Safety backup verification failed for {orig_resolved.name}")
+    return backup_path
+
+
+def _atomic_replace_original(
+    *,
+    orig_path: Path,
+    data: bytes,
+) -> os.stat_result:
+    """Write rendered bytes into a hidden sibling temp file, fsync, preserve mode, and os.replace."""
+    orig_resolved = orig_path.expanduser().resolve()
+    orig_mode = stat.S_IMODE(orig_resolved.stat().st_mode)
+    tmp_name = (
+        f".tmp.mirrormere.replace.{uuid.uuid4().hex[:12]}"
+        f".{os.getpid()}.{threading.get_ident()}{orig_resolved.suffix}"
+    )
+    tmp_path = orig_resolved.parent / tmp_name
+
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_path, orig_mode)
+        os.replace(tmp_path, orig_resolved)
+    except Exception:
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        raise
+
+    # Best-effort parent directory fsync so rename metadata is durable
+    with contextlib.suppress(OSError):
+        dir_fd = os.open(orig_resolved.parent, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    return orig_resolved.stat()
+
+
+def _invalidate_cached_proxies_on_disk(
+    config: BootstrapConfig,
+    asset_id: int,
+    recorded_rel_paths: list[str],
+) -> None:
+    """Remove all cached proxy/thumbnail files on disk for asset_id across all tiers."""
+    proxies_root = config.proxies_dir.expanduser().resolve()
+    candidates: set[Path] = set()
+    for rel in recorded_rel_paths:
+        if rel:
+            candidates.add((proxies_root / rel).resolve())
+    for tier in PROXY_TIERS:
+        candidates.add((proxies_root / proxy_rel_path(int(asset_id), tier)).resolve())
+
+    for path in candidates:
+        if not path.is_relative_to(proxies_root):
+            continue
+        with contextlib.suppress(OSError):
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+
+
 def render_and_save_version(
     db: Database,
     config: BootstrapConfig,
@@ -893,6 +1030,11 @@ def render_and_save_version(
     req: RenderVersionRequest,
 ) -> RenderVersionResponse:
     """Render full-res edited copy (0 MiB VRAM), preserve EXIF + append Software tag, and save."""
+    if req.destination == "replace_original" and not req.confirm_replace_original:
+        raise ValueError(
+            "Replacing the original file requires explicit confirmation (confirm_replace_original=true)."
+        )
+
     with db.read_conn() as rconn:
         row = rconn.execute(
             """
@@ -907,6 +1049,10 @@ def render_and_save_version(
         if row is None:
             raise ValueError(f"Asset {asset_id} not found")
         active_stack = get_active_edit_stack(rconn, int(asset_id))
+        proxy_rows = rconn.execute(
+            "SELECT rel_path FROM asset_proxies WHERE asset_id = ?",
+            (int(asset_id),),
+        ).fetchall()
 
     library_id = int(row["library_id"])
     root_path = Path(str(row["root_path"])).expanduser().resolve()
@@ -917,8 +1063,9 @@ def render_and_save_version(
     orig_stem = str(row["stem"] or orig_path.stem)
     media_type = str(row["media_type"] or "photo")
     is_raw = bool(row["is_raw"])
+    effective_format: RenderFormat = req.format
 
-    # Pre-validate destination permissions before doing heavy full-resolution rendering
+    # Pre-validate destination constraints & permissions before heavy full-resolution rendering
     custom_dir: Path | None = None
     if req.destination == "custom_folder":
         custom_dir = _validate_custom_export_dir(req.export_dir)
@@ -926,6 +1073,21 @@ def render_and_save_version(
         raise PermissionError(
             f"Original photo folder is read-only ({orig_path.parent}); choose 'Save inside Mirrormere' or another folder."
         )
+    elif req.destination == "replace_original":
+        orig_ext_lower = orig_path.suffix.lower()
+        if media_type != "photo" or is_raw or orig_ext_lower not in _REPLACEABLE_EXT_FORMAT:
+            ext_label = orig_ext_lower or media_type
+            raise ValueError(
+                f"Cannot replace original file '{orig_path.name}' ({ext_label}) in-place: "
+                "RAW, HEIC, video, and non-raster originals are protected. "
+                "Use 'Create new file next to original' instead."
+            )
+        if not os.access(orig_path.parent, os.W_OK) or not os.access(orig_path, os.W_OK):
+            raise PermissionError(
+                f"Original file or folder is read-only ({orig_path}); choose 'Create new file next to original' or 'Save inside Mirrormere'."
+            )
+        # Always match output format strictly to the original file extension
+        effective_format = _REPLACEABLE_EXT_FORMAT[orig_ext_lower]
 
     # 1. Decode full-res strictly read-only & apply saved parametric recipe
     rgb_u8 = _load_fullres_rgb_readonly(
@@ -945,11 +1107,11 @@ def render_and_save_version(
     )
     del rgb_u8
     out_h, out_w = int(rendered_u8.shape[0]), int(rendered_u8.shape[1])
-    encoded_bytes = _encode_rgb_image(rendered_u8, req.format, req.quality)
+    encoded_bytes = _encode_rgb_image(rendered_u8, effective_format, req.quality)
     del rendered_u8
 
     # 2. Always write managed copy under <data_dir>/variants/<asset_id>/ and apply EXIF on temp file
-    ext = _FORMAT_EXT[req.format]
+    ext = _FORMAT_EXT[effective_format]
     safe_stem = sanitize_filename_stem(orig_stem)
     short_uid = uuid.uuid4().hex[:10]
     managed_filename = f"{safe_stem}_Mirrormere_{short_uid}.{ext}"
@@ -988,10 +1150,13 @@ def render_and_save_version(
     byte_size = len(final_bytes)
     sha256_hex = hashlib.sha256(final_bytes).hexdigest()
 
-    # 3. Optional secondary destination write (never overwrites original or existing sibling files)
+    # 3. Optional secondary destination write or gated atomic replace (with lossless safety backup)
     saved_path = managed_path
     display_filename = f"{safe_stem}_Mirrormere.{ext}"
     sibling_to_ingest: Path | None = None
+    backup_path: Path | None = None
+    replaced_stat: os.stat_result | None = None
+    replaced_quick_hash: int | None = None
 
     if req.destination == "alongside_original":
         saved_path = _write_non_colliding_copy(
@@ -1013,8 +1178,23 @@ def render_and_save_version(
             original_path=orig_path,
         )
         display_filename = saved_path.name
+    elif req.destination == "replace_original":
+        # Zero-regret safety backup BEFORE touching original on disk
+        backup_path = _backup_original_before_replace(config, int(asset_id), orig_path)
+        replaced_stat = _atomic_replace_original(orig_path=orig_path, data=final_bytes)
+        with contextlib.suppress(Exception):
+            from mirrormere.worker.handlers.scanner import compute_quick_hash_64
 
-    # 4. Record managed variant in asset_variants (+ enqueue single-file ingest if sibling created)
+            replaced_quick_hash = compute_quick_hash_64(orig_path)
+        _invalidate_cached_proxies_on_disk(
+            config,
+            int(asset_id),
+            [str(r["rel_path"]) for r in proxy_rows],
+        )
+        saved_path = orig_path
+        display_filename = orig_path.name
+
+    # 4. Record managed variant in asset_variants (+ refresh catalog/proxies or enqueue sibling ingest)
     clean_label = (req.label or "").strip() or (
         active_stack.note.strip() if active_stack is not None and active_stack.note else None
     ) or "Edited Version"
@@ -1029,7 +1209,7 @@ def render_and_save_version(
             height=out_h,
             byte_size=byte_size,
             sha256=sha256_hex,
-            fmt=req.format,
+            fmt=effective_format,
             model_id="mirrormere-darkroom",
             prompt_text=clean_label,
             is_ai_generated=False,
@@ -1045,15 +1225,60 @@ def render_and_save_version(
                 priority=50,
                 payload={"library_id": library_id, "path": str(sibling_to_ingest)},
             )
+        if req.destination == "replace_original" and replaced_stat is not None:
+            aspect_ratio = round(out_w / out_h, 6) if out_h > 0 else None
+            wconn.execute(
+                """
+                UPDATE assets
+                SET file_size = ?,
+                    sha256 = ?,
+                    width = ?,
+                    height = ?,
+                    aspect_ratio = ?,
+                    orientation = 1,
+                    mtime_ns = ?,
+                    ctime_ns = ?,
+                    inode = ?,
+                    quick_hash_64 = COALESCE(?, quick_hash_64),
+                    phash_64 = NULL,
+                    dhash_64 = NULL,
+                    sharpness_score = NULL,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE id = ?
+                """,
+                (
+                    int(replaced_stat.st_size),
+                    sha256_hex,
+                    out_w,
+                    out_h,
+                    aspect_ratio,
+                    int(replaced_stat.st_mtime_ns),
+                    int(replaced_stat.st_ctime_ns),
+                    int(replaced_stat.st_ino),
+                    replaced_quick_hash,
+                    int(asset_id),
+                ),
+            )
+            wconn.execute("DELETE FROM asset_proxies WHERE asset_id = ?", (int(asset_id),))
+            enqueue_job(
+                wconn,
+                lane="thumbs",
+                job_type="thumb_gen",
+                dedupe_key=f"thumb_gen:{int(asset_id)}:replace:{int(replaced_stat.st_mtime_ns)}",
+                priority=10,
+                asset_id=int(asset_id),
+                payload={"tiers": ["micro_320", "grid_640", "loupe_2560"]},
+            )
 
     return RenderVersionResponse(
         variant=variant,
         saved_path=str(saved_path),
         filename=display_filename,
         destination=req.destination,
-        format=req.format,
+        format=effective_format,
         width=out_w,
         height=out_h,
         byte_size=byte_size,
         software_tag=software_tag,
+        backup_path=str(backup_path) if backup_path is not None else None,
     )

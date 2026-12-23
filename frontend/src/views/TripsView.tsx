@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Calendar, Compass, Globe, MapPin, RefreshCw } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type { AssetSummary, CollectionOut, TripRoutePoint } from '../api/types';
@@ -36,9 +36,15 @@ export function TripsView({ onOpenLoupeWithAssets }: TripsViewProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedTrip, setSelectedTrip] = useState<CollectionOut | null>(null);
   const [tripAssets, setTripAssets] = useState<AssetSummary[]>([]);
+  const [tripNextCursor, setTripNextCursor] = useState<string | null>(null);
+  const [tripTotalCount, setTripTotalCount] = useState<number>(0);
   const [tripRoutePoints, setTripRoutePoints] = useState<TripRoutePoint[]>([]);
   const [loadingTripAssets, setLoadingTripAssets] = useState(false);
+  const [loadingMoreTripAssets, setLoadingMoreTripAssets] = useState(false);
   const [galleryModalOpen, setGalleryModalOpen] = useState(false);
+
+  const activeTripIdRef = useRef<number | null>(null);
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
 
   const loadTrips = async () => {
     setLoading(true);
@@ -70,33 +76,96 @@ export function TripsView({ onOpenLoupeWithAssets }: TripsViewProps) {
     }
   };
 
-  const openTrip = async (trip: CollectionOut) => {
+  const openTrip = useCallback(async (trip: CollectionOut) => {
+    activeTripIdRef.current = trip.id;
     setSelectedTrip(trip);
     setLoadingTripAssets(true);
+    setTripAssets([]);
+    setTripNextCursor(null);
+    setTripTotalCount(trip.asset_count);
     setTripRoutePoints([]);
     try {
       const [assetsRes, routeRes] = await Promise.all([
         apiClient.getCollectionAssets(trip.id, { limit: 120 }),
         apiClient.getTripRoute(trip.id).catch(() => null),
       ]);
-      setTripAssets(assetsRes.items ?? []);
+      if (activeTripIdRef.current !== trip.id) return;
+      const items = assetsRes.items ?? [];
+      setTripAssets(items);
+      setTripNextCursor(assetsRes.next_cursor ?? null);
+      setTripTotalCount(assetsRes.total_count ?? items.length);
       setTripRoutePoints(routeRes?.points ?? []);
     } catch {
+      if (activeTripIdRef.current !== trip.id) return;
       setTripAssets([]);
+      setTripNextCursor(null);
+      setTripTotalCount(0);
       setTripRoutePoints([]);
     } finally {
-      setLoadingTripAssets(false);
+      if (activeTripIdRef.current === trip.id) {
+        setLoadingTripAssets(false);
+      }
     }
-  };
+  }, []);
+
+  const loadMoreTripAssets = useCallback(async () => {
+    if (!selectedTrip || !tripNextCursor || loadingMoreTripAssets) return;
+    const tripId = selectedTrip.id;
+    setLoadingMoreTripAssets(true);
+    try {
+      const res = await apiClient.getCollectionAssets(tripId, {
+        cursor: tripNextCursor,
+        limit: 120,
+      });
+      if (activeTripIdRef.current !== tripId) return;
+      const incoming = res.items ?? [];
+      setTripAssets((prev) => {
+        const seen = new Set(prev.map((a) => a.id));
+        const unique = incoming.filter((a) => !seen.has(a.id));
+        return [...prev, ...unique];
+      });
+      setTripNextCursor(res.next_cursor ?? null);
+      if (typeof res.total_count === 'number') {
+        setTripTotalCount(res.total_count);
+      }
+    } catch {
+      // preserve loaded trip assets
+    } finally {
+      if (activeTripIdRef.current === tripId) {
+        setLoadingMoreTripAssets(false);
+      }
+    }
+  }, [selectedTrip, tripNextCursor, loadingMoreTripAssets]);
+
+  useEffect(() => {
+    if (!selectedTrip || !tripNextCursor || loadingMoreTripAssets) return;
+    if (typeof IntersectionObserver === 'undefined') return;
+    const el = loadMoreRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void loadMoreTripAssets();
+        }
+      },
+      { rootMargin: '240px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [selectedTrip, tripNextCursor, loadingMoreTripAssets, loadMoreTripAssets]);
 
   if (selectedTrip) {
+    const remainingCount = Math.max(0, tripTotalCount - tripAssets.length);
     return (
       <div className="flex flex-col h-full w-full bg-[var(--mm-bg)] text-[var(--mm-fg)]">
         <header className="shrink-0 h-11 px-4 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/70 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
-              onClick={() => setSelectedTrip(null)}
+              onClick={() => {
+                activeTripIdRef.current = null;
+                setSelectedTrip(null);
+              }}
               className="flex items-center gap-1 px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
@@ -110,8 +179,13 @@ export function TripsView({ onOpenLoupeWithAssets }: TripsViewProps) {
             </span>
           </div>
           <div className="flex items-center gap-2.5 shrink-0">
-            <span className="font-mono-tabular text-xs text-[var(--mm-fg-muted)]">
-              {tripAssets.length} photos
+            <span
+              data-testid="trip-detail-count"
+              className="font-mono-tabular text-xs text-[var(--mm-fg-muted)]"
+            >
+              {tripTotalCount > tripAssets.length
+                ? `${tripAssets.length.toLocaleString()} of ${tripTotalCount.toLocaleString()} photos`
+                : `${tripAssets.length.toLocaleString()} photos`}
             </span>
             <button
               type="button"
@@ -143,27 +217,48 @@ export function TripsView({ onOpenLoupeWithAssets }: TripsViewProps) {
               Loading trip photos…
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
-              {tripAssets.map((asset, idx) => (
-                <div
-                  key={asset.id}
-                  onClick={() => onOpenLoupeWithAssets(tripAssets, idx)}
-                  className="aspect-square overflow-hidden mm-radius border border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)] cursor-pointer bg-[var(--mm-bg-elevated)]"
-                >
-                  {asset.grid_url || asset.micro_url ? (
-                    <img
-                      src={asset.grid_url || asset.micro_url || ''}
-                      alt={asset.filename}
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] px-2">
-                      {asset.filename}
-                    </div>
-                  )}
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
+                {tripAssets.map((asset, idx) => (
+                  <div
+                    key={asset.id}
+                    data-testid={`trip-asset-tile-${asset.id}`}
+                    onClick={() => onOpenLoupeWithAssets(tripAssets, idx)}
+                    className="aspect-square overflow-hidden mm-radius border border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)] cursor-pointer bg-[var(--mm-bg-elevated)]"
+                  >
+                    {asset.grid_url || asset.micro_url ? (
+                      <img
+                        src={asset.grid_url || asset.micro_url || ''}
+                        alt={asset.filename}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] px-2">
+                        {asset.filename}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {tripNextCursor && (
+                <div ref={loadMoreRef} className="flex justify-center pt-2 pb-4">
+                  <button
+                    type="button"
+                    data-testid="trip-load-more-btn"
+                    disabled={loadingMoreTripAssets}
+                    onClick={() => void loadMoreTripAssets()}
+                    className="px-4 py-1.5 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+                  >
+                    {loadingMoreTripAssets
+                      ? 'Loading more photos…'
+                      : remainingCount > 0
+                        ? `Load More (${remainingCount.toLocaleString()} remaining)`
+                        : 'Load More'}
+                  </button>
                 </div>
-              ))}
-            </div>
+              )}
+            </>
           )}
         </div>
 

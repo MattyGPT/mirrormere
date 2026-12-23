@@ -6,6 +6,7 @@ import {
   Cloud,
   Cpu,
   Film,
+  LayoutGrid,
   Send,
   Sparkles,
   Trash2,
@@ -18,13 +19,14 @@ import type {
   AskProposedCollection,
   AssetSummary,
 } from '../api/types';
-import { formatTimestampMmSs } from '../utils/labels';
+import { formatCloudProvider, formatTimestampMmSs } from '../utils/labels';
 import type { CloudApprovalLaunch } from './CloudApprovalModal';
 
 interface AskChatTurn {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  sourceQuestion?: string;
   providerUsed?: string;
   citedAssets?: AssetSummary[];
   proposedCollection?: AskProposedCollection | null;
@@ -32,6 +34,7 @@ interface AskChatTurn {
   toolCallsSummary?: string[];
   savedCollectionName?: string | null;
   createdBookTitle?: string | null;
+  createdBookId?: number | null;
 }
 
 interface AskDrawerProps {
@@ -41,6 +44,8 @@ interface AskDrawerProps {
   onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
   onSavedSmartCollection?: () => void;
   onCreatedBook?: (bookId?: number) => void;
+  onViewAssetsInGrid?: (assetIds: number[], title: string) => void;
+  cloudProvider?: string | null;
   initialPrompt?: string | null;
   onConsumeInitialPrompt?: () => void;
 }
@@ -51,11 +56,17 @@ const QUICK_PROMPTS = [
   'Draft a 12-photo highlight book',
 ] as const;
 
-function formatProviderLabel(providerUsed?: string): string {
+function formatProviderLabel(providerUsed?: string, activeCloudProvider?: string | null): string {
   if (!providerUsed) return 'Local AI';
   const low = providerUsed.toLowerCase();
-  if (low.includes('cloud') || low.includes('gemini')) {
-    return 'Cloud AI (Gemini)';
+  if (low.includes('openai')) {
+    return `Cloud AI (${formatCloudProvider('openai_compat')})`;
+  }
+  if (low.includes('gemini')) {
+    return `Cloud AI (${formatCloudProvider('gemini')})`;
+  }
+  if (low.includes('cloud')) {
+    return `Cloud AI (${formatCloudProvider(activeCloudProvider)})`;
   }
   return 'Local AI (Private)';
 }
@@ -67,6 +78,8 @@ export function AskDrawer({
   onOpenCloudApproval,
   onSavedSmartCollection,
   onCreatedBook,
+  onViewAssetsInGrid,
+  cloudProvider,
   initialPrompt,
   onConsumeInitialPrompt,
 }: AskDrawerProps) {
@@ -96,6 +109,8 @@ export function AskDrawer({
   }, [turns.length, asking]);
 
   if (!open) return null;
+
+  const cloudProviderDisplay = formatCloudProvider(cloudProvider);
 
   const buildHistory = (existing: AskChatTurn[]): AskHistoryMessage[] =>
     existing.slice(-8).map((t) => ({ role: t.role, content: t.content }));
@@ -132,6 +147,7 @@ export function AskDrawer({
         id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         role: 'assistant',
         content: res.answer,
+        sourceQuestion: trimmed,
         providerUsed: res.provider_used,
         citedAssets: res.cited_assets ?? [],
         proposedCollection: res.proposed_collection ?? null,
@@ -221,9 +237,16 @@ export function AskDrawer({
         }
       }
       setTurns((prev) =>
-        prev.map((t) => (t.id === turnId ? { ...t, createdBookTitle: proposed.title } : t)),
+        prev.map((t) =>
+          t.id === turnId
+            ? {
+                ...t,
+                createdBookTitle: proposed.title,
+                createdBookId: created?.id ?? null,
+              }
+            : t,
+        ),
       );
-      onCreatedBook?.(created?.id);
     } catch (err) {
       setError(`Could not create Photo Book draft: ${String(err)}`);
     } finally {
@@ -305,8 +328,8 @@ export function AskDrawer({
                     : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
                 }`}
               >
-                <Cpu className="w-3 h-3" />
-                <span>Local AI (Private, Free)</span>
+                <Cpu className="w-3 h-3 shrink-0" />
+                <span className="truncate">Local AI (Private, Free)</span>
               </button>
               <button
                 type="button"
@@ -319,8 +342,8 @@ export function AskDrawer({
                     : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
                 }`}
               >
-                <Cloud className="w-3 h-3" />
-                <span>Cloud AI (Gemini)</span>
+                <Cloud className="w-3 h-3 shrink-0" />
+                <span className="truncate">Cloud AI ({cloudProviderDisplay})</span>
               </button>
             </div>
             {provider === 'cloud' && (
@@ -384,7 +407,7 @@ export function AskDrawer({
                         <span>Mirrormere</span>
                       </span>
                       <span className="px-1.5 py-0.5 rounded border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]">
-                        {formatProviderLabel(turn.providerUsed)}
+                        {formatProviderLabel(turn.providerUsed, cloudProvider)}
                       </span>
                     </div>
 
@@ -408,8 +431,26 @@ export function AskDrawer({
                     {/* Cited Assets Thumbnail Grid */}
                     {turn.citedAssets && turn.citedAssets.length > 0 && (
                       <div className="space-y-1.5" data-testid="ask-cited-assets">
-                        <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
-                          Matching Photos &amp; Videos ({turn.citedAssets.length})
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                            Matching Photos &amp; Videos ({turn.citedAssets.length})
+                          </div>
+                          {onViewAssetsInGrid && (
+                            <button
+                              type="button"
+                              data-testid="ask-view-all-in-grid"
+                              onClick={() =>
+                                onViewAssetsInGrid(
+                                  (turn.citedAssets ?? []).map((a) => a.id),
+                                  turn.sourceQuestion || 'Ask Mirrormere results',
+                                )
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius"
+                            >
+                              <LayoutGrid className="w-3 h-3" />
+                              <span>View All in Grid</span>
+                            </button>
+                          )}
                         </div>
                         <div className="grid grid-cols-3 gap-1.5">
                           {turn.citedAssets.map((asset, idx) => {
@@ -497,7 +538,7 @@ export function AskDrawer({
                     {turn.proposedBook && (
                       <div
                         data-testid="ask-proposed-book"
-                        className="p-2.5 border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/10 mm-radius flex items-center justify-between gap-2"
+                        className="p-2.5 border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/10 mm-radius flex flex-wrap items-center justify-between gap-2"
                       >
                         <div className="min-w-0">
                           <div className="text-[10px] uppercase tracking-wider text-[var(--mm-accent)] font-semibold">
@@ -513,10 +554,23 @@ export function AskDrawer({
                           )}
                         </div>
                         {turn.createdBookTitle ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[var(--mm-success)] shrink-0">
-                            <Check className="w-3.5 h-3.5" />
-                            <span>Draft Created</span>
-                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span className="inline-flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium text-[var(--mm-success)]">
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Draft Created</span>
+                            </span>
+                            {turn.createdBookId != null && (
+                              <button
+                                type="button"
+                                data-testid={`ask-open-book-${turn.createdBookId}`}
+                                onClick={() => onCreatedBook?.(turn.createdBookId!)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 mm-radius"
+                              >
+                                <BookOpen className="w-3 h-3" />
+                                <span>Open in Photo Books</span>
+                              </button>
+                            )}
+                          </div>
                         ) : (
                           <button
                             type="button"

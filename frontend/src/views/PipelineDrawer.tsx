@@ -41,6 +41,9 @@ interface PipelineDrawerProps {
   onPauseAll: () => Promise<void> | void;
   onResumeAll: () => Promise<void> | void;
   onAccelerateCloudTagging?: () => void;
+  onOpenCloudAccelerate?: () => void;
+  onClearExpiredCloudJobs?: () => Promise<void> | void;
+  onOpenAssetById?: (assetId: number) => void;
   onOpenThermalSettings?: () => void;
 }
 
@@ -187,6 +190,9 @@ export function PipelineDrawer({
   onPauseAll,
   onResumeAll,
   onAccelerateCloudTagging,
+  onOpenCloudAccelerate,
+  onClearExpiredCloudJobs,
+  onOpenAssetById,
   onOpenThermalSettings,
 }: PipelineDrawerProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -379,6 +385,26 @@ export function PipelineDrawer({
       setBusyKey(null);
     }
   };
+
+  const handleClearExpiredCloud = async () => {
+    await runAction('clear-expired-cloud', async () => {
+      if (onClearExpiredCloudJobs) {
+        await onClearExpiredCloudJobs();
+      } else {
+        const res = await apiClient.getDeadLetterJobs(200);
+        const cloudJobs = (res.items ?? []).filter((j) => j.lane === 'cloud_optin');
+        if (cloudJobs.length > 0) {
+          await Promise.all(cloudJobs.map((j) => apiClient.cancelJob(j.id)));
+          setDeadLetterJobs((prev) => prev.filter((j) => j.lane !== 'cloud_optin'));
+        } else {
+          await apiClient.dismissAllDeadLetterJobs();
+        }
+      }
+      await onRefresh();
+    });
+  };
+
+  const handleReapproveCloud = onOpenCloudAccelerate ?? onAccelerateCloudTagging;
 
   return (
     <div
@@ -1017,14 +1043,42 @@ export function PipelineDrawer({
                   {meta.lane === 'cloud_optin' && expiredQueued > 0 && (
                     <div
                       data-testid="pipeline-lane-cloud_optin-expired-notice"
-                      className="flex items-start gap-1.5 pt-1 text-[10px] text-[var(--mm-warning)] leading-snug"
+                      className="flex flex-col gap-1.5 pt-1 text-[10px] text-[var(--mm-warning)] leading-snug"
                     >
-                      <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
-                      <span>
-                        {expiredQueued.toLocaleString()} queued Cloud AI{' '}
-                        {expiredQueued === 1 ? 'task has' : 'tasks have'} an expired approval and
-                        will not run until re-approved or cleared.
-                      </span>
+                      <div className="flex items-start gap-1.5">
+                        <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                        <span>
+                          {expiredQueued.toLocaleString()} queued Cloud AI{' '}
+                          {expiredQueued === 1 ? 'task has' : 'tasks have'} an expired approval and
+                          will not run until re-approved or cleared.
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 pl-4">
+                        <button
+                          type="button"
+                          data-testid="cloud-expired-clear-btn"
+                          disabled={busyKey !== null}
+                          onClick={() => void handleClearExpiredCloud()}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] hover:border-[var(--mm-danger)] hover:text-[var(--mm-danger)] mm-radius transition-colors disabled:opacity-50"
+                        >
+                          <Trash2 className="w-2.5 h-2.5" />
+                          <span>
+                            {busyKey === 'clear-expired-cloud' ? 'Clearing…' : 'Clear Expired'}
+                          </span>
+                        </button>
+                        {handleReapproveCloud && (
+                          <button
+                            type="button"
+                            data-testid="cloud-expired-reapprove-btn"
+                            disabled={busyKey !== null}
+                            onClick={handleReapproveCloud}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/25 mm-radius transition-colors disabled:opacity-50"
+                          >
+                            <Sparkles className="w-2.5 h-2.5" />
+                            <span>Re-approve</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
                   )}
 
@@ -1189,15 +1243,26 @@ export function PipelineDrawer({
                           {job.attempts === 1 ? 'attempt' : 'attempts'})
                         </span>
                       </div>
-                      {job.asset_filename && (
-                        <div
-                          data-testid={`dead-letter-filename-${job.id}`}
-                          title={job.asset_rel_path ?? job.asset_filename}
-                          className="text-[11px] font-mono-tabular text-[var(--mm-fg)]/90 truncate"
-                        >
-                          {job.asset_filename}
-                        </div>
-                      )}
+                      {job.asset_filename &&
+                        (job.asset_id != null && onOpenAssetById ? (
+                          <button
+                            type="button"
+                            data-testid={`dead-letter-filename-${job.id}`}
+                            title="Open photo in Loupe"
+                            onClick={() => onOpenAssetById(job.asset_id!)}
+                            className="block max-w-full text-left text-[11px] font-mono-tabular text-[var(--mm-accent)] hover:underline truncate cursor-pointer"
+                          >
+                            {job.asset_filename}
+                          </button>
+                        ) : (
+                          <div
+                            data-testid={`dead-letter-filename-${job.id}`}
+                            title={job.asset_rel_path ?? job.asset_filename}
+                            className="text-[11px] font-mono-tabular text-[var(--mm-fg)]/90 truncate"
+                          >
+                            {job.asset_filename}
+                          </div>
+                        ))}
                       {job.last_error && (() => {
                         const expanded = Boolean(expandedErrorIds[job.id]);
                         return (

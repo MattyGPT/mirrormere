@@ -968,12 +968,7 @@ def _resolve_cloud_model_and_tier(
             or "gemini-nano-banana-3"
         )
         model_id = (req.model_id or default_model).strip()
-        if req.operation_type == "cloud_synthesize_best":
-            resolution: CloudOutputResolution = req.output_resolution or "2K"
-        else:
-            resolution = req.output_resolution or (
-                "2K" if req.proxy_tier == "loupe_2560" else "1K"
-            )
+        resolution: CloudOutputResolution = req.output_resolution or "4K"
         if req.proxy_tier is not None:
             tier = req.proxy_tier
         else:
@@ -1756,7 +1751,9 @@ def create_cloud_approval_and_job(
     if req.operation_type == "cloud_synthesize_best":
         base_id = int(req.base_asset_id) if req.base_asset_id is not None else approved_asset_ids[0]
         payload["base_asset_id"] = base_id
-        payload["output_resolution"] = req.output_resolution or "2K"
+        payload["output_resolution"] = req.output_resolution or "4K"
+    elif req.operation_type == "cloud_cleanup_nano":
+        payload["output_resolution"] = req.output_resolution or "4K"
     elif req.output_resolution is not None:
         payload["output_resolution"] = req.output_resolution
     if effective_instruction:

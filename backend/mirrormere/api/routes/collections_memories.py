@@ -241,3 +241,15 @@ def dismiss_memory_endpoint(request: Request, body: MemoryDismissRequest) -> dic
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": ok}
+
+
+@router.post("/api/memories/on-this-day/undismiss")
+def undismiss_memory_endpoint(request: Request, body: MemoryDismissRequest) -> dict[str, bool]:
+    """Restore a previously dismissed On This Day memory group."""
+    db: Database = request.app.state.db
+    try:
+        with db.write_tx() as conn:
+            removed = cols_q.undismiss_memory(conn, body.memory_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "removed": removed}

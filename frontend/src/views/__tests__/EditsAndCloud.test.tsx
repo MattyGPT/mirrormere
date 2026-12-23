@@ -198,6 +198,108 @@ describe('Milestone 4 Parametric Edits, XMP Export & Opt-In Cloud UI', () => {
     expect(estSpy).toHaveBeenCalledTimes(3);
   });
 
+  it('CloudApprovalModal defaults Nano Banana 3 output resolution to 4K while keeping 1K/2K/4K selectable and honoring initialOutputResolution', async () => {
+    const estSpy = vi.spyOn(apiClient, 'estimateCloud').mockResolvedValue(
+      makeEstimate({
+        operation_type: 'cloud_cleanup_nano',
+        model_id: 'gemini-nano-banana-3',
+        proxy_tier: 'loupe_2560',
+        max_proxy_long_edge: 2560,
+        estimated_cost_usd: 0.1165,
+        pricing_note: 'gemini-nano-banana-3 @ 4K ($0.1130/image)',
+      }),
+    );
+    const approveSpy = vi.spyOn(apiClient, 'approveCloud').mockResolvedValue({
+      approval_id: 99,
+      job_id: 405,
+      status: 'approved',
+      expires_at: '2026-12-18T15:45:00Z',
+      estimated_cost_usd: 0.1165,
+      model_id: 'gemini-nano-banana-3',
+      proxy_tier: 'loupe_2560',
+      max_proxy_long_edge: 2560,
+    });
+
+    const { rerender } = render(
+      <CloudApprovalModal
+        launch={{
+          operationType: 'cloud_cleanup_nano',
+          assets: [SAMPLE_ASSET],
+          instruction: 'Remove power line',
+        }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const resSelect = (await screen.findByLabelText('Output resolution')) as HTMLSelectElement;
+    expect(resSelect.value).toBe('4K');
+    expect(Array.from(resSelect.options).map((o) => o.value)).toEqual(['1K', '2K', '4K']);
+
+    await waitFor(() => {
+      expect(estSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_cleanup_nano',
+          output_resolution: '4K',
+        }),
+      );
+    });
+
+    // User can still switch down to 1K or 2K and back to 4K
+    fireEvent.change(resSelect, { target: { value: '1K' } });
+    await waitFor(() => {
+      expect(estSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_cleanup_nano',
+          output_resolution: '1K',
+        }),
+      );
+    });
+
+    fireEvent.change(resSelect, { target: { value: '4K' } });
+    await waitFor(() => {
+      expect(estSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_cleanup_nano',
+          output_resolution: '4K',
+        }),
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Approve & Send to Cloud/i }));
+    await waitFor(() => {
+      expect(approveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_cleanup_nano',
+          output_resolution: '4K',
+          user_confirmed: true,
+        }),
+      );
+    });
+
+    // Explicit initialOutputResolution overrides the 4K default
+    rerender(
+      <CloudApprovalModal
+        launch={{
+          operationType: 'cloud_cleanup_nano',
+          assets: [SAMPLE_ASSET],
+          instruction: 'Remove power line',
+          initialOutputResolution: '2K',
+        }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect((screen.getByLabelText('Output resolution') as HTMLSelectElement).value).toBe('2K');
+      expect(estSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_cleanup_nano',
+          output_resolution: '2K',
+        }),
+      );
+    });
+  });
+
   it('Loupe e shortcut opens Parametric Edit Panel, saves/reverts edits, and opens XmpExportModal defaulting to export_bundle', async () => {
     vi.spyOn(apiClient, 'getAssetEdits').mockResolvedValue({
       asset_id: 701,

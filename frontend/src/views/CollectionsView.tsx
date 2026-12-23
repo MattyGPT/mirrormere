@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   FolderKanban,
   Globe,
+  Pencil,
   Plus,
   Sparkles,
   Trash2,
@@ -12,6 +13,7 @@ import { apiClient } from '../api/client';
 import type {
   AssetSummary,
   CollectionOut,
+  SearchFacetsResponse,
   SmartQueryAst,
   SmartRule,
   SmartRuleField,
@@ -32,15 +34,84 @@ interface CollectionsViewProps {
   refreshSignal?: number;
 }
 
-const RULE_FIELDS: Array<{
-  value: SmartRuleField;
+type ExtendedRuleField = SmartRuleField | 'exclude_blinks' | 'exclude_clutter';
+
+interface EditableRule {
+  field: ExtendedRuleField;
+  op: SmartRuleOp;
+  value: string | number | boolean | string[];
+}
+
+type FacetSuggestionKey =
+  | 'countries'
+  | 'regions'
+  | 'cities'
+  | 'cameras'
+  | 'lenses'
+  | 'tags'
+  | 'people';
+
+interface RuleFieldMeta {
+  value: ExtendedRuleField;
   label: string;
-  type: 'text' | 'number' | 'select';
+  type: 'text' | 'number' | 'select' | 'boolean';
   options?: Array<{ value: string; label: string }>;
+  facetKey?: FacetSuggestionKey;
   allowedOps: SmartRuleOp[];
   defaultOp: SmartRuleOp;
-}> = [
-  { value: 'rating', label: 'Rating (0–5)', type: 'number', allowedOps: ['eq', 'neq', 'gte', 'lte'], defaultOp: 'gte' },
+  defaultValue?: string | number | boolean;
+  min?: number;
+  max?: number;
+  step?: number;
+}
+
+const RULE_FIELDS: RuleFieldMeta[] = [
+  {
+    value: 'rating',
+    label: 'Rating (0–5)',
+    type: 'number',
+    allowedOps: ['eq', 'neq', 'gte', 'lte'],
+    defaultOp: 'gte',
+    defaultValue: 4,
+    min: 0,
+    max: 5,
+    step: 1,
+  },
+  {
+    value: 'aesthetic_score',
+    label: 'Aesthetic Score (1–10)',
+    type: 'number',
+    allowedOps: ['gte', 'lte', 'eq', 'neq'],
+    defaultOp: 'gte',
+    defaultValue: 7,
+    min: 0,
+    max: 10,
+    step: 0.5,
+  },
+  {
+    value: 'exclude_blinks',
+    label: 'Exclude Blinks',
+    type: 'boolean',
+    allowedOps: ['eq'],
+    defaultOp: 'eq',
+    defaultValue: true,
+    options: [
+      { value: 'true', label: 'Yes (Hide blinking faces)' },
+      { value: 'false', label: 'No' },
+    ],
+  },
+  {
+    value: 'exclude_clutter',
+    label: 'Exclude Clutter',
+    type: 'boolean',
+    allowedOps: ['eq'],
+    defaultOp: 'eq',
+    defaultValue: true,
+    options: [
+      { value: 'true', label: 'Yes (Hide screenshots & clutter)' },
+      { value: 'false', label: 'No' },
+    ],
+  },
   {
     value: 'flag',
     label: 'Flag',
@@ -57,13 +128,70 @@ const RULE_FIELDS: Array<{
     allowedOps: ['eq', 'neq'],
     defaultOp: 'eq',
   },
-  { value: 'country', label: 'Country', type: 'text', allowedOps: ['eq', 'neq', 'contains'], defaultOp: 'eq' },
-  { value: 'region', label: 'Region / State', type: 'text', allowedOps: ['eq', 'neq', 'contains'], defaultOp: 'eq' },
-  { value: 'city', label: 'City', type: 'text', allowedOps: ['eq', 'neq', 'contains'], defaultOp: 'eq' },
-  { value: 'camera_model', label: 'Camera Model', type: 'text', allowedOps: ['eq', 'neq', 'contains'], defaultOp: 'eq' },
-  { value: 'lens_model', label: 'Lens Model', type: 'text', allowedOps: ['eq', 'neq', 'contains'], defaultOp: 'eq' },
-  { value: 'year', label: 'Year', type: 'number', allowedOps: ['eq', 'neq', 'gte', 'lte'], defaultOp: 'gte' },
-  { value: 'tag', label: 'AI Tag', type: 'text', allowedOps: ['eq', 'neq', 'contains'], defaultOp: 'eq' },
+  {
+    value: 'country',
+    label: 'Country',
+    type: 'text',
+    facetKey: 'countries',
+    allowedOps: ['eq', 'neq', 'contains'],
+    defaultOp: 'eq',
+  },
+  {
+    value: 'region',
+    label: 'Region / State',
+    type: 'text',
+    facetKey: 'regions',
+    allowedOps: ['eq', 'neq', 'contains'],
+    defaultOp: 'eq',
+  },
+  {
+    value: 'city',
+    label: 'City',
+    type: 'text',
+    facetKey: 'cities',
+    allowedOps: ['eq', 'neq', 'contains'],
+    defaultOp: 'eq',
+  },
+  {
+    value: 'camera_model',
+    label: 'Camera Model',
+    type: 'text',
+    facetKey: 'cameras',
+    allowedOps: ['eq', 'neq', 'contains'],
+    defaultOp: 'eq',
+  },
+  {
+    value: 'lens_model',
+    label: 'Lens Model',
+    type: 'text',
+    facetKey: 'lenses',
+    allowedOps: ['eq', 'neq', 'contains'],
+    defaultOp: 'eq',
+  },
+  {
+    value: 'year',
+    label: 'Year',
+    type: 'number',
+    allowedOps: ['eq', 'neq', 'gte', 'lte'],
+    defaultOp: 'gte',
+    defaultValue: 2024,
+  },
+  {
+    value: 'tag',
+    label: 'AI Tag',
+    type: 'text',
+    facetKey: 'tags',
+    allowedOps: ['eq', 'neq', 'contains'],
+    defaultOp: 'eq',
+  },
+  {
+    value: 'person',
+    label: 'Person',
+    type: 'text',
+    facetKey: 'people',
+    allowedOps: ['eq', 'neq', 'contains'],
+    defaultOp: 'eq',
+  },
   {
     value: 'quality_sharpness',
     label: 'Sharpness',
@@ -97,7 +225,13 @@ const RULE_FIELDS: Array<{
     allowedOps: ['eq', 'neq'],
     defaultOp: 'eq',
   },
-  { value: 'text', label: 'Text / Scene Search', type: 'text', allowedOps: ['contains', 'eq'], defaultOp: 'contains' },
+  {
+    value: 'text',
+    label: 'Text / Scene Search',
+    type: 'text',
+    allowedOps: ['contains', 'eq'],
+    defaultOp: 'contains',
+  },
 ];
 
 const RULE_OPS: Array<{ value: SmartRuleOp; label: string }> = [
@@ -108,8 +242,85 @@ const RULE_OPS: Array<{ value: SmartRuleOp; label: string }> = [
   { value: 'contains', label: 'contains' },
 ];
 
-function createDefaultRule(): SmartRule {
+function createDefaultRule(): EditableRule {
   return { field: 'rating', op: 'gte', value: 4 };
+}
+
+function parseSmartQueryAst(raw?: SmartQueryAst | string | null): {
+  match: 'all' | 'any';
+  rules: EditableRule[];
+} {
+  if (!raw) {
+    return { match: 'all', rules: [createDefaultRule()] };
+  }
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return { match: 'all', rules: [createDefaultRule()] };
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return { match: 'all', rules: [createDefaultRule()] };
+  }
+  const obj = parsed as { match?: string; rules?: Array<Record<string, unknown>> };
+  const match = obj.match === 'any' ? 'any' : 'all';
+  const rawRules = Array.isArray(obj.rules) ? obj.rules : [];
+  const rules: EditableRule[] = rawRules
+    .filter((r) => r && typeof r.field === 'string' && typeof r.op === 'string')
+    .map((r) => {
+      const normalizedField = (
+        r.field === 'min_aesthetic' ? 'aesthetic_score' : r.field
+      ) as ExtendedRuleField;
+      return {
+        field: normalizedField,
+        op: r.op as SmartRuleOp,
+        value: (r.value ?? '') as string | number | boolean | string[],
+      };
+    });
+  return { match, rules: rules.length > 0 ? rules : [createDefaultRule()] };
+}
+
+function getFacetSuggestions(
+  facets: SearchFacetsResponse | null,
+  facetKey?: FacetSuggestionKey,
+): Array<{ value: string; label: string }> {
+  if (!facets || !facetKey) return [];
+  if (facetKey === 'people') {
+    return (facets.people ?? []).map((p) => ({
+      value: p.name,
+      label: `${p.name} (${p.asset_count})`,
+    }));
+  }
+  const list = facets[facetKey] ?? [];
+  return list.map((item) => ({ value: item, label: item }));
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest('input, textarea, select, [contenteditable="true"]'));
+}
+
+function getGridColumnCount(gridEl: HTMLDivElement | null): number {
+  if (gridEl && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const cols = window.getComputedStyle(gridEl).gridTemplateColumns;
+    if (cols && cols !== 'none') {
+      const count = cols
+        .trim()
+        .split(/\s+/)
+        .filter((token) => token.length > 0).length;
+      if (count > 0) return count;
+    }
+  }
+  if (typeof window !== 'undefined') {
+    if (window.innerWidth >= 1024) return 6;
+    if (window.innerWidth >= 640) return 4;
+  }
+  return 2;
 }
 
 export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: CollectionsViewProps) {
@@ -118,17 +329,33 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
   const [kindFilter, setKindFilter] = useState<'all' | 'manual' | 'smart'>('all');
   const [selectedCollection, setSelectedCollection] = useState<CollectionOut | null>(null);
   const [detailAssets, setDetailAssets] = useState<AssetSummary[]>([]);
+  const [detailNextCursor, setDetailNextCursor] = useState<string | null>(null);
+  const [detailTotalCount, setDetailTotalCount] = useState<number>(0);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [loadingMoreDetail, setLoadingMoreDetail] = useState(false);
   const [galleryModalOpen, setGalleryModalOpen] = useState(false);
 
-  // New Collection Modal State
+  // Inline Delete Confirmation State
+  const [confirmingDeleteId, setConfirmingDeleteId] = useState<number | null>(null);
+
+  // Keyboard Grid Focus State (detail view)
+  const [focusedAssetIdx, setFocusedAssetIdx] = useState<number>(0);
+  const detailGridRef = useRef<HTMLDivElement | null>(null);
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  const activeCollectionIdRef = useRef<number | null>(null);
+
+  // Create / Edit Collection Modal State
   const [createOpen, setCreateOpen] = useState(false);
+  const [editingCollection, setEditingCollection] = useState<CollectionOut | null>(null);
   const [newKind, setNewKind] = useState<'manual' | 'smart'>('manual');
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [smartMatch, setSmartMatch] = useState<'all' | 'any'>('all');
-  const [smartRules, setSmartRules] = useState<SmartRule[]>([createDefaultRule()]);
+  const [smartRules, setSmartRules] = useState<EditableRule[]>([createDefaultRule()]);
   const [submitting, setSubmitting] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [facets, setFacets] = useState<SearchFacetsResponse | null>(null);
+  const [activeSuggestionRuleIdx, setActiveSuggestionRuleIdx] = useState<number | null>(null);
 
   const loadCollections = async () => {
     setLoading(true);
@@ -147,56 +374,261 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
     void loadCollections();
   }, [refreshSignal]);
 
-  const openCollection = async (col: CollectionOut) => {
+  useEffect(() => {
+    if (!createOpen || newKind !== 'smart' || facets) return;
+    let cancelled = false;
+    apiClient
+      .getSearchFacets()
+      .then((res) => {
+        if (!cancelled) setFacets(res);
+      })
+      .catch(() => {
+        // graceful fallback to free-text input when facets unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [createOpen, newKind, facets]);
+
+  const openCollection = useCallback(async (col: CollectionOut) => {
+    activeCollectionIdRef.current = col.id;
     setSelectedCollection(col);
+    setConfirmingDeleteId(null);
+    setFocusedAssetIdx(0);
+    setDetailAssets([]);
+    setDetailNextCursor(null);
+    setDetailTotalCount(col.asset_count);
     setLoadingDetail(true);
     try {
       const res = await apiClient.getCollectionAssets(col.id, { limit: 120 });
-      setDetailAssets(res.items ?? []);
+      if (activeCollectionIdRef.current !== col.id) return;
+      const items = res.items ?? [];
+      setDetailAssets(items);
+      setDetailNextCursor(res.next_cursor ?? null);
+      setDetailTotalCount(res.total_count ?? items.length);
     } catch {
+      if (activeCollectionIdRef.current !== col.id) return;
       setDetailAssets([]);
+      setDetailNextCursor(null);
+      setDetailTotalCount(0);
     } finally {
-      setLoadingDetail(false);
+      if (activeCollectionIdRef.current === col.id) {
+        setLoadingDetail(false);
+      }
     }
+  }, []);
+
+  const loadMoreDetailAssets = useCallback(async () => {
+    if (!selectedCollection || !detailNextCursor || loadingMoreDetail) return;
+    const colId = selectedCollection.id;
+    setLoadingMoreDetail(true);
+    try {
+      const res = await apiClient.getCollectionAssets(colId, {
+        cursor: detailNextCursor,
+        limit: 120,
+      });
+      if (activeCollectionIdRef.current !== colId) return;
+      const incoming = res.items ?? [];
+      setDetailAssets((prev) => {
+        const seen = new Set(prev.map((a) => a.id));
+        const unique = incoming.filter((a) => !seen.has(a.id));
+        return [...prev, ...unique];
+      });
+      setDetailNextCursor(res.next_cursor ?? null);
+      if (typeof res.total_count === 'number') {
+        setDetailTotalCount(res.total_count);
+      }
+    } catch {
+      // keep existing items loaded
+    } finally {
+      if (activeCollectionIdRef.current === colId) {
+        setLoadingMoreDetail(false);
+      }
+    }
+  }, [selectedCollection, detailNextCursor, loadingMoreDetail]);
+
+  // IntersectionObserver auto-pagination in collection detail
+  useEffect(() => {
+    if (!selectedCollection || !detailNextCursor || loadingMoreDetail) return;
+    if (typeof IntersectionObserver === 'undefined') return;
+    const el = loadMoreRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void loadMoreDetailAssets();
+        }
+      },
+      { rootMargin: '240px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [selectedCollection, detailNextCursor, loadingMoreDetail, loadMoreDetailAssets]);
+
+  // Clamp focused index if detailAssets shrinks
+  useEffect(() => {
+    setFocusedAssetIdx((prev) => {
+      if (detailAssets.length === 0) return 0;
+      return Math.min(prev, detailAssets.length - 1);
+    });
+  }, [detailAssets.length]);
+
+  // Cross-view Vim / Arrow keyboard navigation in Collection Detail Grid
+  useEffect(() => {
+    if (!selectedCollection || createOpen || galleryModalOpen || detailAssets.length === 0) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+
+      const cols = getGridColumnCount(detailGridRef.current);
+      const maxIdx = detailAssets.length - 1;
+
+      if (e.key === 'l' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        setFocusedAssetIdx((idx) => Math.min(maxIdx, idx + 1));
+      } else if (e.key === 'h' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setFocusedAssetIdx((idx) => Math.max(0, idx - 1));
+      } else if (e.key === 'j' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        setFocusedAssetIdx((idx) => Math.min(maxIdx, idx + cols));
+      } else if (e.key === 'k' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setFocusedAssetIdx((idx) => Math.max(0, idx - cols));
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const safeIdx = Math.max(0, Math.min(focusedAssetIdx, maxIdx));
+        onOpenLoupeWithAssets(detailAssets, safeIdx);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    selectedCollection,
+    createOpen,
+    galleryModalOpen,
+    detailAssets,
+    focusedAssetIdx,
+    onOpenLoupeWithAssets,
+  ]);
+
+  // Auto-load next page when keyboard focus advances near the end of loaded assets
+  useEffect(() => {
+    if (
+      selectedCollection &&
+      detailNextCursor &&
+      !loadingMoreDetail &&
+      detailAssets.length > 0 &&
+      focusedAssetIdx > 0 &&
+      focusedAssetIdx >= detailAssets.length - 6
+    ) {
+      void loadMoreDetailAssets();
+    }
+  }, [
+    selectedCollection,
+    detailNextCursor,
+    loadingMoreDetail,
+    detailAssets.length,
+    focusedAssetIdx,
+    loadMoreDetailAssets,
+  ]);
+
+  const openCreateModal = () => {
+    setEditingCollection(null);
+    setNewKind('manual');
+    setNewName('');
+    setNewDesc('');
+    setSmartMatch('all');
+    setSmartRules([createDefaultRule()]);
+    setModalError(null);
+    setActiveSuggestionRuleIdx(null);
+    setCreateOpen(true);
   };
 
-  const handleCreateSubmit = async (e: React.FormEvent) => {
+  const openEditSmartModal = (col: CollectionOut) => {
+    const parsed = parseSmartQueryAst(col.smart_query_json);
+    setEditingCollection(col);
+    setNewKind('smart');
+    setNewName(col.name);
+    setNewDesc(col.description ?? '');
+    setSmartMatch(parsed.match);
+    setSmartRules(parsed.rules);
+    setModalError(null);
+    setActiveSuggestionRuleIdx(null);
+    setCreateOpen(true);
+  };
+
+  const closeModal = () => {
+    setCreateOpen(false);
+    setEditingCollection(null);
+    setModalError(null);
+    setActiveSuggestionRuleIdx(null);
+  };
+
+  const buildSmartAstPayload = (): SmartQueryAst => ({
+    match: smartMatch,
+    rules: smartRules.map((r) => {
+      const meta = RULE_FIELDS.find((f) => f.value === r.field);
+      let coercedValue: SmartRule['value'] = r.value;
+      if (meta?.type === 'number') {
+        coercedValue = Number(r.value);
+      } else if (meta?.type === 'boolean') {
+        coercedValue =
+          typeof r.value === 'boolean' ? r.value : String(r.value).toLowerCase() === 'true';
+      }
+      return {
+        field: r.field as SmartRuleField,
+        op: r.op,
+        value: coercedValue,
+      };
+    }),
+  });
+
+  const handleCreateOrEditSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const name = newName.trim();
     if (!name) return;
     setSubmitting(true);
+    setModalError(null);
     try {
-      const payload =
-        newKind === 'smart'
-          ? {
-              name,
-              description: newDesc.trim() || undefined,
-              kind: 'smart' as const,
-              smart_query_json: {
-                match: smartMatch,
-                rules: smartRules.map((r) => {
-                  const meta = RULE_FIELDS.find((f) => f.value === r.field);
-                  return {
-                    field: r.field,
-                    op: r.op,
-                    value: meta?.type === 'number' ? Number(r.value) : r.value,
-                  };
-                }),
-              } satisfies SmartQueryAst,
-            }
-          : {
-              name,
-              description: newDesc.trim() || undefined,
-              kind: 'manual' as const,
-            };
+      if (editingCollection) {
+        const updated = await apiClient.updateCollection(editingCollection.id, {
+          name,
+          description: newDesc.trim() || undefined,
+          smart_query_json: buildSmartAstPayload(),
+        });
+        setCollections((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+        closeModal();
+        if (selectedCollection?.id === updated.id) {
+          void openCollection(updated);
+        }
+      } else {
+        const payload =
+          newKind === 'smart'
+            ? {
+                name,
+                description: newDesc.trim() || undefined,
+                kind: 'smart' as const,
+                smart_query_json: buildSmartAstPayload(),
+              }
+            : {
+                name,
+                description: newDesc.trim() || undefined,
+                kind: 'manual' as const,
+              };
 
-      const created = await apiClient.createCollection(payload);
-      setCollections((prev) => [created, ...prev]);
-      setCreateOpen(false);
-      setNewName('');
-      setNewDesc('');
-      setSmartRules([createDefaultRule()]);
-      setSmartMatch('all');
+        const created = await apiClient.createCollection(payload);
+        setCollections((prev) => [created, ...prev]);
+        closeModal();
+        setNewName('');
+        setNewDesc('');
+        setSmartRules([createDefaultRule()]);
+        setSmartMatch('all');
+      }
+    } catch (err) {
+      setModalError(`Could not save collection: ${String(err)}`);
     } finally {
       setSubmitting(false);
     }
@@ -204,10 +636,14 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
 
   const handleDeleteCollection = async (id: number) => {
     await apiClient.deleteCollection(id);
+    setConfirmingDeleteId(null);
     setCollections((prev) => prev.filter((c) => c.id !== id));
     if (selectedCollection?.id === id) {
+      activeCollectionIdRef.current = null;
       setSelectedCollection(null);
       setDetailAssets([]);
+      setDetailNextCursor(null);
+      setDetailTotalCount(0);
     }
   };
 
@@ -215,6 +651,7 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
     if (!selectedCollection) return;
     await apiClient.removeCollectionItem(selectedCollection.id, assetId);
     setDetailAssets((prev) => prev.filter((a) => a.id !== assetId));
+    setDetailTotalCount((prev) => Math.max(0, prev - 1));
     setCollections((prev) =>
       prev.map((c) =>
         c.id === selectedCollection.id ? { ...c, asset_count: Math.max(0, c.asset_count - 1) } : c,
@@ -224,14 +661,387 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
 
   const visible = collections.filter((c) => (kindFilter === 'all' ? true : c.kind === kindFilter));
 
+  const renderCreateEditModal = () => {
+    if (!createOpen) return null;
+    const isEditing = Boolean(editingCollection);
+
+    return (
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label={isEditing ? 'Edit Smart Collection' : 'New Collection'}
+        onClick={closeModal}
+      >
+        <form
+          onSubmit={(e) => void handleCreateOrEditSubmit(e)}
+          onClick={(e) => e.stopPropagation()}
+          className="w-full max-w-xl border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius overflow-hidden text-xs"
+        >
+          <div className="px-4 py-3 border-b border-[var(--mm-border)] flex items-center justify-between">
+            <div className="flex items-center gap-2 text-sm font-semibold">
+              <Sparkles className="w-4 h-4 text-[var(--mm-accent)]" />
+              <span>{isEditing ? 'Edit Smart Collection' : 'New Collection'}</span>
+            </div>
+            <button
+              type="button"
+              onClick={closeModal}
+              aria-label="Close modal"
+              className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="p-4 space-y-4 max-h-[75vh] overflow-y-auto">
+            {/* Kind Switcher (Create only) */}
+            {!isEditing && (
+              <div className="flex gap-2">
+                {(['manual', 'smart'] as const).map((kind) => (
+                  <button
+                    key={kind}
+                    type="button"
+                    onClick={() => setNewKind(kind)}
+                    className={`flex-1 py-2 px-3 font-medium border mm-radius transition-colors ${
+                      newKind === kind
+                        ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                        : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)]'
+                    }`}
+                  >
+                    {kind === 'manual' ? 'Manual Collection' : 'Smart Collection (Rules)'}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <input
+                type="text"
+                required
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder="Collection name"
+                aria-label="Collection name"
+                className="w-full px-3 py-1.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+              />
+              <input
+                type="text"
+                value={newDesc}
+                onChange={(e) => setNewDesc(e.target.value)}
+                placeholder="Optional description"
+                aria-label="Collection description"
+                className="w-full px-3 py-1.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+              />
+            </div>
+
+            {/* Smart Collection Rule Builder */}
+            {newKind === 'smart' && (
+              <div
+                className="space-y-2.5 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius"
+                data-testid="smart-rule-builder"
+              >
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-[var(--mm-fg-muted)]">Match</span>
+                    <select
+                      aria-label="Smart rule match mode"
+                      value={smartMatch}
+                      onChange={(e) => setSmartMatch(e.target.value as 'all' | 'any')}
+                      className="px-2 py-1 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                    >
+                      <option value="all">ALL rules</option>
+                      <option value="any">ANY rule</option>
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSmartRules((prev) => [...prev, createDefaultRule()])}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Add Rule</span>
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {smartRules.map((rule, idx) => {
+                    const fieldMeta =
+                      RULE_FIELDS.find((f) => f.value === rule.field) ?? RULE_FIELDS[0]!;
+                    const facetSuggestions = getFacetSuggestions(facets, fieldMeta.facetKey);
+                    const datalistId = `smart-rule-datalist-${idx}`;
+                    const currentValStr = String(rule.value ?? '');
+                    const filteredSuggestions =
+                      facetSuggestions.length > 0
+                        ? facetSuggestions
+                            .filter(
+                              (opt) =>
+                                !currentValStr.trim() ||
+                                opt.value
+                                  .toLowerCase()
+                                  .includes(currentValStr.trim().toLowerCase()),
+                            )
+                            .slice(0, 12)
+                        : [];
+
+                    return (
+                      <div key={idx} className="flex items-center gap-1.5">
+                        <select
+                          aria-label={`Rule ${idx + 1} field`}
+                          value={rule.field}
+                          onChange={(e) => {
+                            const nextField = e.target.value as ExtendedRuleField;
+                            const nextMeta =
+                              RULE_FIELDS.find((f) => f.value === nextField) ?? RULE_FIELDS[0]!;
+                            const defaultVal =
+                              nextMeta.defaultValue !== undefined
+                                ? nextMeta.defaultValue
+                                : nextMeta.type === 'number'
+                                  ? nextField === 'year'
+                                    ? 2024
+                                    : 4
+                                  : nextMeta.type === 'boolean'
+                                    ? true
+                                    : nextMeta.options?.[0]?.value ?? '';
+                            setSmartRules((prev) =>
+                              prev.map((r, i) =>
+                                i === idx
+                                  ? {
+                                      field: nextField,
+                                      op: nextMeta.allowedOps.includes(r.op)
+                                        ? r.op
+                                        : nextMeta.defaultOp,
+                                      value: defaultVal,
+                                    }
+                                  : r,
+                              ),
+                            );
+                          }}
+                          className="w-40 px-2 py-1 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                        >
+                          {RULE_FIELDS.map((f) => (
+                            <option key={f.value} value={f.value}>
+                              {f.label}
+                            </option>
+                          ))}
+                        </select>
+
+                        <select
+                          aria-label={`Rule ${idx + 1} operator`}
+                          value={rule.op}
+                          onChange={(e) =>
+                            setSmartRules((prev) =>
+                              prev.map((r, i) =>
+                                i === idx ? { ...r, op: e.target.value as SmartRuleOp } : r,
+                              ),
+                            )
+                          }
+                          className="w-24 px-2 py-1 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                        >
+                          {RULE_OPS.filter((op) => fieldMeta.allowedOps.includes(op.value)).map(
+                            (op) => (
+                              <option key={op.value} value={op.value}>
+                                {op.label}
+                              </option>
+                            ),
+                          )}
+                        </select>
+
+                        {fieldMeta.type === 'boolean' && fieldMeta.options ? (
+                          <select
+                            aria-label={`Rule ${idx + 1} value`}
+                            value={String(Boolean(rule.value))}
+                            onChange={(e) =>
+                              setSmartRules((prev) =>
+                                prev.map((r, i) =>
+                                  i === idx ? { ...r, value: e.target.value === 'true' } : r,
+                                ),
+                              )
+                            }
+                            className="flex-1 px-2 py-1 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                          >
+                            {fieldMeta.options.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        ) : fieldMeta.type === 'select' && fieldMeta.options ? (
+                          <select
+                            aria-label={`Rule ${idx + 1} value`}
+                            value={String(rule.value)}
+                            onChange={(e) =>
+                              setSmartRules((prev) =>
+                                prev.map((r, i) =>
+                                  i === idx ? { ...r, value: e.target.value } : r,
+                                ),
+                              )
+                            }
+                            className="flex-1 px-2 py-1 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                          >
+                            {fieldMeta.options.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        ) : fieldMeta.type === 'number' ? (
+                          <input
+                            type="number"
+                            min={fieldMeta.min}
+                            max={fieldMeta.max}
+                            step={fieldMeta.step ?? 1}
+                            aria-label={`Rule ${idx + 1} value`}
+                            value={String(rule.value)}
+                            onChange={(e) =>
+                              setSmartRules((prev) =>
+                                prev.map((r, i) =>
+                                  i === idx ? { ...r, value: Number(e.target.value) } : r,
+                                ),
+                              )
+                            }
+                            placeholder="Value"
+                            className="flex-1 px-2 py-1 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                          />
+                        ) : (
+                          <div className="relative flex-1 min-w-0">
+                            <input
+                              type="text"
+                              list={facetSuggestions.length > 0 ? datalistId : undefined}
+                              aria-label={`Rule ${idx + 1} value`}
+                              value={currentValStr}
+                              onFocus={() => {
+                                if (facetSuggestions.length > 0) {
+                                  setActiveSuggestionRuleIdx(idx);
+                                }
+                              }}
+                              onBlur={() => {
+                                setTimeout(() => {
+                                  setActiveSuggestionRuleIdx((cur) => (cur === idx ? null : cur));
+                                }, 120);
+                              }}
+                              onChange={(e) =>
+                                setSmartRules((prev) =>
+                                  prev.map((r, i) =>
+                                    i === idx ? { ...r, value: e.target.value } : r,
+                                  ),
+                                )
+                              }
+                              placeholder={
+                                facetSuggestions.length > 0
+                                  ? `Type or pick ${fieldMeta.label.toLowerCase()}…`
+                                  : 'Value'
+                              }
+                              className="w-full px-2 py-1 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                            />
+                            {facetSuggestions.length > 0 && (
+                              <datalist id={datalistId} data-testid={`rule-datalist-${idx}`}>
+                                {facetSuggestions.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </datalist>
+                            )}
+                            {activeSuggestionRuleIdx === idx && filteredSuggestions.length > 0 && (
+                              <div
+                                role="listbox"
+                                aria-label={`${fieldMeta.label} suggestions`}
+                                data-testid={`rule-facet-suggestions-${idx}`}
+                                className="absolute left-0 right-0 top-full mt-1 z-30 max-h-40 overflow-y-auto border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-lg mm-radius py-0.5"
+                              >
+                                {filteredSuggestions.map((opt) => (
+                                  <button
+                                    key={opt.value}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={currentValStr === opt.value}
+                                    onMouseDown={(e) => {
+                                      e.preventDefault();
+                                      setSmartRules((prev) =>
+                                        prev.map((r, i) =>
+                                          i === idx ? { ...r, value: opt.value } : r,
+                                        ),
+                                      );
+                                      setActiveSuggestionRuleIdx(null);
+                                    }}
+                                    className="w-full text-left px-2.5 py-1 text-[11px] hover:bg-[var(--mm-accent)]/20 hover:text-[var(--mm-accent)] truncate"
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {smartRules.length > 1 && (
+                          <button
+                            type="button"
+                            aria-label={`Remove rule ${idx + 1}`}
+                            onClick={() =>
+                              setSmartRules((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)]"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {modalError && (
+              <div className="p-2 border border-[var(--mm-danger)]/50 bg-[var(--mm-danger)]/12 text-[var(--mm-danger)] mm-radius">
+                {modalError}
+              </div>
+            )}
+          </div>
+
+          <div className="px-4 py-3 border-t border-[var(--mm-border)] bg-[var(--mm-bg)]/50 flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={closeModal}
+              className="px-3 py-1.5 border border-[var(--mm-border)] mm-radius text-[var(--mm-fg-muted)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting || !newName.trim()}
+              className="px-3.5 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] mm-radius disabled:opacity-40"
+            >
+              {isEditing
+                ? submitting
+                  ? 'Saving…'
+                  : 'Save Changes'
+                : submitting
+                  ? 'Creating…'
+                  : 'Create Collection'}
+            </button>
+          </div>
+        </form>
+      </div>
+    );
+  };
+
   if (selectedCollection) {
+    const remainingCount = Math.max(0, detailTotalCount - detailAssets.length);
+    const isConfirmingDelete = confirmingDeleteId === selectedCollection.id;
+
     return (
       <div className="flex flex-col h-full w-full bg-[var(--mm-bg)] text-[var(--mm-fg)]">
         <header className="shrink-0 h-11 px-4 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/70 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
-              onClick={() => setSelectedCollection(null)}
+              onClick={() => {
+                activeCollectionIdRef.current = null;
+                setSelectedCollection(null);
+                setConfirmingDeleteId(null);
+              }}
               className="flex items-center gap-1 px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
@@ -241,12 +1051,29 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
             <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-accent)]">
               {formatCollectionKind(selectedCollection.kind)}
             </span>
-            <span className="font-mono-tabular text-xs text-[var(--mm-fg-muted)]">
-              {detailAssets.length} photos
+            <span
+              data-testid="collection-detail-count"
+              className="font-mono-tabular text-xs text-[var(--mm-fg-muted)] shrink-0"
+            >
+              {detailTotalCount > detailAssets.length
+                ? `${detailAssets.length.toLocaleString()} of ${detailTotalCount.toLocaleString()} photos`
+                : `${detailAssets.length.toLocaleString()} photos`}
             </span>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {selectedCollection.kind === 'smart' && (
+              <button
+                type="button"
+                data-testid="collection-edit-rules-btn"
+                onClick={() => openEditSmartModal(selectedCollection)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius"
+              >
+                <Pencil className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                <span>Edit Rules</span>
+              </button>
+            )}
+
             <button
               type="button"
               data-testid="collection-export-gallery-btn"
@@ -256,18 +1083,45 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
               <Globe className="w-3.5 h-3.5" />
               <span>Export Web Gallery</span>
             </button>
-            <button
-              type="button"
-              onClick={() => void handleDeleteCollection(selectedCollection.id)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/12 mm-radius"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>Delete</span>
-            </button>
+
+            {isConfirmingDelete ? (
+              <div
+                className="inline-flex items-center gap-1.5"
+                data-testid="collection-delete-confirm-bar"
+              >
+                <button
+                  type="button"
+                  data-testid="collection-confirm-delete-btn"
+                  onClick={() => void handleDeleteCollection(selectedCollection.id)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-[var(--mm-danger)] text-[#11121a] hover:opacity-90 mm-radius"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Confirm Delete</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="collection-cancel-delete-btn"
+                  onClick={() => setConfirmingDeleteId(null)}
+                  className="px-2 py-1 text-xs border border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                data-testid="collection-delete-btn"
+                onClick={() => setConfirmingDeleteId(selectedCollection.id)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/12 mm-radius"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete</span>
+              </button>
+            )}
           </div>
         </header>
 
-        <div className="flex-1 overflow-y-auto p-4">
+        <div className="flex-1 overflow-y-auto p-4 space-y-4">
           {loadingDetail ? (
             <div className="text-xs text-[var(--mm-fg-muted)] py-8 text-center">
               Loading collection photos…
@@ -277,40 +1131,76 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
               No photos in this collection yet.
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
-              {detailAssets.map((asset, idx) => (
-                <div
-                  key={asset.id}
-                  onClick={() => onOpenLoupeWithAssets(detailAssets, idx)}
-                  className="group relative aspect-square overflow-hidden mm-radius border border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)] cursor-pointer bg-[var(--mm-bg-elevated)]"
-                >
-                  {asset.grid_url || asset.micro_url ? (
-                    <img
-                      src={asset.grid_url || asset.micro_url || ''}
-                      alt={asset.filename}
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] px-2">
-                      {asset.filename}
-                    </div>
-                  )}
-                  {selectedCollection.kind === 'manual' && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleRemoveItem(asset.id);
+            <>
+              <div
+                ref={detailGridRef}
+                data-testid="collection-detail-grid"
+                className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5"
+              >
+                {detailAssets.map((asset, idx) => {
+                  const isFocused = idx === focusedAssetIdx;
+                  return (
+                    <div
+                      key={asset.id}
+                      data-testid={`collection-asset-tile-${asset.id}`}
+                      data-focused={isFocused ? 'true' : 'false'}
+                      onClick={() => {
+                        setFocusedAssetIdx(idx);
+                        onOpenLoupeWithAssets(detailAssets, idx);
                       }}
-                      title="Remove from collection"
-                      className="absolute top-1.5 right-1.5 p-1 rounded bg-black/75 text-white opacity-0 group-hover:opacity-100 transition-opacity"
+                      className={`group relative aspect-square overflow-hidden mm-radius border cursor-pointer bg-[var(--mm-bg-elevated)] transition-colors ${
+                        isFocused
+                          ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)]/70'
+                          : 'border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)]'
+                      }`}
                     >
-                      <X className="w-3 h-3" />
-                    </button>
-                  )}
+                      {asset.grid_url || asset.micro_url ? (
+                        <img
+                          src={asset.grid_url || asset.micro_url || ''}
+                          alt={asset.filename}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] px-2">
+                          {asset.filename}
+                        </div>
+                      )}
+                      {selectedCollection.kind === 'manual' && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleRemoveItem(asset.id);
+                          }}
+                          title="Remove from collection"
+                          className="absolute top-1.5 right-1.5 p-1 rounded bg-black/75 text-white opacity-0 group-hover:opacity-100 transition-opacity"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {detailNextCursor && (
+                <div ref={loadMoreRef} className="flex justify-center pt-2 pb-4">
+                  <button
+                    type="button"
+                    data-testid="collection-load-more-btn"
+                    disabled={loadingMoreDetail}
+                    onClick={() => void loadMoreDetailAssets()}
+                    className="px-4 py-1.5 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+                  >
+                    {loadingMoreDetail
+                      ? 'Loading more photos…'
+                      : remainingCount > 0
+                        ? `Load More (${remainingCount.toLocaleString()} remaining)`
+                        : 'Load More'}
+                  </button>
                 </div>
-              ))}
-            </div>
+              )}
+            </>
           )}
         </div>
 
@@ -319,6 +1209,8 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
           collection={selectedCollection}
           onClose={() => setGalleryModalOpen(false)}
         />
+
+        {renderCreateEditModal()}
       </div>
     );
   }
@@ -354,7 +1246,7 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
 
         <button
           type="button"
-          onClick={() => setCreateOpen(true)}
+          onClick={openCreateModal}
           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 mm-radius"
         >
           <Plus className="w-3.5 h-3.5" />
@@ -376,7 +1268,7 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
             </p>
             <button
               type="button"
-              onClick={() => setCreateOpen(true)}
+              onClick={openCreateModal}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[var(--mm-accent)] text-[#11121a] mm-radius"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -430,6 +1322,21 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
                       {col.asset_count.toLocaleString()} photos
                     </div>
                   </div>
+
+                  {col.kind === 'smart' && (
+                    <button
+                      type="button"
+                      aria-label={`Edit rules for ${col.name}`}
+                      title="Edit Rules"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openEditSmartModal(col);
+                      }}
+                      className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] shrink-0"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
@@ -437,249 +1344,7 @@ export function CollectionsView({ onOpenLoupeWithAssets, refreshSignal = 0 }: Co
         )}
       </div>
 
-      {/* New Collection Modal (Manual + Smart Rule Builder) */}
-      {createOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="New Collection"
-          onClick={() => setCreateOpen(false)}
-        >
-          <form
-            onSubmit={(e) => void handleCreateSubmit(e)}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-xl border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius overflow-hidden text-xs"
-          >
-            <div className="px-4 py-3 border-b border-[var(--mm-border)] flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold">
-                <Sparkles className="w-4 h-4 text-[var(--mm-accent)]" />
-                <span>New Collection</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setCreateOpen(false)}
-                aria-label="Close modal"
-                className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-4 space-y-4">
-              {/* Kind Switcher */}
-              <div className="flex gap-2">
-                {(['manual', 'smart'] as const).map((kind) => (
-                  <button
-                    key={kind}
-                    type="button"
-                    onClick={() => setNewKind(kind)}
-                    className={`flex-1 py-2 px-3 font-medium border mm-radius transition-colors ${
-                      newKind === kind
-                        ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
-                        : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)]'
-                    }`}
-                  >
-                    {kind === 'manual' ? 'Manual Collection' : 'Smart Collection (Rules)'}
-                  </button>
-                ))}
-              </div>
-
-              <div className="space-y-2">
-                <input
-                  type="text"
-                  required
-                  value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
-                  placeholder="Collection name"
-                  aria-label="Collection name"
-                  className="w-full px-3 py-1.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
-                />
-                <input
-                  type="text"
-                  value={newDesc}
-                  onChange={(e) => setNewDesc(e.target.value)}
-                  placeholder="Optional description"
-                  aria-label="Collection description"
-                  className="w-full px-3 py-1.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
-                />
-              </div>
-
-              {/* Smart Collection Rule Builder */}
-              {newKind === 'smart' && (
-                <div
-                  className="space-y-2.5 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius"
-                  data-testid="smart-rule-builder"
-                >
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <span className="text-[11px] text-[var(--mm-fg-muted)]">Match</span>
-                      <select
-                        aria-label="Smart rule match mode"
-                        value={smartMatch}
-                        onChange={(e) => setSmartMatch(e.target.value as 'all' | 'any')}
-                        className="px-2 py-1 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
-                      >
-                        <option value="all">ALL rules</option>
-                        <option value="any">ANY rule</option>
-                      </select>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setSmartRules((prev) => [...prev, createDefaultRule()])}
-                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
-                    >
-                      <Plus className="w-3 h-3" />
-                      <span>Add Rule</span>
-                    </button>
-                  </div>
-
-                  <div className="space-y-2">
-                    {smartRules.map((rule, idx) => {
-                      const fieldMeta =
-                        RULE_FIELDS.find((f) => f.value === rule.field) ?? RULE_FIELDS[0]!;
-                      return (
-                        <div key={idx} className="flex items-center gap-1.5">
-                          <select
-                            aria-label={`Rule ${idx + 1} field`}
-                            value={rule.field}
-                            onChange={(e) => {
-                              const nextField = e.target.value as SmartRuleField;
-                              const nextMeta =
-                                RULE_FIELDS.find((f) => f.value === nextField) ?? RULE_FIELDS[0]!;
-                              const defaultVal =
-                                nextMeta.type === 'number'
-                                  ? nextField === 'year'
-                                    ? 2024
-                                    : 4
-                                  : nextMeta.options?.[0]?.value ?? '';
-                              setSmartRules((prev) =>
-                                prev.map((r, i) =>
-                                  i === idx
-                                    ? {
-                                        field: nextField,
-                                        op: nextMeta.allowedOps.includes(r.op)
-                                          ? r.op
-                                          : nextMeta.defaultOp,
-                                        value: defaultVal,
-                                      }
-                                    : r,
-                                ),
-                              );
-                            }}
-                            className="w-36 px-2 py-1 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
-                          >
-                            {RULE_FIELDS.map((f) => (
-                              <option key={f.value} value={f.value}>
-                                {f.label}
-                              </option>
-                            ))}
-                          </select>
-
-                          <select
-                            aria-label={`Rule ${idx + 1} operator`}
-                            value={rule.op}
-                            onChange={(e) =>
-                              setSmartRules((prev) =>
-                                prev.map((r, i) =>
-                                  i === idx ? { ...r, op: e.target.value as SmartRuleOp } : r,
-                                ),
-                              )
-                            }
-                            className="w-24 px-2 py-1 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
-                          >
-                            {RULE_OPS.filter((op) => fieldMeta.allowedOps.includes(op.value)).map(
-                              (op) => (
-                                <option key={op.value} value={op.value}>
-                                  {op.label}
-                                </option>
-                              ),
-                            )}
-                          </select>
-
-                          {fieldMeta.type === 'select' && fieldMeta.options ? (
-                            <select
-                              aria-label={`Rule ${idx + 1} value`}
-                              value={String(rule.value)}
-                              onChange={(e) =>
-                                setSmartRules((prev) =>
-                                  prev.map((r, i) =>
-                                    i === idx ? { ...r, value: e.target.value } : r,
-                                  ),
-                                )
-                              }
-                              className="flex-1 px-2 py-1 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
-                            >
-                              {fieldMeta.options.map((opt) => (
-                                <option key={opt.value} value={opt.value}>
-                                  {opt.label}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <input
-                              type={fieldMeta.type === 'number' ? 'number' : 'text'}
-                              aria-label={`Rule ${idx + 1} value`}
-                              value={String(rule.value)}
-                              onChange={(e) =>
-                                setSmartRules((prev) =>
-                                  prev.map((r, i) =>
-                                    i === idx
-                                      ? {
-                                          ...r,
-                                          value:
-                                            fieldMeta.type === 'number'
-                                              ? Number(e.target.value)
-                                              : e.target.value,
-                                        }
-                                      : r,
-                                  ),
-                                )
-                              }
-                              placeholder="Value"
-                              className="flex-1 px-2 py-1 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
-                            />
-                          )}
-
-                          {smartRules.length > 1 && (
-                            <button
-                              type="button"
-                              aria-label={`Remove rule ${idx + 1}`}
-                              onClick={() =>
-                                setSmartRules((prev) => prev.filter((_, i) => i !== idx))
-                              }
-                              className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)]"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="px-4 py-3 border-t border-[var(--mm-border)] bg-[var(--mm-bg)]/50 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setCreateOpen(false)}
-                className="px-3 py-1.5 border border-[var(--mm-border)] mm-radius text-[var(--mm-fg-muted)]"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={submitting || !newName.trim()}
-                className="px-3.5 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] mm-radius disabled:opacity-40"
-              >
-                {submitting ? 'Creating…' : 'Create Collection'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      {renderCreateEditModal()}
     </div>
   );
 }

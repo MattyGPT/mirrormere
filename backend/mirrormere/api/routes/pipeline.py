@@ -363,3 +363,14 @@ async def cancel_job_endpoint(request: Request, job_id: int) -> dict[str, bool]:
     status = await _build_pipeline_status(request)
     _publish_pipeline_status(request.app, status)
     return {"ok": True}
+
+
+@router.post("/cloud/clear-expired")
+async def clear_expired_cloud_jobs_endpoint(request: Request) -> dict[str, Any]:
+    """Expire overdue cloud approvals and cancel leftover queued cloud_optin jobs."""
+    db: Database = request.app.state.db
+    with db.write_tx() as conn:
+        reaped = jobs_q.reap_expired_cloud_approvals(conn)
+    status = await _build_pipeline_status(request)
+    _publish_pipeline_status(request.app, status)
+    return {"ok": True, **reaped}

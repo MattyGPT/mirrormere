@@ -641,6 +641,13 @@ export const apiClient = {
     });
   },
 
+  async undismissMemory(memoryKey: string): Promise<{ ok: boolean; removed?: boolean }> {
+    return request<{ ok: boolean; removed?: boolean }>('/api/memories/on-this-day/undismiss', {
+      method: 'POST',
+      body: JSON.stringify({ memory_key: memoryKey }),
+    });
+  },
+
   // --------------------------------------------------------------------------
   // Milestone 3: Deterministic People & Face Management
   // --------------------------------------------------------------------------
@@ -1135,6 +1142,17 @@ export const apiClient = {
     return request<DeadLetterBulkActionResponse>('/api/pipeline/dead-letter/dismiss-all', {
       method: 'POST',
     });
+  },
+
+  async clearExpiredCloudJobs(): Promise<{
+    ok: boolean;
+    expired_approvals: number;
+    cancelled_jobs: number;
+  }> {
+    return request<{ ok: boolean; expired_approvals: number; cancelled_jobs: number }>(
+      '/api/pipeline/cloud/clear-expired',
+      { method: 'POST' },
+    );
   },
 
   async createOnlineBackup(): Promise<BackupResultOut> {

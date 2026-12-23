@@ -108,6 +108,20 @@ export function buildSmartAstFromSearch(s: ActiveHybridSearch): SmartQueryAst {
   if (s.min_aesthetic !== null) {
     rules.push({ field: 'aesthetic_score', op: 'gte', value: s.min_aesthetic });
   }
+  if (s.exclude_blinks) {
+    rules.push({
+      field: 'exclude_blinks' as SmartRule['field'],
+      op: 'eq',
+      value: true,
+    });
+  }
+  if (s.exclude_clutter) {
+    rules.push({
+      field: 'exclude_clutter' as SmartRule['field'],
+      op: 'eq',
+      value: true,
+    });
+  }
   if (s.bbox) {
     rules.push({ field: 'bbox', op: 'eq', value: s.bbox });
   }
@@ -146,6 +160,8 @@ export function SearchCommandBar({
   const [facets, setFacets] = useState<SearchFacetsResponse | null>(null);
   const [preview, setPreview] = useState<SearchResponse | null>(null);
   const [searching, setSearching] = useState(false);
+  const [peopleFilter, setPeopleFilter] = useState('');
+  const [tagFilter, setTagFilter] = useState('');
 
   // Save as Smart Collection inline drawer
   const [savingSmart, setSavingSmart] = useState(false);
@@ -157,6 +173,8 @@ export function SearchCommandBar({
   useEffect(() => {
     if (!open) return;
     setDraft(initialSearch);
+    setPeopleFilter('');
+    setTagFilter('');
     setSavingSmart(false);
     setSmartNotice(null);
     setTimeout(() => inputRef.current?.focus(), 0);
@@ -316,7 +334,7 @@ export function SearchCommandBar({
         </form>
 
         {/* Facets Grid */}
-        <div className="p-4 space-y-3.5 text-xs">
+        <div className="p-4 space-y-3.5 text-xs max-h-[65vh] overflow-y-auto">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
               <Filter className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
@@ -602,67 +620,176 @@ export function SearchCommandBar({
             )}
           </div>
 
-          {/* People Multi-Select Chips (AND filter) */}
-          {facets?.people && facets.people.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 pt-1" data-testid="search-people-facets">
-              <span className="inline-flex items-center gap-1 text-[10px] uppercase text-[var(--mm-fg-muted)] mr-1">
-                <Users className="w-3 h-3 text-[var(--mm-accent)]" />
-                <span>People:</span>
-              </span>
-              {facets.people.map((person) => {
-                const selected = draft.person_ids.includes(person.id);
-                return (
-                  <button
-                    key={person.id}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() =>
-                      setDraft({
-                        ...draft,
-                        person_ids: selected
-                          ? draft.person_ids.filter((id) => id !== person.id)
-                          : [...draft.person_ids, person.id],
-                      })
-                    }
-                    className={`px-2 py-0.5 text-[11px] border mm-radius transition-colors ${
-                      selected
-                        ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] font-medium'
-                        : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
-                    }`}
-                  >
-                    {person.name}
-                    <span className="ml-1 font-mono-tabular text-[10px] opacity-70">
-                      {person.asset_count}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
+          {/* People Multi-Select Chips (AND filter) with Inline Search */}
+          {facets?.people && facets.people.length > 0 && (() => {
+            const q = peopleFilter.trim().toLowerCase();
+            const matchingPeople = q
+              ? facets.people.filter((p) => p.name.toLowerCase().includes(q))
+              : facets.people;
+            const visiblePeople = q
+              ? matchingPeople
+              : (() => {
+                  const top = matchingPeople.slice(0, 24);
+                  const topIds = new Set(top.map((p) => p.id));
+                  const extraSelected = matchingPeople.filter(
+                    (p) => draft.person_ids.includes(p.id) && !topIds.has(p.id),
+                  );
+                  return [...extraSelected, ...top];
+                })();
 
-          {/* Tag Chips */}
-          {facets && facets.tags.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1 pt-1">
-              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] mr-1">Tags:</span>
-              {facets.tags.slice(0, 14).map((t) => {
-                const active = draft.tag === t;
-                return (
-                  <button
-                    key={t}
-                    type="button"
-                    onClick={() => setDraft({ ...draft, tag: active ? null : t })}
-                    className={`px-1.5 py-0.5 text-[10px] border rounded transition-colors ${
-                      active
-                        ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
-                        : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
-                    }`}
-                  >
-                    #{t}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+            return (
+              <div className="space-y-1.5 pt-1" data-testid="search-people-facets">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1 text-[10px] uppercase text-[var(--mm-fg-muted)]">
+                    <Users className="w-3 h-3 text-[var(--mm-accent)]" />
+                    <span>People ({facets.people.length})</span>
+                  </span>
+                  <div className="relative flex items-center w-44">
+                    <Search className="w-3 h-3 text-[var(--mm-fg-muted)] absolute left-2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={peopleFilter}
+                      onChange={(e) => setPeopleFilter(e.target.value)}
+                      placeholder="Filter people…"
+                      aria-label="Filter people facet"
+                      data-testid="search-people-filter"
+                      className="w-full h-6 pl-6 pr-5 text-[11px] bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] mm-radius"
+                    />
+                    {peopleFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setPeopleFilter('')}
+                        aria-label="Clear people filter"
+                        className="absolute right-1.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 max-h-28 overflow-y-auto">
+                  {visiblePeople.length === 0 ? (
+                    <span className="text-[11px] text-[var(--mm-fg-muted)]">
+                      No people match &ldquo;{peopleFilter.trim()}&rdquo;
+                    </span>
+                  ) : (
+                    visiblePeople.map((person) => {
+                      const selected = draft.person_ids.includes(person.id);
+                      return (
+                        <button
+                          key={person.id}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() =>
+                            setDraft({
+                              ...draft,
+                              person_ids: selected
+                                ? draft.person_ids.filter((id) => id !== person.id)
+                                : [...draft.person_ids, person.id],
+                            })
+                          }
+                          className={`px-2 py-0.5 text-[11px] border mm-radius transition-colors ${
+                            selected
+                              ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] font-medium'
+                              : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                          }`}
+                        >
+                          {person.name}
+                          <span className="ml-1 font-mono-tabular text-[10px] opacity-70">
+                            {person.asset_count}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+                {!q && facets.people.length > visiblePeople.length && (
+                  <div className="text-[10px] text-[var(--mm-fg-muted)]">
+                    Showing top {visiblePeople.length} of {facets.people.length} people — type to search all
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Tag Chips with Inline Search (no hard 14-tag cap) */}
+          {facets && facets.tags.length > 0 && (() => {
+            const q = tagFilter.trim().toLowerCase();
+            const matchingTags = q
+              ? facets.tags.filter((t) => t.toLowerCase().includes(q))
+              : facets.tags;
+            const visibleTags = q
+              ? matchingTags
+              : (() => {
+                  const top = matchingTags.slice(0, 24);
+                  if (draft.tag && !top.includes(draft.tag) && matchingTags.includes(draft.tag)) {
+                    return [draft.tag, ...top];
+                  }
+                  return top;
+                })();
+
+            return (
+              <div className="space-y-1.5 pt-1" data-testid="search-tags-facets">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] uppercase text-[var(--mm-fg-muted)]">
+                    Tags ({facets.tags.length})
+                  </span>
+                  <div className="relative flex items-center w-44">
+                    <Search className="w-3 h-3 text-[var(--mm-fg-muted)] absolute left-2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={tagFilter}
+                      onChange={(e) => setTagFilter(e.target.value)}
+                      placeholder="Filter tags…"
+                      aria-label="Filter tags facet"
+                      data-testid="search-tags-filter"
+                      className="w-full h-6 pl-6 pr-5 text-[11px] bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] mm-radius"
+                    />
+                    {tagFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setTagFilter('')}
+                        aria-label="Clear tags filter"
+                        className="absolute right-1.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1 max-h-28 overflow-y-auto">
+                  {visibleTags.length === 0 ? (
+                    <span className="text-[11px] text-[var(--mm-fg-muted)]">
+                      No tags match &ldquo;{tagFilter.trim()}&rdquo;
+                    </span>
+                  ) : (
+                    visibleTags.map((t) => {
+                      const active = draft.tag === t;
+                      return (
+                        <button
+                          key={t}
+                          type="button"
+                          onClick={() => setDraft({ ...draft, tag: active ? null : t })}
+                          className={`px-1.5 py-0.5 text-[10px] border rounded transition-colors ${
+                            active
+                              ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
+                              : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                          }`}
+                        >
+                          #{t}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+                {!q && facets.tags.length > visibleTags.length && (
+                  <div className="text-[10px] text-[var(--mm-fg-muted)]">
+                    Showing top {visibleTags.length} of {facets.tags.length} tags — type to search all
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Save as Smart Collection Inline Form */}
           {savingSmart && (

@@ -578,3 +578,65 @@ def test_pipeline_status_dedupes_vlm_local_queued_covered_by_cloud_vlm_tag(
         assert st_cancelled.counts.queued == 6  # 5 vlm_local + 1 thumbs
     finally:
         db.close()
+
+
+def test_clear_expired_cloud_jobs_api_endpoint(tmp_path: Path) -> None:
+    """POST /api/pipeline/cloud/clear-expired expires overdue approvals & cancels stale cloud jobs."""
+    from fastapi.testclient import TestClient
+
+    from mirrormere.api.app import create_app
+    from mirrormere.api.security import CSRF_HEADER
+
+    cfg = _make_config(tmp_path)
+    db = Database(cfg.catalog_db_path)
+    try:
+        db.migrate(backups_dir=cfg.backups_dir)
+        asset_ids = _seed_assets(db, tmp_path / "photos", 2)
+        set_secret(
+            GEMINI_API_KEY_NAME,
+            "AIzaSyClearExpiredApiTestKey0000000003",
+            data_dir=cfg.data_dir,
+            use_keyring=False,
+        )
+
+        with db.write_tx() as conn:
+            ap = edits_q.create_cloud_approval_and_job(
+                conn,
+                CloudApproveRequest(
+                    operation_type="cloud_vlm_tag",
+                    provider="gemini",
+                    asset_ids=asset_ids,
+                    user_confirmed=True,
+                    sync_execute=False,
+                ),
+                data_dir=cfg.data_dir,
+                use_keyring=False,
+            )
+            expired_ts = (datetime.now(UTC) - timedelta(hours=3)).strftime(
+                "%Y-%m-%dT%H:%M:%S.%f"
+            )[:-3] + "Z"
+            conn.execute(
+                "UPDATE ai_approvals SET expires_at = ? WHERE id = ?",
+                (expired_ts, ap.approval_id),
+            )
+
+        app = create_app(config=cfg, db=db, probe_llama_in_status=False)
+        with TestClient(app) as client:
+            csrf = client.get("/api/bootstrap").json()["csrf_token"]
+            headers = {CSRF_HEADER: csrf}
+
+            assert client.post("/api/pipeline/cloud/clear-expired").status_code == 403
+            res = client.post("/api/pipeline/cloud/clear-expired", headers=headers)
+            assert res.status_code == 200
+            data = res.json()
+            assert data["ok"] is True
+            assert data["expired_approvals"] == 1
+            assert data["cancelled_jobs"] == 2
+
+            status_after = client.get("/api/pipeline/status").json()
+            cloud_lane = next(
+                lane for lane in status_after["lanes"] if lane["lane"] == "cloud_optin"
+            )
+            assert cloud_lane["expired_queued"] == 0
+    finally:
+        db.close()

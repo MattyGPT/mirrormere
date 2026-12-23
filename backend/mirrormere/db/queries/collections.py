@@ -156,6 +156,25 @@ def _compile_smart_rule(rule: SmartRule) -> tuple[str, list[Any]]:
             bval = 1 if int(val) != 0 else 0
         return f"(a.has_vlm {_OP_SQL[op]} ?)", [bval]
 
+    if field in ("exclude_blinks", "exclude_clutter"):
+        if op not in _BOOL_OPS:
+            raise ValueError(f"Operator {op!r} is not supported for boolean field {field!r}")
+        if isinstance(val, bool):
+            flag_bool = val
+        elif isinstance(val, str):
+            flag_bool = val.strip().lower() in ("1", "true", "yes")
+        else:
+            flag_bool = int(val) != 0
+        effective_exclude = flag_bool if op == "eq" else (not flag_bool)
+        if not effective_exclude:
+            return "(1 = 1)", []
+        if field == "exclude_blinks":
+            return (
+                "(NOT EXISTS (SELECT 1 FROM face_detections fd_b WHERE fd_b.asset_id = a.id AND fd_b.is_blinking = 1))",
+                [],
+            )
+        return "(COALESCE(a.is_clutter_candidate, 0) = 0)", []
+
     if field in (
         "flag",
         "media_type",
@@ -1009,3 +1028,43 @@ def dismiss_memory(conn: sqlite3.Connection, memory_key: str) -> bool:
         (month_day, year, cleaned),
     )
     return True
+
+
+def undismiss_memory(conn: sqlite3.Connection, memory_key: str) -> bool:
+    """Remove a previously dismissed On This Day memory_key cleanly (idempotent)."""
+    cleaned = memory_key.strip()
+    if not cleaned:
+        raise ValueError("memory_key must not be empty")
+
+    full_m = _MEMORY_KEY_FULL_RE.match(cleaned)
+    if full_m:
+        year = int(full_m.group(1))
+        month_day = f"{full_m.group(2)}-{full_m.group(3)}"
+        cur = conn.execute(
+            """
+            DELETE FROM memory_dismissals
+            WHERE memory_key = ?
+               OR (month_day = ? AND year = ?)
+            """,
+            (cleaned, month_day, year),
+        )
+        return cur.rowcount > 0
+
+    md_m = _MEMORY_KEY_MD_RE.match(cleaned)
+    if md_m:
+        month_day = f"{md_m.group(1)}-{md_m.group(2)}"
+        cur = conn.execute(
+            """
+            DELETE FROM memory_dismissals
+            WHERE memory_key = ?
+               OR (month_day = ? AND year IS NULL)
+            """,
+            (cleaned, month_day),
+        )
+        return cur.rowcount > 0
+
+    cur = conn.execute(
+        "DELETE FROM memory_dismissals WHERE memory_key = ?",
+        (cleaned,),
+    )
+    return cur.rowcount > 0

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Download,
   FolderOpen,
@@ -37,6 +38,20 @@ const FORMAT_OPTIONS: Array<{
   { id: 'webp', label: 'WebP', sublabel: '95%', ext: 'webp' },
 ];
 
+const REPLACEABLE_EXT_FORMAT: Record<string, RenderVersionFormat> = {
+  jpg: 'jpeg',
+  jpeg: 'jpeg',
+  png: 'png',
+  webp: 'webp',
+};
+
+function getOriginalReplaceableFormat(filename: string): RenderVersionFormat | null {
+  const dotIdx = filename.lastIndexOf('.');
+  if (dotIdx < 0 || dotIdx === filename.length - 1) return null;
+  const ext = filename.slice(dotIdx + 1).toLowerCase();
+  return REPLACEABLE_EXT_FORMAT[ext] ?? null;
+}
+
 function stripExtension(filename: string): string {
   const dotIdx = filename.lastIndexOf('.');
   return dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
@@ -60,10 +75,11 @@ export function SaveVersionModal({
   onClose,
 }: SaveVersionModalProps) {
   const [label, setLabel] = useState(defaultLabel || 'Edited Version');
-  const [destination, setDestination] = useState<RenderVersionDestination>('managed_variant');
+  const [destination, setDestination] = useState<RenderVersionDestination>('alongside_original');
   const [format, setFormat] = useState<RenderVersionFormat>('jpeg');
   const [exportDir, setExportDir] = useState('');
   const [appendExif, setAppendExif] = useState(true);
+  const [confirmReplace, setConfirmReplace] = useState(false);
   const [saving, setSaving] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
@@ -73,19 +89,39 @@ export function SaveVersionModal({
   useEffect(() => {
     if (!open) return;
     setLabel(defaultLabel?.trim() || 'Edited Version');
-    setDestination('managed_variant');
+    setDestination('alongside_original');
     setFormat('jpeg');
     setAppendExif(true);
+    setConfirmReplace(false);
     setResult(null);
     setError(null);
   }, [open, assetId, defaultLabel]);
 
   if (!open) return null;
 
-  const formatMeta = FORMAT_OPTIONS.find((f) => f.id === format) ?? FORMAT_OPTIONS[0]!;
+  const originalReplaceFormat = getOriginalReplaceableFormat(assetFilename || '');
+  const canReplaceOriginal = originalReplaceFormat !== null;
+  const isReplaceOriginal = destination === 'replace_original';
+  const effectiveFormat: RenderVersionFormat =
+    isReplaceOriginal && originalReplaceFormat ? originalReplaceFormat : format;
+
+  const formatMeta =
+    FORMAT_OPTIONS.find((f) => f.id === effectiveFormat) ?? FORMAT_OPTIONS[0]!;
   const stem = stripExtension(assetFilename || 'photo');
   const siblingPreviewName = `${stem}_Mirrormere.${formatMeta.ext}`;
   const customDirMissing = destination === 'custom_folder' && !exportDir.trim();
+  const replaceNeedsConfirm = isReplaceOriginal && (!canReplaceOriginal || !confirmReplace);
+
+  const handleSelectDestination = (next: RenderVersionDestination) => {
+    setDestination(next);
+    setResult(null);
+    if (next === 'replace_original' && originalReplaceFormat) {
+      setFormat(originalReplaceFormat);
+    }
+    if (next !== 'replace_original') {
+      setConfirmReplace(false);
+    }
+  };
 
   const handleBrowseFolder = async () => {
     setPickingFolder(true);
@@ -108,7 +144,7 @@ export function SaveVersionModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (saving || customDirMissing) return;
+    if (saving || customDirMissing || replaceNeedsConfirm) return;
     setSaving(true);
     setError(null);
     try {
@@ -117,11 +153,12 @@ export function SaveVersionModal({
       }
       const res = await apiClient.renderAssetVersion(assetId, {
         destination,
-        format,
-        quality: format === 'png' ? undefined : 95,
+        format: effectiveFormat,
+        quality: effectiveFormat === 'png' ? undefined : 95,
         label: label.trim() || 'Edited Version',
         export_dir: destination === 'custom_folder' ? exportDir.trim() : undefined,
         append_mirrormere_exif: appendExif,
+        ...(isReplaceOriginal ? { confirm_replace_original: true } : {}),
       });
       setResult(res);
       onSaved?.(res);
@@ -168,17 +205,31 @@ export function SaveVersionModal({
 
           {/* Body */}
           <div className="p-4 space-y-4 overflow-y-auto">
-            {/* Reassurance Banner */}
-            <div
-              data-testid="save-version-reassurance"
-              className="flex items-start gap-2 px-3 py-2 border border-[var(--mm-success)]/45 bg-[var(--mm-success)]/12 text-[var(--mm-success)] mm-radius"
-            >
-              <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
-              <span className="leading-snug">
-                Your original photo is never overwritten—Mirrormere creates a new edited version
-                while keeping the original intact.
-              </span>
-            </div>
+            {/* Dynamic Top Notice Banner */}
+            {isReplaceOriginal ? (
+              <div
+                data-testid="save-version-replace-warning"
+                className="flex items-start gap-2 px-3 py-2 border border-[var(--mm-warning)]/60 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)] mm-radius"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="leading-snug">
+                  Replaces{' '}
+                  <code className="font-mono-tabular font-semibold">{assetFilename}</code> on disk
+                  (a lossless safety backup of the original is saved inside Mirrormere).
+                </span>
+              </div>
+            ) : (
+              <div
+                data-testid="save-version-reassurance"
+                className="flex items-start gap-2 px-3 py-2 border border-[var(--mm-success)]/45 bg-[var(--mm-success)]/12 text-[var(--mm-success)] mm-radius"
+              >
+                <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="leading-snug">
+                  Your original photo is never overwritten—Mirrormere creates a new edited version
+                  while keeping the original intact.
+                </span>
+              </div>
+            )}
 
             {/* Version Name */}
             <label className="block space-y-1">
@@ -206,47 +257,7 @@ export function SaveVersionModal({
                 Where to Save
               </span>
 
-              {/* 1. Managed Variant */}
-              <label
-                data-testid="save-dest-managed_variant"
-                className={`flex items-start gap-2.5 p-2.5 border mm-radius cursor-pointer transition-colors ${
-                  destination === 'managed_variant'
-                    ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/12'
-                    : 'border-[var(--mm-border)] bg-[var(--mm-bg)]/60 hover:border-[var(--mm-fg-muted)]'
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="save-version-destination"
-                  value="managed_variant"
-                  checked={destination === 'managed_variant'}
-                  disabled={saving}
-                  onChange={() => {
-                    setDestination('managed_variant');
-                    setResult(null);
-                  }}
-                  className="mt-0.5 accent-[var(--mm-accent)]"
-                />
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-medium text-[var(--mm-fg)]">
-                      Save inside Mirrormere (Linked Version)
-                    </span>
-                    <span className="px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider rounded bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]">
-                      Recommended
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-[var(--mm-fg-muted)] leading-snug">
-                    Keeps your original photo folder untouched; compare Before/After with{' '}
-                    <kbd className="px-1 py-0.5 text-[10px] font-mono-tabular border border-[var(--mm-border)] bg-[var(--mm-bg)] rounded">
-                      \
-                    </kbd>{' '}
-                    and download anytime.
-                  </p>
-                </div>
-              </label>
-
-              {/* 2. Alongside Original */}
+              {/* 1. Alongside Original (Default) */}
               <label
                 data-testid="save-dest-alongside_original"
                 className={`flex items-start gap-2.5 p-2.5 border mm-radius cursor-pointer transition-colors ${
@@ -261,22 +272,56 @@ export function SaveVersionModal({
                   value="alongside_original"
                   checked={destination === 'alongside_original'}
                   disabled={saving}
-                  onChange={() => {
-                    setDestination('alongside_original');
-                    setResult(null);
-                  }}
+                  onChange={() => handleSelectDestination('alongside_original')}
                   className="mt-0.5 accent-[var(--mm-accent)]"
                 />
                 <div className="min-w-0 flex-1 space-y-0.5">
-                  <span className="font-medium text-[var(--mm-fg)] block">
-                    Create new file next to original
-                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-[var(--mm-fg)]">
+                      Create new file next to original
+                    </span>
+                    <span className="px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider rounded bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]">
+                      Default
+                    </span>
+                  </div>
                   <p className="text-[11px] text-[var(--mm-fg-muted)] leading-snug">
                     Creates{' '}
                     <code className="font-mono-tabular text-[var(--mm-fg)]">
                       {siblingPreviewName}
                     </code>{' '}
                     beside the original; original is never modified.
+                  </p>
+                </div>
+              </label>
+
+              {/* 2. Managed Variant */}
+              <label
+                data-testid="save-dest-managed_variant"
+                className={`flex items-start gap-2.5 p-2.5 border mm-radius cursor-pointer transition-colors ${
+                  destination === 'managed_variant'
+                    ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/12'
+                    : 'border-[var(--mm-border)] bg-[var(--mm-bg)]/60 hover:border-[var(--mm-fg-muted)]'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="save-version-destination"
+                  value="managed_variant"
+                  checked={destination === 'managed_variant'}
+                  disabled={saving}
+                  onChange={() => handleSelectDestination('managed_variant')}
+                  className="mt-0.5 accent-[var(--mm-accent)]"
+                />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <span className="font-medium text-[var(--mm-fg)] block">
+                    Save inside Mirrormere (Linked Version)
+                  </span>
+                  <p className="text-[11px] text-[var(--mm-fg-muted)] leading-snug">
+                    Keeps your original photo folder untouched; compare Before/After with{' '}
+                    <kbd className="px-1 py-0.5 text-[10px] font-mono-tabular border border-[var(--mm-border)] bg-[var(--mm-bg)] rounded">
+                      \
+                    </kbd>{' '}
+                    and download anytime.
                   </p>
                 </div>
               </label>
@@ -296,10 +341,7 @@ export function SaveVersionModal({
                   value="custom_folder"
                   checked={destination === 'custom_folder'}
                   disabled={saving}
-                  onChange={() => {
-                    setDestination('custom_folder');
-                    setResult(null);
-                  }}
+                  onChange={() => handleSelectDestination('custom_folder')}
                   className="mt-0.5 accent-[var(--mm-accent)]"
                 />
                 <div className="min-w-0 flex-1 space-y-1.5">
@@ -321,6 +363,7 @@ export function SaveVersionModal({
                         type="text"
                         aria-label="Export folder"
                         data-testid="save-version-export-dir-input"
+                        spellCheck={false}
                         value={exportDir}
                         disabled={saving}
                         onChange={(e) => setExportDir(e.target.value)}
@@ -341,29 +384,111 @@ export function SaveVersionModal({
                   )}
                 </div>
               </label>
+
+              {/* 4. Replace Original File */}
+              <label
+                data-testid="save-dest-replace_original"
+                className={`flex items-start gap-2.5 p-2.5 border mm-radius transition-colors ${
+                  !canReplaceOriginal
+                    ? 'border-[var(--mm-border)] bg-[var(--mm-bg)]/35 opacity-60 cursor-not-allowed'
+                    : isReplaceOriginal
+                      ? 'border-[var(--mm-warning)]/80 bg-[var(--mm-warning)]/12 cursor-pointer'
+                      : 'border-[var(--mm-warning)]/35 bg-[var(--mm-warning)]/5 hover:border-[var(--mm-warning)]/65 cursor-pointer'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="save-version-destination"
+                  value="replace_original"
+                  checked={isReplaceOriginal}
+                  disabled={saving || !canReplaceOriginal}
+                  onChange={() => handleSelectDestination('replace_original')}
+                  className="mt-0.5 accent-[var(--mm-warning)]"
+                />
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-[var(--mm-fg)]">
+                      Replace original file
+                    </span>
+                    <span className="px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider rounded bg-[var(--mm-warning)]/20 text-[var(--mm-warning)]">
+                      Overwrites Disk
+                    </span>
+                  </div>
+                  {canReplaceOriginal ? (
+                    <p className="text-[11px] text-[var(--mm-fg-muted)] leading-snug">
+                      Atomically replaces{' '}
+                      <code className="font-mono-tabular text-[var(--mm-fg)]">
+                        {assetFilename}
+                      </code>{' '}
+                      in-place after saving a lossless safety backup inside Mirrormere.
+                    </p>
+                  ) : (
+                    <p
+                      data-testid="save-dest-replace-disabled-reason"
+                      className="text-[11px] text-[var(--mm-warning)] leading-snug"
+                    >
+                      RAW/HEIC originals cannot be replaced in-place — use Create new file next to
+                      original.
+                    </p>
+                  )}
+
+                  {isReplaceOriginal && canReplaceOriginal && (
+                    <label
+                      className="flex items-start gap-2 pt-1.5 mt-1 border-t border-[var(--mm-warning)]/30 cursor-pointer"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={confirmReplace}
+                        disabled={saving}
+                        data-testid="save-version-confirm-replace-checkbox"
+                        aria-label={`I confirm I want to replace ${assetFilename} on disk`}
+                        onChange={(e) => setConfirmReplace(e.target.checked)}
+                        className="mt-0.5 accent-[var(--mm-warning)]"
+                      />
+                      <span className="text-[11px] font-medium text-[var(--mm-warning)] leading-snug">
+                        I confirm I want to replace{' '}
+                        <code className="font-mono-tabular">{assetFilename}</code> on disk
+                      </span>
+                    </label>
+                  )}
+                </div>
+              </label>
             </div>
 
             {/* Format Picker */}
             <div className="space-y-1.5">
-              <span className="text-[10px] uppercase tracking-wider text-[var(--mm-fg-muted)] block">
-                Format
-              </span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] uppercase tracking-wider text-[var(--mm-fg-muted)] block">
+                  Format
+                </span>
+                {isReplaceOriginal && (
+                  <span
+                    data-testid="save-version-format-locked-note"
+                    className="text-[10px] text-[var(--mm-warning)] font-medium"
+                  >
+                    Matches original format ({formatMeta.label})
+                  </span>
+                )}
+              </div>
               <div
                 role="radiogroup"
                 aria-label="Output Format"
                 className="grid grid-cols-3 gap-1.5"
               >
                 {FORMAT_OPTIONS.map((opt) => {
-                  const selected = format === opt.id;
+                  const selected = effectiveFormat === opt.id;
+                  const lockedOut = isReplaceOriginal && !selected;
                   return (
                     <button
                       key={opt.id}
                       type="button"
                       role="radio"
                       aria-checked={selected}
-                      disabled={saving}
+                      disabled={saving || lockedOut}
                       data-testid={`save-version-format-${opt.id}`}
                       onClick={() => {
+                        if (isReplaceOriginal) return;
                         setFormat(opt.id);
                         setResult(null);
                       }}
@@ -371,7 +496,7 @@ export function SaveVersionModal({
                         selected
                           ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-fg)]'
                           : 'border-[var(--mm-border)] bg-[var(--mm-bg)]/60 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
-                      }`}
+                      } ${lockedOut ? 'opacity-40 cursor-not-allowed' : ''}`}
                     >
                       <div className="font-semibold text-xs text-[var(--mm-fg)]">{opt.label}</div>
                       <div className="text-[10px] text-[var(--mm-fg-muted)]">{opt.sublabel}</div>
@@ -418,7 +543,10 @@ export function SaveVersionModal({
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-1.5 font-semibold min-w-0">
                     <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    <span className="truncate">Saved {result.filename}</span>
+                    <span className="truncate">
+                      {result.destination === 'replace_original' ? 'Replaced' : 'Saved'}{' '}
+                      {result.filename}
+                    </span>
                   </div>
                   <a
                     href={apiClient.getVariantDownloadUrl(result.variant.id)}
@@ -441,6 +569,15 @@ export function SaveVersionModal({
                       title={result.saved_path}
                     >
                       {result.saved_path}
+                    </div>
+                  )}
+                  {result.backup_path && (
+                    <div
+                      data-testid="save-version-backup-path"
+                      className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)] truncate"
+                      title={result.backup_path}
+                    >
+                      Safety backup: {result.backup_path}
                     </div>
                   )}
                   {result.software_tag && (
@@ -473,12 +610,26 @@ export function SaveVersionModal({
               </button>
               <button
                 type="submit"
-                disabled={saving || customDirMissing}
+                disabled={saving || customDirMissing || replaceNeedsConfirm}
                 data-testid="save-version-submit-btn"
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-40 mm-radius"
+                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 font-medium text-[#11121a] hover:opacity-90 disabled:opacity-40 mm-radius ${
+                  isReplaceOriginal ? 'bg-[var(--mm-warning)]' : 'bg-[var(--mm-accent)]'
+                }`}
               >
-                <ImageDown className="w-3.5 h-3.5" />
-                <span>{saving ? 'Saving Version…' : 'Approve & Save New File'}</span>
+                {isReplaceOriginal ? (
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                ) : (
+                  <ImageDown className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {isReplaceOriginal
+                    ? saving
+                      ? 'Replacing Original…'
+                      : 'Replace Original File'
+                    : saving
+                      ? 'Saving Version…'
+                      : 'Approve & Save New File'}
+                </span>
               </button>
             </div>
           </div>

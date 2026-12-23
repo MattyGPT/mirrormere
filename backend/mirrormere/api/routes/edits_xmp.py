@@ -69,10 +69,16 @@ async def render_asset_version_endpoint(
     asset_id: int,
     body: RenderVersionRequest,
 ) -> RenderVersionResponse:
-    """Render full-res edited copy with EXIF preservation & Mirrormere Software tag (original untouched)."""
+    """Render full-res edited copy with EXIF preservation & Mirrormere Software tag (or gated in-place replace)."""
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
     hub: EventHub = request.app.state.event_hub
+
+    if body.destination == "replace_original" and not body.confirm_replace_original:
+        raise HTTPException(
+            status_code=400,
+            detail="Replacing the original file requires explicit confirmation (confirm_replace_original=true).",
+        )
 
     try:
         from mirrormere.worker.handlers.edit_renderer import render_and_save_version
@@ -91,7 +97,12 @@ async def render_asset_version_endpoint(
 
     hub.publish(
         "asset_updated",
-        {"id": asset_id, "asset_id": asset_id, "variant_id": result.variant.id},
+        {
+            "id": asset_id,
+            "asset_id": asset_id,
+            "variant_id": result.variant.id,
+            "replaced_original": body.destination == "replace_original",
+        },
     )
     return result
 

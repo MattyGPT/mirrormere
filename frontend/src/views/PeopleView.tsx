@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Check,
   CheckCheck,
+  ChevronDown,
   Eye,
   EyeOff,
   GitMerge,
@@ -13,7 +14,9 @@ import {
   RefreshCw,
   RotateCcw,
   Scissors,
+  Search,
   Sparkles,
+  Star,
   Undo2,
   UserCheck,
   UserPlus,
@@ -36,6 +39,7 @@ import { formatUndoAction } from '../utils/labels';
 
 const UNNAMED_GROUPS_PAGE_SIZE = 24;
 const HIDDEN_GROUPS_PAGE_SIZE = 24;
+const PERSON_ASSETS_PAGE_SIZE = 120;
 const SUGGESTIONS_INITIAL_VISIBLE = 40;
 
 function getIgnoredClusterCount(ov: PeopleOverviewResponse | null): number {
@@ -208,16 +212,216 @@ function migrateDraftMap<T>(
   return changed ? next : prev;
 }
 
+interface SearchablePersonPickerProps {
+  people: PersonSummaryOut[];
+  value: string;
+  ariaLabel: string;
+  placeholder?: string;
+  disabled?: boolean;
+  onChange: (personId: string) => void;
+  onSubmitSelected?: (personId: number) => void;
+}
+
+function SearchablePersonPicker({
+  people,
+  value,
+  ariaLabel,
+  placeholder = 'Existing person…',
+  disabled = false,
+  onChange,
+  onSubmitSelected,
+}: SearchablePersonPickerProps) {
+  const eligiblePeople = people.filter((p) => p.id > 0);
+  const selectedPerson = value
+    ? eligiblePeople.find((p) => String(p.id) === value) ?? null
+    : null;
+  const [query, setQuery] = useState(selectedPerson?.name ?? '');
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const prevValueRef = useRef(value);
+
+  useEffect(() => {
+    if (value !== prevValueRef.current) {
+      prevValueRef.current = value;
+      if (!value) {
+        setQuery('');
+      } else {
+        const found = people.find((p) => String(p.id) === value);
+        if (found) {
+          setQuery(found.name);
+        }
+      }
+    }
+  }, [value, people]);
+
+  const trimmed = query.trim().toLowerCase();
+  const matches = trimmed
+    ? eligiblePeople.filter((p) => p.name.toLowerCase().includes(trimmed))
+    : eligiblePeople;
+
+  const selectPerson = (person: PersonSummaryOut) => {
+    prevValueRef.current = String(person.id);
+    setQuery(person.name);
+    onChange(String(person.id));
+    setOpen(false);
+    setActiveIndex(0);
+  };
+
+  const handleInputChange = (nextVal: string) => {
+    setQuery(nextVal);
+    setOpen(true);
+    setActiveIndex(0);
+    const clean = nextVal.trim();
+    if (!clean) {
+      prevValueRef.current = '';
+      onChange('');
+      return;
+    }
+    const lower = clean.toLowerCase();
+    const exactMatch =
+      eligiblePeople.find((p) => p.name.toLowerCase() === lower) ??
+      eligiblePeople.find((p) => String(p.id) === clean);
+    if (exactMatch) {
+      prevValueRef.current = String(exactMatch.id);
+      onChange(String(exactMatch.id));
+    } else {
+      prevValueRef.current = '';
+      onChange('');
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!open) {
+        setOpen(true);
+        setActiveIndex(0);
+      } else if (matches.length > 0) {
+        setActiveIndex((idx) => (idx + 1) % matches.length);
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!open) {
+        setOpen(true);
+        setActiveIndex(Math.max(0, matches.length - 1));
+      } else if (matches.length > 0) {
+        setActiveIndex((idx) => (idx - 1 + matches.length) % matches.length);
+      }
+    } else if (e.key === 'Enter') {
+      if (open && matches.length > 0) {
+        e.preventDefault();
+        const chosen = matches[Math.min(activeIndex, matches.length - 1)]!;
+        selectPerson(chosen);
+      } else if (value && onSubmitSelected) {
+        e.preventDefault();
+        const parsed = Number(value);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          onSubmitSelected(parsed);
+        }
+      }
+    } else if (e.key === 'Escape' && open) {
+      e.preventDefault();
+      setOpen(false);
+    }
+  };
+
+  return (
+    <div className="relative">
+      <div className="relative flex items-center">
+        <input
+          type="text"
+          role="combobox"
+          aria-label={ariaLabel}
+          aria-expanded={open}
+          aria-autocomplete="list"
+          disabled={disabled}
+          value={query}
+          placeholder={placeholder}
+          onFocus={() => {
+            setOpen(true);
+            setActiveIndex(0);
+          }}
+          onBlur={() => setOpen(false)}
+          onChange={(e) => handleInputChange(e.target.value)}
+          onKeyDown={handleKeyDown}
+          className="h-7 w-40 sm:w-44 pl-2 pr-6 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius disabled:opacity-50"
+        />
+        <ChevronDown className="pointer-events-none absolute right-1.5 w-3 h-3 text-[var(--mm-fg-muted)]" />
+      </div>
+
+      {open && (
+        <div
+          role="listbox"
+          aria-label={`${ariaLabel} options`}
+          className="absolute right-0 sm:left-0 top-full mt-1 z-30 w-56 max-h-52 overflow-y-auto border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-lg mm-radius py-1"
+        >
+          {matches.length === 0 ? (
+            <div className="px-2.5 py-1.5 text-[11px] text-[var(--mm-fg-muted)]">
+              No matching people
+            </div>
+          ) : (
+            matches.slice(0, 60).map((person, idx) => {
+              const isSelected = String(person.id) === value;
+              const isHighlighted = idx === activeIndex;
+              return (
+                <button
+                  key={person.id}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    selectPerson(person);
+                  }}
+                  className={`w-full px-2.5 py-1.5 text-left text-xs flex items-center justify-between gap-2 transition-colors ${
+                    isHighlighted
+                      ? 'bg-[var(--mm-accent)]/20 text-[var(--mm-fg)]'
+                      : isSelected
+                        ? 'bg-[var(--mm-accent)]/10 text-[var(--mm-accent)]'
+                        : 'text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    {person.cover_crop_url ? (
+                      <img
+                        src={person.cover_crop_url}
+                        alt=""
+                        loading="lazy"
+                        decoding="async"
+                        className="w-4 h-4 rounded-full object-cover shrink-0 border border-[var(--mm-border)]"
+                      />
+                    ) : (
+                      <Users className="w-3.5 h-3.5 text-[var(--mm-fg-muted)] shrink-0" />
+                    )}
+                    <span className="truncate">{person.name}</span>
+                    {person.is_favorite && (
+                      <Star className="w-3 h-3 fill-[var(--mm-warning)] text-[var(--mm-warning)] shrink-0" />
+                    )}
+                  </span>
+                  <span className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)] shrink-0">
+                    {person.asset_count}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface ToastMessage {
   text: string;
   tone: 'success' | 'error';
 }
 
-interface PeopleViewProps {
+export interface PeopleViewProps {
   initialPersonId?: number | null;
   undoSignal?: number;
   refreshSignal?: number;
   onClearInitialPerson?: () => void;
+  onConsumedInitialPerson?: () => void;
   onOpenLoupeWithAssets: (assets: AssetSummary[], index: number) => void;
   onPeopleChanged?: (people: PersonSummaryOut[]) => void;
 }
@@ -227,6 +431,7 @@ export function PeopleView({
   undoSignal = 0,
   refreshSignal = 0,
   onClearInitialPerson,
+  onConsumedInitialPerson,
   onOpenLoupeWithAssets,
   onPeopleChanged,
 }: PeopleViewProps) {
@@ -244,6 +449,13 @@ export function PeopleView({
   const [selectedPersonIds, setSelectedPersonIds] = useState<number[]>([]);
   const [mergeTargetId, setMergeTargetId] = useState<number | null>(null);
 
+  // Live filter search for Named People & Pets
+  const [peopleSearchQuery, setPeopleSearchQuery] = useState('');
+
+  // Batch multi-select state for Unnamed Face Groups
+  const [selectedClusterIds, setSelectedClusterIds] = useState<number[]>([]);
+  const lastSelectedClusterIdRef = useRef<number | null>(null);
+
   // Cluster naming drafts keyed by cluster.id
   const [clusterNameDrafts, setClusterNameDrafts] = useState<Record<number, string>>({});
   const [clusterEntityDrafts, setClusterEntityDrafts] = useState<Record<number, EntityType>>({});
@@ -253,6 +465,12 @@ export function PeopleView({
   const [selectedPersonId, setSelectedPersonId] = useState<number | null>(initialPersonId);
   const [personDetail, setPersonDetail] = useState<PersonDetailOut | null>(null);
   const [personAssets, setPersonAssets] = useState<AssetSummary[]>([]);
+  const [personAssetsNextCursor, setPersonAssetsNextCursor] = useState<string | null>(null);
+  const [personAssetsTotalCount, setPersonAssetsTotalCount] = useState(0);
+  const [loadingMorePersonAssets, setLoadingMorePersonAssets] = useState(false);
+  const loadingMorePersonAssetsRef = useRef(false);
+  const personDetailScrollRef = useRef<HTMLDivElement | null>(null);
+  const personAssetsSentinelRef = useRef<HTMLDivElement | null>(null);
   const [detailTab, setDetailTab] = useState<'photos' | 'faces'>('photos');
   const [loadingDetail, setLoadingDetail] = useState(false);
 
@@ -264,6 +482,7 @@ export function PeopleView({
   const [selectedFaceIds, setSelectedFaceIds] = useState<number[]>([]);
   const [splitNameDraft, setSplitNameDraft] = useState('');
   const [splitAddNegative, setSplitAddNegative] = useState(true);
+  const lastSelectedFaceIdRef = useRef<number | null>(null);
 
   // Review Suggestions batch selection & grid expansion state
   const [selectedSuggestionIds, setSelectedSuggestionIds] = useState<number[]>([]);
@@ -461,25 +680,74 @@ export function PeopleView({
 
   const loadPersonDetail = useCallback(async (personId: number) => {
     setLoadingDetail(true);
+    setLoadingMorePersonAssets(false);
+    loadingMorePersonAssetsRef.current = false;
     try {
       const [detailRes, assetsRes] = await Promise.all([
         apiClient.getPerson(personId),
-        apiClient.getPersonAssets(personId, { limit: 120 }),
+        apiClient.getPersonAssets(personId, { limit: PERSON_ASSETS_PAGE_SIZE }),
       ]);
+      const loadedItems = assetsRes.items ?? [];
       setPersonDetail(detailRes);
-      setPersonAssets(assetsRes.items ?? []);
+      setPersonAssets(loadedItems);
+      setPersonAssetsNextCursor(assetsRes.next_cursor ?? null);
+      setPersonAssetsTotalCount(assetsRes.total_count ?? loadedItems.length);
       setRenameDraft(detailRes.name);
       setSelectedFaceIds([]);
+      lastSelectedFaceIdRef.current = null;
       setSplitNameDraft('');
       setSelectedSuggestionIds([]);
       lastSelectedSuggestionIdRef.current = null;
     } catch {
       setPersonDetail(null);
       setPersonAssets([]);
+      setPersonAssetsNextCursor(null);
+      setPersonAssetsTotalCount(0);
     } finally {
       setLoadingDetail(false);
     }
   }, []);
+
+  const handleLoadMorePersonAssets = useCallback(async () => {
+    if (
+      selectedPersonId === null ||
+      !personAssetsNextCursor ||
+      loadingMorePersonAssetsRef.current
+    ) {
+      return;
+    }
+    const targetPersonId = selectedPersonId;
+    const cursor = personAssetsNextCursor;
+    loadingMorePersonAssetsRef.current = true;
+    setLoadingMorePersonAssets(true);
+    try {
+      const res = await apiClient.getPersonAssets(targetPersonId, {
+        cursor,
+        limit: PERSON_ASSETS_PAGE_SIZE,
+      });
+      const incoming = res.items ?? [];
+      setPersonAssets((prev) => {
+        const seen = new Set(prev.map((a) => a.id));
+        const merged = [...prev];
+        for (const item of incoming) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            merged.push(item);
+          }
+        }
+        return merged;
+      });
+      setPersonAssetsNextCursor(res.next_cursor ?? null);
+      if (typeof res.total_count === 'number') {
+        setPersonAssetsTotalCount(res.total_count);
+      }
+    } catch (err) {
+      showToast(formatPeopleError(err, 'Failed to load more photos').text, 'error');
+    } finally {
+      loadingMorePersonAssetsRef.current = false;
+      setLoadingMorePersonAssets(false);
+    }
+  }, [selectedPersonId, personAssetsNextCursor, showToast]);
 
   useEffect(() => {
     void loadOverview();
@@ -503,10 +771,14 @@ export function PeopleView({
     }
   }, [refreshSignal, loadOverview, loadHiddenClusters]);
 
+  const onConsumedInitialPersonRef = useRef(onConsumedInitialPerson);
+  onConsumedInitialPersonRef.current = onConsumedInitialPerson;
+
   useEffect(() => {
-    if (initialPersonId !== null) {
+    if (initialPersonId !== null && initialPersonId !== undefined) {
       setSelectedPersonId(initialPersonId);
       setDetailTab('photos');
+      onConsumedInitialPersonRef.current?.();
     }
   }, [initialPersonId]);
 
@@ -514,11 +786,14 @@ export function PeopleView({
     setShowAllSuggestions(false);
     setSelectedSuggestionIds([]);
     lastSelectedSuggestionIdRef.current = null;
+    lastSelectedFaceIdRef.current = null;
     if (selectedPersonId !== null) {
       void loadPersonDetail(selectedPersonId);
     } else {
       setPersonDetail(null);
       setPersonAssets([]);
+      setPersonAssetsNextCursor(null);
+      setPersonAssetsTotalCount(0);
     }
   }, [selectedPersonId, loadPersonDetail]);
 
@@ -1196,6 +1471,245 @@ export function PeopleView({
     );
   };
 
+  const handleToggleFavorite = async (person: {
+    id: number;
+    name: string;
+    is_favorite: boolean;
+  }) => {
+    if (person.id < 0) return;
+    const nextFavorite = !person.is_favorite;
+    const prevFavorite = person.is_favorite;
+
+    // 0ms optimistic toggle + re-sort (favorites first)
+    inFlightMutationsRef.current += 1;
+    commitOverviewUpdate((prev) => ({
+      ...prev,
+      people: sortPeopleList(
+        prev.people.map((p) =>
+          p.id === person.id ? { ...p, is_favorite: nextFavorite } : p,
+        ),
+      ),
+    }));
+    setPersonDetail((prev) =>
+      prev && prev.id === person.id ? { ...prev, is_favorite: nextFavorite } : prev,
+    );
+
+    try {
+      const updated = await apiClient.updatePerson(person.id, { is_favorite: nextFavorite });
+      commitOverviewUpdate((prev) => ({
+        ...prev,
+        people: upsertPersonForFilter(prev.people, updated, entityFilter),
+      }));
+      setPersonDetail((prev) =>
+        prev && prev.id === updated.id
+          ? { ...prev, is_favorite: updated.is_favorite }
+          : prev,
+      );
+      showToast(
+        updated.is_favorite
+          ? `Pinned "${updated.name}" to favorites`
+          : `Unpinned "${updated.name}"`,
+      );
+    } catch (err) {
+      commitOverviewUpdate((prev) => ({
+        ...prev,
+        people: sortPeopleList(
+          prev.people.map((p) =>
+            p.id === person.id ? { ...p, is_favorite: prevFavorite } : p,
+          ),
+        ),
+      }));
+      setPersonDetail((prev) =>
+        prev && prev.id === person.id ? { ...prev, is_favorite: prevFavorite } : prev,
+      );
+      showToast(formatPeopleError(err, 'Failed to update favorite').text, 'error');
+    } finally {
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      flushPendingSilentRefresh();
+    }
+  };
+
+  const handleToggleClusterSelect = useCallback(
+    (clusterId: number, shiftKey: boolean) => {
+      const currentClusters = overviewRef.current?.clusters ?? [];
+      if (shiftKey && lastSelectedClusterIdRef.current !== null) {
+        const anchorIdx = currentClusters.findIndex(
+          (c) => c.id === lastSelectedClusterIdRef.current,
+        );
+        const targetIdx = currentClusters.findIndex((c) => c.id === clusterId);
+        if (anchorIdx >= 0 && targetIdx >= 0) {
+          const start = Math.min(anchorIdx, targetIdx);
+          const end = Math.max(anchorIdx, targetIdx);
+          const rangeIds = currentClusters.slice(start, end + 1).map((c) => c.id);
+          setSelectedClusterIds((prev) => {
+            const merged = new Set(prev);
+            for (const id of rangeIds) merged.add(id);
+            return Array.from(merged);
+          });
+          lastSelectedClusterIdRef.current = clusterId;
+          return;
+        }
+      }
+      setSelectedClusterIds((prev) =>
+        prev.includes(clusterId)
+          ? prev.filter((id) => id !== clusterId)
+          : [...prev, clusterId],
+      );
+      lastSelectedClusterIdRef.current = clusterId;
+    },
+    [],
+  );
+
+  const handleBatchIgnoreClusters = async () => {
+    const currentClusters = overviewRef.current?.clusters ?? [];
+    const targetIdSet = new Set(selectedClusterIds);
+    const targets = currentClusters.filter(
+      (c) => targetIdSet.has(c.id) && !pendingClusterIdsRef.current.has(c.id),
+    );
+    if (targets.length === 0) return;
+
+    const removedIdSet = new Set(targets.map((c) => c.id));
+    const totalRemovedFaces = targets.reduce((acc, c) => acc + c.face_count, 0);
+
+    // 0ms optimistic removal of all selected unnamed groups
+    setSelectedClusterIds([]);
+    lastSelectedClusterIdRef.current = null;
+    for (const c of targets) {
+      markClusterPending(c.id, true);
+    }
+    setBusy('batch-ignore-clusters');
+    inFlightMutationsRef.current += 1;
+
+    if (showHiddenGroupsRef.current) {
+      setHiddenClusters((prev) => {
+        let next = prev;
+        for (const c of targets) next = upsertCluster(next, c);
+        return next;
+      });
+      setHiddenTotalCount((prev) => prev + targets.length);
+    }
+
+    commitOverviewUpdate((prev) => {
+      const nextClusters = prev.clusters.filter((c) => !removedIdSet.has(c.id));
+      const withHidden = withAdjustedHiddenCount(prev, targets.length);
+      return {
+        ...withHidden,
+        clusters: nextClusters,
+        stats: {
+          ...withHidden.stats,
+          unnamed_clusters: Math.max(0, withHidden.stats.unnamed_clusters - targets.length),
+          total_faces: Math.max(0, withHidden.stats.total_faces - totalRemovedFaces),
+        },
+      };
+    });
+
+    const failedToRestore: FaceClusterOut[] = [];
+    let succeededCount = 0;
+    let lastBatchUuid: string | null = null;
+    let sawStaleError = false;
+    let lastErrorMessage: string | null = null;
+
+    try {
+      for (const cluster of targets) {
+        const sampleFaceIds = getClusterSampleFaceIds(cluster);
+        try {
+          const res =
+            sampleFaceIds.length > 0
+              ? await apiClient.ignoreCluster(cluster.id, { sample_face_ids: sampleFaceIds })
+              : await apiClient.ignoreCluster(cluster.id);
+          succeededCount += 1;
+          if (res.batch_uuid) {
+            lastBatchUuid = res.batch_uuid;
+          }
+          const resolvedCid = res.resolved_cluster_id;
+          if (resolvedCid !== undefined && resolvedCid !== null && resolvedCid !== cluster.id) {
+            commitOverviewUpdate((prev) => {
+              const nextClusters = prev.clusters.filter((c) => c.id !== resolvedCid);
+              return {
+                ...prev,
+                clusters: nextClusters,
+                stats: { ...prev.stats, unnamed_clusters: nextClusters.length },
+              };
+            });
+          }
+        } catch (err) {
+          const formatted = formatPeopleError(err, 'Failed to hide face group', {
+            clusterAction: true,
+          });
+          lastErrorMessage = formatted.text;
+          if (formatted.isStaleCluster) {
+            sawStaleError = true;
+            if (showHiddenGroupsRef.current) {
+              setHiddenClusters((prev) => prev.filter((c) => c.id !== cluster.id));
+              setHiddenTotalCount((prev) => Math.max(0, prev - 1));
+            }
+          } else {
+            failedToRestore.push(cluster);
+          }
+        } finally {
+          markClusterPending(cluster.id, false);
+        }
+      }
+
+      if (failedToRestore.length > 0) {
+        const failedFaces = failedToRestore.reduce((acc, c) => acc + c.face_count, 0);
+        const failedIds = new Set(failedToRestore.map((c) => c.id));
+        if (showHiddenGroupsRef.current) {
+          setHiddenClusters((prev) => prev.filter((c) => !failedIds.has(c.id)));
+          setHiddenTotalCount((prev) => Math.max(0, prev - failedToRestore.length));
+        }
+        commitOverviewUpdate((prev) => {
+          const withHidden = withAdjustedHiddenCount(prev, -failedToRestore.length);
+          let nextClusters = withHidden.clusters;
+          for (const c of failedToRestore) {
+            nextClusters = upsertCluster(nextClusters, c);
+          }
+          return {
+            ...withHidden,
+            clusters: nextClusters,
+            latest_undo_batch_uuid: lastBatchUuid ?? withHidden.latest_undo_batch_uuid,
+            stats: {
+              ...withHidden.stats,
+              unnamed_clusters: nextClusters.length,
+              total_faces: withHidden.stats.total_faces + failedFaces,
+            },
+          };
+        });
+        showToast(
+          lastErrorMessage ??
+            `Hidden ${succeededCount} of ${targets.length} groups (${failedToRestore.length} failed)`,
+          'error',
+        );
+      } else {
+        if (lastBatchUuid) {
+          commitOverviewUpdate((prev) => ({
+            ...prev,
+            latest_undo_batch_uuid: lastBatchUuid,
+            stats: { ...prev.stats, unnamed_clusters: prev.clusters.length },
+          }));
+        }
+        if (sawStaleError) {
+          showToast(
+            lastErrorMessage ?? 'Some face groups changed while hiding. The list has been refreshed.',
+            'error',
+          );
+          void loadOverview({ silent: true });
+          if (showHiddenGroupsRef.current) {
+            void loadHiddenClusters({ silent: true });
+          }
+        } else {
+          showToast(
+            `Hidden ${succeededCount} face ${succeededCount === 1 ? 'group' : 'groups'} (Ctrl+Z to undo last)`,
+          );
+        }
+      }
+    } finally {
+      setBusy(null);
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      flushPendingSilentRefresh();
+    }
+  };
+
   const handleRecluster = async () => {
     setBusy('recluster');
     try {
@@ -1393,11 +1907,14 @@ export function PeopleView({
         // Refresh photos & recent_faces quietly in background so confirmed faces appear in Photos/Faces tabs
         void Promise.all([
           apiClient.getPerson(personId),
-          apiClient.getPersonAssets(personId, { limit: 120 }),
+          apiClient.getPersonAssets(personId, { limit: PERSON_ASSETS_PAGE_SIZE }),
         ])
           .then(([freshDetail, freshAssets]) => {
             setPersonDetail((prev) => (prev && prev.id === personId ? freshDetail : prev));
-            setPersonAssets(freshAssets.items ?? []);
+            const items = freshAssets.items ?? [];
+            setPersonAssets(items);
+            setPersonAssetsNextCursor(freshAssets.next_cursor ?? null);
+            setPersonAssetsTotalCount(freshAssets.total_count ?? items.length);
           })
           .catch(() => {});
       } else {
@@ -1497,6 +2014,33 @@ export function PeopleView({
     }
   };
 
+  const handleToggleFaceSelect = useCallback(
+    (faceId: number, shiftKey: boolean) => {
+      const allFaces = personDetail?.recent_faces ?? [];
+      if (shiftKey && lastSelectedFaceIdRef.current !== null) {
+        const anchorIdx = allFaces.findIndex((f) => f.id === lastSelectedFaceIdRef.current);
+        const targetIdx = allFaces.findIndex((f) => f.id === faceId);
+        if (anchorIdx >= 0 && targetIdx >= 0) {
+          const start = Math.min(anchorIdx, targetIdx);
+          const end = Math.max(anchorIdx, targetIdx);
+          const rangeIds = allFaces.slice(start, end + 1).map((f) => f.id);
+          setSelectedFaceIds((prev) => {
+            const merged = new Set(prev);
+            for (const id of rangeIds) merged.add(id);
+            return Array.from(merged);
+          });
+          lastSelectedFaceIdRef.current = faceId;
+          return;
+        }
+      }
+      setSelectedFaceIds((prev) =>
+        prev.includes(faceId) ? prev.filter((id) => id !== faceId) : [...prev, faceId],
+      );
+      lastSelectedFaceIdRef.current = faceId;
+    },
+    [personDetail?.recent_faces],
+  );
+
   const handleSplitSelectedFaces = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!personDetail || selectedFaceIds.length === 0) return;
@@ -1513,6 +2057,7 @@ export function PeopleView({
           : `Split ${selectedFaceIds.length} face(s) (Ctrl+Z to undo)`,
       );
       setSelectedFaceIds([]);
+      lastSelectedFaceIdRef.current = null;
       setSplitNameDraft('');
       await Promise.all([loadOverview(), loadPersonDetail(personDetail.id)]);
     } finally {
@@ -1521,7 +2066,14 @@ export function PeopleView({
   };
 
   const people = overview?.people ?? [];
+  const trimmedPeopleQuery = peopleSearchQuery.trim().toLowerCase();
+  const filteredPeople = trimmedPeopleQuery
+    ? people.filter((p) => p.name.toLowerCase().includes(trimmedPeopleQuery))
+    : people;
   const clusters = overview?.clusters ?? [];
+  const validSelectedClusterIds = selectedClusterIds.filter((id) =>
+    clusters.some((c) => c.id === id),
+  );
   const canUndo = Boolean(overview?.latest_undo_batch_uuid);
   const hiddenClusterCount = showHiddenGroups
     ? Math.max(hiddenTotalCount, getIgnoredClusterCount(overview))
@@ -1538,7 +2090,43 @@ export function PeopleView({
 
   useEffect(() => {
     setVisibleClusterCount(UNNAMED_GROUPS_PAGE_SIZE);
+    setSelectedClusterIds([]);
+    lastSelectedClusterIdRef.current = null;
   }, [entityFilter]);
+
+  useEffect(() => {
+    if (
+      selectedPersonId === null ||
+      detailTab !== 'photos' ||
+      !personAssetsNextCursor ||
+      loadingMorePersonAssets
+    ) {
+      return;
+    }
+    if (typeof IntersectionObserver === 'undefined') return;
+    const sentinel = personAssetsSentinelRef.current;
+    if (!sentinel) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void handleLoadMorePersonAssets();
+        }
+      },
+      {
+        root: personDetailScrollRef.current,
+        rootMargin: '250px',
+      },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [
+    selectedPersonId,
+    detailTab,
+    personAssetsNextCursor,
+    loadingMorePersonAssets,
+    handleLoadMorePersonAssets,
+  ]);
 
   useEffect(() => {
     if (selectedPersonId !== null || !hasMoreClusters) return;
@@ -1636,17 +2224,46 @@ export function PeopleView({
                   </span>
                 )}
                 {personDetail && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRenameDraft(personDetail.name);
-                      setEditingName(true);
-                    }}
-                    aria-label="Edit person name"
-                    className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
-                  >
-                    <Pencil className="w-3 h-3" />
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      data-testid="person-detail-favorite-btn"
+                      aria-label={
+                        personDetail.is_favorite
+                          ? `Unpin ${personDetail.name} from favorites`
+                          : `Pin ${personDetail.name} to favorites`
+                      }
+                      aria-pressed={Boolean(personDetail.is_favorite)}
+                      title={
+                        personDetail.is_favorite
+                          ? 'Pinned favorite (click to unpin)'
+                          : 'Pin to top of People'
+                      }
+                      onClick={() => void handleToggleFavorite(personDetail)}
+                      className={`p-1 rounded transition-colors ${
+                        personDetail.is_favorite
+                          ? 'text-[var(--mm-warning)] hover:bg-[var(--mm-warning)]/15'
+                          : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-warning)] hover:bg-[var(--mm-bg)]'
+                      }`}
+                    >
+                      <Star
+                        className={`w-3.5 h-3.5 ${
+                          personDetail.is_favorite ? 'fill-[var(--mm-warning)]' : ''
+                        }`}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRenameDraft(personDetail.name);
+                        setEditingName(true);
+                      }}
+                      aria-label="Edit person name"
+                      className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                    >
+                      <Pencil className="w-3 h-3" />
+                    </button>
+                  </>
                 )}
               </div>
             )}
@@ -1708,7 +2325,7 @@ export function PeopleView({
           </div>
         )}
 
-        <div className="flex-1 overflow-y-auto p-4 space-y-5">
+        <div ref={personDetailScrollRef} className="flex-1 overflow-y-auto p-4 space-y-5">
           {loadingDetail && !personDetail ? (
             <div className="text-xs font-mono-tabular text-[var(--mm-fg-muted)] py-10 text-center">
               Loading person details…
@@ -1949,30 +2566,65 @@ export function PeopleView({
                       No photos linked to this person yet.
                     </div>
                   ) : (
-                    <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
-                      {personAssets.map((asset, idx) => (
-                        <button
-                          key={asset.id}
-                          type="button"
-                          onClick={() => onOpenLoupeWithAssets(personAssets, idx)}
-                          className="aspect-square overflow-hidden mm-radius border border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] cursor-pointer text-left"
+                    <>
+                      {personAssetsTotalCount > personAssets.length && (
+                        <div className="flex items-center justify-end">
+                          <span
+                            data-testid="person-assets-progress"
+                            className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]"
+                          >
+                            Showing {personAssets.length.toLocaleString()} of{' '}
+                            {personAssetsTotalCount.toLocaleString()} photos
+                          </span>
+                        </div>
+                      )}
+                      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
+                        {personAssets.map((asset, idx) => (
+                          <button
+                            key={asset.id}
+                            type="button"
+                            onClick={() => onOpenLoupeWithAssets(personAssets, idx)}
+                            className="aspect-square overflow-hidden mm-radius border border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] cursor-pointer text-left"
+                          >
+                            {asset.grid_url || asset.micro_url ? (
+                              <img
+                                src={asset.grid_url || asset.micro_url || ''}
+                                alt={asset.filename}
+                                loading="lazy"
+                                decoding="async"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)] px-1">
+                                {asset.filename}
+                              </div>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+
+                      {personAssetsNextCursor !== null && (
+                        <div
+                          ref={personAssetsSentinelRef}
+                          data-testid="person-assets-sentinel"
+                          className="flex flex-col items-center justify-center gap-2 pt-3 pb-4"
                         >
-                          {asset.grid_url || asset.micro_url ? (
-                            <img
-                              src={asset.grid_url || asset.micro_url || ''}
-                              alt={asset.filename}
-                              loading="lazy"
-                              decoding="async"
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)] px-1">
-                              {asset.filename}
-                            </div>
-                          )}
-                        </button>
-                      ))}
-                    </div>
+                          <button
+                            type="button"
+                            data-testid="load-more-person-assets-btn"
+                            disabled={loadingMorePersonAssets}
+                            onClick={() => void handleLoadMorePersonAssets()}
+                            className="px-4 py-1.5 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius transition-colors disabled:opacity-50"
+                          >
+                            {loadingMorePersonAssets
+                              ? 'Loading more photos…'
+                              : personAssetsTotalCount > personAssets.length
+                                ? `Load More Photos (${(personAssetsTotalCount - personAssets.length).toLocaleString()} remaining)`
+                                : 'Load More Photos'}
+                          </button>
+                        </div>
+                      )}
+                    </>
                   )}
                 </section>
               )}
@@ -2016,7 +2668,10 @@ export function PeopleView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setSelectedFaceIds([])}
+                        onClick={() => {
+                          setSelectedFaceIds([]);
+                          lastSelectedFaceIdRef.current = null;
+                        }}
                         className="px-2 py-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
                       >
                         Cancel
@@ -2068,15 +2723,15 @@ export function PeopleView({
 
                             <input
                               type="checkbox"
+                              data-testid={`face-split-checkbox-${face.id}`}
                               aria-label={`Select face ${face.id} for split`}
+                              title="Select face for split (Shift+click for range)"
                               checked={checked}
-                              onChange={() =>
-                                setSelectedFaceIds((prev) =>
-                                  prev.includes(face.id)
-                                    ? prev.filter((id) => id !== face.id)
-                                    : [...prev, face.id],
-                                )
-                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleToggleFaceSelect(face.id, e.shiftKey);
+                              }}
+                              onChange={() => {}}
                               className="absolute top-1.5 left-1.5 z-10 w-4 h-4 accent-[var(--mm-accent)] cursor-pointer"
                             />
 
@@ -2517,26 +3172,24 @@ export function PeopleView({
 
                             {people.some((p) => p.id > 0) && (
                               <div className="flex items-center gap-1.5">
-                                <select
-                                  aria-label={`Assign hidden cluster ${cluster.id} to existing person`}
+                                <SearchablePersonPicker
+                                  people={people}
                                   value={clusterAssignDrafts[cluster.id] ?? ''}
-                                  onChange={(e) =>
+                                  ariaLabel={`Assign hidden cluster ${cluster.id} to existing person`}
+                                  disabled={busy !== null || pendingClusterIds.includes(cluster.id)}
+                                  onChange={(nextVal) =>
                                     setClusterAssignDrafts((prev) => ({
                                       ...prev,
-                                      [cluster.id]: e.target.value,
+                                      [cluster.id]: nextVal,
                                     }))
                                   }
-                                  className="h-7 px-2 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
-                                >
-                                  <option value="">Existing person…</option>
-                                  {people
-                                    .filter((p) => p.id > 0)
-                                    .map((p) => (
-                                      <option key={p.id} value={p.id}>
-                                        {p.name}
-                                      </option>
-                                    ))}
-                                </select>
+                                  onSubmitSelected={(targetPersonId) =>
+                                    void handleAssignClusterToExisting(cluster, {
+                                      fromHidden: true,
+                                      targetPersonId,
+                                    })
+                                  }
+                                />
                                 <button
                                   type="button"
                                   disabled={
@@ -2588,26 +3241,75 @@ export function PeopleView({
 
             {/* Named People Grid */}
             <section className="space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
                   {entityFilter === 'pet'
-                    ? `Named Pets (${people.length})`
+                    ? trimmedPeopleQuery
+                      ? `Named Pets (${filteredPeople.length} of ${people.length})`
+                      : `Named Pets (${people.length})`
                     : entityFilter === 'person'
-                      ? `Named People (${people.length})`
-                      : `Named People & Pets (${people.length})`}
+                      ? trimmedPeopleQuery
+                        ? `Named People (${filteredPeople.length} of ${people.length})`
+                        : `Named People (${people.length})`
+                      : trimmedPeopleQuery
+                        ? `Named People & Pets (${filteredPeople.length} of ${people.length})`
+                        : `Named People & Pets (${people.length})`}
                 </h2>
-                <span className="text-[11px] text-[var(--mm-fg-muted)]">
-                  Select 2+ portraits to merge
-                </span>
+                <div className="flex items-center gap-3">
+                  {people.length > 0 && (
+                    <div className="relative flex items-center">
+                      <Search className="pointer-events-none absolute left-2 w-3.5 h-3.5 text-[var(--mm-fg-muted)]" />
+                      <input
+                        type="search"
+                        data-testid="people-search-input"
+                        aria-label="Filter people"
+                        value={peopleSearchQuery}
+                        onChange={(e) => setPeopleSearchQuery(e.target.value)}
+                        placeholder="Filter people…"
+                        className="h-7 w-44 sm:w-52 pl-7 pr-6 text-xs bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                      />
+                      {peopleSearchQuery && (
+                        <button
+                          type="button"
+                          aria-label="Clear people filter"
+                          onClick={() => setPeopleSearchQuery('')}
+                          className="absolute right-1.5 p-0.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  <span className="hidden sm:inline text-[11px] text-[var(--mm-fg-muted)]">
+                    Select 2+ portraits to merge
+                  </span>
+                </div>
               </div>
 
               {people.length === 0 ? (
                 <div className="p-5 border border-dashed border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/40 mm-radius text-center text-xs text-[var(--mm-fg-muted)]">
                   No named people yet. Name a face group below or tag a face while viewing a photo (<kbd className="font-mono-tabular">f</kbd>).
                 </div>
+              ) : filteredPeople.length === 0 ? (
+                <div
+                  data-testid="people-search-empty"
+                  className="p-5 border border-dashed border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/40 mm-radius text-center text-xs text-[var(--mm-fg-muted)] space-y-2"
+                >
+                  <p>No people matching &ldquo;{peopleSearchQuery.trim()}&rdquo;.</p>
+                  <button
+                    type="button"
+                    onClick={() => setPeopleSearchQuery('')}
+                    className="px-2.5 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius"
+                  >
+                    Clear filter
+                  </button>
+                </div>
               ) : (
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-7 gap-4">
-                  {people.map((person) => {
+                <div
+                  data-testid="named-people-grid"
+                  className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-7 gap-4"
+                >
+                  {filteredPeople.map((person) => {
                     const selected = selectedPersonIds.includes(person.id);
                     const isSaving = savingPersonIds.includes(person.id);
                     const isPendingNew = person.id < 0;
@@ -2629,28 +3331,62 @@ export function PeopleView({
                             aria-label={`Select ${person.name} for merge`}
                             checked={selected}
                             onChange={() => toggleSelectPerson(person.id)}
-                            className="absolute top-2 left-2 w-4 h-4 accent-[var(--mm-accent)] cursor-pointer"
+                            className="absolute top-2 left-2 z-10 w-4 h-4 accent-[var(--mm-accent)] cursor-pointer"
                           />
                         )}
 
-                        {isSaving ? (
-                          <span
-                            data-testid="person-saving-indicator"
-                            title="Saving…"
-                            className="absolute top-2 right-2 px-1.5 py-0.5 text-[9px] font-mono-tabular font-medium rounded-full border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] animate-pulse"
-                          >
-                            Saving…
-                          </span>
-                        ) : (
-                          person.suggestion_count > 0 && (
+                        <div className="absolute top-2 right-2 z-10 flex items-center gap-1">
+                          {isSaving ? (
                             <span
-                              title={`${person.suggestion_count} unreviewed suggestions`}
-                              className="absolute top-2 right-2 px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold rounded-full bg-[var(--mm-warning)] text-[#11121a]"
+                              data-testid="person-saving-indicator"
+                              title="Saving…"
+                              className="px-1.5 py-0.5 text-[9px] font-mono-tabular font-medium rounded-full border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] animate-pulse"
                             >
-                              +{person.suggestion_count}
+                              Saving…
                             </span>
-                          )
-                        )}
+                          ) : (
+                            person.suggestion_count > 0 && (
+                              <span
+                                title={`${person.suggestion_count} unreviewed suggestions`}
+                                className="px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold rounded-full bg-[var(--mm-warning)] text-[#11121a]"
+                              >
+                                +{person.suggestion_count}
+                              </span>
+                            )
+                          )}
+                          {!isPendingNew && (
+                            <button
+                              type="button"
+                              data-testid={`person-favorite-btn-${person.id}`}
+                              aria-label={
+                                person.is_favorite
+                                  ? `Unpin ${person.name} from favorites`
+                                  : `Pin ${person.name} to favorites`
+                              }
+                              aria-pressed={Boolean(person.is_favorite)}
+                              title={
+                                person.is_favorite
+                                  ? 'Pinned favorite (click to unpin)'
+                                  : 'Pin to top of People'
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleToggleFavorite(person);
+                              }}
+                              className={`p-0.5 rounded transition-opacity ${
+                                person.is_favorite
+                                  ? 'opacity-100 text-[var(--mm-warning)]'
+                                  : 'opacity-55 group-hover:opacity-100 focus:opacity-100 text-[var(--mm-fg-muted)] hover:text-[var(--mm-warning)]'
+                              }`}
+                            >
+                              <Star
+                                className={`w-3.5 h-3.5 ${
+                                  person.is_favorite ? 'fill-[var(--mm-warning)]' : ''
+                                }`}
+                              />
+                            </button>
+                          )}
+                        </div>
 
                         <button
                           type="button"
@@ -2707,18 +3443,68 @@ export function PeopleView({
 
             {/* Unnamed Face Groups Section */}
             <section className="space-y-3 pt-4 border-t border-[var(--mm-border)]">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
-                  Unnamed Face Groups ({clusters.length.toLocaleString()})
-                </h2>
-                {clusters.length > UNNAMED_GROUPS_PAGE_SIZE && (
-                  <span
-                    data-testid="unnamed-groups-progress"
-                    className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]"
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                    Unnamed Face Groups ({clusters.length.toLocaleString()})
+                  </h2>
+                  {clusters.length > UNNAMED_GROUPS_PAGE_SIZE && (
+                    <span
+                      data-testid="unnamed-groups-progress"
+                      className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]"
+                    >
+                      Showing {visibleClusters.length.toLocaleString()} of{' '}
+                      {clusters.length.toLocaleString()}
+                    </span>
+                  )}
+                </div>
+
+                {validSelectedClusterIds.length > 0 && (
+                  <div
+                    data-testid="batch-clusters-bar"
+                    className="flex flex-wrap items-center gap-2 px-2.5 py-1 border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/12 mm-radius text-xs"
                   >
-                    Showing {visibleClusters.length.toLocaleString()} of{' '}
-                    {clusters.length.toLocaleString()}
-                  </span>
+                    <span className="font-medium font-mono-tabular">
+                      {validSelectedClusterIds.length} selected
+                    </span>
+                    {validSelectedClusterIds.length < visibleClusters.length && (
+                      <button
+                        type="button"
+                        data-testid="select-visible-clusters-btn"
+                        disabled={busy !== null}
+                        onClick={() => {
+                          setSelectedClusterIds(visibleClusters.map((c) => c.id));
+                          lastSelectedClusterIdRef.current =
+                            visibleClusters[visibleClusters.length - 1]?.id ?? null;
+                        }}
+                        className="px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+                      >
+                        Select Visible ({visibleClusters.length})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="hide-selected-clusters-btn"
+                      disabled={busy !== null}
+                      onClick={() => void handleBatchIgnoreClusters()}
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-medium border border-[var(--mm-danger)]/60 bg-[var(--mm-danger)]/15 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/25 mm-radius disabled:opacity-50"
+                    >
+                      <EyeOff className="w-3 h-3" />
+                      <span>Hide Selected Groups ({validSelectedClusterIds.length})</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="clear-cluster-selection-btn"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        setSelectedClusterIds([]);
+                        lastSelectedClusterIdRef.current = null;
+                      }}
+                      className="px-1.5 py-0.5 text-[11px] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                    >
+                      Clear
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -2729,14 +3515,34 @@ export function PeopleView({
               ) : (
                 <>
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-                    {visibleClusters.map((cluster) => (
+                    {visibleClusters.map((cluster) => {
+                      const isClusterSelected = selectedClusterIds.includes(cluster.id);
+                      return (
                       <div
                         key={cluster.id}
                         data-testid={`cluster-card-${cluster.id}`}
-                        className="border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/65 p-3.5 mm-radius space-y-3"
+                        className={`border bg-[var(--mm-bg-elevated)]/65 p-3.5 mm-radius space-y-3 transition-colors ${
+                          isClusterSelected
+                            ? 'border-[var(--mm-accent)] ring-1 ring-[var(--mm-accent)]'
+                            : 'border-[var(--mm-border)]'
+                        }`}
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2 text-xs flex-wrap">
+                            <input
+                              type="checkbox"
+                              data-testid={`select-cluster-checkbox-${cluster.id}`}
+                              aria-label={`Select group ${cluster.id} for batch hide`}
+                              title="Select group for batch hide (Shift+click for range)"
+                              checked={isClusterSelected}
+                              disabled={busy !== null || pendingClusterIds.includes(cluster.id)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleToggleClusterSelect(cluster.id, e.shiftKey);
+                              }}
+                              onChange={() => {}}
+                              className="w-3.5 h-3.5 accent-[var(--mm-accent)] cursor-pointer shrink-0"
+                            />
                             <span className="font-semibold">Group #{cluster.id}</span>
                             {cluster.entity_type === 'pet' && (
                               <span
@@ -2855,26 +3661,21 @@ export function PeopleView({
 
                           {people.some((p) => p.id > 0) && (
                             <div className="flex items-center gap-1.5">
-                              <select
-                                aria-label={`Assign cluster ${cluster.id} to existing person`}
+                              <SearchablePersonPicker
+                                people={people}
                                 value={clusterAssignDrafts[cluster.id] ?? ''}
-                                onChange={(e) =>
+                                ariaLabel={`Assign cluster ${cluster.id} to existing person`}
+                                disabled={busy !== null || pendingClusterIds.includes(cluster.id)}
+                                onChange={(nextVal) =>
                                   setClusterAssignDrafts((prev) => ({
                                     ...prev,
-                                    [cluster.id]: e.target.value,
+                                    [cluster.id]: nextVal,
                                   }))
                                 }
-                                className="h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
-                              >
-                                <option value="">Existing person…</option>
-                                {people
-                                  .filter((p) => p.id > 0)
-                                  .map((p) => (
-                                    <option key={p.id} value={p.id}>
-                                      {p.name}
-                                    </option>
-                                  ))}
-                              </select>
+                                onSubmitSelected={(targetPersonId) =>
+                                  void handleAssignClusterToExisting(cluster, { targetPersonId })
+                                }
+                              />
                               <button
                                 type="button"
                                 disabled={
@@ -2892,7 +3693,8 @@ export function PeopleView({
                           )}
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
 
                   {hasMoreClusters && (
