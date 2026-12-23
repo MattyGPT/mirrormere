@@ -100,7 +100,7 @@ def patch_settings(
 
     if "cloud_concurrency" in filtered:
         try:
-            clamped = max(1, min(8, int(float(filtered["cloud_concurrency"].strip()))))
+            clamped = max(1, min(16, int(float(filtered["cloud_concurrency"].strip()))))
         except ValueError:
             clamped = 4
         filtered["cloud_concurrency"] = str(clamped)

@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+import zlib
+from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
+
+if TYPE_CHECKING:
+    from mirrormere.db.connection import Database
 
 from mirrormere.db.queries.faces import (
     resolve_likeness_references_by_face_ids,
@@ -42,13 +48,24 @@ from mirrormere.secrets import (
 MAX_CLOUD_PROXY_LONG_EDGE = 2560
 APPROVAL_TTL_MINUTES = 30
 BULK_TAG_APPROVAL_TTL_HOURS = 12
+LARGE_BULK_TAG_ASSET_THRESHOLD = 1_000
+LARGE_BULK_TAG_APPROVAL_TTL_HOURS = 14 * 24  # 14 days for multi-day / paused bulk runs
 DEFAULT_CLOUD_TAG_MODEL = "gemini-3.8-flash"
 DEFAULT_OPENAI_COMPAT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OPENAI_COMPAT_MODEL = "gpt-4.1-mini"
 DEFAULT_OPENAI_COMPAT_INPUT_PRICE_PER_M = 0.40
 DEFAULT_OPENAI_COMPAT_OUTPUT_PRICE_PER_M = 1.60
 DEFAULT_BULK_TAG_BATCH_LIMIT = 500
-MAX_BULK_TAG_BATCH_LIMIT = 10_000
+MAX_BULK_TAG_BATCH_LIMIT = 500_000
+ESTIMATE_MAX_RETURNED_ASSET_IDS = 1_000
+BULK_ENQUEUE_TX_CHUNK_SIZE = 2_500
+
+# Thread-safe bounded cache of parsed asset_ids sets for large approvals (>16 KB JSON)
+# so concurrent cloud workers don't re-parse 100k+ IDs under the SQLite write lock.
+_LARGE_APPROVAL_JSON_CACHE_MIN_BYTES = 16_384
+_LARGE_APPROVAL_IDS_CACHE_MAX_ENTRIES = 16
+_LARGE_APPROVAL_IDS_CACHE: OrderedDict[tuple[int, int, int], frozenset[int]] = OrderedDict()
+_LARGE_APPROVAL_IDS_CACHE_LOCK = threading.Lock()
 
 # Verified Dec 2026 pricing (USD per 1M tokens)
 _TEXT_MODEL_PRICING_PER_M: dict[str, tuple[float, float]] = {
@@ -1035,18 +1052,17 @@ def count_untagged_assets(
 def select_untagged_asset_ids(
     conn: sqlite3.Connection,
     *,
-    limit: int = DEFAULT_BULK_TAG_BATCH_LIMIT,
+    limit: int | None = DEFAULT_BULK_TAG_BATCH_LIMIT,
     year_filter: int | None = None,
     collection_id: int | None = None,
 ) -> tuple[int, list[int]]:
-    """Return (untagged_total, newest untagged active photo IDs[:limit])."""
+    """Return (untagged_total, newest untagged active photo IDs[:limit]); limit=None returns all."""
     built = _untagged_asset_where_clause(
         conn, year_filter=year_filter, collection_id=collection_id
     )
     if built is None:
         return 0, []
     where_sql, params = built
-    clamped_limit = max(1, min(int(limit), MAX_BULK_TAG_BATCH_LIMIT))
 
     total_row = conn.execute(
         f"SELECT COUNT(*) AS cnt FROM assets a WHERE {where_sql}",
@@ -1056,16 +1072,28 @@ def select_untagged_asset_ids(
     if untagged_total == 0:
         return 0, []
 
-    rows = conn.execute(
-        f"""
-        SELECT a.id
-        FROM assets a
-        WHERE {where_sql}
-        ORDER BY a.captured_at_utc DESC, a.id DESC
-        LIMIT ?
-        """,
-        [*params, clamped_limit],
-    ).fetchall()
+    if limit is None:
+        rows = conn.execute(
+            f"""
+            SELECT a.id
+            FROM assets a
+            WHERE {where_sql}
+            ORDER BY a.captured_at_utc DESC, a.id DESC
+            """,
+            params,
+        ).fetchall()
+    else:
+        clamped_limit = max(1, min(int(limit), MAX_BULK_TAG_BATCH_LIMIT))
+        rows = conn.execute(
+            f"""
+            SELECT a.id
+            FROM assets a
+            WHERE {where_sql}
+            ORDER BY a.captured_at_utc DESC, a.id DESC
+            LIMIT ?
+            """,
+            [*params, clamped_limit],
+        ).fetchall()
     return untagged_total, [int(r["id"]) for r in rows]
 
 
@@ -1097,6 +1125,46 @@ def _resolve_book_asset_ids(conn: sqlite3.Connection, book_id: int) -> list[int]
     return []
 
 
+def _approval_ttl(operation_type: str, asset_count: int) -> timedelta:
+    """Return approval expiry TTL; large bulk tagging runs (>1,000 photos) get 14 days."""
+    if operation_type == "cloud_vlm_tag":
+        if asset_count > LARGE_BULK_TAG_ASSET_THRESHOLD:
+            return timedelta(hours=LARGE_BULK_TAG_APPROVAL_TTL_HOURS)
+        return timedelta(hours=BULK_TAG_APPROVAL_TTL_HOURS)
+    return timedelta(minutes=APPROVAL_TTL_MINUTES)
+
+
+def _resolve_bulk_tag_target_ids(
+    conn: sqlite3.Connection,
+    req: CloudEstimateRequest,
+) -> tuple[int, list[int]]:
+    """Resolve full list of target asset IDs for a `cloud_vlm_tag` approval on the server."""
+    if req.asset_ids:
+        unique_ids = list(dict.fromkeys(int(aid) for aid in req.asset_ids))
+        untagged_total = count_untagged_assets(
+            conn,
+            year_filter=req.year_filter,
+            collection_id=req.collection_id,
+        )
+        return untagged_total, unique_ids
+
+    limit: int | None = (
+        None
+        if req.all_remaining
+        else (
+            int(req.batch_limit)
+            if req.batch_limit is not None
+            else DEFAULT_BULK_TAG_BATCH_LIMIT
+        )
+    )
+    return select_untagged_asset_ids(
+        conn,
+        limit=limit,
+        year_filter=req.year_filter,
+        collection_id=req.collection_id,
+    )
+
+
 def estimate_cloud_operation(
     conn: sqlite3.Connection,
     req: CloudEstimateRequest,
@@ -1104,6 +1172,8 @@ def estimate_cloud_operation(
     data_dir: Path | None = None,
     use_keyring: bool = True,
     now_utc: datetime | None = None,
+    include_asset_ids: bool = True,
+    asset_count_override: int | None = None,
 ) -> CloudEstimateResponse:
     """100% local deterministic pre-flight token, payload, budget, and privacy estimator."""
     provider = _resolve_cloud_provider(conn, req)
@@ -1111,30 +1181,64 @@ def estimate_cloud_operation(
     untagged_total = 0
 
     raw_ids = list(req.asset_ids)
+    unique_ids: list[int] = []
+    asset_count = 0
+
     if req.operation_type == "cloud_vlm_tag":
-        if not raw_ids:
-            limit = (
-                int(req.batch_limit)
-                if req.batch_limit is not None
-                else DEFAULT_BULK_TAG_BATCH_LIMIT
-            )
-            untagged_total, raw_ids = select_untagged_asset_ids(
-                conn,
-                limit=limit,
-                year_filter=req.year_filter,
-                collection_id=req.collection_id,
-            )
-        else:
+        if asset_count_override is not None:
+            asset_count = max(0, int(asset_count_override))
+            unique_ids = list(dict.fromkeys(int(aid) for aid in raw_ids)) if include_asset_ids else []
             untagged_total = count_untagged_assets(
                 conn,
                 year_filter=req.year_filter,
                 collection_id=req.collection_id,
             )
-    elif not raw_ids and req.operation_type == "cloud_book_curate" and req.book_id is not None:
-        raw_ids = _resolve_book_asset_ids(conn, req.book_id)
+        elif not raw_ids:
+            untagged_total = count_untagged_assets(
+                conn,
+                year_filter=req.year_filter,
+                collection_id=req.collection_id,
+            )
+            if req.all_remaining:
+                target_count = untagged_total
+            else:
+                requested_limit = (
+                    int(req.batch_limit)
+                    if req.batch_limit is not None
+                    else DEFAULT_BULK_TAG_BATCH_LIMIT
+                )
+                clamped_limit = max(1, min(requested_limit, MAX_BULK_TAG_BATCH_LIMIT))
+                target_count = min(untagged_total, clamped_limit)
 
-    unique_ids = list(dict.fromkeys(int(aid) for aid in raw_ids))
-    if not unique_ids and req.operation_type not in ("cloud_ask", "cloud_vlm_tag"):
+            # Keep HTTP estimate payloads lightweight for large batches (>1,000 photos):
+            # only materialize and return asset_ids for small batches; approve resolves on server.
+            if include_asset_ids and 0 < target_count <= ESTIMATE_MAX_RETURNED_ASSET_IDS:
+                _, fetched_ids = select_untagged_asset_ids(
+                    conn,
+                    limit=target_count,
+                    year_filter=req.year_filter,
+                    collection_id=req.collection_id,
+                )
+                unique_ids = list(dict.fromkeys(int(aid) for aid in fetched_ids))
+                asset_count = len(unique_ids)
+            else:
+                unique_ids = []
+                asset_count = target_count
+        else:
+            unique_ids = list(dict.fromkeys(int(aid) for aid in raw_ids))
+            asset_count = len(unique_ids)
+            untagged_total = count_untagged_assets(
+                conn,
+                year_filter=req.year_filter,
+                collection_id=req.collection_id,
+            )
+    else:
+        if not raw_ids and req.operation_type == "cloud_book_curate" and req.book_id is not None:
+            raw_ids = _resolve_book_asset_ids(conn, req.book_id)
+        unique_ids = list(dict.fromkeys(int(aid) for aid in raw_ids))
+        asset_count = len(unique_ids)
+
+    if not asset_count and req.operation_type not in ("cloud_ask", "cloud_vlm_tag"):
         raise ValueError("asset_ids must contain at least one asset ID")
 
     if req.operation_type == "cloud_synthesize_best":
@@ -1151,7 +1255,6 @@ def estimate_cloud_operation(
     if max_edge > MAX_CLOUD_PROXY_LONG_EDGE:
         max_edge = MAX_CLOUD_PROXY_LONG_EDGE
 
-    asset_count = len(unique_ids)
     likeness_references: list[LikenessReferenceOut] = []
     if req.operation_type in ("cloud_cleanup_nano", "cloud_synthesize_best") and req.attach_likeness_refs:
         if req.reference_face_ids is not None:
@@ -1272,24 +1375,16 @@ def estimate_cloud_operation(
     )
 
 
-def create_cloud_approval_and_job(
-    conn: sqlite3.Connection,
+def _validate_approval_preconditions(
     req: CloudApproveRequest,
-    *,
-    data_dir: Path | None = None,
-    use_keyring: bool = True,
-    now_utc: datetime | None = None,
-) -> CloudApprovalOut:
-    """Enforce all pre-flight cloud guardrails, write immutable ai_approvals, and enqueue cloud_optin job."""
+    est: CloudEstimateResponse,
+) -> float:
+    """Enforce all 5 pre-flight guardrails and compute approval max_budget_usd."""
     if not req.user_confirmed:
         raise CloudGuardrailError(
             "CLOUD_NOT_CONFIRMED",
             "Explicit user confirmation is required before invoking any cloud AI operation.",
         )
-
-    est = estimate_cloud_operation(
-        conn, req, data_dir=data_dir, use_keyring=use_keyring, now_utc=now_utc
-    )
 
     if req.operation_type == "cloud_vlm_tag" and est.asset_count == 0:
         raise ValueError("No untagged active photos available for cloud tagging")
@@ -1338,28 +1433,34 @@ def create_cloud_approval_and_job(
             "CLOUD_BUDGET_EXCEEDED",
             f"Approval max_budget_usd (${max_budget:.4f}) is below estimated cost (${est.estimated_cost_usd:.4f}).",
         )
+    return max_budget
 
-    now = _utc_now(now_utc)
-    approved_at = _format_utc(now)
-    ttl = (
-        timedelta(hours=BULK_TAG_APPROVAL_TTL_HOURS)
-        if req.operation_type == "cloud_vlm_tag"
-        else timedelta(minutes=APPROVAL_TTL_MINUTES)
-    )
-    expires_at = _format_utc(now + ttl)
 
+def _insert_ai_approval_row(
+    conn: sqlite3.Connection,
+    *,
+    req: CloudApproveRequest,
+    est: CloudEstimateResponse,
+    approved_asset_ids: list[int],
+    max_budget: float,
+    approved_at: str,
+    expires_at: str,
+) -> int:
+    """Insert an immutable row into `ai_approvals` and return its approval_id."""
+    asset_count = len(approved_asset_ids) if req.operation_type != "cloud_ask" else est.asset_count
     if req.operation_type == "cloud_burst_score":
         scope_type = "burst"
     elif req.operation_type == "cloud_book_curate":
         scope_type = "book"
     elif req.operation_type == "cloud_ask":
         scope_type = "query"
-    elif est.asset_count == 1:
+    elif asset_count == 1:
         scope_type = "asset"
     else:
         scope_type = "batch"
 
     effective_instruction = (req.instruction_prompt or req.instruction or "").strip() or None
+    ids_json = json.dumps(approved_asset_ids, separators=(",", ":"))
     if _ai_approvals_has_instruction_prompt(conn):
         approval_row = conn.execute(
             """
@@ -1381,8 +1482,8 @@ def create_cloud_approval_and_job(
                 est.model_id,
                 est.proxy_tier,
                 est.max_proxy_long_edge,
-                est.asset_count,
-                json.dumps(est.asset_ids, separators=(",", ":")),
+                asset_count,
+                ids_json,
                 est.estimated_input_tokens,
                 est.estimated_output_tokens,
                 est.estimated_cost_usd,
@@ -1412,8 +1513,8 @@ def create_cloud_approval_and_job(
                 est.model_id,
                 est.proxy_tier,
                 est.max_proxy_long_edge,
-                est.asset_count,
-                json.dumps(est.asset_ids, separators=(",", ":")),
+                asset_count,
+                ids_json,
                 est.estimated_input_tokens,
                 est.estimated_output_tokens,
                 est.estimated_cost_usd,
@@ -1422,7 +1523,151 @@ def create_cloud_approval_and_job(
                 expires_at,
             ),
         ).fetchone()
-    approval_id = int(approval_row["id"])
+    return int(approval_row["id"])
+
+
+def _has_other_queued_cloud_vlm_jobs(conn: sqlite3.Connection, approval_id: int) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1
+        FROM jobs
+        WHERE lane = 'cloud_optin'
+          AND job_type = 'cloud_vlm_tag'
+          AND status = 'queued'
+          AND (approval_id IS NULL OR approval_id != ?)
+        LIMIT 1
+        """,
+        (approval_id,),
+    ).fetchone()
+    return row is not None
+
+
+def _cancel_superseded_cloud_vlm_jobs(
+    conn: sqlite3.Connection,
+    approval_id: int,
+    asset_ids: list[int],
+) -> None:
+    """Cancel older stale queued cloud_vlm_tag jobs for overlapping assets (no-op if none queued)."""
+    if not asset_ids or not _has_other_queued_cloud_vlm_jobs(conn, approval_id):
+        return
+    for chunk_start in range(0, len(asset_ids), 500):
+        chunk = asset_ids[chunk_start : chunk_start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        conn.execute(
+            f"""
+            UPDATE jobs
+            SET status = 'cancelled',
+                worker_id = NULL,
+                leased_at = NULL,
+                lease_expires_at = NULL,
+                error_code = 'SUPERSEDED_BY_NEWER_BATCH',
+                last_error = 'Cancelled because asset was included in a newer Cloud AI tagging batch',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE lane = 'cloud_optin'
+              AND job_type = 'cloud_vlm_tag'
+              AND status = 'queued'
+              AND (approval_id IS NULL OR approval_id != ?)
+              AND asset_id IN ({placeholders})
+            """,
+            [approval_id, *chunk],
+        )
+
+
+def _bulk_insert_cloud_vlm_tag_jobs(
+    conn: sqlite3.Connection,
+    *,
+    approval_id: int,
+    asset_ids: list[int],
+    provider: CloudProvider,
+    model_id: str,
+    proxy_tier: str,
+    max_proxy_long_edge: int,
+    openai_base_url: str | None = None,
+) -> None:
+    """Fast batch `executemany` insert for `cloud_vlm_tag` jobs belonging to a fresh approval_id."""
+    if not asset_ids:
+        return
+    base_fields: dict[str, Any] = {
+        "approval_id": approval_id,
+        "provider": provider,
+        "model_id": model_id,
+        "proxy_tier": proxy_tier,
+        "max_proxy_long_edge": max_proxy_long_edge,
+    }
+    if openai_base_url is not None:
+        base_fields["base_url"] = openai_base_url
+    # Serialize the static tail once and build per-asset JSON payloads rapidly
+    tail_json = json.dumps(base_fields, separators=(",", ":"))[1:]  # drop leading '{'
+    rows = [
+        (
+            aid,
+            approval_id,
+            f"cloud_vlm_tag:{aid}:approval_{approval_id}",
+            f'{{"asset_id":{aid},"asset_ids":[{aid}],{tail_json}',
+        )
+        for aid in asset_ids
+    ]
+    conn.executemany(
+        """
+        INSERT OR IGNORE INTO jobs (
+            lane, job_type, priority, asset_id, approval_id,
+            dedupe_key, payload_json, status, max_attempts, run_after
+        )
+        VALUES ('cloud_optin', 'cloud_vlm_tag', 60, ?, ?, ?, ?, 'queued', 2, 0)
+        """,
+        rows,
+    )
+
+
+def create_cloud_approval_and_job(
+    conn: sqlite3.Connection,
+    req: CloudApproveRequest,
+    *,
+    data_dir: Path | None = None,
+    use_keyring: bool = True,
+    now_utc: datetime | None = None,
+) -> CloudApprovalOut:
+    """Enforce all pre-flight cloud guardrails, write immutable ai_approvals, and enqueue cloud_optin job."""
+    if not req.user_confirmed:
+        raise CloudGuardrailError(
+            "CLOUD_NOT_CONFIRMED",
+            "Explicit user confirmation is required before invoking any cloud AI operation.",
+        )
+
+    approved_asset_ids: list[int]
+    if req.operation_type == "cloud_vlm_tag":
+        _, approved_asset_ids = _resolve_bulk_tag_target_ids(conn, req)
+        est = estimate_cloud_operation(
+            conn,
+            req,
+            data_dir=data_dir,
+            use_keyring=use_keyring,
+            now_utc=now_utc,
+            include_asset_ids=False,
+            asset_count_override=len(approved_asset_ids),
+        )
+    else:
+        est = estimate_cloud_operation(
+            conn, req, data_dir=data_dir, use_keyring=use_keyring, now_utc=now_utc
+        )
+        approved_asset_ids = list(est.asset_ids)
+
+    max_budget = _validate_approval_preconditions(req, est)
+
+    now = _utc_now(now_utc)
+    approved_at = _format_utc(now)
+    ttl = _approval_ttl(req.operation_type, est.asset_count)
+    expires_at = _format_utc(now + ttl)
+
+    approval_id = _insert_ai_approval_row(
+        conn,
+        req=req,
+        est=est,
+        approved_asset_ids=approved_asset_ids,
+        max_budget=max_budget,
+        approved_at=approved_at,
+        expires_at=expires_at,
+    )
 
     openai_base_url: str | None = None
     if est.provider == "openai_compat":
@@ -1432,62 +1677,31 @@ def create_cloud_approval_and_job(
         ).strip()
 
     if req.operation_type == "cloud_vlm_tag":
-        # Cancel any older stale queued cloud_vlm_tag jobs for overlapping assets
-        # so superseded batches never cause duplicate spend or phantom queued counts.
-        if est.asset_ids:
-            for chunk_start in range(0, len(est.asset_ids), 500):
-                chunk = est.asset_ids[chunk_start : chunk_start + 500]
-                placeholders = ",".join("?" for _ in chunk)
-                conn.execute(
-                    f"""
-                    UPDATE jobs
-                    SET status = 'cancelled',
-                        worker_id = NULL,
-                        leased_at = NULL,
-                        lease_expires_at = NULL,
-                        error_code = 'SUPERSEDED_BY_NEWER_BATCH',
-                        last_error = 'Cancelled because asset was included in a newer Cloud AI tagging batch',
-                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                    WHERE lane = 'cloud_optin'
-                      AND job_type = 'cloud_vlm_tag'
-                      AND status = 'queued'
-                      AND (approval_id IS NULL OR approval_id != ?)
-                      AND asset_id IN ({placeholders})
-                    """,
-                    [approval_id, *chunk],
-                )
-
-        enqueued_job_ids: list[int] = []
-        for aid in est.asset_ids:
-            item_payload: dict[str, Any] = {
-                "approval_id": approval_id,
-                "asset_id": aid,
-                "asset_ids": [aid],
-                "provider": est.provider,
-                "model_id": est.model_id,
-                "proxy_tier": est.proxy_tier,
-                "max_proxy_long_edge": est.max_proxy_long_edge,
-            }
-            if openai_base_url is not None:
-                item_payload["base_url"] = openai_base_url
-            jid, _ = enqueue_job(
+        _cancel_superseded_cloud_vlm_jobs(conn, approval_id, approved_asset_ids)
+        for chunk_start in range(0, len(approved_asset_ids), BULK_ENQUEUE_TX_CHUNK_SIZE):
+            chunk = approved_asset_ids[chunk_start : chunk_start + BULK_ENQUEUE_TX_CHUNK_SIZE]
+            _bulk_insert_cloud_vlm_tag_jobs(
                 conn,
-                lane="cloud_optin",
-                job_type="cloud_vlm_tag",
-                dedupe_key=f"cloud_vlm_tag:{aid}:approval_{approval_id}",
-                priority=60,
-                asset_id=aid,
                 approval_id=approval_id,
-                payload=item_payload,
-                max_attempts=2,
+                asset_ids=chunk,
+                provider=est.provider,
+                model_id=est.model_id,
+                proxy_tier=est.proxy_tier,
+                max_proxy_long_edge=est.max_proxy_long_edge,
+                openai_base_url=openai_base_url,
             )
-            enqueued_job_ids.append(jid)
+
+        first_row = conn.execute(
+            "SELECT id FROM jobs WHERE approval_id = ? ORDER BY id ASC LIMIT 1",
+            (approval_id,),
+        ).fetchone()
+        first_job_id = int(first_row["id"]) if first_row is not None else 0
 
         return CloudApprovalOut(
             approval_id=approval_id,
-            job_id=enqueued_job_ids[0],
+            job_id=first_job_id,
             provider=est.provider,
-            enqueued_count=len(enqueued_job_ids),
+            enqueued_count=len(approved_asset_ids),
             status="approved",
             expires_at=expires_at,
             estimated_cost_usd=est.estimated_cost_usd,
@@ -1496,9 +1710,10 @@ def create_cloud_approval_and_job(
             max_proxy_long_edge=est.max_proxy_long_edge,
         )
 
+    effective_instruction = (req.instruction_prompt or req.instruction or "").strip() or None
     payload: dict[str, Any] = {
         "approval_id": approval_id,
-        "asset_ids": est.asset_ids,
+        "asset_ids": approved_asset_ids,
         "provider": est.provider,
         "model_id": est.model_id,
         "proxy_tier": est.proxy_tier,
@@ -1512,7 +1727,7 @@ def create_cloud_approval_and_job(
         payload["book_id"] = req.book_id
         payload["pseudonymize_people"] = bool(req.pseudonymize_people)
     if req.operation_type == "cloud_synthesize_best":
-        base_id = int(req.base_asset_id) if req.base_asset_id is not None else est.asset_ids[0]
+        base_id = int(req.base_asset_id) if req.base_asset_id is not None else approved_asset_ids[0]
         payload["base_asset_id"] = base_id
         payload["output_resolution"] = req.output_resolution or "2K"
     elif req.output_resolution is not None:
@@ -1530,7 +1745,7 @@ def create_cloud_approval_and_job(
     if req.operation_type == "cloud_synthesize_best":
         job_asset_id = int(payload["base_asset_id"])
     elif est.asset_count == 1:
-        job_asset_id = est.asset_ids[0]
+        job_asset_id = approved_asset_ids[0]
     else:
         job_asset_id = None
 
@@ -1558,6 +1773,156 @@ def create_cloud_approval_and_job(
         proxy_tier=est.proxy_tier,
         max_proxy_long_edge=est.max_proxy_long_edge,
     )
+
+
+def create_cloud_approval_and_jobs_chunked(
+    db: Database,
+    req: CloudApproveRequest,
+    *,
+    data_dir: Path | None = None,
+    use_keyring: bool = True,
+    now_utc: datetime | None = None,
+    chunk_size: int = BULK_ENQUEUE_TX_CHUNK_SIZE,
+) -> CloudApprovalOut:
+    """Create a cloud approval and enqueue bulk `cloud_vlm_tag` jobs across chunked `write_tx()` calls.
+
+    Keeps each SQLite write transaction short (~2,500 rows via `executemany`) so 100k+ photo
+    bulk approvals complete in ~1s without starving interactive UI reads/writes or heartbeats.
+    """
+    if req.operation_type != "cloud_vlm_tag":
+        with db.write_tx() as conn:
+            return create_cloud_approval_and_job(
+                conn, req, data_dir=data_dir, use_keyring=use_keyring, now_utc=now_utc
+            )
+
+    if not req.user_confirmed:
+        raise CloudGuardrailError(
+            "CLOUD_NOT_CONFIRMED",
+            "Explicit user confirmation is required before invoking any cloud AI operation.",
+        )
+
+    effective_chunk = max(100, int(chunk_size))
+
+    # Step 1: Resolve candidate untagged photo IDs on a read connection (no write lock held)
+    with db.read_conn() as rconn:
+        _, approved_asset_ids = _resolve_bulk_tag_target_ids(rconn, req)
+        if not approved_asset_ids:
+            raise ValueError("No untagged active photos available for cloud tagging")
+        est_preview = estimate_cloud_operation(
+            rconn,
+            req,
+            data_dir=data_dir,
+            use_keyring=use_keyring,
+            now_utc=now_utc,
+            include_asset_ids=False,
+            asset_count_override=len(approved_asset_ids),
+        )
+        _validate_approval_preconditions(req, est_preview)
+
+    # Step 2: First short write_tx() re-verifies live guardrails, creates ai_approvals, and inserts chunk 0
+    first_chunk = approved_asset_ids[:effective_chunk]
+    remaining_ids = approved_asset_ids[effective_chunk:]
+
+    with db.write_tx() as conn:
+        est = estimate_cloud_operation(
+            conn,
+            req,
+            data_dir=data_dir,
+            use_keyring=use_keyring,
+            now_utc=now_utc,
+            include_asset_ids=False,
+            asset_count_override=len(approved_asset_ids),
+        )
+        max_budget = _validate_approval_preconditions(req, est)
+
+        now = _utc_now(now_utc)
+        approved_at = _format_utc(now)
+        ttl = _approval_ttl(req.operation_type, est.asset_count)
+        expires_at = _format_utc(now + ttl)
+
+        approval_id = _insert_ai_approval_row(
+            conn,
+            req=req,
+            est=est,
+            approved_asset_ids=approved_asset_ids,
+            max_budget=max_budget,
+            approved_at=approved_at,
+            expires_at=expires_at,
+        )
+
+        openai_base_url: str | None = None
+        if est.provider == "openai_compat":
+            openai_base_url = (
+                get_setting(conn, "openai_compat_base_url", DEFAULT_OPENAI_COMPAT_BASE_URL)
+                or DEFAULT_OPENAI_COMPAT_BASE_URL
+            ).strip()
+
+        _cancel_superseded_cloud_vlm_jobs(conn, approval_id, first_chunk)
+        _bulk_insert_cloud_vlm_tag_jobs(
+            conn,
+            approval_id=approval_id,
+            asset_ids=first_chunk,
+            provider=est.provider,
+            model_id=est.model_id,
+            proxy_tier=est.proxy_tier,
+            max_proxy_long_edge=est.max_proxy_long_edge,
+            openai_base_url=openai_base_url,
+        )
+        first_row = conn.execute(
+            "SELECT id FROM jobs WHERE approval_id = ? ORDER BY id ASC LIMIT 1",
+            (approval_id,),
+        ).fetchone()
+        first_job_id = int(first_row["id"]) if first_row is not None else 0
+
+    # Step 3: Enqueue remaining chunks in separate short write_tx() batches
+    for chunk_start in range(0, len(remaining_ids), effective_chunk):
+        chunk = remaining_ids[chunk_start : chunk_start + effective_chunk]
+        with db.write_tx() as conn:
+            _cancel_superseded_cloud_vlm_jobs(conn, approval_id, chunk)
+            _bulk_insert_cloud_vlm_tag_jobs(
+                conn,
+                approval_id=approval_id,
+                asset_ids=chunk,
+                provider=est.provider,
+                model_id=est.model_id,
+                proxy_tier=est.proxy_tier,
+                max_proxy_long_edge=est.max_proxy_long_edge,
+                openai_base_url=openai_base_url,
+            )
+
+    return CloudApprovalOut(
+        approval_id=approval_id,
+        job_id=first_job_id,
+        provider=est.provider,
+        enqueued_count=len(approved_asset_ids),
+        status="approved",
+        expires_at=expires_at,
+        estimated_cost_usd=est.estimated_cost_usd,
+        model_id=est.model_id,
+        proxy_tier=est.proxy_tier,
+        max_proxy_long_edge=est.max_proxy_long_edge,
+    )
+
+
+def _parse_approved_asset_ids(approval_id: int, raw_json: str) -> frozenset[int]:
+    """Parse `asset_ids_json` into a frozenset, using a CRC32-verified LRU cache for huge batches."""
+    if len(raw_json) < _LARGE_APPROVAL_JSON_CACHE_MIN_BYTES:
+        return frozenset(int(x) for x in json.loads(raw_json))
+
+    cache_key = (int(approval_id), len(raw_json), zlib.crc32(raw_json.encode("utf-8")))
+    with _LARGE_APPROVAL_IDS_CACHE_LOCK:
+        cached = _LARGE_APPROVAL_IDS_CACHE.get(cache_key)
+        if cached is not None:
+            _LARGE_APPROVAL_IDS_CACHE.move_to_end(cache_key)
+            return cached
+
+    parsed = frozenset(int(x) for x in json.loads(raw_json))
+    with _LARGE_APPROVAL_IDS_CACHE_LOCK:
+        _LARGE_APPROVAL_IDS_CACHE[cache_key] = parsed
+        _LARGE_APPROVAL_IDS_CACHE.move_to_end(cache_key)
+        while len(_LARGE_APPROVAL_IDS_CACHE) > _LARGE_APPROVAL_IDS_CACHE_MAX_ENTRIES:
+            _LARGE_APPROVAL_IDS_CACHE.popitem(last=False)
+    return parsed
 
 
 def validate_cloud_approval(
@@ -1593,7 +1958,7 @@ def validate_cloud_approval(
         return False, "blocked_unapproved", approval
 
     try:
-        approved_ids = {int(x) for x in json.loads(str(approval["asset_ids_json"]))}
+        approved_ids = _parse_approved_asset_ids(int(approval_id), str(approval["asset_ids_json"]))
     except (ValueError, json.JSONDecodeError):
         return False, "blocked_unapproved", approval
 

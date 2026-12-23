@@ -170,11 +170,17 @@ def expand_setting_aliases(updates: dict[str, str]) -> dict[str, str]:
         expanded["cloud_provider"] = norm_provider
 
     if "cloud_concurrency" in expanded:
+        raw_cc = expanded["cloud_concurrency"].strip()
         try:
-            clamped_cc = max(1, min(8, int(float(expanded["cloud_concurrency"].strip()))))
+            parsed_cc = float(raw_cc)
+            int_cc = int(parsed_cc)
+            if parsed_cc != float(int_cc):
+                raise ValueError
         except ValueError as exc:
-            raise ValueError("cloud_concurrency must be an integer between 1 and 8") from exc
-        expanded["cloud_concurrency"] = str(clamped_cc)
+            raise ValueError("cloud_concurrency must be an integer between 1 and 16") from exc
+        if not (1 <= int_cc <= 16):
+            raise ValueError("cloud_concurrency must be an integer between 1 and 16")
+        expanded["cloud_concurrency"] = str(int_cc)
 
     return expanded
 
@@ -538,7 +544,10 @@ def import_settings_endpoint(
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
 
-    expanded = expand_setting_aliases(body.settings)
+    try:
+        expanded = expand_setting_aliases(body.settings)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     touched_vlm = any(_is_vlm_setting_key(k) for k in expanded)
     with db.write_tx() as conn:
         imported_count, new_version, updated = settings_q.import_non_secret_settings(

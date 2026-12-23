@@ -914,6 +914,7 @@ export interface CloudEstimateRequest {
   asset_ids: number[];
   provider?: CloudProvider;
   batch_limit?: number;
+  all_remaining?: boolean;
   year_filter?: number | null;
   collection_id?: number | null;
   base_asset_id?: number | null;

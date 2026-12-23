@@ -481,7 +481,7 @@ export function SettingsView({
   const cloudTagModel = strSetting(settings, 'cloud_tag_model', 'gemini-3.8-flash');
   const imageModel = strSetting(settings, 'cloud_model_image', 'gemini-nano-banana-3');
   const cloudConcurrency = Math.min(
-    8,
+    16,
     Math.max(1, Number(strSetting(settings, 'cloud_concurrency', '4')) || 4),
   );
   const faceThreads = Number(strSetting(settings, 'face_cpu_threads', '4')) || 4;
@@ -1913,7 +1913,7 @@ export function SettingsView({
                           <input
                             type="range"
                             min={1}
-                            max={8}
+                            max={16}
                             step={1}
                             value={cloudConcurrency}
                             aria-label="Parallel cloud tasks"

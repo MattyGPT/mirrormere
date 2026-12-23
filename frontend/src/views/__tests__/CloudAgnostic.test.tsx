@@ -285,10 +285,16 @@ describe('Provider-Agnostic Cloud AI & Bulk Cloud Tagging', () => {
       'true',
     );
 
-    // Adjust Parallel Cloud Tasks concurrency slider
-    fireEvent.change(screen.getByLabelText('Parallel cloud tasks'), { target: { value: '6' } });
+    // Adjust Parallel Cloud Tasks concurrency slider (supports up to 16)
+    const concurrencySlider = screen.getByLabelText('Parallel cloud tasks') as HTMLInputElement;
+    expect(concurrencySlider.max).toBe('16');
+    fireEvent.change(concurrencySlider, { target: { value: '6' } });
     await waitFor(() => {
       expect(patchSpy).toHaveBeenCalledWith({ cloud_concurrency: '6' });
+    });
+    fireEvent.change(concurrencySlider, { target: { value: '16' } });
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith({ cloud_concurrency: '16' });
     });
 
     // Clear OpenAI-Compatible key
@@ -464,5 +470,114 @@ describe('Provider-Agnostic Cloud AI & Bulk Cloud Tagging', () => {
 
     render(<PipelineToCloudModalHarness status={idlePipeline} />);
     expect(screen.queryByTestId('pipeline-accelerate-cloud-btn')).not.toBeInTheDocument();
+  });
+
+  it('Accelerate modal All Remaining option requests all_remaining: true, formats 105,548 count, and enforces budget guard', async () => {
+    const totalRemaining = 105_548;
+    let remainingBudget = 5.0;
+
+    const estimateSpy = vi.spyOn(apiClient, 'estimateCloud').mockImplementation(async (req) => {
+      const count = req.all_remaining ? totalRemaining : (req.batch_limit ?? 500);
+      const cost = Number((count * 0.00037).toFixed(4));
+      return makeBulkEstimate({
+        provider: req.provider ?? 'openai_compat',
+        provider_label: 'OpenAI-Compatible (qwencloudapi.com)',
+        model_id: req.model_id ?? 'qwen3.7-flash',
+        asset_count: count,
+        asset_ids: [],
+        untagged_total: totalRemaining,
+        estimated_payload_mb: Number((count * 0.14).toFixed(2)),
+        estimated_input_tokens: count * 1370,
+        estimated_output_tokens: count * 280,
+        estimated_cost_usd: cost,
+        monthly_spent_usd: 0,
+        monthly_budget_usd: remainingBudget,
+        remaining_budget_usd: remainingBudget,
+        would_exceed_budget: cost > remainingBudget,
+      });
+    });
+
+    const approveSpy = vi.spyOn(apiClient, 'approveCloud').mockResolvedValue({
+      approval_id: 901,
+      job_id: 12001,
+      status: 'approved',
+      expires_at: '2027-01-06T12:00:00Z',
+      estimated_cost_usd: 39.0528,
+      model_id: 'qwen3.7-flash',
+      proxy_tier: 'vlm_1024',
+      max_proxy_long_edge: 1024,
+      provider: 'openai_compat',
+      enqueued_count: totalRemaining,
+    });
+
+    const { rerender } = render(
+      <CloudApprovalModal
+        launch={{ operationType: 'cloud_vlm_tag', assets: [] }}
+        defaultCloudProvider="openai_compat"
+        openAiCompatConfigured
+        openAiCompatModel="qwen3.7-flash"
+        onClose={vi.fn()}
+      />,
+    );
+
+    const modal = await screen.findByTestId('cloud-approval-modal');
+    expect(await within(modal).findByTestId('cloud-untagged-remaining')).toHaveTextContent(
+      '105,548 untagged remaining',
+    );
+
+    // Click "All Remaining" -> triggers all_remaining: true estimate & hits $5 budget guard
+    fireEvent.click(within(modal).getByTestId('cloud-batch-size-all'));
+    await waitFor(() => {
+      expect(estimateSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_vlm_tag',
+          all_remaining: true,
+          batch_limit: undefined,
+        }),
+      );
+    });
+
+    expect(
+      within(modal).getByRole('button', { name: /Approve & Queue 105,548 Photos/i }),
+    ).toBeDisabled();
+    expect(await within(modal).findByTestId('cloud-blocked-warning')).toHaveTextContent(
+      /Exceeds remaining monthly budget \(\$5\.00\).*Settings → Cloud AI.*smaller batch/i,
+    );
+    expect(modal).toHaveTextContent(/14\.43 GB/);
+
+    // Raise monthly budget and re-open with allRemaining: true -> Approve enables & queues all 105,548!
+    remainingBudget = 100.0;
+    rerender(
+      <CloudApprovalModal
+        launch={{ operationType: 'cloud_vlm_tag', assets: [], allRemaining: true }}
+        defaultCloudProvider="openai_compat"
+        openAiCompatConfigured
+        openAiCompatModel="qwen3.7-flash"
+        onClose={vi.fn()}
+      />,
+    );
+
+    const approveBtn = await within(modal).findByRole('button', {
+      name: /Approve & Queue 105,548 Photos/i,
+    });
+    await waitFor(() => {
+      expect(approveBtn).not.toBeDisabled();
+    });
+    fireEvent.click(approveBtn);
+
+    await waitFor(() => {
+      expect(approveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          operation_type: 'cloud_vlm_tag',
+          all_remaining: true,
+          batch_limit: undefined,
+          user_confirmed: true,
+          sync_execute: false,
+        }),
+      );
+    });
+    expect(await within(modal).findByTestId('cloud-approval-success')).toHaveTextContent(
+      /Queued 105,548 photos for parallel Cloud AI tagging/i,
+    );
   });
 });

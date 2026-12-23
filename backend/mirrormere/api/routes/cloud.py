@@ -80,6 +80,15 @@ async def approve_cloud_endpoint(request: Request, body: CloudApproveRequest) ->
     payload_dict: dict[str, Any] = {}
     sync_jobs: list[tuple[int, dict[str, Any]]] = []
     try:
+        if body.operation_type == "cloud_vlm_tag" and not body.sync_execute:
+            return await asyncio.to_thread(
+                edits_q.create_cloud_approval_and_jobs_chunked,
+                db,
+                body,
+                data_dir=config.data_dir,
+                use_keyring=use_keyring,
+            )
+
         with db.write_tx() as conn:
             if body.user_confirmed:
                 dup = edits_q.find_duplicate_active_cloud_job(

@@ -1040,7 +1040,8 @@ class CloudEstimateRequest(BaseModel):
     output_resolution: CloudOutputResolution | None = None
     attach_likeness_refs: bool = True
     reference_face_ids: list[int] | None = None
-    batch_limit: int | None = Field(default=None, ge=1, le=10000)
+    batch_limit: int | None = Field(default=None, ge=1, le=500_000)
+    all_remaining: bool = False
     year_filter: int | None = None
     collection_id: int | None = None
 

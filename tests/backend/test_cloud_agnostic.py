@@ -22,12 +22,14 @@ from mirrormere.db.connection import Database
 from mirrormere.db.queries import collections as collections_q
 from mirrormere.db.queries import edits_cloud as edits_q
 from mirrormere.db.queries import jobs as jobs_q
+from mirrormere.db.queries import libraries as lib_q
 from mirrormere.db.queries import settings as settings_q
 from mirrormere.models import (
     AskRequest,
     CloudApproveRequest,
     CloudEstimateRequest,
     CollectionCreate,
+    LibraryCreate,
 )
 from mirrormere.secrets import (
     GEMINI_API_KEY_NAME,
@@ -1583,3 +1585,285 @@ def test_vlm_local_unwraps_single_element_array_response(tmp_path: Path) -> None
             assert ann["scene_summary"] == "Local Qwen wrapped in array"
     finally:
         db.close()
+
+
+# ============================================================================
+# 8. Bulk "All Remaining" (>10k cap lift), Chunked Enqueue, 14-Day TTL & Concurrency 16
+# ============================================================================
+
+
+def test_bulk_cloud_vlm_tag_all_remaining_chunked_enqueue_and_14_day_ttl(tmp_path: Path) -> None:
+    """All Remaining & >10k batch_limit stay lightweight in estimate, chunk write_tx, and get 14-day TTL."""
+    cfg = _make_config(tmp_path)
+    app = create_app(
+        config=cfg,
+        csrf_token="test-csrf-token",
+        use_keyring=False,
+        enable_theme_watcher=False,
+        pipeline_sse_interval_sec=0.0,
+        probe_llama_in_status=False,
+    )
+    headers = {"X-Mirrormere-CSRF": "test-csrf-token"}
+
+    with TestClient(app) as client:
+        db: Database = app.state.db
+        photos_dir = tmp_path / "bulk_photos"
+        photos_dir.mkdir(parents=True, exist_ok=True)
+        set_secret(
+            OPENAI_COMPAT_API_KEY_NAME,
+            "sk-bulk-all-remaining-key-9999",
+            data_dir=cfg.data_dir,
+            use_keyring=False,
+        )
+
+        # Bulk-seed 2,650 untagged active photos (exceeds both 1,000 TTL threshold and 2,500 tx chunk)
+        total_untagged = 2_650
+        with db.write_tx() as conn:
+            lib = lib_q.create_library(
+                conn, LibraryCreate(name="Bulk Library", root_path=str(photos_dir))
+            )
+            conn.executemany(
+                """
+                INSERT INTO assets (
+                    library_id, rel_path, dir_path, filename, stem, ext,
+                    media_type, mime_type,
+                    file_size, mtime_ns, width, height, aspect_ratio,
+                    captured_at_utc, captured_year, captured_month, captured_day,
+                    has_gps, status
+                )
+                VALUES (
+                    ?, ?, '', ?, ?, '.jpg',
+                    'photo', 'image/jpeg',
+                    102400, 1700000000000000000, 640, 480, 1.3333,
+                    ?, 2025, 6, 15,
+                    0, 'active'
+                )
+                """,
+                [
+                    (
+                        lib.id,
+                        f"img_{i:05d}.jpg",
+                        f"img_{i:05d}.jpg",
+                        f"img_{i:05d}",
+                        f"2025-06-15T{(i // 3600) % 24:02d}:{(i // 60) % 60:02d}:{i % 60:02d}.000Z",
+                    )
+                    for i in range(total_untagged)
+                ],
+            )
+            settings_q.patch_settings(
+                conn,
+                {
+                    "cloud_provider": "openai_compat",
+                    "openai_compat_model": "qwen3.7-flash",
+                    "openai_compat_input_price_per_m": "0.15",
+                    "openai_compat_output_price_per_m": "0.60",
+                    "cloud_monthly_budget_usd": "0.50",
+                },
+            )
+
+        # 1. batch_limit > 10,000 is now accepted (up to 500,000), while 500,001 is rejected (422)
+        est_large = client.post(
+            "/api/cloud/estimate",
+            json={
+                "operation_type": "cloud_vlm_tag",
+                "provider": "openai_compat",
+                "batch_limit": 25_000,
+            },
+            headers=headers,
+        )
+        assert est_large.status_code == 200
+        est_large_body = est_large.json()
+        assert est_large_body["asset_count"] == total_untagged
+        assert est_large_body["untagged_total"] == total_untagged
+        # Lightweight HTTP estimate response: does NOT serialize thousands of IDs over HTTP
+        assert est_large_body["asset_ids"] == []
+
+        est_too_big = client.post(
+            "/api/cloud/estimate",
+            json={
+                "operation_type": "cloud_vlm_tag",
+                "batch_limit": 500_001,
+            },
+            headers=headers,
+        )
+        assert est_too_big.status_code == 422
+
+        # 2. Estimate with all_remaining=True computes exact custom-rate cost & flags tight budget
+        est_all = client.post(
+            "/api/cloud/estimate",
+            json={
+                "operation_type": "cloud_vlm_tag",
+                "provider": "openai_compat",
+                "all_remaining": True,
+            },
+            headers=headers,
+        )
+        assert est_all.status_code == 200
+        est_body = est_all.json()
+        assert est_body["asset_count"] == total_untagged
+        assert est_body["untagged_total"] == total_untagged
+        assert est_body["asset_ids"] == []
+        expected_in = total_untagged * (250 + 1120)
+        expected_out = total_untagged * 280
+        expected_cost = round(
+            (expected_in / 1_000_000.0) * 0.15 + (expected_out / 1_000_000.0) * 0.60, 6
+        )
+        assert est_body["estimated_input_tokens"] == expected_in
+        assert est_body["estimated_output_tokens"] == expected_out
+        assert est_body["estimated_cost_usd"] == pytest.approx(expected_cost, abs=1e-6)
+        assert est_body["would_exceed_budget"] is True  # ~$0.99 > $0.50 cap
+
+        # Budget guardrail refuses approval before inserting anything
+        blocked_ap = client.post(
+            "/api/cloud/approve",
+            json={
+                "operation_type": "cloud_vlm_tag",
+                "provider": "openai_compat",
+                "all_remaining": True,
+                "user_confirmed": True,
+                "sync_execute": False,
+            },
+            headers=headers,
+        )
+        assert blocked_ap.status_code == 403
+        assert "CLOUD_BUDGET_EXCEEDED" in blocked_ap.text
+
+        # 3. Raise monthly budget and approve All Remaining -> chunks write_tx & sets 14-day TTL!
+        with db.write_tx() as conn:
+            settings_q.patch_settings(conn, {"cloud_monthly_budget_usd": "50.0"})
+
+        write_tx_calls = 0
+        orig_write_tx = db.write_tx
+
+        def _counting_write_tx():
+            nonlocal write_tx_calls
+            write_tx_calls += 1
+            return orig_write_tx()
+
+        db.write_tx = _counting_write_tx  # type: ignore[method-assign]
+        try:
+            ap_resp = client.post(
+                "/api/cloud/approve",
+                json={
+                    "operation_type": "cloud_vlm_tag",
+                    "provider": "openai_compat",
+                    "all_remaining": True,
+                    "user_confirmed": True,
+                    "sync_execute": False,
+                },
+                headers=headers,
+            )
+        finally:
+            db.write_tx = orig_write_tx  # type: ignore[method-assign]
+
+        assert ap_resp.status_code == 200, ap_resp.text
+        ap_data = ap_resp.json()
+        assert ap_data["enqueued_count"] == total_untagged
+        assert ap_data["job_id"] > 0
+        # 2,650 rows across 2,500-row chunks MUST use >= 2 separate write_tx() transactions!
+        assert write_tx_calls >= 2
+
+        with db.read_conn() as rconn:
+            ap_row = rconn.execute(
+                "SELECT asset_count, approved_at, expires_at FROM ai_approvals WHERE id = ?",
+                (ap_data["approval_id"],),
+            ).fetchone()
+            assert ap_row is not None
+            assert int(ap_row["asset_count"]) == total_untagged
+            approved_dt = datetime.fromisoformat(str(ap_row["approved_at"]).replace("Z", "+00:00"))
+            expires_dt = datetime.fromisoformat(str(ap_row["expires_at"]).replace("Z", "+00:00"))
+            ttl_hours = (expires_dt - approved_dt).total_seconds() / 3600.0
+            assert ttl_hours == pytest.approx(14 * 24, abs=0.05)
+
+            queued_cnt = int(
+                rconn.execute(
+                    "SELECT COUNT(*) AS cnt FROM jobs WHERE approval_id = ? AND status = 'queued'",
+                    (ap_data["approval_id"],),
+                ).fetchone()["cnt"]
+            )
+            assert queued_cnt == total_untagged
+
+            # Verify worker-side validate_cloud_approval works on large cached approval
+            sample_ids = [
+                int(r["id"])
+                for r in rconn.execute("SELECT id FROM assets ORDER BY id ASC LIMIT 2").fetchall()
+            ]
+            ok1, reason1, _ = edits_q.validate_cloud_approval(
+                rconn, ap_data["approval_id"], [sample_ids[0]]
+            )
+            ok2, reason2, _ = edits_q.validate_cloud_approval(
+                rconn, ap_data["approval_id"], [sample_ids[1]]
+            )
+            ok_bad, reason_bad, _ = edits_q.validate_cloud_approval(
+                rconn, ap_data["approval_id"], [999_999_999]
+            )
+            assert ok1 is True and reason1 is None
+            assert ok2 is True and reason2 is None
+            assert ok_bad is False and reason_bad == "blocked_unapproved"
+
+        # 4. Small bulk batch (<= 1,000) keeps shorter 12-hour TTL
+        ap_small = client.post(
+            "/api/cloud/approve",
+            json={
+                "operation_type": "cloud_vlm_tag",
+                "provider": "openai_compat",
+                "batch_limit": 10,
+                "user_confirmed": True,
+                "sync_execute": False,
+            },
+            headers=headers,
+        )
+        assert ap_small.status_code == 200
+        with db.read_conn() as rconn:
+            s_row = rconn.execute(
+                "SELECT approved_at, expires_at FROM ai_approvals WHERE id = ?",
+                (ap_small.json()["approval_id"],),
+            ).fetchone()
+            s_app = datetime.fromisoformat(str(s_row["approved_at"]).replace("Z", "+00:00"))
+            s_exp = datetime.fromisoformat(str(s_row["expires_at"]).replace("Z", "+00:00"))
+            assert (s_exp - s_app).total_seconds() / 3600.0 == pytest.approx(12.0, abs=0.05)
+
+
+def test_cloud_concurrency_accepts_1_to_16_and_rejects_17(tmp_path: Path) -> None:
+    """PATCH /api/settings accepts cloud_concurrency 1..16 (updating pipeline_lanes) and rejects 17."""
+    cfg = _make_config(tmp_path)
+    app = create_app(
+        config=cfg,
+        csrf_token="test-csrf-token",
+        use_keyring=False,
+        enable_theme_watcher=False,
+        pipeline_sse_interval_sec=0.0,
+        probe_llama_in_status=False,
+    )
+    headers = {"X-Mirrormere-CSRF": "test-csrf-token"}
+
+    with TestClient(app) as client:
+        # Default remains 4
+        s0 = client.get("/api/settings")
+        assert s0.status_code == 200
+        assert s0.json()["settings"]["cloud_concurrency"] == "4"
+
+        # Valid boundaries: 1, 12, 16
+        for val in ("1", "12", "16"):
+            resp = client.patch(
+                "/api/settings",
+                json={"updates": {"cloud_concurrency": val}},
+                headers=headers,
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["settings"]["cloud_concurrency"] == val
+            with app.state.db.read_conn() as rconn:
+                lane_row = rconn.execute(
+                    "SELECT concurrency_limit FROM pipeline_lanes WHERE lane = 'cloud_optin'"
+                ).fetchone()
+                assert int(lane_row["concurrency_limit"]) == int(val)
+
+        # Out-of-range or non-integer values are rejected with HTTP 400
+        for bad_val in ("0", "-1", "17", "24", "4.5", "fast"):
+            bad_resp = client.patch(
+                "/api/settings",
+                json={"updates": {"cloud_concurrency": bad_val}},
+                headers=headers,
+            )
+            assert bad_resp.status_code == 400, f"Expected 400 for {bad_val!r}, got {bad_resp.status_code}"
+            assert "1 and 16" in bad_resp.text

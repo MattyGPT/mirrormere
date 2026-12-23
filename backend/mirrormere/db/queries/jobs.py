@@ -374,16 +374,17 @@ def complete_job(
     approval_id = row["approval_id"]
     # `cloud_ask` jobs are worker no-ops executed synchronously via POST /api/ask, which owns consuming the approval.
     if approval_id is not None and str(row["job_type"]) != "cloud_ask":
-        rem = conn.execute(
+        has_remaining = conn.execute(
             """
-            SELECT COUNT(*) AS cnt
+            SELECT 1
             FROM jobs
             WHERE approval_id = ?
               AND status IN ('queued', 'leased', 'running', 'paused')
+            LIMIT 1
             """,
             (int(approval_id),),
         ).fetchone()
-        if rem is not None and int(rem["cnt"]) == 0:
+        if has_remaining is None:
             conn.execute(
                 """
                 UPDATE ai_approvals

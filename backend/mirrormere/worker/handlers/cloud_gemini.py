@@ -1312,18 +1312,19 @@ def execute_cloud_job(
                 if total_approved_assets <= 1:
                     mark_approval_consumed(wconn, approval_id)
                 else:
-                    rem_row = wconn.execute(
+                    has_remaining = wconn.execute(
                         """
-                        SELECT COUNT(*) AS cnt
+                        SELECT 1
                         FROM jobs
                         WHERE approval_id = ?
                           AND job_type = 'cloud_vlm_tag'
                           AND status IN ('queued', 'leased', 'running', 'paused')
                           AND (? IS NULL OR id != ?)
+                        LIMIT 1
                         """,
                         (approval_id, job_id, job_id),
                     ).fetchone()
-                    if rem_row is not None and int(rem_row["cnt"]) == 0:
+                    if has_remaining is None:
                         mark_approval_consumed(wconn, approval_id)
             return {
                 "operation_type": job_type,
@@ -2396,18 +2397,19 @@ def execute_cloud_job(
                 if total_approved_assets <= 1:
                     mark_approval_consumed(wconn, approval_id)
                 else:
-                    rem_row = wconn.execute(
+                    has_remaining = wconn.execute(
                         """
-                        SELECT COUNT(*) AS cnt
+                        SELECT 1
                         FROM jobs
                         WHERE approval_id = ?
                           AND job_type = 'cloud_vlm_tag'
                           AND status IN ('queued', 'leased', 'running', 'paused')
                           AND (? IS NULL OR id != ?)
+                        LIMIT 1
                         """,
                         (approval_id, job_id, job_id),
                     ).fetchone()
-                    if rem_row is not None and int(rem_row["cnt"]) == 0:
+                    if has_remaining is None:
                         mark_approval_consumed(wconn, approval_id)
 
             return {

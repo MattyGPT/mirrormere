@@ -39,6 +39,7 @@ export interface CloudApprovalLaunch {
   assets: AssetSummary[];
   provider?: CloudProvider;
   batchLimit?: number;
+  allRemaining?: boolean;
   yearFilter?: number | null;
   collectionId?: number | null;
   baseAssetId?: number;
@@ -117,6 +118,13 @@ function formatEstimateFooterNote(providerDisplay: string, pricingNote: string):
   return `${prov} · ${note}`;
 }
 
+function formatPayloadSize(mb: number): string {
+  if (mb >= 1024) {
+    return `${(mb / 1024).toFixed(2)} GB`;
+  }
+  return `${mb.toFixed(2)} MB`;
+}
+
 function resolveDefaultModel(
   op: CloudOperationType | undefined,
   provider: CloudProvider,
@@ -175,6 +183,7 @@ export function CloudApprovalModal({
     ),
   );
   const [batchLimit, setBatchLimit] = useState<number>(launch?.batchLimit ?? 500);
+  const [allRemaining, setAllRemaining] = useState<boolean>(Boolean(launch?.allRemaining));
   const [yearFilter, setYearFilter] = useState<number | null>(launch?.yearFilter ?? null);
   const [resolution, setResolution] = useState<CloudOutputResolution>('2K');
   const [baseAssetId, setBaseAssetId] = useState<number | null>(
@@ -215,6 +224,7 @@ export function CloudApprovalModal({
       ),
     );
     setBatchLimit(launch.batchLimit ?? 500);
+    setAllRemaining(Boolean(launch.allRemaining));
     setYearFilter(launch.yearFilter ?? null);
     setResolution('2K');
     setBaseAssetId(launch.baseAssetId ?? launch.assets[0]?.id ?? null);
@@ -254,7 +264,8 @@ export function CloudApprovalModal({
         operation_type: launch.operationType,
         asset_ids: launch.assets.map((a) => a.id),
         provider: effectiveProvider,
-        batch_limit: isBulkTagOp ? batchLimit : undefined,
+        batch_limit: isBulkTagOp && !allRemaining ? batchLimit : undefined,
+        all_remaining: isBulkTagOp && allRemaining ? true : undefined,
         year_filter: isBulkTagOp ? yearFilter : undefined,
         collection_id: isBulkTagOp ? launch.collectionId : undefined,
         base_asset_id: effectiveBaseId,
@@ -296,6 +307,7 @@ export function CloudApprovalModal({
     provider,
     modelId,
     batchLimit,
+    allRemaining,
     yearFilter,
     resolution,
     isBulkTagOp,
@@ -342,7 +354,7 @@ export function CloudApprovalModal({
           ? 'No OpenAI-Compatible API key saved. Add your API key in Settings → Cloud AI & Privacy first.'
           : 'No Gemini API key saved. Add your API key in Settings → Cloud AI & Privacy first.'
         : estimate.would_exceed_budget
-          ? `Estimated cost ($${estimate.estimated_cost_usd.toFixed(4)}) would exceed your remaining monthly spend cap ($${estimate.remaining_budget_usd.toFixed(2)}).`
+          ? `Exceeds remaining monthly budget ($${estimate.remaining_budget_usd.toFixed(2)}) — raise monthly cap in Settings → Cloud AI or pick a smaller batch (est. $${estimate.estimated_cost_usd.toFixed(4)}).`
           : null
     : null;
 
@@ -383,7 +395,8 @@ export function CloudApprovalModal({
         operation_type: launch.operationType,
         asset_ids: launch.assets.map((a) => a.id),
         provider: activeProvider,
-        batch_limit: isBulkTagOp ? batchLimit : undefined,
+        batch_limit: isBulkTagOp && !allRemaining ? batchLimit : undefined,
+        all_remaining: isBulkTagOp && allRemaining ? true : undefined,
         year_filter: isBulkTagOp ? yearFilter : undefined,
         collection_id: isBulkTagOp ? launch.collectionId : undefined,
         base_asset_id: effectiveBaseId,
@@ -450,8 +463,9 @@ export function CloudApprovalModal({
         )
       : 0;
 
-  const queuedBatchCount = estimate?.asset_count ?? batchLimit;
   const untaggedRemaining = estimate?.untagged_total;
+  const queuedBatchCount =
+    estimate?.asset_count ?? (allRemaining ? (untaggedRemaining ?? 0) : batchLimit);
   const providerDisplay =
     estimate?.provider_label ?? formatCloudProvider(estimate?.provider ?? activeProvider);
 
@@ -589,10 +603,10 @@ export function CloudApprovalModal({
                 <div
                   role="group"
                   aria-label="Batch size"
-                  className="grid grid-cols-5 gap-1.5"
+                  className="grid grid-cols-3 gap-1.5"
                 >
                   {BATCH_SIZE_OPTIONS.map((size) => {
-                    const selected = batchLimit === size;
+                    const selected = !allRemaining && batchLimit === size;
                     return (
                       <button
                         key={size}
@@ -600,8 +614,11 @@ export function CloudApprovalModal({
                         disabled={Boolean(approval) || submitting}
                         aria-pressed={selected}
                         data-testid={`cloud-batch-size-${size}`}
-                        onClick={() => setBatchLimit(size)}
-                        className={`py-1.5 px-1 font-mono-tabular text-[11px] font-medium border mm-radius transition-colors ${
+                        onClick={() => {
+                          setAllRemaining(false);
+                          setBatchLimit(size);
+                        }}
+                        className={`py-1.5 px-2 font-mono-tabular text-[11px] font-medium border mm-radius transition-colors ${
                           selected
                             ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
                             : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/60'
@@ -611,6 +628,25 @@ export function CloudApprovalModal({
                       </button>
                     );
                   })}
+                  <button
+                    type="button"
+                    disabled={Boolean(approval) || submitting}
+                    aria-pressed={allRemaining}
+                    data-testid="cloud-batch-size-all"
+                    title={
+                      untaggedRemaining !== undefined
+                        ? `Queue all ${untaggedRemaining.toLocaleString()} remaining untagged photos`
+                        : 'Queue all remaining untagged photos'
+                    }
+                    onClick={() => setAllRemaining(true)}
+                    className={`py-1.5 px-2 text-[11px] font-medium border mm-radius transition-colors whitespace-nowrap ${
+                      allRemaining
+                        ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
+                        : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/60'
+                    }`}
+                  >
+                    All Remaining
+                  </button>
                 </div>
               </div>
 
@@ -757,7 +793,7 @@ export function CloudApprovalModal({
                 </span>
                 <span className="font-mono-tabular">
                   Resized preview (max {estimate.max_proxy_long_edge}px ·{' '}
-                  {estimate.estimated_payload_mb.toFixed(2)} MB)
+                  {formatPayloadSize(estimate.estimated_payload_mb)})
                 </span>
               </div>
             )
