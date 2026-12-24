@@ -37,6 +37,7 @@ const GROUPS: ShortcutGroup[] = [
       { keys: ['z'], desc: 'Toggle Faces Close-Up strip' },
       { keys: ['Space'], desc: 'Play / Pause video or Live Photo motion' },
       { keys: ['[', ']', 'b'], desc: 'Step Burst shots / Pick Best Shot' },
+      { keys: ['Del'], desc: 'Move photo to Trash or delete from disk' },
       { keys: ['Esc'], desc: 'Return to grid' },
     ],
   },

@@ -1115,3 +1115,224 @@ def update_asset(
             sync_asset_search_doc(conn, asset_id)
 
     return get_asset_detail(conn, asset_id)
+
+
+def get_asset_deletion_context(
+    conn: sqlite3.Connection,
+    asset_id: int,
+    *,
+    include_paired_files: bool = True,
+) -> dict[str, Any] | None:
+    """Return filesystem and catalog context for deleting an asset (and optional Live Photo pair)."""
+    row = conn.execute(
+        """
+        SELECT
+            a.id,
+            a.library_id,
+            a.rel_path,
+            a.filename,
+            a.status,
+            a.burst_group_id,
+            l.root_path AS library_root_path,
+            l.role AS library_role
+        FROM assets a
+        JOIN libraries l ON l.id = a.library_id
+        WHERE a.id = ?
+        """,
+        (int(asset_id),),
+    ).fetchone()
+    if row is None:
+        return None
+
+    companions: list[dict[str, Any]] = []
+    if include_paired_files:
+        comp_rows = conn.execute(
+            """
+            SELECT
+                a.id,
+                a.library_id,
+                a.rel_path,
+                a.filename,
+                a.status,
+                a.burst_group_id,
+                l.root_path AS library_root_path,
+                l.role AS library_role
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.primary_asset_id = ?
+              AND a.status != 'ignored'
+            ORDER BY a.id ASC
+            """,
+            (int(asset_id),),
+        ).fetchall()
+        companions = [dict(r) for r in comp_rows]
+
+    return {
+        "primary": dict(row),
+        "companions": companions,
+    }
+
+
+def mark_assets_deleted(
+    conn: sqlite3.Connection,
+    *,
+    deleted_items: list[dict[str, Any]],
+) -> list[int]:
+    """Mark deleted assets inactive, remove FTS docs, repair bursts/pairs/people, and cancel jobs."""
+    deleted_ids: list[int] = [int(item["asset_id"]) for item in deleted_items]
+    if not deleted_ids:
+        return []
+
+    ph = ",".join("?" for _ in deleted_ids)
+
+    # Record affected burst groups before clearing burst_group_id
+    bg_rows = conn.execute(
+        f"SELECT DISTINCT burst_group_id FROM assets WHERE id IN ({ph}) AND burst_group_id IS NOT NULL",
+        deleted_ids,
+    ).fetchall()
+    affected_burst_ids = [int(r["burst_group_id"]) for r in bg_rows]
+
+    # Mark assets ignored (hidden from all active & hidden_in_app queries) and detach bursts
+    conn.execute(
+        f"""
+        UPDATE assets
+        SET status = 'ignored',
+            burst_group_id = NULL,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id IN ({ph})
+        """,
+        deleted_ids,
+    )
+
+    # Remove search docs (FTS5 delete trigger cleans fts_assets automatically)
+    conn.execute(
+        f"DELETE FROM asset_search_docs WHERE asset_id IN ({ph})",
+        deleted_ids,
+    )
+
+    # Cancel any queued/paused jobs referencing these assets
+    conn.execute(
+        f"""
+        UPDATE jobs
+        SET status = 'cancelled',
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE asset_id IN ({ph})
+          AND status IN ('queued', 'paused')
+        """,
+        deleted_ids,
+    )
+
+    # Dismiss any active pairs (duplicates / live_photo / raw_jpeg) referencing these assets
+    conn.execute(
+        f"""
+        UPDATE asset_pairs
+        SET status = 'dismissed'
+        WHERE primary_asset_id IN ({ph}) OR secondary_asset_id IN ({ph})
+        """,
+        [*deleted_ids, *deleted_ids],
+    )
+
+    # Repair people cover_face_id if it pointed to a face on a deleted asset
+    affected_people = conn.execute(
+        f"""
+        SELECT p.id
+        FROM people p
+        JOIN face_detections fd ON fd.id = p.cover_face_id
+        WHERE fd.asset_id IN ({ph})
+        """,
+        deleted_ids,
+    ).fetchall()
+    for prow in affected_people:
+        pid = int(prow["id"])
+        replacement = conn.execute(
+            """
+            SELECT fd.id
+            FROM face_detections fd
+            JOIN assets a ON a.id = fd.asset_id
+            WHERE fd.person_id = ?
+              AND a.status = 'active'
+              AND fd.assignment_state IN ('user_confirmed', 'auto_assigned')
+            ORDER BY COALESCE(fd.quality_score, 0) DESC, fd.id ASC
+            LIMIT 1
+            """,
+            (pid,),
+        ).fetchone()
+        conn.execute(
+            """
+            UPDATE people
+            SET cover_face_id = ?,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+            """,
+            (int(replacement["id"]) if replacement is not None else None, pid),
+        )
+
+    # Repair affected burst groups
+    for bg_id in affected_burst_ids:
+        remaining = conn.execute(
+            """
+            SELECT id
+            FROM assets
+            WHERE burst_group_id = ?
+              AND status = 'active'
+              AND primary_asset_id IS NULL
+            ORDER BY COALESCE(sharpness_score, 0) DESC, id ASC
+            """,
+            (bg_id,),
+        ).fetchall()
+        rem_ids = [int(r["id"]) for r in remaining]
+        if len(rem_ids) < 2:
+            conn.execute(
+                "UPDATE assets SET burst_group_id = NULL WHERE burst_group_id = ?",
+                (bg_id,),
+            )
+            conn.execute("DELETE FROM burst_groups WHERE id = ?", (bg_id,))
+        else:
+            bg_row = conn.execute(
+                "SELECT representative_asset_id, best_asset_id FROM burst_groups WHERE id = ?",
+                (bg_id,),
+            ).fetchone()
+            if bg_row is not None:
+                rep_id = (
+                    int(bg_row["representative_asset_id"])
+                    if bg_row["representative_asset_id"] in rem_ids
+                    else rem_ids[0]
+                )
+                best_id = (
+                    int(bg_row["best_asset_id"])
+                    if bg_row["best_asset_id"] in rem_ids
+                    else rem_ids[0]
+                )
+                conn.execute(
+                    """
+                    UPDATE burst_groups
+                    SET frame_count = ?,
+                        representative_asset_id = ?,
+                        best_asset_id = ?,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE id = ?
+                    """,
+                    (len(rem_ids), rep_id, best_id, bg_id),
+                )
+
+    # Record inbox filing history when deleting an inbox asset
+    for item in deleted_items:
+        if str(item.get("library_role") or "") == "inbox":
+            conn.execute(
+                """
+                INSERT INTO inbox_filing_history (
+                    asset_id, source_library_id, source_rel_path,
+                    target_library_id, target_rel_path, action, trash_path
+                )
+                VALUES (?, ?, ?, ?, '', 'trashed', ?)
+                """,
+                (
+                    int(item["asset_id"]),
+                    int(item["library_id"]),
+                    str(item["rel_path"]),
+                    int(item["library_id"]),
+                    str(item.get("trash_path") or ""),
+                ),
+            )
+
+    return deleted_ids

@@ -65,6 +65,7 @@ import {
   type CloudProvider,
   type CollectionOut,
   DEFAULT_PARAMETRIC_RECIPE,
+  type DeleteAssetResponse,
   type EditProposalOut,
   type EditStackOut,
   type FaceDetectionOut,
@@ -157,6 +158,7 @@ export interface LoupeViewProps {
   onOpenOnMap?: (lat: number, lon: number, assetId: number) => void;
   onOpenPerson?: (personId: number) => void;
   onShareAssets?: (assetIds: number[], title?: string) => void;
+  onAssetDeleted?: (result: DeleteAssetResponse, deletedFilename: string) => void;
 }
 
 const GUIDED_LOOK_CHIPS = [
@@ -370,6 +372,7 @@ export function LoupeView({
   onOpenOnMap,
   onOpenPerson,
   onShareAssets,
+  onAssetDeleted,
 }: LoupeViewProps) {
   const handleOpenPerson = onOpenPerson ?? onViewPerson;
   const matchingDetail = detail && detail.id === summary.id ? detail : null;
@@ -727,6 +730,88 @@ export function LoupeView({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [facesZoomToggleSeq]);
+
+  // Delete-from-disk confirmation modal state
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [deletePermanent, setDeletePermanent] = useState(false);
+  const [deletingAsset, setDeletingAsset] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  // Reset delete dialog if active asset changes
+  useEffect(() => {
+    setDeleteModalOpen(false);
+    setDeletePermanent(false);
+    setDeleteError(null);
+  }, [asset.id]);
+
+  // 'Delete' key opens confirmation dialog; 'Escape' inside dialog closes only the dialog
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (deleteModalOpen) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          if (!deletingAsset) {
+            setDeleteModalOpen(false);
+            setDeleteError(null);
+          }
+        }
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+      if (e.key === 'Delete') {
+        e.preventDefault();
+        setDeletePermanent(false);
+        setDeleteError(null);
+        setDeleteModalOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [deleteModalOpen, deletingAsset]);
+
+  const handleConfirmDeleteAsset = async () => {
+    if (deletingAsset) return;
+    setDeletingAsset(true);
+    setDeleteError(null);
+    const targetId = asset.id;
+    const targetFilename = asset.filename;
+    const mode = deletePermanent ? 'permanent' : 'trash';
+    try {
+      const result = await apiClient.deleteAsset(targetId, {
+        confirm: true,
+        mode,
+        include_paired_files: true,
+      });
+      if (!mountedRef.current) return;
+      setDeleteModalOpen(false);
+      setDeletePermanent(false);
+      if (activeBurst && activeBurstFrame && activeBurstFrame.id === targetId) {
+        const remainingFrames = activeBurst.frames.filter(
+          (f) => !result.deleted_asset_ids.includes(f.id),
+        );
+        const firstRemaining = remainingFrames[0];
+        if (firstRemaining && targetId !== summary.id) {
+          setFetchedBurst({
+            ...activeBurst,
+            frames: remainingFrames,
+            group: { ...activeBurst.group, frame_count: remainingFrames.length },
+          });
+          setActiveBurstFrameId(firstRemaining.id);
+        }
+      }
+      onAssetDeleted?.(result, targetFilename);
+    } catch (err) {
+      if (mountedRef.current) {
+        setDeleteError(formatErrorMessage(err));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setDeletingAsset(false);
+      }
+    }
+  };
 
   // Sync faces from AssetDetail or fetch on demand when overlay or Faces Close-Up strip is open
   useEffect(() => {
@@ -2001,6 +2086,21 @@ export function LoupeView({
             >
               <X className="w-3.5 h-3.5" />
               <span className="hidden xl:inline">Reject</span>
+            </button>
+            <button
+              type="button"
+              data-testid="loupe-delete-btn"
+              onClick={() => {
+                setDeletePermanent(false);
+                setDeleteError(null);
+                setDeleteModalOpen(true);
+              }}
+              aria-label="Delete from disk"
+              title="Delete from disk (Del)"
+              className="px-1.5 xl:px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-danger)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] mm-radius flex items-center gap-1 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span className="hidden 2xl:inline">Delete</span>
             </button>
           </div>
 
@@ -4068,6 +4168,21 @@ export function LoupeView({
                       </>
                     )}
                   </button>
+                  <button
+                    type="button"
+                    data-testid="inspector-delete-btn"
+                    aria-label="Delete file from disk"
+                    onClick={() => {
+                      setDeletePermanent(false);
+                      setDeleteError(null);
+                      setDeleteModalOpen(true);
+                    }}
+                    title="Move photo to Trash or delete permanently (Del)"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] border border-[var(--mm-border)] hover:border-[var(--mm-danger)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] mm-radius transition-colors"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Delete</span>
+                  </button>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
@@ -4810,6 +4925,164 @@ export function LoupeView({
             onOpenLoupeWithAssets?.(list, idx);
           }}
         />
+      )}
+
+      {/* Delete From Disk Confirmation Modal */}
+      {deleteModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="loupe-delete-modal-title"
+          data-testid="loupe-delete-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4"
+          onClick={() => {
+            if (!deletingAsset) {
+              setDeleteModalOpen(false);
+              setDeleteError(null);
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-md border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-[var(--mm-border)] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Trash2 className="w-4 h-4 text-[var(--mm-danger)]" />
+                <h2
+                  id="loupe-delete-modal-title"
+                  className="text-sm font-semibold text-[var(--mm-fg)]"
+                >
+                  {deletePermanent ? 'Delete Permanently from Disk?' : 'Move Photo to System Trash?'}
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Cancel delete"
+                disabled={deletingAsset}
+                onClick={() => {
+                  setDeleteModalOpen(false);
+                  setDeleteError(null);
+                }}
+                className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3 text-xs">
+              <div className="flex items-center gap-3 p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius">
+                {asset.micro_url ? (
+                  <img
+                    src={asset.micro_url}
+                    alt={asset.filename}
+                    className="w-14 h-14 object-cover rounded shrink-0 border border-[var(--mm-border)] bg-black/40"
+                  />
+                ) : (
+                  <div className="w-14 h-14 rounded shrink-0 border border-[var(--mm-border)] bg-black/40 flex items-center justify-center">
+                    <Trash2 className="w-5 h-5 text-[var(--mm-fg-muted)]" />
+                  </div>
+                )}
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="font-semibold text-[var(--mm-fg)] truncate">
+                    {asset.filename}
+                  </div>
+                  <div
+                    className="text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] break-all"
+                    title={asset.rel_path}
+                  >
+                    {asset.rel_path}
+                  </div>
+                  <div className="text-[11px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                    {asset.width && asset.height ? `${asset.width} × ${asset.height}` : ''}
+                    {detail?.byte_size != null
+                      ? `${asset.width && asset.height ? ' · ' : ''}${formatBytes(detail.byte_size)}`
+                      : ''}
+                  </div>
+                </div>
+              </div>
+
+              {asset.has_live_photo && (
+                <div className="px-2.5 py-2 border border-[var(--mm-warning)]/40 bg-[var(--mm-warning)]/10 text-[var(--mm-warning)] mm-radius">
+                  This Live Photo&apos;s paired motion video clip will also be removed.
+                </div>
+              )}
+
+              <p className="text-[var(--mm-fg-muted)] leading-relaxed">
+                {deletePermanent ? (
+                  <span className="text-[var(--mm-danger)] font-medium">
+                    This permanently deletes the original file from disk and removes it from
+                    Mirrormere. It cannot be undone.
+                  </span>
+                ) : (
+                  <>
+                    Removes the original file from your photo folder into your system{' '}
+                    <span className="text-[var(--mm-fg)] font-medium">Trash</span> and removes it
+                    from Mirrormere. You can still restore it from Trash later.
+                  </>
+                )}
+              </p>
+
+              <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  data-testid="loupe-delete-permanent-checkbox"
+                  checked={deletePermanent}
+                  disabled={deletingAsset}
+                  onChange={(e) => setDeletePermanent(e.target.checked)}
+                  className="mt-0.5 accent-[var(--mm-danger)]"
+                />
+                <span className="text-[11px] text-[var(--mm-fg-muted)]">
+                  Permanently delete from disk (skip Trash — cannot be undone)
+                </span>
+              </label>
+
+              {deleteError && (
+                <div
+                  role="alert"
+                  data-testid="loupe-delete-error"
+                  className="px-2.5 py-2 border border-[var(--mm-danger)]/50 bg-[var(--mm-danger)]/12 text-[var(--mm-danger)] mm-radius"
+                >
+                  {deleteError}
+                </div>
+              )}
+            </div>
+
+            <div className="px-4 py-3 border-t border-[var(--mm-border)] bg-[var(--mm-bg)]/50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                data-testid="loupe-delete-cancel-btn"
+                disabled={deletingAsset}
+                onClick={() => {
+                  setDeleteModalOpen(false);
+                  setDeleteError(null);
+                }}
+                className="px-3 py-1.5 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="loupe-delete-confirm-btn"
+                disabled={deletingAsset}
+                onClick={() => void handleConfirmDeleteAsset()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-[var(--mm-danger)] bg-[var(--mm-danger)] text-[#11121a] hover:opacity-90 mm-radius disabled:opacity-50"
+              >
+                {deletingAsset ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>{deletePermanent ? 'Deleting…' : 'Moving to Trash…'}</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{deletePermanent ? 'Delete Permanently' : 'Move to Trash'}</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

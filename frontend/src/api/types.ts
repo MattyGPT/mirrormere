@@ -190,6 +190,23 @@ export interface AssetPatchRequest {
   user_caption?: string;
 }
 
+export type DeleteAssetMode = 'trash' | 'permanent';
+
+export interface DeleteAssetRequest {
+  confirm: boolean;
+  mode?: DeleteAssetMode;
+  include_paired_files?: boolean;
+}
+
+export interface DeleteAssetResponse {
+  asset_id: number;
+  deleted_asset_ids: number[];
+  mode: DeleteAssetMode;
+  deleted_paths: string[];
+  trash_paths: string[];
+  already_missing: boolean;
+}
+
 export type LaneName =
   | 'ui_urgent'
   | 'ingest_fast'
@@ -317,6 +334,7 @@ export type SseEventName =
   | 'theme_updated'
   | 'pipeline_progress'
   | 'asset_updated'
+  | 'asset_deleted'
   | 'people_updated'
   | 'scan_progress'
   | 'settings_updated';

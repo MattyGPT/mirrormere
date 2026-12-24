@@ -465,6 +465,24 @@ class AssetUpdateRequest(BaseModel):
     user_caption: str | None = Field(default=None, max_length=2000)
 
 
+DeleteAssetMode = Literal["trash", "permanent"]
+
+
+class DeleteAssetRequest(BaseModel):
+    confirm: bool = False
+    mode: DeleteAssetMode = "trash"
+    include_paired_files: bool = True
+
+
+class DeleteAssetResponse(BaseModel):
+    asset_id: int
+    deleted_asset_ids: list[int] = Field(default_factory=list)
+    mode: DeleteAssetMode = "trash"
+    deleted_paths: list[str] = Field(default_factory=list)
+    trash_paths: list[str] = Field(default_factory=list)
+    already_missing: bool = False
+
+
 class LaneState(BaseModel):
     lane: LaneName
     lane_order: int = 0

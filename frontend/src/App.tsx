@@ -10,6 +10,7 @@ import type {
   CloudImageGenerationResult,
   CloudProvider,
   CollectionOut,
+  DeleteAssetResponse,
   Library,
   PersonSummaryOut,
   PipelineStatusResponse,
@@ -152,6 +153,7 @@ function MirrormereShell() {
   const [peopleRefreshSeq, setPeopleRefreshSeq] = useState(0);
   const [collectionsRefreshSeq, setCollectionsRefreshSeq] = useState(0);
   const [inboxRefreshSeq, setInboxRefreshSeq] = useState(0);
+  const [foldersRefreshSeq, setFoldersRefreshSeq] = useState(0);
   const [offlineMode, setOfflineMode] = useState(false);
   const [mapOnlineTiles, setMapOnlineTiles] = useState(false);
   const [likenessRefsDefault, setLikenessRefsDefault] = useState(true);
@@ -625,6 +627,38 @@ function MirrormereShell() {
       },
     );
 
+    const unsubAssetDeleted = bus.on<{
+      id?: number;
+      asset_id?: number;
+      deleted_asset_ids?: number[];
+    }>('asset_deleted', (payload) => {
+      const ids =
+        Array.isArray(payload?.deleted_asset_ids) && payload.deleted_asset_ids.length > 0
+          ? payload.deleted_asset_ids
+          : payload?.id || payload?.asset_id
+            ? [Number(payload.id ?? payload.asset_id)]
+            : [];
+      if (ids.length === 0) return;
+      const deletedSet = new Set(ids);
+      setAssets((prev) => {
+        const next = prev.filter((a) => !deletedSet.has(a.id));
+        if (next.length !== prev.length) {
+          setTotalCount((c) => Math.max(0, c - (prev.length - next.length)));
+        }
+        return next.length !== prev.length ? next : prev;
+      });
+      setLoupeSourceAssets((prev) => {
+        if (!prev) return prev;
+        const next = prev.filter((a) => !deletedSet.has(a.id));
+        return next.length !== prev.length ? next : prev;
+      });
+      setAskGridOverride((prev) => {
+        if (!prev) return prev;
+        const next = prev.assets.filter((a) => !deletedSet.has(a.id));
+        return next.length !== prev.assets.length ? { ...prev, assets: next } : prev;
+      });
+    });
+
     const unsubScan = bus.on('scan_progress', () => {
       void refreshBuckets(effectiveFilters.libraryId);
       void refreshLibraries();
@@ -654,6 +688,7 @@ function MirrormereShell() {
       unsubTheme();
       unsubPipeline();
       unsubAsset();
+      unsubAssetDeleted();
       unsubScan();
       unsubPeople();
       unsubSettings();
@@ -997,6 +1032,68 @@ function MirrormereShell() {
       setSearchMeta({ mode: preview.mode, queryMs: preview.query_ms });
     }
   };
+
+  const handleLoupeAssetDeleted = useCallback(
+    (result: DeleteAssetResponse, deletedFilename: string) => {
+      const deletedSet = new Set(
+        result.deleted_asset_ids.length > 0 ? result.deleted_asset_ids : [result.asset_id],
+      );
+      const currentList = loupeSourceAssets ?? displayedTimelineAssets;
+      const nextLoupeList = currentList.filter((a) => !deletedSet.has(a.id));
+
+      setAssets((prev) => {
+        const next = prev.filter((a) => !deletedSet.has(a.id));
+        if (next.length !== prev.length) {
+          setTotalCount((c) => Math.max(0, c - (prev.length - next.length)));
+        }
+        return next;
+      });
+      setLoupeSourceAssets((prev) => (prev ? prev.filter((a) => !deletedSet.has(a.id)) : prev));
+      setAskGridOverride((prev) =>
+        prev
+          ? { ...prev, assets: prev.assets.filter((a) => !deletedSet.has(a.id)) }
+          : prev,
+      );
+      setLoupeInitialVariantId(null);
+      setCompareMode('original');
+
+      if (nextLoupeList.length === 0) {
+        setLoupeIndex(null);
+        setLoupeSourceAssets(null);
+        setLoupeDetail(null);
+      } else if (loupeIndex !== null) {
+        const nextIdx = Math.min(loupeIndex, nextLoupeList.length - 1);
+        setLoupeIndex(nextIdx);
+        if (!loupeSourceAssets) {
+          setSelectedIndex(nextIdx);
+        }
+      }
+
+      setInboxRefreshSeq((s) => s + 1);
+      setFoldersRefreshSeq((s) => s + 1);
+      setPeopleRefreshSeq((s) => s + 1);
+      setCollectionsRefreshSeq((s) => s + 1);
+      void refreshBuckets(effectiveFilters.libraryId);
+      void refreshLibraries();
+
+      setNanoToast({
+        id: Date.now(),
+        tone: 'success',
+        title:
+          result.mode === 'permanent'
+            ? `Permanently deleted ${deletedFilename}`
+            : `Moved ${deletedFilename} to Trash`,
+      });
+    },
+    [
+      loupeSourceAssets,
+      displayedTimelineAssets,
+      loupeIndex,
+      effectiveFilters.libraryId,
+      refreshBuckets,
+      refreshLibraries,
+    ],
+  );
 
   const handleOpenLoupeWithAssets = (list: AssetSummary[], index: number) => {
     setLoupeSourceAssets(list);
@@ -1389,6 +1486,7 @@ function MirrormereShell() {
             onShareAssets={openShareModal}
             onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
             onCompareAssets={(selected) => setCompareAssets(selected)}
+            refreshSignal={foldersRefreshSeq}
           />
         )}
 
@@ -1588,6 +1686,7 @@ function MirrormereShell() {
           onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
           onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
           onShareAssets={openShareModal}
+          onAssetDeleted={handleLoupeAssetDeleted}
           onBurstUpdated={() => {
             if (collapseBursts) {
               void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);

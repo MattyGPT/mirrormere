@@ -36,6 +36,8 @@ import type {
   DarkroomBriefingResponse,
   DeadLetterBulkActionResponse,
   DeadLetterListResponse,
+  DeleteAssetRequest,
+  DeleteAssetResponse,
   DuplicateFilterType,
   DuplicateGroupListResponse,
   DuplicateListResponse,
@@ -313,6 +315,13 @@ export const apiClient = {
     return request<AssetDetail>(`/api/assets/${encodeURIComponent(String(id))}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
+    });
+  },
+
+  async deleteAsset(id: number, payload: DeleteAssetRequest): Promise<DeleteAssetResponse> {
+    return request<DeleteAssetResponse>(`/api/assets/${encodeURIComponent(String(id))}/delete`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 

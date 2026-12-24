@@ -47,6 +47,7 @@ export interface FoldersViewProps {
   onShareAssets?: (assetIds: number[], title?: string) => void;
   onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
   onCompareAssets?: (assets: AssetSummary[]) => void;
+  refreshSignal?: number;
 }
 
 interface FolderSelection {
@@ -208,6 +209,7 @@ export function FoldersView({
   onShareAssets,
   onOpenCloudApproval,
   onCompareAssets,
+  refreshSignal = 0,
 }: FoldersViewProps) {
   const [libraries, setLibraries] = useState<LibraryFolderRoot[]>([]);
   const [loadingTree, setLoadingTree] = useState(true);
@@ -297,7 +299,7 @@ export function FoldersView({
 
   useEffect(() => {
     void loadTree();
-  }, [loadTree]);
+  }, [loadTree, refreshSignal]);
 
   // Fetch first page whenever selection, includeSubfolders, or sort changes
   useEffect(() => {
@@ -348,7 +350,7 @@ export function FoldersView({
       });
 
     return () => controller.abort();
-  }, [selection, includeSubfolders, sort]);
+  }, [selection, includeSubfolders, sort, refreshSignal]);
 
   const handleLoadMore = useCallback(async () => {
     if (!selection || !hasMore || nextOffset === null || loadingMore || loadingAssets) {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -16,11 +17,14 @@ from mirrormere.models import (
     AssetDetail,
     AssetListResponse,
     AssetUpdateRequest,
+    DeleteAssetRequest,
+    DeleteAssetResponse,
     FlagValue,
     MediaType,
     SimilarAssetsResponse,
     TimelineBucketsResponse,
 )
+from mirrormere.worker.handlers.inbox_filer import _trash_file_xdg
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
 
@@ -247,3 +251,111 @@ def patch_asset_endpoint(
         },
     )
     return updated
+
+
+@router.post("/{asset_id}/delete", response_model=DeleteAssetResponse)
+def delete_asset_endpoint(
+    request: Request,
+    asset_id: int,
+    payload: DeleteAssetRequest,
+) -> DeleteAssetResponse:
+    """Delete an asset (and optional Live Photo companion) from disk via Trash or unlink."""
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit confirm=true is required to delete an asset from disk",
+        )
+
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+
+    with db.read_conn() as conn:
+        ctx = assets_q.get_asset_deletion_context(
+            conn,
+            asset_id,
+            include_paired_files=payload.include_paired_files,
+        )
+
+    if ctx is None:
+        raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+
+    targets = [ctx["primary"], *ctx["companions"]]
+    resolved_targets: list[tuple[dict, Path]] = []
+    for item in targets:
+        lib_root = Path(str(item["library_root_path"])).resolve()
+        source_path = (lib_root / str(item["rel_path"])).resolve()
+        if not source_path.is_relative_to(lib_root):
+            raise HTTPException(
+                status_code=400,
+                detail="Asset path escapes its library root",
+            )
+        if source_path.is_dir():
+            raise HTTPException(
+                status_code=400,
+                detail="Refusing to delete a directory path",
+            )
+        resolved_targets.append((item, source_path))
+
+    trash_fn = getattr(request.app.state, "asset_trash_fn", None)
+    trash_dir = getattr(request.app.state, "asset_trash_dir", None)
+
+    deleted_paths: list[str] = []
+    trash_paths: list[str] = []
+    deleted_items: list[dict] = []
+    primary_missing = False
+
+    for idx, (item, source_path) in enumerate(resolved_targets):
+        trash_path = ""
+        if source_path.exists():
+            try:
+                if payload.mode == "permanent":
+                    source_path.unlink()
+                else:
+                    trash_path = _trash_file_xdg(
+                        source_path,
+                        trash_fn=trash_fn,
+                        trash_dir=trash_dir,
+                    )
+            except OSError as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Failed to delete {source_path.name} from disk: {exc}",
+                ) from exc
+            deleted_paths.append(str(source_path))
+            if trash_path:
+                trash_paths.append(trash_path)
+        elif idx == 0:
+            primary_missing = True
+
+        deleted_items.append(
+            {
+                "asset_id": int(item["id"]),
+                "library_id": int(item["library_id"]),
+                "rel_path": str(item["rel_path"]),
+                "library_role": str(item["library_role"]),
+                "trash_path": trash_path,
+            }
+        )
+
+    with db.write_tx() as conn:
+        deleted_ids = assets_q.mark_assets_deleted(conn, deleted_items=deleted_items)
+
+    hub.publish(
+        "asset_deleted",
+        {
+            "id": int(asset_id),
+            "asset_id": int(asset_id),
+            "deleted_asset_ids": deleted_ids,
+            "library_id": int(ctx["primary"]["library_id"]),
+            "mode": payload.mode,
+        },
+    )
+
+    return DeleteAssetResponse(
+        asset_id=int(asset_id),
+        deleted_asset_ids=deleted_ids,
+        mode=payload.mode,
+        deleted_paths=deleted_paths,
+        trash_paths=trash_paths,
+        already_missing=primary_missing,
+    )

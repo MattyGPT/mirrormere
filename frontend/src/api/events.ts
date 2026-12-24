@@ -6,6 +6,7 @@ const EVENT_NAMES: SseEventName[] = [
   'theme_updated',
   'pipeline_progress',
   'asset_updated',
+  'asset_deleted',
   'people_updated',
   'scan_progress',
   'settings_updated',
