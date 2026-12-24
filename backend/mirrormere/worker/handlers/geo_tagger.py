@@ -1247,7 +1247,7 @@ def _recommend_visual_similarity(
     if not sim_resp.items:
         return None
 
-    sim_map = {item.asset.id: float(item.similarity) for item in sim_resp.items if item.similarity >= 0.68}
+    sim_map = {item.id: float(item.similarity) for item in sim_resp.items if item.similarity >= 0.68}
     if not sim_map:
         return None
 
