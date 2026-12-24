@@ -61,16 +61,14 @@ interface TileConfig {
 
 const TILE_LAYERS: Record<Exclude<MapLayerStyle, 'offline'>, TileConfig> = {
   dark: {
-    url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
-    attribution: '&copy; OpenStreetMap &copy; CARTO',
+    url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    attribution: '&copy; OpenStreetMap contributors',
     maxZoom: 19,
-    subdomains: 'abcd',
   },
   streets: {
-    url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
-    attribution: '&copy; OpenStreetMap &copy; CARTO',
+    url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    attribution: '&copy; OpenStreetMap contributors',
     maxZoom: 19,
-    subdomains: 'abcd',
   },
   satellite: {
     url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
@@ -78,12 +76,14 @@ const TILE_LAYERS: Record<Exclude<MapLayerStyle, 'offline'>, TileConfig> = {
     maxZoom: 18,
   },
   terrain: {
-    url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
-    attribution: '&copy; OpenStreetMap &copy; OpenTopoMap',
-    maxZoom: 17,
-    subdomains: 'abc',
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
+    attribution: 'Tiles &copy; Esri &mdash; Topo',
+    maxZoom: 18,
   },
 };
+
+const SATELLITE_LABELS_URL =
+  'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}';
 
 // Detailed offline world vector landmass GeoJSON-style polygons [lat, lon] for zero-network fallback
 const OFFLINE_LANDMASS_RINGS: Array<Array<[number, number]>> = [
@@ -233,6 +233,7 @@ export function LeafletMapCanvas({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
+  const labelLayerRef = useRef<L.TileLayer | null>(null);
   const offlineGroupRef = useRef<L.LayerGroup | null>(null);
   const clusterGroupRef = useRef<L.LayerGroup | null>(null);
   const candidateGroupRef = useRef<L.LayerGroup | null>(null);
@@ -335,6 +336,7 @@ export function LeafletMapCanvas({
       map.remove();
       mapRef.current = null;
       tileLayerRef.current = null;
+      labelLayerRef.current = null;
       offlineGroupRef.current = null;
       clusterGroupRef.current = null;
       candidateGroupRef.current = null;
@@ -344,7 +346,7 @@ export function LeafletMapCanvas({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Sync base layer (online CARTO/Esri/Topo tiles vs offline vector polygons)
+  // Sync base layer (online OSM / Esri Satellite / Esri Topo tiles vs offline vector polygons)
   useEffect(() => {
     const map = mapRef.current;
     const offlineGroup = offlineGroupRef.current;
@@ -354,31 +356,52 @@ export function LeafletMapCanvas({
       map.removeLayer(tileLayerRef.current);
       tileLayerRef.current = null;
     }
+    if (labelLayerRef.current) {
+      map.removeLayer(labelLayerRef.current);
+      labelLayerRef.current = null;
+    }
     offlineGroup.clearLayers();
 
     const effectiveStyle: MapLayerStyle =
       allowOnlineTiles && layerStyle !== 'offline' ? layerStyle : 'offline';
 
-    // Always draw subtle dark vector land backdrop underneath so panning never flashes blank white
-    for (const ring of OFFLINE_LANDMASS_RINGS) {
-      L.polygon(ring, {
-        color: effectiveStyle === 'offline' ? '#3b4a6b' : '#242b3d',
-        weight: effectiveStyle === 'offline' ? 1.2 : 0.6,
-        fillColor: effectiveStyle === 'offline' ? '#1c2438' : '#141824',
-        fillOpacity: 1,
-        interactive: false,
-      }).addTo(offlineGroup);
+    const tilePane = map.getPane('tilePane');
+    if (tilePane) {
+      tilePane.style.filter =
+        effectiveStyle === 'dark'
+          ? 'invert(100%) hue-rotate(195deg) brightness(92%) contrast(90%) saturate(85%)'
+          : '';
     }
 
-    if (effectiveStyle !== 'offline') {
-      const cfg = TILE_LAYERS[effectiveStyle];
-      const layer = L.tileLayer(cfg.url, {
-        attribution: cfg.attribution,
-        maxZoom: cfg.maxZoom,
-        ...(cfg.subdomains ? { subdomains: cfg.subdomains } : {}),
+    if (effectiveStyle === 'offline') {
+      for (const ring of OFFLINE_LANDMASS_RINGS) {
+        L.polygon(ring, {
+          color: '#3b4a6b',
+          weight: 1.2,
+          fillColor: '#1c2438',
+          fillOpacity: 1,
+          interactive: false,
+        }).addTo(offlineGroup);
+      }
+      return;
+    }
+
+    const cfg = TILE_LAYERS[effectiveStyle];
+    const layer = L.tileLayer(cfg.url, {
+      attribution: cfg.attribution,
+      maxZoom: cfg.maxZoom,
+      ...(cfg.subdomains ? { subdomains: cfg.subdomains } : {}),
+    });
+    layer.addTo(map);
+    tileLayerRef.current = layer;
+
+    if (effectiveStyle === 'satellite') {
+      const labels = L.tileLayer(SATELLITE_LABELS_URL, {
+        maxZoom: 18,
+        opacity: 0.85,
       });
-      layer.addTo(map);
-      tileLayerRef.current = layer;
+      labels.addTo(map);
+      labelLayerRef.current = labels;
     }
   }, [layerStyle, allowOnlineTiles]);
 

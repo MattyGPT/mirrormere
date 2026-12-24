@@ -1753,6 +1753,7 @@ def list_untagged_groups(
     page_groups = group_rows[:safe_limit]
 
     groups_out: list[dict[str, Any]] = []
+    visual_fallbacks_used = 0
     for gr in page_groups:
         day = str(gr["capture_day"])
         lib_id = int(gr["library_id"])
@@ -1760,7 +1761,9 @@ def list_untagged_groups(
         cam = str(gr["camera_model"])
         count = int(gr["photo_count"])
 
-        # Fetch all asset IDs in this group (cap at 500 for safe bulk tagging) + first 6 preview items
+        # Index-backed captured_at_utc range scan (avoids full-table scan per group!)
+        day_start = f"{day}T00:00:00"
+        day_end = f"{day}T23:59:59.999999Z"
         member_rows = conn.execute(
             """
             SELECT a.id, a.filename, a.rel_path, a.captured_at_utc, a.media_type, a.ext
@@ -1771,14 +1774,15 @@ def list_untagged_groups(
               AND a.primary_asset_id IS NULL
               AND r.asset_id IS NULL
               AND (m.gps_lat IS NULL OR m.gps_lon IS NULL)
-              AND substr(a.captured_at_utc, 1, 10) = ?
+              AND a.captured_at_utc >= ?
+              AND a.captured_at_utc <= ?
               AND a.library_id = ?
               AND COALESCE(a.dir_path, '') = ?
               AND COALESCE(NULLIF(TRIM(m.camera_model), ''), 'Unknown Camera') = ?
             ORDER BY a.captured_at_utc ASC
             LIMIT 500
             """,
-            (day, lib_id, dir_p, cam),
+            (day_start, day_end, lib_id, dir_p, cam),
         ).fetchall()
 
         member_ids = [int(mr["id"]) for mr in member_rows]
@@ -1794,7 +1798,8 @@ def list_untagged_groups(
             for mr in member_rows[:6]
         ]
 
-        # Run fast local recommendation on representative middle shot (temporal + folder + clue + visual)
+        # Run fast SQL signals first (temporal_sync + folder_sibling + clue_match); only invoke
+        # heavier 512-d visual similarity when fast signals don't already hit >= 0.75 (up to 4/page)
         rep_id = member_ids[len(member_ids) // 2] if member_ids else None
         top_rec = None
         recommendations: list[dict[str, Any]] = []
@@ -1805,10 +1810,22 @@ def list_untagged_groups(
                 geonames_db_path=geonames_db_path,
                 window_hours=window_hours,
                 clock_offset_minutes=clock_offset_minutes,
-                include_visual=True,
+                include_visual=False,
             )
             recommendations = rec_res["recommendations"]
             top_rec = recommendations[0] if recommendations else None
+            if (top_rec is None or top_rec["confidence"] < 0.75) and visual_fallbacks_used < 4:
+                visual_fallbacks_used += 1
+                rec_res_vis = recommend_gps_for_assets(
+                    conn,
+                    asset_ids=[rep_id],
+                    geonames_db_path=geonames_db_path,
+                    window_hours=window_hours,
+                    clock_offset_minutes=clock_offset_minutes,
+                    include_visual=True,
+                )
+                recommendations = rec_res_vis["recommendations"]
+                top_rec = recommendations[0] if recommendations else None
 
         group_key = f"{day}|{lib_id}|{dir_p}|{cam}"
         groups_out.append(
