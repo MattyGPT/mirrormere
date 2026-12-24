@@ -13,6 +13,7 @@ import {
   HardDrive,
   Layers,
   Loader2,
+  MapPin,
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
@@ -45,6 +46,7 @@ export interface FoldersViewProps {
   onBulkExportXmp?: (assetIds: number[]) => void;
   onBulkRetag?: (assetIds: number[]) => Promise<void> | void;
   onShareAssets?: (assetIds: number[], title?: string) => void;
+  onSetLocation?: (assets: AssetSummary[]) => void;
   onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
   onCompareAssets?: (assets: AssetSummary[]) => void;
   refreshSignal?: number;
@@ -207,6 +209,7 @@ export function FoldersView({
   onBulkExportXmp,
   onBulkRetag,
   onShareAssets,
+  onSetLocation,
   onOpenCloudApproval,
   onCompareAssets,
   refreshSignal = 0,
@@ -1531,6 +1534,23 @@ export function FoldersView({
               >
                 <Sparkles className="w-3 h-3" />
                 <span>Pick Best Shot</span>
+              </button>
+            )}
+
+            {onSetLocation && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="bulk-geotag-btn"
+                onClick={() => {
+                  const chosen = assets.filter((a) => selectedIds.has(a.id));
+                  if (chosen.length > 0) onSetLocation(chosen);
+                }}
+                title="Set or recommend GPS location for selected photos"
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <MapPin className="w-3 h-3 text-[var(--mm-accent)]" />
+                <span>Set Location</span>
               </button>
             )}
 

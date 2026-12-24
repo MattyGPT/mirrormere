@@ -172,6 +172,111 @@ def reverse_geocode(conn: sqlite3.Connection, lat: float, lon: float) -> GeoMatc
     )
 
 
+def search_places(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    limit: int = 12,
+) -> list[GeoMatch]:
+    """Offline forward search for cities, towns, and landmarks in geonames.db."""
+    cleaned = query.strip()
+    if len(cleaned) < 2:
+        return []
+    safe_limit = max(1, min(50, int(limit)))
+
+    # Support queries like "Pittsburgh, PA" or "Wexford Pennsylvania" by splitting on comma first
+    parts = [p.strip() for p in cleaned.split(",") if p.strip()]
+    primary = parts[0]
+    secondary = parts[1].lower() if len(parts) > 1 else None
+
+    primary_lower = primary.lower()
+    prefix_pat = f"{primary}%"
+    substr_pat = f"%{primary}%"
+
+    rows = conn.execute(
+        """
+        SELECT
+            p.geoname_id,
+            p.name,
+            p.lat,
+            p.lon,
+            p.feature_class,
+            p.feature_code,
+            p.population,
+            c.iso_alpha2 AS country_code,
+            c.name AS country_name,
+            a1.name AS admin1_name,
+            a2.name AS admin2_name
+        FROM places p
+        JOIN countries c    ON c.iso_alpha2 = p.country_code
+        LEFT JOIN admin1 a1 ON a1.code = p.country_code || '.' || p.admin1_code
+        LEFT JOIN admin2 a2 ON a2.code = p.country_code || '.' || p.admin1_code || '.' || p.admin2_code
+        WHERE p.name LIKE ? COLLATE NOCASE
+           OR p.name LIKE ? COLLATE NOCASE
+        ORDER BY
+            CASE
+                WHEN lower(p.name) = ? THEN 0
+                WHEN p.name LIKE ? COLLATE NOCASE THEN 1
+                ELSE 2
+            END ASC,
+            COALESCE(p.population, 0) DESC,
+            p.geoname_id ASC
+        LIMIT ?
+        """,
+        (prefix_pat, substr_pat, primary_lower, prefix_pat, safe_limit * 4),
+    ).fetchall()
+
+    results: list[GeoMatch] = []
+    seen_keys: set[tuple[str, str | None, str]] = set()
+    for row in rows:
+        name = str(row["name"])
+        country_name = str(row["country_name"])
+        admin1_name = str(row["admin1_name"]) if row["admin1_name"] else None
+        admin2_name = str(row["admin2_name"]) if row["admin2_name"] else None
+        country_code = str(row["country_code"])
+
+        if secondary:
+            haystack = " ".join(
+                s.lower()
+                for s in (country_name, country_code, admin1_name or "", admin2_name or "")
+                if s
+            )
+            if secondary not in haystack:
+                continue
+
+        is_locality = (
+            row["feature_code"] == "PPLX"
+            or row["feature_class"] in _LOCALITY_FEATURE_CLASSES
+        )
+        city_name = admin2_name if is_locality and admin2_name else (None if is_locality else name)
+        landmark = name if is_locality else None
+        display_path = _build_display_path(country_name, admin1_name, city_name, landmark)
+        dedupe_key = (name.lower(), (admin1_name or "").lower(), country_code.lower())
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+
+        results.append(
+            GeoMatch(
+                geoname_id=int(row["geoname_id"]),
+                country_code=country_code,
+                country_name=country_name,
+                admin1_name=admin1_name,
+                admin2_name=admin2_name,
+                city_name=city_name,
+                neighborhood_or_landmark=landmark,
+                display_path=display_path,
+                resolved_lat=float(row["lat"]),
+                resolved_lon=float(row["lon"]),
+                distance_km=0.0,
+            )
+        )
+        if len(results) >= safe_limit:
+            break
+
+    return results
+
+
 def get_geonames_status(geonames_db_path: Path) -> GeoNamesStatusResponse:
     """Inspect an offline geonames.db file and return installation and landmark status."""
     path_str = str(geonames_db_path)

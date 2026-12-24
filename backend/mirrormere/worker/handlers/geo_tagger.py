@@ -1,0 +1,2113 @@
+"""GPS Tagging, Place/POI Search, Safe ExifTool Writer, Multi-Signal AI Recommender & Cloud Geolocation."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import math
+import re
+import shutil
+import sqlite3
+import subprocess
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+
+from mirrormere.config import BootstrapConfig
+from mirrormere.db.connection import Database
+from mirrormere.db.geonames import (
+    GeoMatch,
+    _build_display_path,
+    haversine_km,
+    reverse_geocode,
+    search_places,
+)
+from mirrormere.db.queries import assets as assets_q
+from mirrormere.db.queries import edits_cloud as edits_q
+from mirrormere.db.queries import map_ocr as map_ocr_q
+from mirrormere.db.queries import settings as settings_q
+from mirrormere.db.queries import visual_search as visual_q
+from mirrormere.secrets import GEMINI_API_KEY_NAME, OPENAI_COMPAT_API_KEY_NAME, get_secret
+from mirrormere.worker.handlers.cloud_gemini import (
+    build_cloud_transport,
+    load_stripped_proxy_bytes,
+)
+
+RawExifMode = Literal["sidecar_xmp", "in_place"]
+
+RAW_EXTENSIONS = frozenset(
+    {
+        ".arw",
+        ".cr2",
+        ".cr3",
+        ".nef",
+        ".nrw",
+        ".dng",
+        ".raf",
+        ".orf",
+        ".rw2",
+        ".pef",
+        ".srw",
+        ".sr2",
+        ".srf",
+        ".iiq",
+        ".3fr",
+        ".x3f",
+    }
+)
+
+VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".m4v", ".3gp"})
+
+RECENT_LOCATIONS_SETTING_KEY = "geo_recent_locations_json"
+MAX_RECENT_LOCATIONS = 12
+
+_HTTP_USER_AGENT = "Mirrormere/1.0 (Local-First Photo Studio)"
+_PLACE_STOPWORDS = frozenset(
+    {
+        "photos",
+        "photo",
+        "images",
+        "image",
+        "camera",
+        "uploads",
+        "random",
+        "misc",
+        "trip",
+        "vacation",
+        "holiday",
+        "season",
+        "summer",
+        "winter",
+        "spring",
+        "fall",
+        "autumn",
+        "weekend",
+        "family",
+        "friends",
+        "birthday",
+        "christmas",
+        "thanksgiving",
+        "easter",
+        "halloween",
+        "new",
+        "year",
+        "business",
+        "travel",
+        "work",
+        "school",
+        "church",
+        "party",
+        "dinner",
+        "lunch",
+        "ceremony",
+        "grad",
+        "graduation",
+        "wedding",
+        "concert",
+        "game",
+        "day",
+        "night",
+        "home",
+        "house",
+        "indoor",
+        "outdoor",
+        "portrait",
+        "selfie",
+        "group",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "oct",
+        "nov",
+        "dec",
+    }
+)
+
+
+def _open_geonames_ro(geonames_db_path: Path | None) -> sqlite3.Connection | None:
+    if geonames_db_path is None or not geonames_db_path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{geonames_db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except sqlite3.Error:
+        return None
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _fmt_iso_utc(dt: datetime) -> str:
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _clean_place_label(parts: list[str | None]) -> str:
+    out: list[str] = []
+    for p in parts:
+        if not p:
+            continue
+        cleaned = p.strip()
+        if cleaned and (not out or out[-1].lower() != cleaned.lower()):
+            out.append(cleaned)
+    return ", ".join(out)
+
+
+def is_raw_path(path: Path | str) -> bool:
+    return Path(path).suffix.lower() in RAW_EXTENSIONS
+
+
+# ---------------------------------------------------------------------------
+# 1. Forward Place / Address / POI Search & Reverse Geocode
+# ---------------------------------------------------------------------------
+
+
+def _search_photon(
+    query: str,
+    *,
+    limit: int = 8,
+    bias_lat: float | None = None,
+    bias_lon: float | None = None,
+    http_client: httpx.Client | None = None,
+) -> list[dict[str, Any]]:
+    params: dict[str, Any] = {"q": query, "limit": max(1, min(20, limit)), "lang": "en"}
+    if bias_lat is not None and bias_lon is not None:
+        params["lat"] = f"{bias_lat:.5f}"
+        params["lon"] = f"{bias_lon:.5f}"
+
+    close_client = http_client is None
+    client = http_client or httpx.Client(
+        timeout=3.5,
+        headers={"User-Agent": _HTTP_USER_AGENT},
+        follow_redirects=True,
+    )
+    try:
+        resp = client.get("https://photon.komoot.io/api/", params=params)
+        resp.raise_for_status()
+        data = resp.json()
+    finally:
+        if close_client:
+            client.close()
+
+    results: list[dict[str, Any]] = []
+    for feat in data.get("features") or []:
+        coords = (feat.get("geometry") or {}).get("coordinates") or []
+        if len(coords) < 2:
+            continue
+        lon_val = float(coords[0])
+        lat_val = float(coords[1])
+        props = feat.get("properties") or {}
+        name = str(props.get("name") or "").strip()
+        street = str(props.get("street") or "").strip()
+        housenumber = str(props.get("housenumber") or "").strip()
+        city = str(props.get("city") or props.get("town") or props.get("village") or "").strip()
+        state = str(props.get("state") or "").strip()
+        country = str(props.get("country") or "").strip()
+        country_code = str(props.get("countrycode") or "").strip().upper() or None
+        osm_val = str(props.get("osm_value") or props.get("osm_key") or "").strip() or None
+
+        street_line = f"{housenumber} {street}".strip() if street else ""
+        short_name = name or street_line or city or state or country
+        if not short_name:
+            continue
+        subtitle_parts = [
+            street_line if street_line and street_line.lower() != short_name.lower() else None,
+            city if city and city.lower() != short_name.lower() else None,
+            state if state and state.lower() != short_name.lower() else None,
+            country if country and country.lower() != short_name.lower() else None,
+        ]
+        subtitle = _clean_place_label(subtitle_parts)
+        display_name = f"{short_name}, {subtitle}" if subtitle else short_name
+        results.append(
+            {
+                "display_name": display_name,
+                "short_name": short_name,
+                "subtitle": subtitle,
+                "lat": round(lat_val, 6),
+                "lon": round(lon_val, 6),
+                "country_code": country_code,
+                "country_name": country or None,
+                "admin1_name": state or None,
+                "city_name": city or None,
+                "landmark_name": name if name and name.lower() != city.lower() else None,
+                "category": osm_val,
+                "source": "photon",
+            }
+        )
+    return results
+
+
+def _search_nominatim(
+    query: str,
+    *,
+    limit: int = 8,
+    http_client: httpx.Client | None = None,
+) -> list[dict[str, Any]]:
+    params = {
+        "q": query,
+        "format": "jsonv2",
+        "addressdetails": 1,
+        "limit": max(1, min(15, limit)),
+    }
+    close_client = http_client is None
+    client = http_client or httpx.Client(
+        timeout=4.0,
+        headers={"User-Agent": _HTTP_USER_AGENT},
+        follow_redirects=True,
+    )
+    try:
+        resp = client.get("https://nominatim.openstreetmap.org/search", params=params)
+        resp.raise_for_status()
+        rows = resp.json()
+    finally:
+        if close_client:
+            client.close()
+
+    results: list[dict[str, Any]] = []
+    for item in rows if isinstance(rows, list) else []:
+        try:
+            lat_val = float(item["lat"])
+            lon_val = float(item["lon"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        addr = item.get("address") or {}
+        name = str(item.get("name") or "").strip()
+        city = str(
+            addr.get("city")
+            or addr.get("town")
+            or addr.get("village")
+            or addr.get("municipality")
+            or ""
+        ).strip()
+        state = str(addr.get("state") or addr.get("region") or "").strip()
+        country = str(addr.get("country") or "").strip()
+        country_code = str(addr.get("country_code") or "").strip().upper() or None
+        display_raw = str(item.get("display_name") or "").strip()
+        short_name = name or (display_raw.split(",")[0].strip() if display_raw else city or country)
+        subtitle = _clean_place_label(
+            [
+                city if city and city.lower() != short_name.lower() else None,
+                state if state and state.lower() != short_name.lower() else None,
+                country if country and country.lower() != short_name.lower() else None,
+            ]
+        )
+        results.append(
+            {
+                "display_name": display_raw or f"{short_name}, {subtitle}".strip(", "),
+                "short_name": short_name,
+                "subtitle": subtitle,
+                "lat": round(lat_val, 6),
+                "lon": round(lon_val, 6),
+                "country_code": country_code,
+                "country_name": country or None,
+                "admin1_name": state or None,
+                "city_name": city or None,
+                "landmark_name": name if name and name.lower() != city.lower() else None,
+                "category": str(item.get("type") or item.get("class") or "").strip() or None,
+                "source": "nominatim",
+            }
+        )
+    return results
+
+
+def search_locations(
+    query: str,
+    *,
+    geonames_db_path: Path | None,
+    limit: int = 10,
+    allow_online: bool = True,
+    bias_lat: float | None = None,
+    bias_lon: float | None = None,
+    http_client: httpx.Client | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Search places/addresses/POIs using Photon + Nominatim (online) and offline GeoNames."""
+    cleaned = query.strip()
+    if len(cleaned) < 2:
+        return [], False
+
+    # Support direct coordinate paste like "40.4406, -79.9959"
+    coord_match = re.match(
+        r"^\s*(-?\d{1,2}(?:\.\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:\.\d+)?)\s*$",
+        cleaned,
+    )
+    if coord_match:
+        lat_v = float(coord_match.group(1))
+        lon_v = float(coord_match.group(2))
+        if -90.0 <= lat_v <= 90.0 and -180.0 <= lon_v <= 180.0:
+            rev = reverse_geocode_coords(
+                lat_v,
+                lon_v,
+                geonames_db_path=geonames_db_path,
+                allow_online=allow_online,
+                http_client=http_client,
+            )
+            return [
+                {
+                    "display_name": rev["display_path"] or f"{lat_v:.5f}, {lon_v:.5f}",
+                    "short_name": rev["place_name"] or f"{lat_v:.5f}, {lon_v:.5f}",
+                    "subtitle": f"{lat_v:.5f}, {lon_v:.5f}",
+                    "lat": round(lat_v, 6),
+                    "lon": round(lon_v, 6),
+                    "country_code": rev["country_code"],
+                    "country_name": rev["country_name"],
+                    "admin1_name": rev["admin1_name"],
+                    "city_name": rev["city_name"],
+                    "landmark_name": rev["neighborhood_or_landmark"],
+                    "category": "coordinates",
+                    "source": rev["source"],
+                }
+            ], False
+
+    online_used = False
+    online_results: list[dict[str, Any]] = []
+    if allow_online:
+        try:
+            online_results = _search_photon(
+                cleaned,
+                limit=limit,
+                bias_lat=bias_lat,
+                bias_lon=bias_lon,
+                http_client=http_client,
+            )
+            online_used = True
+        except Exception:
+            try:
+                online_results = _search_nominatim(
+                    cleaned,
+                    limit=limit,
+                    http_client=http_client,
+                )
+                online_used = True
+            except Exception:
+                online_results = []
+
+    offline_results: list[dict[str, Any]] = []
+    gconn = _open_geonames_ro(geonames_db_path)
+    if gconn is not None:
+        try:
+            for match in search_places(gconn, cleaned, limit=limit):
+                short = match.neighborhood_or_landmark or match.city_name or match.country_name
+                subtitle = _clean_place_label(
+                    [
+                        match.city_name if match.neighborhood_or_landmark else None,
+                        match.admin1_name,
+                        match.country_name,
+                    ]
+                )
+                offline_results.append(
+                    {
+                        "display_name": match.display_path,
+                        "short_name": short,
+                        "subtitle": subtitle,
+                        "lat": round(match.resolved_lat, 6),
+                        "lon": round(match.resolved_lon, 6),
+                        "country_code": match.country_code,
+                        "country_name": match.country_name,
+                        "admin1_name": match.admin1_name,
+                        "city_name": match.city_name,
+                        "landmark_name": match.neighborhood_or_landmark,
+                        "category": "landmark" if match.neighborhood_or_landmark else "city",
+                        "source": "geonames",
+                    }
+                )
+        finally:
+            gconn.close()
+
+    # Merge & deduplicate close hits (~200m + same short_name)
+    merged: list[dict[str, Any]] = []
+    for item in [*online_results, *offline_results]:
+        is_dup = False
+        for existing in merged:
+            if (
+                existing["short_name"].lower() == item["short_name"].lower()
+                and haversine_km(existing["lat"], existing["lon"], item["lat"], item["lon"]) < 1.5
+            ):
+                is_dup = True
+                break
+        if not is_dup:
+            merged.append(item)
+        if len(merged) >= limit:
+            break
+
+    return merged, online_used
+
+
+def reverse_geocode_coords(
+    lat: float,
+    lon: float,
+    *,
+    geonames_db_path: Path | None,
+    allow_online: bool = False,
+    http_client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Reverse geocode (lat, lon) via offline geonames.db, optionally enriched by Nominatim."""
+    geo_match: GeoMatch | None = None
+    gconn = _open_geonames_ro(geonames_db_path)
+    if gconn is not None:
+        try:
+            geo_match = reverse_geocode(gconn, lat, lon)
+        finally:
+            gconn.close()
+
+    result: dict[str, Any] = {
+        "lat": round(lat, 6),
+        "lon": round(lon, 6),
+        "geoname_id": geo_match.geoname_id if geo_match else None,
+        "country_code": geo_match.country_code if geo_match else None,
+        "country_name": geo_match.country_name if geo_match else None,
+        "admin1_name": geo_match.admin1_name if geo_match else None,
+        "admin2_name": geo_match.admin2_name if geo_match else None,
+        "city_name": geo_match.city_name if geo_match else None,
+        "neighborhood_or_landmark": geo_match.neighborhood_or_landmark if geo_match else None,
+        "display_path": (
+            geo_match.display_path if geo_match else f"{lat:.5f}, {lon:.5f}"
+        ),
+        "place_name": (
+            (geo_match.neighborhood_or_landmark or geo_match.city_name or geo_match.country_name)
+            if geo_match
+            else f"{lat:.5f}, {lon:.5f}"
+        ),
+        "distance_km": geo_match.distance_km if geo_match else None,
+        "source": "geonames" if geo_match else "coordinates",
+    }
+
+    if allow_online:
+        close_client = http_client is None
+        client = http_client or httpx.Client(
+            timeout=3.0,
+            headers={"User-Agent": _HTTP_USER_AGENT},
+            follow_redirects=True,
+        )
+        try:
+            resp = client.get(
+                "https://nominatim.openstreetmap.org/reverse",
+                params={"lat": f"{lat:.6f}", "lon": f"{lon:.6f}", "format": "jsonv2"},
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                addr = payload.get("address") or {}
+                name = str(payload.get("name") or "").strip()
+                road = str(addr.get("road") or "").strip()
+                suburb = str(addr.get("suburb") or addr.get("neighbourhood") or "").strip()
+                city = str(
+                    addr.get("city")
+                    or addr.get("town")
+                    or addr.get("village")
+                    or addr.get("municipality")
+                    or result["city_name"]
+                    or ""
+                ).strip()
+                state = str(addr.get("state") or result["admin1_name"] or "").strip()
+                country = str(addr.get("country") or result["country_name"] or "").strip()
+                cc = str(addr.get("country_code") or result["country_code"] or "").strip().upper()
+                landmark = name or suburb or road or result["neighborhood_or_landmark"]
+                result["country_code"] = cc or result["country_code"]
+                result["country_name"] = country or result["country_name"]
+                result["admin1_name"] = state or result["admin1_name"]
+                result["city_name"] = city or result["city_name"]
+                result["neighborhood_or_landmark"] = landmark or result["neighborhood_or_landmark"]
+                result["display_path"] = (
+                    _build_display_path(
+                        result["country_name"],
+                        result["admin1_name"],
+                        result["city_name"],
+                        result["neighborhood_or_landmark"],
+                    )
+                    or result["display_path"]
+                )
+                result["place_name"] = (
+                    result["neighborhood_or_landmark"]
+                    or result["city_name"]
+                    or result["country_name"]
+                    or result["place_name"]
+                )
+                result["source"] = "nominatim"
+        except Exception:
+            pass
+        finally:
+            if close_client:
+                client.close()
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 2. Safe ExifTool GPS Writer & Atomic Catalog Tagging
+# ---------------------------------------------------------------------------
+
+
+def write_gps_exif(
+    source_path: Path,
+    *,
+    lat: float | None,
+    lon: float | None,
+    altitude: float | None = None,
+    raw_mode: RawExifMode = "sidecar_xmp",
+    clear: bool = False,
+) -> dict[str, Any]:
+    """Write or clear GPS EXIF metadata via ExifTool, preserving mtime (-P).
+
+    Returns dict with keys: target_path, wrote_sidecar, modified_in_place, file_size, mtime_ns, sha256.
+    """
+    exiftool_bin = shutil.which("exiftool")
+    if not exiftool_bin:
+        raise RuntimeError("exiftool is not installed on this system")
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Source file not found: {source_path}")
+
+    ext = source_path.suffix.lower()
+    is_raw = ext in RAW_EXTENSIONS
+    is_video = ext in VIDEO_EXTENSIONS
+    use_sidecar = is_raw and raw_mode == "sidecar_xmp"
+
+    tag_args: list[str] = []
+    if clear:
+        tag_args.extend(
+            [
+                "-GPSLatitude=",
+                "-GPSLatitudeRef=",
+                "-GPSLongitude=",
+                "-GPSLongitudeRef=",
+                "-GPSAltitude=",
+                "-GPSAltitudeRef=",
+            ]
+        )
+        if is_video:
+            tag_args.extend(["-Keys:GPSCoordinates=", "-UserData:GPSCoordinates="])
+    else:
+        assert lat is not None and lon is not None
+        lat_ref = "N" if lat >= 0 else "S"
+        lon_ref = "E" if lon >= 0 else "W"
+        tag_args.extend(
+            [
+                "-n",
+                f"-GPSLatitude={abs(lat):.7f}",
+                f"-GPSLatitudeRef={lat_ref}",
+                f"-GPSLongitude={abs(lon):.7f}",
+                f"-GPSLongitudeRef={lon_ref}",
+            ]
+        )
+        if altitude is not None:
+            tag_args.extend(
+                [
+                    f"-GPSAltitude={abs(altitude):.2f}",
+                    f"-GPSAltitudeRef={1 if altitude < 0 else 0}",
+                ]
+            )
+        if is_video:
+            alt_val = altitude if altitude is not None else 0.0
+            tag_args.extend(
+                [
+                    f"-Keys:GPSCoordinates={lat:.7f} {lon:.7f} {alt_val:.2f}",
+                    f"-UserData:GPSCoordinates={lat:.7f} {lon:.7f} {alt_val:.2f}",
+                ]
+            )
+
+    if use_sidecar:
+        sidecar_path = source_path.with_suffix(".xmp")
+        if sidecar_path.exists():
+            cmd = [exiftool_bin, "-overwrite_original_in_place", "-P", *tag_args, str(sidecar_path)]
+        else:
+            cmd = [exiftool_bin, "-P", *tag_args, "-o", str(sidecar_path), str(source_path)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"ExifTool sidecar write failed for {source_path.name}: {err}")
+        return {
+            "target_path": str(sidecar_path),
+            "wrote_sidecar": True,
+            "modified_in_place": False,
+            "file_size": None,
+            "mtime_ns": None,
+            "sha256": None,
+        }
+
+    cmd = [exiftool_bin, "-overwrite_original_in_place", "-P", *tag_args, str(source_path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"ExifTool EXIF write failed for {source_path.name}: {err}")
+
+    st = source_path.stat()
+    return {
+        "target_path": str(source_path),
+        "wrote_sidecar": False,
+        "modified_in_place": True,
+        "file_size": int(st.st_size),
+        "mtime_ns": int(st.st_mtime_ns),
+        "sha256": _sha256_file(source_path),
+    }
+
+
+def _record_recent_location(
+    conn: sqlite3.Connection,
+    *,
+    label: str,
+    display_path: str,
+    lat: float,
+    lon: float,
+    country_code: str | None = None,
+    city_name: str | None = None,
+) -> None:
+    raw = settings_q.get_setting(conn, RECENT_LOCATIONS_SETTING_KEY, "[]") or "[]"
+    try:
+        items = json.loads(raw)
+        if not isinstance(items, list):
+            items = []
+    except json.JSONDecodeError:
+        items = []
+
+    new_entry = {
+        "label": label,
+        "display_path": display_path,
+        "lat": round(lat, 6),
+        "lon": round(lon, 6),
+        "country_code": country_code,
+        "city_name": city_name,
+        "used_at": _fmt_iso_utc(datetime.now(UTC)),
+    }
+    filtered = [
+        item
+        for item in items
+        if isinstance(item, dict)
+        and (
+            haversine_km(
+                float(item.get("lat", 0.0)),
+                float(item.get("lon", 0.0)),
+                lat,
+                lon,
+            )
+            > 0.15
+            or str(item.get("label", "")).lower() != label.lower()
+        )
+    ]
+    updated = [new_entry, *filtered][:MAX_RECENT_LOCATIONS]
+    conn.execute(
+        """
+        INSERT INTO app_settings (key, value_json, updated_at)
+        VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value_json = excluded.value_json,
+            updated_at = excluded.updated_at
+        """,
+        (RECENT_LOCATIONS_SETTING_KEY, json.dumps(updated)),
+    )
+
+
+def list_recent_locations(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    raw = settings_q.get_setting(conn, RECENT_LOCATIONS_SETTING_KEY, "[]") or "[]"
+    try:
+        items = json.loads(raw)
+        if isinstance(items, list):
+            return [item for item in items if isinstance(item, dict)]
+    except json.JSONDecodeError:
+        pass
+    return []
+
+
+def apply_gps_to_assets(
+    db: Database,
+    *,
+    asset_ids: list[int],
+    lat: float,
+    lon: float,
+    altitude: float | None = None,
+    place_name: str | None = None,
+    write_exif: bool = True,
+    raw_mode: RawExifMode = "sidecar_xmp",
+    geonames_db_path: Path | None = None,
+    exif_writer_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Assign GPS coordinates to one or more assets (catalog + R-Tree + FTS5 + ExifTool EXIF/XMP)."""
+    unique_ids = list(dict.fromkeys(int(aid) for aid in asset_ids))
+    if not unique_ids:
+        return {
+            "tagged_count": 0,
+            "exif_written_count": 0,
+            "sidecar_written_count": 0,
+            "failed_count": 0,
+            "display_path": f"{lat:.5f}, {lon:.5f}",
+            "results": [],
+        }
+
+    # Resolve location hierarchy once from offline geonames.db
+    rev = reverse_geocode_coords(lat, lon, geonames_db_path=geonames_db_path, allow_online=False)
+    explicit_place = (place_name or "").strip() or None
+    landmark = explicit_place or rev["neighborhood_or_landmark"]
+    city_name = rev["city_name"]
+    if explicit_place and city_name and explicit_place.lower() == city_name.lower():
+        landmark = None
+    display_path = (
+        _build_display_path(rev["country_name"], rev["admin1_name"], city_name, landmark)
+        or explicit_place
+        or f"{lat:.5f}, {lon:.5f}"
+    )
+    recent_label = explicit_place or landmark or city_name or display_path
+
+    writer = exif_writer_fn or write_gps_exif
+
+    ph = ",".join("?" for _ in unique_ids)
+    with db.read_conn() as rconn:
+        rows = rconn.execute(
+            f"""
+            SELECT a.id, a.library_id, a.rel_path, a.filename, l.root_path
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.id IN ({ph}) AND a.status != 'ignored'
+            """,
+            unique_ids,
+        ).fetchall()
+    row_by_id = {int(r["id"]): dict(r) for r in rows}
+
+    tagged_count = 0
+    exif_written_count = 0
+    sidecar_written_count = 0
+    failed_count = 0
+    results: list[dict[str, Any]] = []
+    db_updates: list[tuple[int, dict[str, Any] | None]] = []
+
+    for aid in unique_ids:
+        row = row_by_id.get(aid)
+        if row is None:
+            failed_count += 1
+            results.append(
+                {
+                    "asset_id": aid,
+                    "status": "failed",
+                    "exif_written": False,
+                    "wrote_sidecar": False,
+                    "error": f"Asset {aid} not found",
+                }
+            )
+            continue
+
+        lib_root = Path(str(row["root_path"])).resolve()
+        source_path = (lib_root / str(row["rel_path"])).resolve()
+        if not source_path.is_relative_to(lib_root):
+            failed_count += 1
+            results.append(
+                {
+                    "asset_id": aid,
+                    "status": "failed",
+                    "exif_written": False,
+                    "wrote_sidecar": False,
+                    "error": "Asset path escapes library root",
+                }
+            )
+            continue
+
+        write_info: dict[str, Any] | None = None
+        exif_err: str | None = None
+        if write_exif:
+            try:
+                write_info = writer(
+                    source_path,
+                    lat=lat,
+                    lon=lon,
+                    altitude=altitude,
+                    raw_mode=raw_mode,
+                    clear=False,
+                )
+            except Exception as exc:
+                exif_err = str(exc)
+
+        if exif_err is not None:
+            failed_count += 1
+            results.append(
+                {
+                    "asset_id": aid,
+                    "status": "failed",
+                    "exif_written": False,
+                    "wrote_sidecar": False,
+                    "error": exif_err,
+                }
+            )
+            continue
+
+        db_updates.append((aid, write_info))
+        tagged_count += 1
+        wrote_sidecar = bool(write_info and write_info.get("wrote_sidecar"))
+        exif_written = bool(write_info is not None)
+        if exif_written:
+            exif_written_count += 1
+        if wrote_sidecar:
+            sidecar_written_count += 1
+        results.append(
+            {
+                "asset_id": aid,
+                "status": "tagged",
+                "exif_written": exif_written,
+                "wrote_sidecar": wrote_sidecar,
+                "target_path": write_info.get("target_path") if write_info else None,
+                "error": None,
+            }
+        )
+
+    if db_updates:
+        with db.write_tx() as wconn:
+            for aid, write_info in db_updates:
+                if write_info and write_info.get("modified_in_place"):
+                    wconn.execute(
+                        """
+                        UPDATE assets
+                        SET file_size = ?,
+                            mtime_ns = ?,
+                            sha256 = ?,
+                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        WHERE id = ?
+                        """,
+                        (
+                            int(write_info["file_size"]),
+                            int(write_info["mtime_ns"]),
+                            str(write_info["sha256"]),
+                            aid,
+                        ),
+                    )
+                wconn.execute(
+                    """
+                    INSERT INTO asset_metadata (
+                        asset_id, gps_lat, gps_lon, raw_exif_json, extractor_version, extracted_at
+                    )
+                    VALUES (?, ?, ?, '{}', 'geo_tagger', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                    ON CONFLICT(asset_id) DO UPDATE SET
+                        gps_lat = excluded.gps_lat,
+                        gps_lon = excluded.gps_lon
+                    """,
+                    (aid, float(lat), float(lon)),
+                )
+                map_ocr_q.upsert_asset_gps_rtree(wconn, aid, lat, lon)
+                wconn.execute(
+                    """
+                    INSERT INTO asset_locations (
+                        asset_id, geoname_id,
+                        country_code, country_name, admin1_name, admin2_name,
+                        city_name, neighborhood_or_landmark, display_path,
+                        resolved_lat, resolved_lon, distance_km,
+                        source, confidence, is_user_locked, updated_at
+                    )
+                    VALUES (
+                        ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?,
+                        ?, ?, ?,
+                        'user_override', 1.0, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    )
+                    ON CONFLICT(asset_id) DO UPDATE SET
+                        geoname_id = excluded.geoname_id,
+                        country_code = excluded.country_code,
+                        country_name = excluded.country_name,
+                        admin1_name = excluded.admin1_name,
+                        admin2_name = excluded.admin2_name,
+                        city_name = excluded.city_name,
+                        neighborhood_or_landmark = excluded.neighborhood_or_landmark,
+                        display_path = excluded.display_path,
+                        resolved_lat = excluded.resolved_lat,
+                        resolved_lon = excluded.resolved_lon,
+                        distance_km = excluded.distance_km,
+                        source = 'user_override',
+                        confidence = 1.0,
+                        is_user_locked = 1,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        aid,
+                        rev["geoname_id"],
+                        rev["country_code"],
+                        rev["country_name"],
+                        rev["admin1_name"],
+                        rev["admin2_name"],
+                        city_name,
+                        landmark,
+                        display_path,
+                        float(lat),
+                        float(lon),
+                        rev["distance_km"],
+                    ),
+                )
+                assets_q.sync_asset_search_doc(wconn, aid)
+
+            _record_recent_location(
+                wconn,
+                label=recent_label,
+                display_path=display_path,
+                lat=lat,
+                lon=lon,
+                country_code=rev["country_code"],
+                city_name=city_name,
+            )
+
+    return {
+        "tagged_count": tagged_count,
+        "exif_written_count": exif_written_count,
+        "sidecar_written_count": sidecar_written_count,
+        "failed_count": failed_count,
+        "display_path": display_path,
+        "lat": round(lat, 6),
+        "lon": round(lon, 6),
+        "results": results,
+    }
+
+
+def clear_gps_from_assets(
+    db: Database,
+    *,
+    asset_ids: list[int],
+    write_exif: bool = True,
+    raw_mode: RawExifMode = "sidecar_xmp",
+    exif_writer_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Remove GPS tags from catalog (and optionally from file EXIF/XMP)."""
+    unique_ids = list(dict.fromkeys(int(aid) for aid in asset_ids))
+    if not unique_ids:
+        return {"cleared_count": 0, "failed_count": 0}
+
+    writer = exif_writer_fn or write_gps_exif
+    ph = ",".join("?" for _ in unique_ids)
+    with db.read_conn() as rconn:
+        rows = rconn.execute(
+            f"""
+            SELECT a.id, a.rel_path, l.root_path
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.id IN ({ph}) AND a.status != 'ignored'
+            """,
+            unique_ids,
+        ).fetchall()
+
+    cleared_updates: list[tuple[int, dict[str, Any] | None]] = []
+    failed_count = 0
+    for r in rows:
+        aid = int(r["id"])
+        lib_root = Path(str(r["root_path"])).resolve()
+        source_path = (lib_root / str(r["rel_path"])).resolve()
+        if not source_path.is_relative_to(lib_root):
+            failed_count += 1
+            continue
+        write_info: dict[str, Any] | None = None
+        if write_exif and source_path.is_file():
+            try:
+                write_info = writer(
+                    source_path,
+                    lat=None,
+                    lon=None,
+                    raw_mode=raw_mode,
+                    clear=True,
+                )
+            except Exception:
+                failed_count += 1
+                continue
+        cleared_updates.append((aid, write_info))
+
+    if cleared_updates:
+        with db.write_tx() as wconn:
+            for aid, write_info in cleared_updates:
+                if write_info and write_info.get("modified_in_place"):
+                    wconn.execute(
+                        """
+                        UPDATE assets
+                        SET file_size = ?, mtime_ns = ?, sha256 = ?,
+                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        WHERE id = ?
+                        """,
+                        (
+                            int(write_info["file_size"]),
+                            int(write_info["mtime_ns"]),
+                            str(write_info["sha256"]),
+                            aid,
+                        ),
+                    )
+                wconn.execute(
+                    "UPDATE asset_metadata SET gps_lat = NULL, gps_lon = NULL WHERE asset_id = ?",
+                    (aid,),
+                )
+                map_ocr_q.delete_asset_gps_rtree(wconn, aid)
+                wconn.execute("DELETE FROM asset_locations WHERE asset_id = ?", (aid,))
+                assets_q.sync_asset_search_doc(wconn, aid)
+
+    return {"cleared_count": len(cleared_updates), "failed_count": failed_count}
+
+
+# ---------------------------------------------------------------------------
+# 3. Multi-Signal Local AI GPS Recommendation Engine
+# ---------------------------------------------------------------------------
+
+
+def _recommend_temporal_sync(
+    conn: sqlite3.Connection,
+    *,
+    asset_id: int,
+    captured_at_utc: str,
+    window_hours: float = 6.0,
+    clock_offset_minutes: int = 0,
+) -> dict[str, Any] | None:
+    """Match an untagged photo to GPS-tagged photos taken around the same time (e.g. Sony + Phone)."""
+    base_dt = _parse_iso_utc(captured_at_utc)
+    if base_dt is None:
+        return None
+    target_dt = base_dt + timedelta(minutes=int(clock_offset_minutes))
+    lo_iso = _fmt_iso_utc(target_dt - timedelta(hours=window_hours))
+    hi_iso = _fmt_iso_utc(target_dt + timedelta(hours=window_hours))
+
+    # Look for nearest GPS-tagged photo before and after target_dt
+    prev_row = conn.execute(
+        """
+        SELECT
+            a.id, a.filename, a.captured_at_utc,
+            r.min_lat AS lat, r.min_lon AS lon,
+            m.camera_make, m.camera_model,
+            l.display_path, l.city_name, l.neighborhood_or_landmark
+        FROM assets a
+        JOIN rtree_asset_gps r ON r.asset_id = a.id
+        LEFT JOIN asset_metadata m ON m.asset_id = a.id
+        LEFT JOIN asset_locations l ON l.asset_id = a.id
+        WHERE a.status = 'active'
+          AND a.primary_asset_id IS NULL
+          AND a.id != ?
+          AND a.captured_at_utc BETWEEN ? AND ?
+        ORDER BY a.captured_at_utc DESC
+        LIMIT 1
+        """,
+        (asset_id, lo_iso, _fmt_iso_utc(target_dt)),
+    ).fetchone()
+
+    next_row = conn.execute(
+        """
+        SELECT
+            a.id, a.filename, a.captured_at_utc,
+            r.min_lat AS lat, r.min_lon AS lon,
+            m.camera_make, m.camera_model,
+            l.display_path, l.city_name, l.neighborhood_or_landmark
+        FROM assets a
+        JOIN rtree_asset_gps r ON r.asset_id = a.id
+        LEFT JOIN asset_metadata m ON m.asset_id = a.id
+        LEFT JOIN asset_locations l ON l.asset_id = a.id
+        WHERE a.status = 'active'
+          AND a.primary_asset_id IS NULL
+          AND a.id != ?
+          AND a.captured_at_utc BETWEEN ? AND ?
+        ORDER BY a.captured_at_utc ASC
+        LIMIT 1
+        """,
+        (asset_id, _fmt_iso_utc(target_dt), hi_iso),
+    ).fetchone()
+
+    if prev_row is None and next_row is None:
+        return None
+
+    prev_dt = _parse_iso_utc(prev_row["captured_at_utc"]) if prev_row else None
+    next_dt = _parse_iso_utc(next_row["captured_at_utc"]) if next_row else None
+    prev_delta_s = abs((target_dt - prev_dt).total_seconds()) if prev_dt else math.inf
+    next_delta_s = abs((next_dt - target_dt).total_seconds()) if next_dt else math.inf
+
+    interpolated = False
+    if (
+        prev_row is not None
+        and next_row is not None
+        and prev_delta_s <= 1800
+        and next_delta_s <= 1800
+        and (prev_delta_s + next_delta_s) > 0
+        and haversine_km(
+            float(prev_row["lat"]),
+            float(prev_row["lon"]),
+            float(next_row["lat"]),
+            float(next_row["lon"]),
+        )
+        <= 15.0
+    ):
+        frac = prev_delta_s / (prev_delta_s + next_delta_s)
+        lat = float(prev_row["lat"]) + frac * (float(next_row["lat"]) - float(prev_row["lat"]))
+        lon = float(prev_row["lon"]) + frac * (float(next_row["lon"]) - float(prev_row["lon"]))
+        anchor = prev_row if prev_delta_s <= next_delta_s else next_row
+        best_delta_s = min(prev_delta_s, next_delta_s)
+        interpolated = True
+    else:
+        anchor = prev_row if prev_delta_s <= next_delta_s else next_row
+        assert anchor is not None
+        lat = float(anchor["lat"])
+        lon = float(anchor["lon"])
+        best_delta_s = min(prev_delta_s, next_delta_s)
+
+    delta_min = round(best_delta_s / 60.0, 1)
+    if delta_min <= 5.0:
+        confidence = 0.97 if interpolated else 0.95
+    elif delta_min <= 15.0:
+        confidence = 0.92
+    elif delta_min <= 60.0:
+        confidence = 0.85
+    elif delta_min <= 180.0:
+        confidence = 0.74
+    else:
+        confidence = 0.60
+
+    cam_label = " ".join(
+        p.strip()
+        for p in (anchor["camera_make"] or "", anchor["camera_model"] or "")
+        if p and p.strip()
+    )
+    # Deduplicate make repeated in model (e.g. "OPPO OPPO Find X9 Ultra")
+    cam_parts = cam_label.split()
+    if len(cam_parts) >= 2 and cam_parts[0].lower() == cam_parts[1].lower():
+        cam_label = " ".join(cam_parts[1:])
+    cam_str = cam_label or "another GPS-tagged photo"
+
+    if delta_min < 1.0:
+        time_str = f"{int(round(best_delta_s))} sec away"
+    elif delta_min < 60.0:
+        time_str = f"{int(round(delta_min))} min away"
+    else:
+        time_str = f"{delta_min / 60.0:.1f} hr away"
+
+    reason = (
+        f"Interpolated between GPS photos ({cam_str}, {time_str})"
+        if interpolated
+        else f"Taken {time_str} from {cam_str}"
+    )
+    if clock_offset_minutes:
+        reason += f" (with {clock_offset_minutes:+d}m clock offset)"
+
+    place_label = (
+        str(anchor["display_path"])
+        if anchor["display_path"]
+        else f"{lat:.4f}, {lon:.4f}"
+    )
+
+    return {
+        "lat": round(lat, 6),
+        "lon": round(lon, 6),
+        "place_name": anchor["neighborhood_or_landmark"] or anchor["city_name"] or place_label,
+        "display_path": place_label,
+        "confidence": round(confidence, 3),
+        "signals": ["temporal_sync"],
+        "reason": reason,
+        "evidence": [
+            {
+                "asset_id": int(anchor["id"]),
+                "filename": str(anchor["filename"]),
+                "micro_url": f"/media/proxy/{int(anchor['id'])}/micro_320",
+                "camera": cam_label or None,
+                "delta_minutes": delta_min,
+                "similarity": None,
+            }
+        ],
+    }
+
+
+def _recommend_visual_similarity(
+    conn: sqlite3.Connection,
+    *,
+    asset_id: int,
+) -> dict[str, Any] | None:
+    """Cluster GPS-tagged visually similar photos via 512-d BLAS visual embeddings."""
+    try:
+        sim_resp = visual_q.find_visually_similar(conn, asset_id, limit=24)
+    except Exception:
+        return None
+    if not sim_resp.items:
+        return None
+
+    sim_map = {item.asset.id: float(item.similarity) for item in sim_resp.items if item.similarity >= 0.68}
+    if not sim_map:
+        return None
+
+    sim_ids = list(sim_map.keys())
+    ph = ",".join("?" for _ in sim_ids)
+    rows = conn.execute(
+        f"""
+        SELECT
+            a.id, a.filename,
+            r.min_lat AS lat, r.min_lon AS lon,
+            l.display_path, l.city_name, l.neighborhood_or_landmark
+        FROM assets a
+        JOIN rtree_asset_gps r ON r.asset_id = a.id
+        LEFT JOIN asset_locations l ON l.asset_id = a.id
+        WHERE a.id IN ({ph}) AND a.status = 'active'
+        """,
+        sim_ids,
+    ).fetchall()
+    if not rows:
+        return None
+
+    # Greedy spatial clustering within 2.5 km weighted by similarity^2
+    points = [
+        {
+            "id": int(r["id"]),
+            "filename": str(r["filename"]),
+            "lat": float(r["lat"]),
+            "lon": float(r["lon"]),
+            "display_path": str(r["display_path"] or ""),
+            "place_name": r["neighborhood_or_landmark"] or r["city_name"],
+            "sim": sim_map[int(r["id"])],
+        }
+        for r in rows
+    ]
+
+    best_cluster: list[dict[str, Any]] = []
+    best_weight = 0.0
+    for seed in points:
+        cluster = [
+            p
+            for p in points
+            if haversine_km(seed["lat"], seed["lon"], p["lat"], p["lon"]) <= 2.5
+        ]
+        weight = sum(p["sim"] ** 2 for p in cluster)
+        if weight > best_weight:
+            best_weight = weight
+            best_cluster = cluster
+
+    if not best_cluster:
+        return None
+
+    best_cluster.sort(key=lambda p: p["sim"], reverse=True)
+    top_sim = best_cluster[0]["sim"]
+    if len(best_cluster) == 1 and top_sim < 0.80:
+        return None
+
+    w_sum = sum(p["sim"] ** 2 for p in best_cluster)
+    lat = sum(p["lat"] * (p["sim"] ** 2) for p in best_cluster) / w_sum
+    lon = sum(p["lon"] * (p["sim"] ** 2) for p in best_cluster) / w_sum
+
+    # Confidence scales smoothly with similarity and cluster support
+    base_conf = 0.58 + 0.30 * max(0.0, min(1.0, (top_sim - 0.68) / 0.27))
+    support_bonus = min(0.10, 0.03 * (len(best_cluster) - 1))
+    confidence = min(0.92, base_conf + support_bonus)
+
+    anchor = best_cluster[0]
+    display_path = anchor["display_path"] or f"{lat:.4f}, {lon:.4f}"
+    reason = (
+        f"Visually matches {len(best_cluster)} GPS-tagged "
+        f"{'photo' if len(best_cluster) == 1 else 'photos'} "
+        f"(top match {int(round(top_sim * 100))}%)"
+    )
+    return {
+        "lat": round(lat, 6),
+        "lon": round(lon, 6),
+        "place_name": anchor["place_name"] or display_path,
+        "display_path": display_path,
+        "confidence": round(confidence, 3),
+        "signals": ["visual_similarity"],
+        "reason": reason,
+        "evidence": [
+            {
+                "asset_id": p["id"],
+                "filename": p["filename"],
+                "micro_url": f"/media/proxy/{p['id']}/micro_320",
+                "camera": None,
+                "delta_minutes": None,
+                "similarity": round(p["sim"], 3),
+            }
+            for p in best_cluster[:4]
+        ],
+    }
+
+
+def _recommend_folder_sibling(
+    conn: sqlite3.Connection,
+    *,
+    library_id: int,
+    dir_path: str,
+    exclude_asset_id: int,
+) -> dict[str, Any] | None:
+    """Check if sibling photos in the exact same folder share a strong GPS cluster."""
+    if not dir_path or dir_path in (".", "/"):
+        return None
+    rows = conn.execute(
+        """
+        SELECT
+            a.id, a.filename,
+            r.min_lat AS lat, r.min_lon AS lon,
+            l.display_path, l.city_name, l.neighborhood_or_landmark
+        FROM assets a
+        JOIN rtree_asset_gps r ON r.asset_id = a.id
+        LEFT JOIN asset_locations l ON l.asset_id = a.id
+        WHERE a.library_id = ?
+          AND a.dir_path = ?
+          AND a.status = 'active'
+          AND a.primary_asset_id IS NULL
+          AND a.id != ?
+        LIMIT 80
+        """,
+        (library_id, dir_path, exclude_asset_id),
+    ).fetchall()
+    if len(rows) < 2:
+        return None
+
+    pts = [dict(r) for r in rows]
+    best_cluster: list[dict[str, Any]] = []
+    for seed in pts[:25]:
+        cluster = [
+            p
+            for p in pts
+            if haversine_km(float(seed["lat"]), float(seed["lon"]), float(p["lat"]), float(p["lon"]))
+            <= 5.0
+        ]
+        if len(cluster) > len(best_cluster):
+            best_cluster = cluster
+
+    ratio = len(best_cluster) / len(pts)
+    if len(best_cluster) < 2 or ratio < 0.60:
+        return None
+
+    lat = sum(float(p["lat"]) for p in best_cluster) / len(best_cluster)
+    lon = sum(float(p["lon"]) for p in best_cluster) / len(best_cluster)
+    anchor = best_cluster[0]
+    folder_leaf = dir_path.rsplit("/", 1)[-1]
+    display_path = str(anchor["display_path"] or f"{lat:.4f}, {lon:.4f}")
+    confidence = min(0.84, 0.62 + 0.22 * ratio)
+    return {
+        "lat": round(lat, 6),
+        "lon": round(lon, 6),
+        "place_name": anchor["neighborhood_or_landmark"] or anchor["city_name"] or display_path,
+        "display_path": display_path,
+        "confidence": round(confidence, 3),
+        "signals": ["folder_sibling"],
+        "reason": f"{len(best_cluster)} of {len(pts)} tagged photos in '{folder_leaf}' share this location",
+        "evidence": [
+            {
+                "asset_id": int(p["id"]),
+                "filename": str(p["filename"]),
+                "micro_url": f"/media/proxy/{int(p['id'])}/micro_320",
+                "camera": None,
+                "delta_minutes": None,
+                "similarity": None,
+            }
+            for p in best_cluster[:3]
+        ],
+    }
+
+
+def _recommend_clue_match(
+    conn: sqlite3.Connection,
+    *,
+    asset_id: int,
+    dir_path: str,
+    geonames_db_path: Path | None,
+) -> dict[str, Any] | None:
+    """Match folder name / VLM summary / OCR clues against offline geonames.db."""
+    gconn = _open_geonames_ro(geonames_db_path)
+    if gconn is None:
+        return None
+
+    try:
+        # Check if VLM already inferred a location on this asset
+        loc_row = conn.execute(
+            """
+            SELECT city_name, admin1_name, country_name, neighborhood_or_landmark,
+                   display_path, resolved_lat, resolved_lon, confidence
+            FROM asset_locations
+            WHERE asset_id = ? AND source = 'vlm_inferred'
+              AND resolved_lat IS NOT NULL AND resolved_lon IS NOT NULL
+            """,
+            (asset_id,),
+        ).fetchone()
+        if loc_row is not None:
+            return {
+                "lat": round(float(loc_row["resolved_lat"]), 6),
+                "lon": round(float(loc_row["resolved_lon"]), 6),
+                "place_name": (
+                    loc_row["neighborhood_or_landmark"]
+                    or loc_row["city_name"]
+                    or loc_row["display_path"]
+                ),
+                "display_path": str(loc_row["display_path"]),
+                "confidence": round(min(0.75, max(0.45, float(loc_row["confidence"] or 0.6))), 3),
+                "signals": ["clue_match"],
+                "reason": f"Visual AI inferred '{loc_row['display_path']}' from scene cues",
+                "evidence": [],
+            }
+
+        # Extract meaningful place phrases from folder name (e.g. "2025/Bahamas Trip" -> "Bahamas")
+        candidates: list[str] = []
+        if dir_path:
+            leaf = dir_path.rsplit("/", 1)[-1]
+            cleaned_leaf = re.sub(r"\b(19|20)\d{2}\b", " ", leaf)
+            cleaned_leaf = re.sub(r"[_\-\(\)&,]+", " ", cleaned_leaf)
+            tokens = [
+                t
+                for t in cleaned_leaf.split()
+                if len(t) >= 3 and t.lower() not in _PLACE_STOPWORDS and not t.isdigit()
+            ]
+            if len(tokens) >= 2:
+                candidates.append(" ".join(tokens[:2]))
+            for tok in tokens[:3]:
+                if len(tok) >= 4:
+                    candidates.append(tok)
+
+        for phrase in candidates:
+            matches = search_places(gconn, phrase, limit=3)
+            for m in matches:
+                if (m.city_name and m.city_name.lower() == phrase.lower()) or (
+                    m.neighborhood_or_landmark
+                    and m.neighborhood_or_landmark.lower() == phrase.lower()
+                ):
+                    return {
+                        "lat": round(m.resolved_lat, 6),
+                        "lon": round(m.resolved_lon, 6),
+                        "place_name": m.neighborhood_or_landmark or m.city_name or m.display_path,
+                        "display_path": m.display_path,
+                        "confidence": 0.58,
+                        "signals": ["clue_match"],
+                        "reason": f"Folder name '{dir_path.rsplit('/', 1)[-1]}' matches {m.display_path}",
+                        "evidence": [],
+                    }
+    finally:
+        gconn.close()
+    return None
+
+
+def _merge_candidates(
+    candidates: list[dict[str, Any]],
+    *,
+    geonames_db_path: Path | None,
+) -> list[dict[str, Any]]:
+    """Merge agreeing GPS candidates within 1.5 km into multi-signal boosted recommendations."""
+    merged: list[dict[str, Any]] = []
+    for cand in sorted(candidates, key=lambda c: c["confidence"], reverse=True):
+        joined = False
+        for existing in merged:
+            dist = haversine_km(existing["lat"], existing["lon"], cand["lat"], cand["lon"])
+            if dist <= 1.5:
+                # Merge signals and boost confidence!
+                for sig in cand["signals"]:
+                    if sig not in existing["signals"]:
+                        existing["signals"].append(sig)
+                existing["confidence"] = round(
+                    min(0.99, existing["confidence"] + 0.08 * cand["confidence"]),
+                    3,
+                )
+                if cand["reason"] not in existing["reason"]:
+                    existing["reason"] = f"{existing['reason']} · {cand['reason']}"
+                seen_ev = {ev["asset_id"] for ev in existing["evidence"]}
+                for ev in cand["evidence"]:
+                    if ev["asset_id"] not in seen_ev:
+                        existing["evidence"].append(ev)
+                        seen_ev.add(ev["asset_id"])
+                joined = True
+                break
+        if not joined:
+            merged.append(dict(cand))
+
+    merged.sort(key=lambda c: c["confidence"], reverse=True)
+
+    # Enrich any raw coordinate display_path via offline geonames
+    gconn = _open_geonames_ro(geonames_db_path)
+    if gconn is not None:
+        try:
+            for item in merged[:3]:
+                if not item.get("display_path") or "," in item["display_path"] and item["display_path"][0].isdigit():
+                    m = reverse_geocode(gconn, item["lat"], item["lon"])
+                    if m is not None:
+                        item["display_path"] = m.display_path
+                        item["place_name"] = m.neighborhood_or_landmark or m.city_name or m.display_path
+        finally:
+            gconn.close()
+
+    return merged[:3]
+
+
+def recommend_gps_for_assets(
+    conn: sqlite3.Connection,
+    *,
+    asset_ids: list[int],
+    geonames_db_path: Path | None,
+    window_hours: float = 6.0,
+    clock_offset_minutes: int = 0,
+    include_visual: bool = True,
+) -> dict[str, Any]:
+    """Compute multi-signal local AI GPS recommendations for selected asset(s)."""
+    unique_ids = list(dict.fromkeys(int(aid) for aid in asset_ids))[:50]
+    if not unique_ids:
+        return {"recommendations": [], "per_asset": {}}
+
+    ph = ",".join("?" for _ in unique_ids)
+    rows = conn.execute(
+        f"""
+        SELECT id, library_id, dir_path, filename, captured_at_utc, media_type
+        FROM assets
+        WHERE id IN ({ph}) AND status = 'active'
+        ORDER BY captured_at_utc ASC
+        """,
+        unique_ids,
+    ).fetchall()
+    if not rows:
+        return {"recommendations": [], "per_asset": {}}
+
+    # Sample up to 3 representative shots across the selection for fast batch recommendations
+    sample_rows = list(rows) if len(rows) <= 3 else [rows[0], rows[len(rows) // 2], rows[-1]]
+
+    all_candidates: list[dict[str, Any]] = []
+    per_asset: dict[int, list[dict[str, Any]]] = {}
+
+    for row in sample_rows:
+        aid = int(row["id"])
+        local_cands: list[dict[str, Any]] = []
+
+        t_cand = _recommend_temporal_sync(
+            conn,
+            asset_id=aid,
+            captured_at_utc=str(row["captured_at_utc"]),
+            window_hours=window_hours,
+            clock_offset_minutes=clock_offset_minutes,
+        )
+        if t_cand:
+            local_cands.append(t_cand)
+
+        if include_visual and str(row["media_type"]) == "photo":
+            v_cand = _recommend_visual_similarity(conn, asset_id=aid)
+            if v_cand:
+                local_cands.append(v_cand)
+
+        f_cand = _recommend_folder_sibling(
+            conn,
+            library_id=int(row["library_id"]),
+            dir_path=str(row["dir_path"] or ""),
+            exclude_asset_id=aid,
+        )
+        if f_cand:
+            local_cands.append(f_cand)
+
+        c_cand = _recommend_clue_match(
+            conn,
+            asset_id=aid,
+            dir_path=str(row["dir_path"] or ""),
+            geonames_db_path=geonames_db_path,
+        )
+        if c_cand:
+            local_cands.append(c_cand)
+
+        merged_one = _merge_candidates(local_cands, geonames_db_path=geonames_db_path)
+        per_asset[aid] = merged_one
+        all_candidates.extend(merged_one)
+
+    combined = _merge_candidates(all_candidates, geonames_db_path=geonames_db_path)
+    return {
+        "recommendations": combined,
+        "per_asset": per_asset,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Untagged Photos Grouping for "Needs GPS" Studio
+# ---------------------------------------------------------------------------
+
+
+def list_untagged_groups(
+    conn: sqlite3.Connection,
+    *,
+    geonames_db_path: Path | None,
+    library_id: int | None = None,
+    camera: str | None = None,
+    year: int | None = None,
+    folder_query: str | None = None,
+    window_hours: float = 6.0,
+    clock_offset_minutes: int = 0,
+    limit: int = 24,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Group untagged photos by (day, folder, camera) with instant local GPS recommendations."""
+    where = [
+        "a.status = 'active'",
+        "a.primary_asset_id IS NULL",
+        "r.asset_id IS NULL",
+        "(m.gps_lat IS NULL OR m.gps_lon IS NULL)",
+    ]
+    params: list[Any] = []
+    if library_id is not None:
+        where.append("a.library_id = ?")
+        params.append(int(library_id))
+    if year is not None:
+        where.append("a.captured_year = ?")
+        params.append(int(year))
+    if camera:
+        where.append("COALESCE(NULLIF(TRIM(m.camera_model), ''), 'Unknown Camera') = ?")
+        params.append(camera.strip())
+    if folder_query and folder_query.strip():
+        where.append("a.dir_path LIKE ? COLLATE NOCASE")
+        params.append(f"%{folder_query.strip()}%")
+
+    where_sql = " AND ".join(where)
+
+    total_untagged = int(
+        conn.execute(
+            f"""
+            SELECT COUNT(*)
+            FROM assets a
+            LEFT JOIN rtree_asset_gps r ON r.asset_id = a.id
+            LEFT JOIN asset_metadata m ON m.asset_id = a.id
+            WHERE {where_sql}
+            """,
+            params,
+        ).fetchone()[0]
+    )
+
+    # Facets (top cameras & years missing GPS across the library filter)
+    facet_where = [
+        "a.status = 'active'",
+        "a.primary_asset_id IS NULL",
+        "r.asset_id IS NULL",
+        "(m.gps_lat IS NULL OR m.gps_lon IS NULL)",
+    ]
+    facet_params: list[Any] = []
+    if library_id is not None:
+        facet_where.append("a.library_id = ?")
+        facet_params.append(int(library_id))
+    facet_sql = " AND ".join(facet_where)
+
+    cam_rows = conn.execute(
+        f"""
+        SELECT
+            COALESCE(NULLIF(TRIM(m.camera_model), ''), 'Unknown Camera') AS camera_model,
+            COUNT(*) AS cnt
+        FROM assets a
+        LEFT JOIN rtree_asset_gps r ON r.asset_id = a.id
+        LEFT JOIN asset_metadata m ON m.asset_id = a.id
+        WHERE {facet_sql}
+        GROUP BY camera_model
+        ORDER BY cnt DESC
+        LIMIT 20
+        """,
+        facet_params,
+    ).fetchall()
+
+    year_rows = conn.execute(
+        f"""
+        SELECT a.captured_year AS yr, COUNT(*) AS cnt
+        FROM assets a
+        LEFT JOIN rtree_asset_gps r ON r.asset_id = a.id
+        LEFT JOIN asset_metadata m ON m.asset_id = a.id
+        WHERE {facet_sql} AND a.captured_year IS NOT NULL
+        GROUP BY a.captured_year
+        ORDER BY a.captured_year DESC
+        LIMIT 30
+        """,
+        facet_params,
+    ).fetchall()
+
+    # Group by (day, library_id, dir_path, camera_model)
+    safe_limit = max(1, min(60, int(limit)))
+    safe_offset = max(0, int(offset))
+
+    group_rows = conn.execute(
+        f"""
+        SELECT
+            substr(a.captured_at_utc, 1, 10) AS capture_day,
+            a.library_id,
+            COALESCE(a.dir_path, '') AS dir_path,
+            COALESCE(NULLIF(TRIM(m.camera_model), ''), 'Unknown Camera') AS camera_model,
+            COUNT(*) AS photo_count,
+            MIN(a.captured_at_utc) AS first_at,
+            MAX(a.captured_at_utc) AS last_at
+        FROM assets a
+        LEFT JOIN rtree_asset_gps r ON r.asset_id = a.id
+        LEFT JOIN asset_metadata m ON m.asset_id = a.id
+        WHERE {where_sql}
+        GROUP BY capture_day, a.library_id, dir_path, camera_model
+        ORDER BY last_at DESC
+        LIMIT ? OFFSET ?
+        """,
+        [*params, safe_limit + 1, safe_offset],
+    ).fetchall()
+
+    has_more = len(group_rows) > safe_limit
+    page_groups = group_rows[:safe_limit]
+
+    groups_out: list[dict[str, Any]] = []
+    for gr in page_groups:
+        day = str(gr["capture_day"])
+        lib_id = int(gr["library_id"])
+        dir_p = str(gr["dir_path"])
+        cam = str(gr["camera_model"])
+        count = int(gr["photo_count"])
+
+        # Fetch all asset IDs in this group (cap at 500 for safe bulk tagging) + first 6 preview items
+        member_rows = conn.execute(
+            """
+            SELECT a.id, a.filename, a.rel_path, a.captured_at_utc, a.media_type, a.ext
+            FROM assets a
+            LEFT JOIN rtree_asset_gps r ON r.asset_id = a.id
+            LEFT JOIN asset_metadata m ON m.asset_id = a.id
+            WHERE a.status = 'active'
+              AND a.primary_asset_id IS NULL
+              AND r.asset_id IS NULL
+              AND (m.gps_lat IS NULL OR m.gps_lon IS NULL)
+              AND substr(a.captured_at_utc, 1, 10) = ?
+              AND a.library_id = ?
+              AND COALESCE(a.dir_path, '') = ?
+              AND COALESCE(NULLIF(TRIM(m.camera_model), ''), 'Unknown Camera') = ?
+            ORDER BY a.captured_at_utc ASC
+            LIMIT 500
+            """,
+            (day, lib_id, dir_p, cam),
+        ).fetchall()
+
+        member_ids = [int(mr["id"]) for mr in member_rows]
+        has_raw = any(f".{str(mr['ext'] or '').lstrip('.').lower()}" in RAW_EXTENSIONS for mr in member_rows)
+        previews = [
+            {
+                "id": int(mr["id"]),
+                "filename": str(mr["filename"]),
+                "captured_at": str(mr["captured_at_utc"]),
+                "micro_url": f"/media/proxy/{int(mr['id'])}/micro_320",
+                "grid_url": f"/media/proxy/{int(mr['id'])}/grid_640",
+            }
+            for mr in member_rows[:6]
+        ]
+
+        # Run fast local recommendation on representative middle shot (temporal + folder + clue + visual)
+        rep_id = member_ids[len(member_ids) // 2] if member_ids else None
+        top_rec = None
+        recommendations: list[dict[str, Any]] = []
+        if rep_id is not None:
+            rec_res = recommend_gps_for_assets(
+                conn,
+                asset_ids=[rep_id],
+                geonames_db_path=geonames_db_path,
+                window_hours=window_hours,
+                clock_offset_minutes=clock_offset_minutes,
+                include_visual=True,
+            )
+            recommendations = rec_res["recommendations"]
+            top_rec = recommendations[0] if recommendations else None
+
+        group_key = f"{day}|{lib_id}|{dir_p}|{cam}"
+        groups_out.append(
+            {
+                "group_key": group_key,
+                "capture_day": day,
+                "library_id": lib_id,
+                "dir_path": dir_p,
+                "folder_name": dir_p.rsplit("/", 1)[-1] if dir_p else "(Library Root)",
+                "camera_model": cam,
+                "photo_count": count,
+                "has_raw_files": has_raw,
+                "first_captured_at": str(gr["first_at"]),
+                "last_captured_at": str(gr["last_at"]),
+                "asset_ids": member_ids,
+                "previews": previews,
+                "top_recommendation": top_rec,
+                "recommendations": recommendations,
+            }
+        )
+
+    return {
+        "total_untagged_assets": total_untagged,
+        "groups": groups_out,
+        "has_more": has_more,
+        "next_offset": safe_offset + len(groups_out) if has_more else None,
+        "cameras": [
+            {"camera": str(r["camera_model"]), "count": int(r["cnt"])} for r in cam_rows
+        ],
+        "years": [{"year": int(r["yr"]), "count": int(r["cnt"])} for r in year_rows],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. Opt-In Cloud AI Geolocation (Gemini or OpenAI-Compatible / QwenCloud)
+# ---------------------------------------------------------------------------
+
+_CLOUD_GEO_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["found", "place_name", "city", "region", "country", "lat", "lon", "confidence", "reasoning", "clues"],
+    "properties": {
+        "found": {"type": "boolean"},
+        "place_name": {"type": ["string", "null"]},
+        "city": {"type": ["string", "null"]},
+        "region": {"type": ["string", "null"]},
+        "country": {"type": ["string", "null"]},
+        "lat": {"type": ["number", "null"]},
+        "lon": {"type": ["number", "null"]},
+        "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+        "reasoning": {"type": "string"},
+        "clues": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+
+def _resolve_cloud_geo_config(db: Database) -> tuple[str, str, str | None]:
+    """Return (provider, model_id, base_url) using the user's configured reasoning/tagging cloud AI."""
+    with db.read_conn() as conn:
+        provider = edits_q.get_task_cloud_provider(conn, "cloud_geo_locate")
+        if provider == "openai_compat":
+            model_id = (
+                settings_q.get_setting(conn, "openai_compat_reasoning_model", "")
+                or settings_q.get_setting(conn, "openai_compat_model", edits_q.DEFAULT_OPENAI_COMPAT_MODEL)
+                or edits_q.DEFAULT_OPENAI_COMPAT_MODEL
+            ).strip()
+            base_url = (
+                settings_q.get_setting(conn, "openai_compat_base_url", edits_q.DEFAULT_OPENAI_COMPAT_BASE_URL)
+                or edits_q.DEFAULT_OPENAI_COMPAT_BASE_URL
+            ).strip()
+            return provider, model_id, base_url
+        model_id = (
+            settings_q.get_setting(conn, "gemini_reasoning_model", "")
+            or settings_q.get_setting(conn, "gemini_tag_model", edits_q.DEFAULT_CLOUD_TAG_MODEL)
+            or edits_q.DEFAULT_CLOUD_TAG_MODEL
+        ).strip()
+        return "gemini", model_id, None
+
+
+def estimate_cloud_geo_recommendation(
+    db: Database,
+    *,
+    asset_ids: list[int],
+) -> dict[str, Any]:
+    """Return upfront cost & privacy disclosure for Cloud AI Geolocation."""
+    unique_ids = list(dict.fromkeys(int(aid) for aid in asset_ids))[:3]
+    provider, model_id, _ = _resolve_cloud_geo_config(db)
+    # 1-3 compact 1024px stripped previews (~1,200 input tokens each + 300 output tokens)
+    num_images = max(1, len(unique_ids))
+    est_input_tokens = 400 + num_images * 1200
+    est_output_tokens = 300
+    if provider == "openai_compat":
+        est_cost = (est_input_tokens * 0.00000015) + (est_output_tokens * 0.00000060)
+    else:
+        est_cost = (est_input_tokens * 0.00000030) + (est_output_tokens * 0.00000250)
+
+    with db.read_conn() as conn:
+        offline_mode = (settings_q.get_setting(conn, "offline_mode", "false") or "false").lower() == "true"
+
+    return {
+        "provider": provider,
+        "model_id": model_id,
+        "sample_asset_ids": unique_ids,
+        "image_count": num_images,
+        "max_long_edge_px": 1024,
+        "estimated_cost_usd": round(est_cost, 5),
+        "offline_mode": offline_mode,
+        "privacy_note": (
+            f"Sends {num_images} resized preview {'image' if num_images == 1 else 'images'} "
+            "(max 1024px, ALL EXIF/GPS metadata stripped) plus capture date and folder name to "
+            f"{'OpenAI-Compatible Cloud AI' if provider == 'openai_compat' else 'Google Gemini'}."
+        ),
+    }
+
+
+def run_cloud_geo_recommendation(
+    db: Database,
+    config: BootstrapConfig,
+    *,
+    asset_ids: list[int],
+    geonames_db_path: Path | None = None,
+    use_keyring: bool = True,
+    transport: Any | None = None,
+    http_client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Invoke opt-in Cloud AI to geolocate up to 3 representative photos and verify coordinates."""
+    with db.read_conn() as conn:
+        offline_mode = (settings_q.get_setting(conn, "offline_mode", "false") or "false").lower() == "true"
+    if offline_mode:
+        raise RuntimeError("Offline Mode is enabled — disable Offline Mode to use Cloud AI geolocation.")
+
+    unique_ids = list(dict.fromkeys(int(aid) for aid in asset_ids))[:3]
+    if not unique_ids:
+        raise ValueError("At least one asset_id is required")
+
+    provider, model_id, base_url = _resolve_cloud_geo_config(db)
+    active_transport = transport
+    if active_transport is None:
+        secret_name = OPENAI_COMPAT_API_KEY_NAME if provider == "openai_compat" else GEMINI_API_KEY_NAME
+        api_key = get_secret(secret_name, data_dir=config.data_dir, use_keyring=use_keyring)
+        if not api_key:
+            label = "OpenAI-Compatible" if provider == "openai_compat" else "Gemini"
+            raise RuntimeError(f"{label} API key is not configured in Settings.")
+        active_transport = build_cloud_transport(provider, api_key, base_url=base_url)
+
+    # Gather non-sensitive context hints (date, folder name, existing VLM/OCR text, local candidates)
+    ph = ",".join("?" for _ in unique_ids)
+    with db.read_conn() as rconn:
+        meta_rows = rconn.execute(
+            f"""
+            SELECT a.id, a.dir_path, a.captured_at_utc,
+                   v.scene_summary, o.full_text AS ocr_text
+            FROM assets a
+            LEFT JOIN vlm_annotations v ON v.asset_id = a.id AND v.is_active = 1
+            LEFT JOIN asset_ocr o ON o.asset_id = a.id
+            WHERE a.id IN ({ph})
+            """,
+            unique_ids,
+        ).fetchall()
+        local_hints = recommend_gps_for_assets(
+            rconn,
+            asset_ids=unique_ids,
+            geonames_db_path=geonames_db_path,
+            include_visual=True,
+        )["recommendations"]
+
+    images: list[tuple[bytes, str]] = []
+    for aid in unique_ids:
+        jpeg_bytes, _, _, mime = load_stripped_proxy_bytes(
+            db,
+            config,
+            aid,
+            proxy_tier="grid_640",
+            max_long_edge=1024,
+        )
+        images.append((jpeg_bytes, mime))
+
+    context_lines: list[str] = []
+    for r in meta_rows:
+        folder = str(r["dir_path"] or "").strip()
+        captured = str(r["captured_at_utc"] or "")[:19]
+        ocr = str(r["ocr_text"] or "").strip()[:200]
+        summary = str(r["scene_summary"] or "").strip()[:200]
+        line = f"- Photo captured {captured}"
+        if folder:
+            line += f", folder='{folder}'"
+        if ocr:
+            line += f", visible text='{ocr}'"
+        if summary:
+            line += f", notes='{summary}'"
+        context_lines.append(line)
+
+    if local_hints:
+        hint_strs = [
+            f"{h['display_path']} ({h['lat']:.4f}, {h['lon']:.4f}, reason: {h['reason']})"
+            for h in local_hints[:2]
+        ]
+        context_lines.append("Local catalog candidate hints (confirm or reject visually): " + "; ".join(hint_strs))
+
+    prompt = (
+        "You are an expert photo geolocation assistant. Examine the attached photo(s) and context clues "
+        "(signs, architecture, landmarks, landscapes, flora, license plates, folder name, and any local hints). "
+        "Determine the most accurate geographic location where the photo(s) were taken.\n"
+        "Rules:\n"
+        "- Only set found=true if you can determine at least the city/area or specific landmark with reasonable confidence (>= 0.45).\n"
+        "- If a specific landmark, park, stadium, restaurant, or address is visible, provide its exact place_name and WGS-84 lat/lon.\n"
+        "- Be honest with confidence (0.9+ only for unmistakable landmarks/signs, 0.6-0.85 for strong city/venue match, <0.5 if guessing).\n"
+        "- Return ONLY valid JSON matching the schema.\n\n"
+        "Context:\n"
+        + "\n".join(context_lines)
+    )
+
+    t0 = time.monotonic()
+    resp = active_transport.generate_json(
+        model_id=model_id,
+        prompt=prompt,
+        images=images,
+        response_schema=_CLOUD_GEO_SCHEMA,
+    )
+    latency_ms = int((time.monotonic() - t0) * 1000)
+    parsed = resp.data if isinstance(resp.data, dict) else {}
+
+    found = bool(parsed.get("found"))
+    place_name = str(parsed.get("place_name") or "").strip() or None
+    city = str(parsed.get("city") or "").strip() or None
+    region = str(parsed.get("region") or "").strip() or None
+    country = str(parsed.get("country") or "").strip() or None
+    reasoning = str(parsed.get("reasoning") or "").strip()
+    clues = [str(c).strip() for c in (parsed.get("clues") or []) if str(c).strip()]
+    confidence = max(0.0, min(1.0, float(parsed.get("confidence") or 0.0)))
+
+    lat_raw = parsed.get("lat")
+    lon_raw = parsed.get("lon")
+    lat: float | None = float(lat_raw) if isinstance(lat_raw, (int, float)) else None
+    lon: float | None = float(lon_raw) if isinstance(lon_raw, (int, float)) else None
+    if lat is not None and not (-90.0 <= lat <= 90.0):
+        lat = None
+    if lon is not None and not (-180.0 <= lon <= 180.0):
+        lon = None
+
+    # If AI named a specific place/city without coords, resolve via search_locations!
+    search_query = _clean_place_label([place_name, city, region, country])
+    if found and (lat is None or lon is None) and search_query:
+        hits, _ = search_locations(
+            search_query,
+            geonames_db_path=geonames_db_path,
+            limit=1,
+            allow_online=True,
+            http_client=http_client,
+        )
+        if hits:
+            lat = float(hits[0]["lat"])
+            lon = float(hits[0]["lon"])
+
+    display_path = _build_display_path(country, region, city, place_name) or search_query
+    if lat is not None and lon is not None and not display_path:
+        rev = reverse_geocode_coords(lat, lon, geonames_db_path=geonames_db_path, allow_online=False)
+        display_path = rev["display_path"]
+
+    est_cost = (
+        (resp.input_tokens * (0.00000015 if provider == "openai_compat" else 0.00000030))
+        + (resp.output_tokens * (0.00000060 if provider == "openai_compat" else 0.00000250))
+    )
+
+    with contextlib.suppress(Exception), db.write_tx() as wconn:
+        edits_q.record_ai_usage(
+            wconn,
+            asset_id=unique_ids[0],
+            provider=provider,
+            model_id=model_id,
+            operation_type="cloud_geo_locate",
+            status="succeeded",
+            input_tokens=int(resp.input_tokens or 0),
+            output_tokens=int(resp.output_tokens or 0),
+            estimated_cost_usd=round(est_cost, 6),
+            latency_ms=latency_ms,
+        )
+
+    recommendation: dict[str, Any] | None = None
+    if found and lat is not None and lon is not None:
+        recommendation = {
+            "lat": round(lat, 6),
+            "lon": round(lon, 6),
+            "place_name": place_name or city or display_path,
+            "display_path": display_path or f"{lat:.4f}, {lon:.4f}",
+            "confidence": round(confidence, 3),
+            "signals": ["cloud_ai"],
+            "reason": reasoning or f"Identified by {model_id}",
+            "clues": clues,
+            "evidence": [],
+        }
+
+    return {
+        "found": bool(recommendation is not None),
+        "provider": provider,
+        "model_id": model_id,
+        "estimated_cost_usd": round(est_cost, 6),
+        "latency_ms": latency_ms,
+        "reasoning": reasoning,
+        "clues": clues,
+        "recommendation": recommendation,
+    }

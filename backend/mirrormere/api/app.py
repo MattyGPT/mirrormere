@@ -26,6 +26,7 @@ from mirrormere.api.routes import (
     folders,
     frontier,
     fs,
+    geo,
     inbox,
     libraries,
     map_ocr,
@@ -198,6 +199,7 @@ def create_app(
     app.include_router(folders.router)
     app.include_router(search.router)
     app.include_router(map_ocr.router)
+    app.include_router(geo.router)
     app.include_router(bursts_duplicates.router)
     app.include_router(collections_memories.router)
     app.include_router(people_faces.router)

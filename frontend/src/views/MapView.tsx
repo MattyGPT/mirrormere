@@ -1,25 +1,57 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookmarkPlus,
+  Camera,
+  Check,
+  Clock,
+  Cloud,
   Compass,
   Crosshair,
+  FolderOpen,
   Globe,
+  HardDrive,
   Layers,
+  Loader2,
   MapPin,
   Minus,
   Plus,
   RotateCcw,
+  Route,
+  Search,
+  Sparkles,
   SquareDashedMousePointer,
   WifiOff,
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
+import {
+  estimateCloudGeo,
+  type GeoRecommendation,
+  type GeoSearchItem,
+  type GeoTagResponse,
+  getUntaggedGroups,
+  type RawExifMode,
+  runCloudGeo,
+  searchGeo,
+  tagAssetsGeo,
+  type UntaggedGroup,
+  type UntaggedGroupsResponse,
+} from '../api/geo';
 import type {
   AssetSummary,
+  CollectionOut,
   Library,
   MapClusterOut,
   MapClustersResponse,
 } from '../api/types';
+import { GeoTagModal } from '../components/GeoTagModal';
+import {
+  LeafletMapCanvas,
+  type MapBoundsChange,
+  type MapCandidatePin,
+  type MapLayerStyle,
+  type MapRoutePoint,
+} from '../components/LeafletMapCanvas';
 
 export interface MapFocusTarget {
   lat: number;
@@ -31,16 +63,13 @@ export interface MapViewProps {
   libraries: Library[];
   offlineMode: boolean;
   mapOnlineTiles: boolean;
+  onEnableOnlineTiles?: () => void;
   onFilterByBbox: (bbox: string) => void;
   onOpenLoupeWithAssets: (assets: AssetSummary[], index: number) => void;
   onSavedSmartCollection?: () => void;
+  onAssetsGeoTagged?: (result: GeoTagResponse) => void;
   initialFocus?: MapFocusTarget | null;
   onConsumedInitialFocus?: () => void;
-}
-
-interface ViewportSize {
-  width: number;
-  height: number;
 }
 
 interface GeoBbox {
@@ -50,114 +79,12 @@ interface GeoBbox {
   max_lon: number;
 }
 
-// Simplified offline world landmass polygons [lon, lat][] for dark vector base map (zero network!)
-const WORLD_POLYGONS: Array<Array<[number, number]>> = [
-  // North America
-  [
-    [-168, 66], [-160, 70], [-140, 70], [-125, 70], [-110, 68], [-95, 68],
-    [-82, 64], [-78, 53], [-64, 58], [-55, 52], [-60, 45], [-70, 42],
-    [-75, 35], [-81, 25], [-83, 30], [-90, 29], [-97, 26], [-96, 19],
-    [-88, 21], [-83, 15], [-78, 9], [-84, 10], [-92, 15], [-105, 20],
-    [-110, 24], [-117, 32], [-124, 40], [-125, 49], [-135, 57], [-150, 61],
-    [-162, 58], [-168, 66],
-  ],
-  // Greenland
-  [
-    [-52, 60], [-42, 60], [-32, 68], [-20, 74], [-22, 81], [-45, 82],
-    [-62, 78], [-58, 70], [-52, 60],
-  ],
-  // South America
-  [
-    [-78, 9], [-72, 11], [-62, 10], [-50, 1], [-35, -6], [-38, -14],
-    [-41, -22], [-48, -28], [-54, -35], [-64, -42], [-68, -54], [-74, -52],
-    [-73, -40], [-71, -30], [-70, -18], [-81, -5], [-79, 2], [-78, 9],
-  ],
-  // Europe
-  [
-    [-9, 37], [-9, 43], [-2, 43], [-4, 48], [2, 51], [8, 54], [10, 58],
-    [5, 61], [15, 69], [28, 71], [40, 66], [42, 58], [38, 47], [29, 41],
-    [24, 38], [16, 40], [12, 44], [6, 43], [0, 39], [-5, 36], [-9, 37],
-  ],
-  // UK & Ireland
-  [
-    [-6, 50], [1, 51], [1, 55], [-3, 58], [-6, 57], [-5, 53], [-6, 50],
-  ],
-  // Iceland
-  [
-    [-24, 64], [-14, 64], [-14, 66], [-23, 66], [-24, 64],
-  ],
-  // Africa
-  [
-    [-17, 15], [-16, 22], [-10, 31], [-5, 35], [10, 37], [12, 33], [24, 32],
-    [32, 31], [38, 22], [43, 12], [51, 11], [42, 0], [40, -10], [35, -24],
-    [28, -33], [18, -34], [15, -24], [12, -12], [9, -2], [9, 4], [2, 6],
-    [-8, 5], [-15, 11], [-17, 15],
-  ],
-  // Madagascar
-  [
-    [44, -25], [47, -25], [50, -14], [48, -12], [44, -18], [44, -25],
-  ],
-  // Asia
-  [
-    [29, 41], [40, 42], [44, 38], [48, 30], [58, 23], [67, 25], [73, 18],
-    [77, 8], [82, 16], [89, 22], [97, 16], [101, 2], [104, 10], [109, 13],
-    [108, 21], [121, 24], [122, 31], [120, 38], [128, 35], [130, 42],
-    [140, 50], [142, 58], [160, 62], [174, 66], [165, 70], [135, 72],
-    [105, 74], [78, 72], [58, 69], [42, 66], [42, 56], [48, 46], [38, 46],
-    [29, 41],
-  ],
-  // Japan
-  [
-    [130, 31], [133, 33], [139, 35], [141, 41], [145, 44], [141, 45],
-    [139, 39], [135, 35], [130, 33], [130, 31],
-  ],
-  // Indonesia / Borneo / Sumatra
-  [
-    [96, 5], [105, -6], [116, -8], [119, -5], [118, 4], [110, 1], [102, 0], [96, 5],
-  ],
-  // Australia
-  [
-    [114, -22], [122, -17], [131, -12], [136, -12], [142, -11], [146, -19],
-    [153, -27], [150, -37], [141, -38], [135, -35], [128, -32], [115, -34],
-    [113, -26], [114, -22],
-  ],
-  // New Zealand
-  [
-    [167, -46], [171, -44], [174, -41], [178, -37], [174, -35], [172, -40],
-    [168, -44], [167, -46],
-  ],
-];
-
-const MIN_ZOOM = 1;
-const MAX_ZOOM = 15;
+const MIN_ZOOM = 2;
+const MAX_ZOOM = 18;
 const MAX_MERCATOR_LAT = 85;
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
-}
-
-function lonToNormX(lon: number): number {
-  return (lon + 180) / 360;
-}
-
-function latToNormY(lat: number): number {
-  const clamped = clamp(lat, -MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
-  const rad = (clamped * Math.PI) / 180;
-  return (1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2;
-}
-
-function normXToLon(nx: number): number {
-  return clamp(nx * 360 - 180, -180, 180);
-}
-
-function normYToLat(ny: number): number {
-  const clamped = clamp(ny, 0.0005, 0.9995);
-  const rad = Math.atan(Math.sinh(Math.PI * (1 - 2 * clamped)));
-  return clamp((rad * 180) / Math.PI, -MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
-}
-
-function formatCoord(val: number, posHem: string, negHem: string): string {
-  return `${Math.abs(val).toFixed(2)}°${val >= 0 ? posHem : negHem}`;
 }
 
 export function formatBboxQuery(bbox: GeoBbox): string {
@@ -169,58 +96,106 @@ export function formatBboxQuery(bbox: GeoBbox): string {
   ].join(',');
 }
 
+function formatSignalChip(sig: string): string {
+  switch (sig) {
+    case 'temporal_sync':
+      return 'Phone Sync';
+    case 'visual_similarity':
+      return 'Visual Match';
+    case 'folder_sibling':
+      return 'Folder Match';
+    case 'clue_match':
+      return 'Scene Clue';
+    case 'cloud_ai':
+      return 'Cloud AI';
+    default:
+      return sig;
+  }
+}
+
 export function MapView({
   libraries,
   offlineMode,
   mapOnlineTiles,
+  onEnableOnlineTiles,
   onFilterByBbox,
   onOpenLoupeWithAssets,
   onSavedSmartCollection,
+  onAssetsGeoTagged,
   initialFocus = null,
   onConsumedInitialFocus,
 }: MapViewProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const [viewport, setViewport] = useState<ViewportSize>({ width: 1000, height: 600 });
+  const mapHostRef = useRef<HTMLDivElement | null>(null);
 
-  // Camera state
+  // Mode: Explore Map vs Needs GPS Studio
+  const [mode, setMode] = useState<'explore' | 'needs_gps'>('explore');
+
+  // Shared layer style (auto-uses Dark when online tiles enabled, Offline when disabled)
+  const showOnlineTiles = mapOnlineTiles && !offlineMode;
+  const [layerStyle, setLayerStyle] = useState<MapLayerStyle>('dark');
+
+  // Camera state for Explore Map
   const [centerLat, setCenterLat] = useState<number>(() =>
-    initialFocus ? clamp(initialFocus.lat, -MAX_MERCATOR_LAT, MAX_MERCATOR_LAT) : 20,
+    initialFocus ? clamp(initialFocus.lat, -MAX_MERCATOR_LAT, MAX_MERCATOR_LAT) : 25,
   );
   const [centerLon, setCenterLon] = useState<number>(() =>
-    initialFocus ? clamp(initialFocus.lon, -180, 180) : 0,
+    initialFocus ? clamp(initialFocus.lon, -180, 180) : -35,
   );
   const [zoom, setZoom] = useState<number>(() => (initialFocus ? 11 : 2));
+  const [flyToSeq, setFlyToSeq] = useState<number>(0);
   const [focusedPin, setFocusedPin] = useState<MapFocusTarget | null>(initialFocus);
   const consumedFocusRef = useRef<MapFocusTarget | null>(null);
+
+  const [visibleBounds, setVisibleBounds] = useState<GeoBbox>({
+    min_lat: -80,
+    max_lat: 80,
+    min_lon: -180,
+    max_lon: 180,
+  });
 
   useEffect(() => {
     if (!initialFocus || consumedFocusRef.current === initialFocus) return;
     consumedFocusRef.current = initialFocus;
+    setMode('explore');
     setCenterLat(clamp(initialFocus.lat, -MAX_MERCATOR_LAT, MAX_MERCATOR_LAT));
     setCenterLon(clamp(initialFocus.lon, -180, 180));
     setZoom(11);
+    setFlyToSeq((s) => s + 1);
     setFocusedPin(initialFocus);
     onConsumedInitialFocus?.();
   }, [initialFocus, onConsumedInitialFocus]);
 
-  // Filters
+  // Explore Map filters
   const [libraryId, setLibraryId] = useState<number | null>(null);
   const [yearMin, setYearMin] = useState<number | null>(null);
   const [yearMax, setYearMax] = useState<number | null>(null);
 
-  // Data
+  // Explore Map place search
+  const [placeQuery, setPlaceQuery] = useState('');
+  const [placeSearching, setPlaceSearching] = useState(false);
+  const [placeResults, setPlaceResults] = useState<GeoSearchItem[]>([]);
+  const [placeMenuOpen, setPlaceMenuOpen] = useState(false);
+  const searchTimerRef = useRef<number | null>(null);
+
+  // Trip Route Overlay
+  const [trips, setTrips] = useState<CollectionOut[]>([]);
+  const [selectedTripId, setSelectedTripId] = useState<number | null>(null);
+  const [routePoints, setRoutePoints] = useState<MapRoutePoint[]>([]);
+
+  // Cluster data & Filmstrip drawer
   const [clusterData, setClusterData] = useState<MapClustersResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-
-  // Pan & Lasso interaction state
-  const [lassoMode, setLassoMode] = useState<boolean>(false);
-  const [panState, setPanState] = useState<{
-    startX: number;
-    startY: number;
-    origLat: number;
-    origLon: number;
+  const [clusterRefreshSeq, setClusterRefreshSeq] = useState<number>(0);
+  const [selectedClusterDrawer, setSelectedClusterDrawer] = useState<{
+    label: string;
+    bbox: string;
+    assets: AssetSummary[];
+    loading: boolean;
   } | null>(null);
+
+  // Lasso state (Shift+Drag or button)
+  const [lassoMode, setLassoMode] = useState<boolean>(false);
   const [lassoDrag, setLassoDrag] = useState<{
     startX: number;
     startY: number;
@@ -234,69 +209,125 @@ export function MapView({
   const [smartName, setSmartName] = useState<string>('');
   const [smartNotice, setSmartNotice] = useState<string | null>(null);
 
-  // Measure canvas size
+  // ---------------------------------------------------------------------------
+  // Needs GPS Studio state
+  // ---------------------------------------------------------------------------
+  const [untaggedData, setUntaggedData] = useState<UntaggedGroupsResponse | null>(null);
+  const [loadingUntagged, setLoadingUntagged] = useState(false);
+  const [untaggedCamera, setUntaggedCamera] = useState<string>('');
+  const [untaggedYear, setUntaggedYear] = useState<number | null>(null);
+  const [untaggedFolder, setUntaggedFolder] = useState<string>('');
+  const [clockOffsetMinutes, setClockOffsetMinutes] = useState<number>(0);
+  const [studioWriteExif, setStudioWriteExif] = useState<boolean>(true);
+  const [studioRawMode, setStudioRawMode] = useState<RawExifMode>('sidecar_xmp');
+  const [focusedGroupKey, setFocusedGroupKey] = useState<string | null>(null);
+  const [studioPin, setStudioPin] = useState<{
+    lat: number;
+    lon: number;
+    label?: string;
+  } | null>(null);
+  const [studioMapCenter, setStudioMapCenter] = useState<{
+    lat: number;
+    lon: number;
+    zoom: number;
+  }>({ lat: 40.44, lon: -79.99, zoom: 5 });
+  const [studioFlySeq, setStudioFlySeq] = useState(0);
+  const [applyingGroupKey, setApplyingGroupKey] = useState<string | null>(null);
+  const [cloudGroupState, setCloudGroupState] = useState<{
+    groupKey: string;
+    stage: 'estimating' | 'confirm' | 'running';
+    estUsd?: number;
+    modelId?: string;
+    privacyNote?: string;
+  } | null>(null);
+  const [studioToast, setStudioToast] = useState<string | null>(null);
+
+  // GeoTagModal for fine-grained tagging of any untagged group
+  const [modalGroup, setModalGroup] = useState<{
+    assets: AssetSummary[];
+    initialLat?: number | null;
+    initialLon?: number | null;
+    initialPlaceName?: string | null;
+    recommendations?: GeoRecommendation[];
+  } | null>(null);
+
+  // Load trips list for route overlay selector
   useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const measure = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 50 && rect.height > 50) {
-        setViewport({ width: rect.width, height: rect.height });
-      }
+    if (typeof apiClient.getCollections !== 'function') return;
+    let cancelled = false;
+    apiClient
+      .getCollections('trip')
+      .then((res) => {
+        if (!cancelled) setTrips(res.items ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
     };
-    measure();
-    if (typeof ResizeObserver !== 'undefined') {
-      const ro = new ResizeObserver(measure);
-      ro.observe(el);
-      return () => ro.disconnect();
-    }
-    return undefined;
   }, []);
 
-  const worldSize = 256 * Math.pow(2, zoom);
-
-  const latLonToPx = useCallback(
-    (lat: number, lon: number): { x: number; y: number } => {
-      const cx = lonToNormX(centerLon);
-      const cy = latToNormY(centerLat);
-      return {
-        x: viewport.width / 2 + (lonToNormX(lon) - cx) * worldSize,
-        y: viewport.height / 2 + (latToNormY(lat) - cy) * worldSize,
-      };
-    },
-    [centerLat, centerLon, viewport.width, viewport.height, worldSize],
-  );
-
-  const pxToLatLon = useCallback(
-    (px: number, py: number): { lat: number; lon: number } => {
-      const cx = lonToNormX(centerLon);
-      const cy = latToNormY(centerLat);
-      const nx = cx + (px - viewport.width / 2) / worldSize;
-      const ny = cy + (py - viewport.height / 2) / worldSize;
-      return {
-        lat: normYToLat(ny),
-        lon: normXToLon(nx),
-      };
-    },
-    [centerLat, centerLon, viewport.width, viewport.height, worldSize],
-  );
-
-  const visibleBounds = useMemo<GeoBbox>(() => {
-    const tl = pxToLatLon(0, 0);
-    const br = pxToLatLon(viewport.width, viewport.height);
-    return {
-      min_lat: clamp(Math.min(tl.lat, br.lat), -85, 85),
-      max_lat: clamp(Math.max(tl.lat, br.lat), -85, 85),
-      min_lon: clamp(Math.min(tl.lon, br.lon), -180, 180),
-      max_lon: clamp(Math.max(tl.lon, br.lon), -180, 180),
+  // Load selected trip route points
+  useEffect(() => {
+    if (selectedTripId === null) {
+      setRoutePoints([]);
+      return;
+    }
+    let cancelled = false;
+    apiClient
+      .getTripRoute(selectedTripId)
+      .then((res) => {
+        if (cancelled) return;
+        const pts: MapRoutePoint[] = (res.points ?? []).map((p) => ({
+          lat: p.lat,
+          lon: p.lon,
+          label: p.place_label ?? undefined,
+        }));
+        setRoutePoints(pts);
+        if (pts.length > 0) {
+          const avgLat = pts.reduce((s, p) => s + p.lat, 0) / pts.length;
+          const avgLon = pts.reduce((s, p) => s + p.lon, 0) / pts.length;
+          setCenterLat(avgLat);
+          setCenterLon(avgLon);
+          setZoom(pts.length > 1 ? 8 : 11);
+          setFlyToSeq((s) => s + 1);
+        }
+      })
+      .catch(() => setRoutePoints([]));
+    return () => {
+      cancelled = true;
     };
-  }, [pxToLatLon, viewport.width, viewport.height]);
+  }, [selectedTripId]);
+
+  // Debounced place search in Explore Map header
+  useEffect(() => {
+    const q = placeQuery.trim();
+    if (q.length < 2) {
+      setPlaceResults([]);
+      setPlaceSearching(false);
+      return;
+    }
+    if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
+    setPlaceSearching(true);
+    searchTimerRef.current = window.setTimeout(() => {
+      searchGeo(q, { limit: 7, online: !offlineMode, lat: centerLat, lon: centerLon })
+        .then((res) => {
+          setPlaceResults(res.items);
+          setPlaceMenuOpen(true);
+        })
+        .catch(() => setPlaceResults([]))
+        .finally(() => setPlaceSearching(false));
+    }, 260);
+    return () => {
+      if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
+    };
+  }, [placeQuery, offlineMode, centerLat, centerLon]);
 
   // Fetch map clusters when viewport / zoom / filters change
-  const roundedZoom = Math.max(1, Math.min(16, Math.round(zoom)));
+  const roundedZoom = Math.max(1, Math.min(18, Math.round(zoom)));
   const boundsKey = `${visibleBounds.min_lat.toFixed(2)},${visibleBounds.max_lat.toFixed(2)},${visibleBounds.min_lon.toFixed(2)},${visibleBounds.max_lon.toFixed(2)},${roundedZoom}`;
 
   useEffect(() => {
+    if (mode !== 'explore') return;
     let cancelled = false;
     setLoading(true);
     setError(null);
@@ -328,289 +359,563 @@ export function MapView({
     return () => {
       cancelled = true;
     };
-  }, [boundsKey, libraryId, yearMin, yearMax]);
+  }, [mode, boundsKey, libraryId, yearMin, yearMax, clusterRefreshSeq]);
 
-  // Precompute offline continent SVG paths for current viewport
-  const continentPaths = useMemo(() => {
-    return WORLD_POLYGONS.map((ring) => {
-      const pts = ring.map(([lon, lat]) => {
-        const { x, y } = latLonToPx(lat, lon);
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      });
-      return `M ${pts.join(' L ')} Z`;
-    });
-  }, [latLonToPx]);
-
-  // Graticule grid lines
-  const graticule = useMemo(() => {
-    const step = zoom >= 6 ? 10 : zoom >= 4 ? 15 : 30;
-    const latLines: Array<{ lat: number; y: number }> = [];
-    for (let lat = -60; lat <= 75; lat += step) {
-      const { y } = latLonToPx(lat, centerLon);
-      if (y >= -20 && y <= viewport.height + 20) {
-        latLines.push({ lat, y });
-      }
-    }
-    const lonLines: Array<{ lon: number; x: number }> = [];
-    for (let lon = -180; lon <= 180; lon += step) {
-      const { x } = latLonToPx(centerLat, lon);
-      if (x >= -20 && x <= viewport.width + 20) {
-        lonLines.push({ lon, x });
-      }
-    }
-    return { latLines, lonLines };
-  }, [zoom, latLonToPx, centerLat, centerLon, viewport.width, viewport.height]);
-
-  // Optional online tile layer ONLY when opt-in mapOnlineTiles is true AND offlineMode is false
-  const showOnlineTiles = mapOnlineTiles && !offlineMode;
-  const onlineTiles = useMemo(() => {
-    if (!showOnlineTiles) return [];
-    const tileZ = Math.max(1, Math.min(15, Math.round(zoom)));
-    const n = Math.pow(2, tileZ);
-    const tilePx = worldSize / n;
-    const minTileX = Math.max(0, Math.floor(lonToNormX(visibleBounds.min_lon) * n));
-    const maxTileX = Math.min(n - 1, Math.floor(lonToNormX(visibleBounds.max_lon) * n));
-    const minTileY = Math.max(0, Math.floor(latToNormY(visibleBounds.max_lat) * n));
-    const maxTileY = Math.min(n - 1, Math.floor(latToNormY(visibleBounds.min_lat) * n));
-
-    const tiles: Array<{ key: string; url: string; left: number; top: number; size: number }> = [];
-    const cx = lonToNormX(centerLon);
-    const cy = latToNormY(centerLat);
-
-    for (let tx = minTileX; tx <= maxTileX; tx++) {
-      for (let ty = minTileY; ty <= maxTileY; ty++) {
-        if (tiles.length >= 64) break;
-        const left = viewport.width / 2 + (tx / n - cx) * worldSize;
-        const top = viewport.height / 2 + (ty / n - cy) * worldSize;
-        tiles.push({
-          key: `${tileZ}-${tx}-${ty}`,
-          url: `https://tile.openstreetmap.org/${tileZ}/${tx}/${ty}.png`,
-          left,
-          top,
-          size: tilePx + 0.5,
-        });
-      }
-    }
-    return tiles;
-  }, [
-    showOnlineTiles,
-    zoom,
-    worldSize,
-    visibleBounds,
-    centerLat,
-    centerLon,
-    viewport.width,
-    viewport.height,
-  ]);
-
-  const getRelativePos = (e: React.MouseEvent): { x: number; y: number } => {
-    const el = containerRef.current;
-    if (!el) return { x: e.clientX, y: e.clientY };
-    const rect = el.getBoundingClientRect();
-    const left = rect.width > 0 ? rect.left : 0;
-    const top = rect.height > 0 ? rect.top : 0;
-    return { x: e.clientX - left, y: e.clientY - top };
-  };
-
-  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    // Ignore clicks starting on buttons/controls inside overlay
-    if ((e.target as HTMLElement).closest('button, input, select, form')) return;
-
-    const pos = getRelativePos(e);
-    if (e.shiftKey || lassoMode) {
-      e.preventDefault();
-      setLassoDrag({ startX: pos.x, startY: pos.y, curX: pos.x, curY: pos.y });
-      setSmartNotice(null);
-    } else {
-      setPanState({
-        startX: pos.x,
-        startY: pos.y,
-        origLat: centerLat,
-        origLon: centerLon,
-      });
-    }
-  };
-
-  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (lassoDrag) {
-      const pos = getRelativePos(e);
-      setLassoDrag((prev) => (prev ? { ...prev, curX: pos.x, curY: pos.y } : null));
-      return;
-    }
-    if (panState) {
-      const pos = getRelativePos(e);
-      const dx = pos.x - panState.startX;
-      const dy = pos.y - panState.startY;
-      const nextNx = lonToNormX(panState.origLon) - dx / worldSize;
-      const nextNy = latToNormY(panState.origLat) - dy / worldSize;
-      setCenterLon(normXToLon(nextNx));
-      setCenterLat(normYToLat(nextNy));
-    }
-  };
-
-  const finishInteraction = () => {
-    if (lassoDrag) {
-      const minX = Math.min(lassoDrag.startX, lassoDrag.curX);
-      const maxX = Math.max(lassoDrag.startX, lassoDrag.curX);
-      const minY = Math.min(lassoDrag.startY, lassoDrag.curY);
-      const maxY = Math.max(lassoDrag.startY, lassoDrag.curY);
-      setLassoDrag(null);
-      if (maxX - minX >= 6 || maxY - minY >= 6) {
-        const tl = pxToLatLon(minX, minY);
-        const br = pxToLatLon(maxX, maxY);
-        setSelectedBbox({
-          min_lat: Math.min(tl.lat, br.lat),
-          max_lat: Math.max(tl.lat, br.lat),
-          min_lon: Math.min(tl.lon, br.lon),
-          max_lon: Math.max(tl.lon, br.lon),
-        });
-        setSavingSmart(false);
-        setSmartNotice(null);
-        setLassoMode(false);
-      }
-    }
-    if (panState) {
-      setPanState(null);
-    }
-  };
-
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const delta = e.deltaY < 0 ? 0.75 : -0.75;
-    setZoom((z) => clamp(Number((z + delta).toFixed(2)), MIN_ZOOM, MAX_ZOOM));
-  };
-
-  const handleClusterClick = async (cluster: MapClusterOut) => {
-    if (!cluster.is_cluster && cluster.asset_id !== null) {
+  // Fetch untagged groups when in Needs GPS studio (also lightweight count fetch on mount)
+  const loadUntaggedGroups = useCallback(
+    async (offset = 0, append = false) => {
+      setLoadingUntagged(true);
       try {
-        const detail = await apiClient.getAsset(cluster.asset_id);
-        onOpenLoupeWithAssets([detail], 0);
-      } catch {
-        // Fallback to filtering by tight bbox around pin
-        const pad = 0.05;
-        onFilterByBbox(
-          formatBboxQuery({
-            min_lat: cluster.lat - pad,
-            max_lat: cluster.lat + pad,
-            min_lon: cluster.lon - pad,
-            max_lon: cluster.lon + pad,
-          }),
+        const res = await getUntaggedGroups({
+          library_id: libraryId,
+          camera: untaggedCamera || null,
+          year: untaggedYear,
+          folder_query: untaggedFolder.trim() || null,
+          window_hours: 6,
+          clock_offset_minutes: clockOffsetMinutes,
+          limit: 18,
+          offset,
+        });
+        setUntaggedData((prev) =>
+          append && prev
+            ? {
+                ...res,
+                groups: [...prev.groups, ...res.groups],
+              }
+            : res,
         );
+        if (!append && res.groups.length > 0) {
+          const first = res.groups[0]!;
+          setFocusedGroupKey(first.group_key);
+          if (first.top_recommendation) {
+            setStudioPin({
+              lat: first.top_recommendation.lat,
+              lon: first.top_recommendation.lon,
+              label: first.top_recommendation.place_name || first.top_recommendation.display_path,
+            });
+            setStudioMapCenter({
+              lat: first.top_recommendation.lat,
+              lon: first.top_recommendation.lon,
+              zoom: 13,
+            });
+            setStudioFlySeq((s) => s + 1);
+          }
+        }
+      } catch {
+        // ignore if geo endpoint unavailable in minimal test mocks
+      } finally {
+        setLoadingUntagged(false);
       }
-      return;
-    }
+    },
+    [libraryId, untaggedCamera, untaggedYear, untaggedFolder, clockOffsetMinutes],
+  );
 
-    // Zoom into cluster (or filter if already at max zoom)
-    if (zoom >= 13) {
-      const [bMinLat, bMaxLat, bMinLon, bMaxLon] = cluster.bbox;
-      onFilterByBbox(
-        formatBboxQuery({
-          min_lat: bMinLat,
-          max_lat: bMaxLat,
-          min_lon: bMinLon,
-          max_lon: bMaxLon,
-        }),
-      );
-      return;
-    }
+  useEffect(() => {
+    if (mode !== 'needs_gps') return;
+    void loadUntaggedGroups(0, false);
+  }, [mode, loadUntaggedGroups]);
 
-    setCenterLat(cluster.lat);
-    setCenterLon(cluster.lon);
-    setZoom((z) => clamp(Math.round(z + 2.5), MIN_ZOOM, MAX_ZOOM));
+  const handleBoundsChange = useCallback((b: MapBoundsChange) => {
+    setVisibleBounds({
+      min_lat: b.min_lat,
+      max_lat: b.max_lat,
+      min_lon: b.min_lon,
+      max_lon: b.max_lon,
+    });
+    setCenterLat(b.centerLat);
+    setCenterLon(b.centerLon);
+    setZoom(b.zoom);
+  }, []);
+
+  const handleClusterClick = useCallback(
+    async (cluster: MapClusterOut) => {
+      if (cluster.count === 1 && cluster.asset_id) {
+        try {
+          const detail = await apiClient.getAsset(cluster.asset_id);
+          onOpenLoupeWithAssets([detail], 0);
+        } catch {
+          // fallback: zoom in
+        }
+        return;
+      }
+
+      if (zoom < 12) {
+        const nextZ = Math.min(MAX_ZOOM, Math.max(zoom + 3, 6));
+        setCenterLat(cluster.lat);
+        setCenterLon(cluster.lon);
+        setZoom(nextZ);
+        setFlyToSeq((s) => s + 1);
+        return;
+      }
+
+      // High-zoom cluster click -> open crisp bottom photo filmstrip drawer
+      const delta = Math.max(0.015, 0.4 / Math.pow(2, Math.max(0, zoom - 8)));
+      const bboxStr = formatBboxQuery({
+        min_lat: cluster.lat - delta,
+        max_lat: cluster.lat + delta,
+        min_lon: cluster.lon - delta,
+        max_lon: cluster.lon + delta,
+      });
+      setSelectedClusterDrawer({
+        label: cluster.place_label || `${cluster.count} photos`,
+        bbox: bboxStr,
+        assets: [],
+        loading: true,
+      });
+      try {
+        const res = await apiClient.getAssets({ bbox: bboxStr, limit: 60 });
+        setSelectedClusterDrawer({
+          label: cluster.place_label || `${res.items.length} photos`,
+          bbox: bboxStr,
+          assets: res.items,
+          loading: false,
+        });
+      } catch {
+        setSelectedClusterDrawer(null);
+      }
+    },
+    [zoom, onOpenLoupeWithAssets],
+  );
+
+  // Convert local pixel coords on mapHostRef into geographic bbox for Shift+Drag lasso
+  const pxToApproxLatLon = useCallback(
+    (px: number, py: number): { lat: number; lon: number } => {
+      const rect = mapHostRef.current?.getBoundingClientRect();
+      const w = rect && rect.width > 10 ? rect.width : 1000;
+      const h = rect && rect.height > 10 ? rect.height : 600;
+      const fracX = clamp(px / w, 0, 1);
+      const fracY = clamp(py / h, 0, 1);
+      const lon = visibleBounds.min_lon + fracX * (visibleBounds.max_lon - visibleBounds.min_lon);
+      const lat = visibleBounds.max_lat - fracY * (visibleBounds.max_lat - visibleBounds.min_lat);
+      return { lat: clamp(lat, -85, 85), lon: clamp(lon, -180, 180) };
+    },
+    [visibleBounds],
+  );
+
+  const handleCanvasMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if (!lassoMode && !e.shiftKey) return;
+    const rect = mapHostRef.current?.getBoundingClientRect();
+    const x = rect ? e.clientX - rect.left : e.clientX;
+    const y = rect ? e.clientY - rect.top : e.clientY;
+    e.preventDefault();
+    e.stopPropagation();
+    setLassoDrag({ startX: x, startY: y, curX: x, curY: y });
+    setSelectedBbox(null);
+    setSmartNotice(null);
   };
 
-  const handleSaveAreaSmartCollection = async (e: React.FormEvent) => {
+  const handleCanvasMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!lassoDrag) return;
+    const rect = mapHostRef.current?.getBoundingClientRect();
+    const x = rect ? e.clientX - rect.left : e.clientX;
+    const y = rect ? e.clientY - rect.top : e.clientY;
+    setLassoDrag((prev) => (prev ? { ...prev, curX: x, curY: y } : null));
+  };
+
+  const handleCanvasMouseUp = () => {
+    if (!lassoDrag) return;
+    const dx = Math.abs(lassoDrag.curX - lassoDrag.startX);
+    const dy = Math.abs(lassoDrag.curY - lassoDrag.startY);
+    if (dx >= 12 && dy >= 12) {
+      const p1 = pxToApproxLatLon(
+        Math.min(lassoDrag.startX, lassoDrag.curX),
+        Math.min(lassoDrag.startY, lassoDrag.curY),
+      );
+      const p2 = pxToApproxLatLon(
+        Math.max(lassoDrag.startX, lassoDrag.curX),
+        Math.max(lassoDrag.startY, lassoDrag.curY),
+      );
+      setSelectedBbox({
+        min_lat: Math.min(p1.lat, p2.lat),
+        max_lat: Math.max(p1.lat, p2.lat),
+        min_lon: Math.min(p1.lon, p2.lon),
+        max_lon: Math.max(p1.lon, p2.lon),
+      });
+    }
+    setLassoDrag(null);
+    setLassoMode(false);
+  };
+
+  const handleSaveSmartCollection = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedBbox || !smartName.trim()) return;
-    const name = smartName.trim();
-    const bboxStr = formatBboxQuery(selectedBbox);
-    await apiClient.createCollection({
-      name,
-      kind: 'smart',
-      smart_query_json: {
-        match: 'all',
-        rules: [{ field: 'bbox', op: 'eq', value: bboxStr }],
-      },
+    setSavingSmart(true);
+    try {
+      await apiClient.createCollection({
+        name: smartName.trim(),
+        kind: 'smart',
+        smart_query_json: {
+          match: 'all',
+          rules: [{ field: 'bbox', op: 'eq', value: formatBboxQuery(selectedBbox) }],
+        },
+      });
+      setSmartNotice(`Saved smart collection "${smartName.trim()}"`);
+      setSmartName('');
+      onSavedSmartCollection?.();
+    } catch (err) {
+      setSmartNotice(`Could not save smart collection: ${String(err)}`);
+    } finally {
+      setSavingSmart(false);
+    }
+  };
+
+  // Needs GPS Studio actions
+  const focusedGroup: UntaggedGroup | null = useMemo(() => {
+    if (!untaggedData?.groups.length) return null;
+    return (
+      untaggedData.groups.find((g) => g.group_key === focusedGroupKey) ??
+      untaggedData.groups[0] ??
+      null
+    );
+  }, [untaggedData, focusedGroupKey]);
+
+  const handleFocusGroup = (g: UntaggedGroup) => {
+    setFocusedGroupKey(g.group_key);
+    if (g.top_recommendation) {
+      setStudioPin({
+        lat: g.top_recommendation.lat,
+        lon: g.top_recommendation.lon,
+        label: g.top_recommendation.place_name || g.top_recommendation.display_path,
+      });
+      setStudioMapCenter({
+        lat: g.top_recommendation.lat,
+        lon: g.top_recommendation.lon,
+        zoom: 14,
+      });
+      setStudioFlySeq((s) => s + 1);
+    } else {
+      setStudioPin(null);
+    }
+  };
+
+  const handleAcceptGroupRecommendation = async (
+    g: UntaggedGroup,
+    lat: number,
+    lon: number,
+    placeName?: string,
+  ) => {
+    if (applyingGroupKey) return;
+    setApplyingGroupKey(g.group_key);
+    setStudioToast(null);
+    try {
+      const res = await tagAssetsGeo({
+        asset_ids: g.asset_ids,
+        lat,
+        lon,
+        place_name: placeName ?? null,
+        write_exif: studioWriteExif,
+        raw_mode: studioRawMode,
+      });
+      setStudioToast(
+        `Tagged ${res.tagged_count} ${res.tagged_count === 1 ? 'photo' : 'photos'} → ${res.display_path}` +
+          (res.exif_written_count > 0 ? ` (${res.exif_written_count} EXIF written)` : ''),
+      );
+      setUntaggedData((prev) =>
+        prev
+          ? {
+              ...prev,
+              total_untagged_assets: Math.max(0, prev.total_untagged_assets - res.tagged_count),
+              groups: prev.groups.filter((item) => item.group_key !== g.group_key),
+            }
+          : prev,
+      );
+      setClusterRefreshSeq((s) => s + 1);
+      onAssetsGeoTagged?.(res);
+    } catch (err) {
+      setStudioToast(`Failed to tag group: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setApplyingGroupKey(null);
+    }
+  };
+
+  const handleAskCloudForGroup = async (g: UntaggedGroup) => {
+    setCloudGroupState({ groupKey: g.group_key, stage: 'estimating' });
+    try {
+      const est = await estimateCloudGeo(g.asset_ids.slice(0, 3));
+      setCloudGroupState({
+        groupKey: g.group_key,
+        stage: 'confirm',
+        estUsd: est.estimated_cost_usd,
+        modelId: est.model_id,
+        privacyNote: est.privacy_note,
+      });
+    } catch (err) {
+      setCloudGroupState(null);
+      setStudioToast(`Cloud estimate failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleConfirmCloudForGroup = async (g: UntaggedGroup) => {
+    setCloudGroupState({ groupKey: g.group_key, stage: 'running' });
+    try {
+      const res = await runCloudGeo(g.asset_ids.slice(0, 3), true);
+      setCloudGroupState(null);
+      if (res.recommendation) {
+        const rec = res.recommendation;
+        setUntaggedData((prev) =>
+          prev
+            ? {
+                ...prev,
+                groups: prev.groups.map((item) =>
+                  item.group_key === g.group_key
+                    ? {
+                        ...item,
+                        top_recommendation: rec,
+                        recommendations: [
+                          rec,
+                          ...item.recommendations.filter((r) => !r.signals.includes('cloud_ai')),
+                        ],
+                      }
+                    : item,
+                ),
+              }
+            : prev,
+        );
+        setFocusedGroupKey(g.group_key);
+        setStudioPin({ lat: rec.lat, lon: rec.lon, label: rec.place_name || rec.display_path });
+        setStudioMapCenter({ lat: rec.lat, lon: rec.lon, zoom: 14 });
+        setStudioFlySeq((s) => s + 1);
+        setStudioToast(`Cloud AI found: ${rec.display_path} (${Math.round(rec.confidence * 100)}%)`);
+      } else {
+        setStudioToast(`Cloud AI could not locate this group: ${res.reasoning}`);
+      }
+    } catch (err) {
+      setCloudGroupState(null);
+      setStudioToast(`Cloud AI error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const openGroupInGeoTagModal = (g: UntaggedGroup) => {
+    const stubAssets: AssetSummary[] = g.asset_ids.map((id, idx) => {
+      const prev = g.previews[idx];
+      return {
+        id,
+        library_id: g.library_id,
+        rel_path: g.dir_path ? `${g.dir_path}/${prev?.filename ?? `photo_${id}.jpg`}` : (prev?.filename ?? `photo_${id}.jpg`),
+        filename: prev?.filename ?? `photo_${id}.jpg`,
+        media_type: 'photo',
+        width: null,
+        height: null,
+        aspect_ratio: 1.5,
+        captured_at: prev?.captured_at ?? g.first_captured_at,
+        rating: 0,
+        flag: 'none',
+        has_live_photo: false,
+        has_raw_pair: false,
+        location_short: null,
+        scene_summary: null,
+        blurhash_or_color: null,
+        micro_url: prev?.micro_url ?? `/media/proxy/${id}/micro_320`,
+        grid_url: prev?.grid_url ?? `/media/proxy/${id}/grid_640`,
+      };
     });
-    setSmartName('');
-    setSavingSmart(false);
-    setSmartNotice(`Saved smart collection "${name}"`);
-    onSavedSmartCollection?.();
+    setModalGroup({
+      assets: stubAssets,
+      initialLat: g.top_recommendation?.lat ?? studioPin?.lat ?? null,
+      initialLon: g.top_recommendation?.lon ?? studioPin?.lon ?? null,
+      initialPlaceName: g.top_recommendation?.place_name ?? studioPin?.label ?? null,
+      recommendations: g.recommendations,
+    });
   };
 
-  const handleResetView = () => {
-    setCenterLat(20);
-    setCenterLon(0);
-    setZoom(2);
-    setSelectedBbox(null);
-    setFocusedPin(null);
-  };
+  const studioCandidatePins: MapCandidatePin[] = useMemo(() => {
+    if (!focusedGroup) return [];
+    return focusedGroup.recommendations.map((rec, idx) => ({
+      id: `studio-rec-${idx}`,
+      lat: rec.lat,
+      lon: rec.lon,
+      label: rec.place_name || rec.display_path,
+      confidence: rec.confidence,
+      active: idx === 0,
+    }));
+  }, [focusedGroup]);
 
-  const clusters = clusterData?.clusters ?? [];
-
-  // Compute screen box for active selectedBbox
-  const selectedBoxRect = useMemo(() => {
-    if (!selectedBbox) return null;
-    const tl = latLonToPx(selectedBbox.max_lat, selectedBbox.min_lon);
-    const br = latLonToPx(selectedBbox.min_lat, selectedBbox.max_lon);
-    return {
-      left: Math.min(tl.x, br.x),
-      top: Math.min(tl.y, br.y),
-      width: Math.max(4, Math.abs(br.x - tl.x)),
-      height: Math.max(4, Math.abs(br.y - tl.y)),
-    };
-  }, [selectedBbox, latLonToPx]);
+  const activeLayerBadgeText = !showOnlineTiles
+    ? '100% Offline Map'
+    : layerStyle === 'dark'
+      ? 'Dark Map'
+      : layerStyle === 'streets'
+        ? 'Streets Map'
+        : layerStyle === 'satellite'
+          ? 'Satellite'
+          : layerStyle === 'terrain'
+            ? 'Terrain'
+            : '100% Offline Map';
 
   return (
-    <div
-      className="flex flex-col h-full w-full bg-[var(--mm-bg)] text-[var(--mm-fg)] select-none"
-      data-testid="map-view"
-    >
-      {/* Top Toolbar */}
-      <header className="shrink-0 min-h-11 px-4 py-1.5 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/75 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
-          <Globe className="w-4 h-4 text-[var(--mm-accent)]" />
-          <h1 className="text-sm font-semibold">Photo Map</h1>
-          {clusterData && (
-            <span
-              data-testid="map-geotagged-count"
-              className="font-mono-tabular text-xs text-[var(--mm-fg-muted)]"
+    <div className="h-full flex flex-col bg-[var(--mm-bg)] text-[var(--mm-fg)]">
+      {/* Top Map Studio Bar */}
+      <header className="px-4 py-2.5 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-3 flex-wrap">
+          <div className="flex items-center gap-2">
+            <Globe className="w-4 h-4 text-[var(--mm-accent)]" />
+            <h1 className="text-sm font-semibold">Photo Map</h1>
+          </div>
+
+          {/* Mode Switcher: Explore Map | Needs GPS */}
+          <div
+            className="flex items-center p-0.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+            role="tablist"
+            aria-label="Map view mode"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'explore'}
+              data-testid="map-mode-explore"
+              onClick={() => setMode('explore')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                mode === 'explore'
+                  ? 'bg-[var(--mm-accent)] text-[#0f111a]'
+                  : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
             >
+              <Compass className="w-3.5 h-3.5" />
+              <span>Explore Map</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'needs_gps'}
+              data-testid="map-mode-needs-gps"
+              onClick={() => setMode('needs_gps')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                mode === 'needs_gps'
+                  ? 'bg-[var(--mm-accent)] text-[#0f111a]'
+                  : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Needs GPS</span>
+              {untaggedData && untaggedData.total_untagged_assets > 0 && (
+                <span
+                  className={`px-1.5 py-0.2 text-[10px] font-mono-tabular rounded-full ${
+                    mode === 'needs_gps'
+                      ? 'bg-[#0f111a]/20 text-[#0f111a]'
+                      : 'bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]'
+                  }`}
+                >
+                  {untaggedData.total_untagged_assets.toLocaleString()}
+                </span>
+              )}
+            </button>
+          </div>
+
+          {mode === 'explore' && clusterData && (
+            <span className="text-xs font-mono-tabular text-[var(--mm-fg-muted)]">
               {clusterData.total_in_viewport.toLocaleString()} in view ·{' '}
               {clusterData.total_geotagged.toLocaleString()} with GPS
             </span>
           )}
+
+          {/* Tile Mode Badge + 1-click Enable Online Maps */}
           <span
             data-testid="map-tile-mode-badge"
-            className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border ${
+            className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border rounded-full ${
               showOnlineTiles
                 ? 'border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)]'
                 : 'border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)]'
             }`}
           >
             {showOnlineTiles ? (
-              <>
-                <Layers className="w-2.5 h-2.5" />
-                <span>Online Tiles</span>
-              </>
+              <Layers className="w-3 h-3" />
             ) : (
-              <>
-                <WifiOff className="w-2.5 h-2.5" />
-                <span>100% Offline Map</span>
-              </>
+              <WifiOff className="w-3 h-3" />
             )}
+            <span>{activeLayerBadgeText}</span>
           </span>
+
+          {!mapOnlineTiles && !offlineMode && onEnableOnlineTiles && (
+            <button
+              type="button"
+              data-testid="map-enable-online-btn"
+              onClick={onEnableOnlineTiles}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/25 mm-radius"
+            >
+              <Globe className="w-3 h-3" />
+              <span>Enable Online Map Layers</span>
+            </button>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          {/* Library Filter */}
-          {libraries.length > 0 && (
+        {/* Right Controls for Explore Mode */}
+        {mode === 'explore' && (
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* Place / Address / POI Search */}
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[var(--mm-fg-muted)] absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                data-testid="map-place-search-input"
+                value={placeQuery}
+                onChange={(e) => setPlaceQuery(e.target.value)}
+                onFocus={() => {
+                  if (placeResults.length > 0) setPlaceMenuOpen(true);
+                }}
+                placeholder="Jump to place or address…"
+                className="w-48 xl:w-60 pl-7 pr-6 py-1 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+              />
+              {placeSearching && (
+                <Loader2 className="w-3 h-3 animate-spin text-[var(--mm-accent)] absolute right-2 top-1/2 -translate-y-1/2" />
+              )}
+              {placeMenuOpen && placeResults.length > 0 && (
+                <div className="absolute right-0 mt-1 w-72 max-h-64 overflow-y-auto border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius divide-y divide-[var(--mm-border)]/50 z-[500]">
+                  {placeResults.map((item, idx) => (
+                    <button
+                      key={`${item.lat}-${item.lon}-${idx}`}
+                      type="button"
+                      onClick={() => {
+                        setPlaceMenuOpen(false);
+                        setPlaceQuery(item.short_name);
+                        setCenterLat(item.lat);
+                        setCenterLon(item.lon);
+                        setZoom(14);
+                        setFlyToSeq((s) => s + 1);
+                        setFocusedPin({ lat: item.lat, lon: item.lon });
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-[var(--mm-accent)]/12"
+                    >
+                      <div className="text-xs font-medium truncate">{item.short_name}</div>
+                      {item.subtitle && (
+                        <div className="text-[11px] text-[var(--mm-fg-muted)] truncate">
+                          {item.subtitle}
+                        </div>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Trip Route Selector */}
+            {trips.length > 0 && (
+              <div className="inline-flex items-center gap-1">
+                <Route className="w-3.5 h-3.5 text-[var(--mm-fg-muted)]" />
+                <select
+                  aria-label="Overlay trip route"
+                  value={selectedTripId ?? ''}
+                  onChange={(e) =>
+                    setSelectedTripId(e.target.value ? Number(e.target.value) : null)
+                  }
+                  className="px-2 py-1 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius max-w-[140px]"
+                >
+                  <option value="">No Trip Route</option>
+                  {trips.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* Library Selector */}
             <select
               aria-label="Filter map by library"
               value={libraryId ?? ''}
               onChange={(e) => setLibraryId(e.target.value ? Number(e.target.value) : null)}
-              className="h-7 px-2 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+              className="px-2 py-1 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
             >
               <option value="">All Libraries</option>
               {libraries.map((lib) => (
@@ -619,407 +924,749 @@ export function MapView({
                 </option>
               ))}
             </select>
-          )}
 
-          {/* Year Range */}
-          <div className="flex items-center gap-1">
             <input
               type="number"
-              aria-label="Map Year From"
+              aria-label="Map year from"
               placeholder="From"
               value={yearMin ?? ''}
               onChange={(e) => setYearMin(e.target.value ? Number(e.target.value) : null)}
-              className="w-16 h-7 px-1.5 font-mono-tabular text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+              className="w-16 px-2 py-1 text-xs font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
             />
-            <span className="text-[var(--mm-fg-muted)]">–</span>
             <input
               type="number"
-              aria-label="Map Year To"
+              aria-label="Map year to"
               placeholder="To"
               value={yearMax ?? ''}
               onChange={(e) => setYearMax(e.target.value ? Number(e.target.value) : null)}
-              className="w-16 h-7 px-1.5 font-mono-tabular text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+              className="w-16 px-2 py-1 text-xs font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
             />
-          </div>
 
-          {/* Draw Area (Lasso) Toggle */}
-          <button
-            type="button"
-            aria-pressed={lassoMode}
-            onClick={() => setLassoMode((v) => !v)}
-            title="Hold Shift and drag on the map, or click here to draw a selection box"
-            className={`inline-flex items-center gap-1.5 px-2.5 h-7 text-xs font-medium border mm-radius transition-colors ${
-              lassoMode
-                ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
-                : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/60'
-            }`}
-          >
-            <SquareDashedMousePointer className="w-3.5 h-3.5" />
-            <span>Select Area (Shift+Drag)</span>
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={() => setLassoMode((m) => !m)}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs border mm-radius transition-colors ${
+                lassoMode
+                  ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+              title="Select area on map (or hold Shift + drag)"
+            >
+              <SquareDashedMousePointer className="w-3.5 h-3.5" />
+              <span>Select Area</span>
+            </button>
+          </div>
+        )}
       </header>
 
-      {/* Selected Lasso Action Banner */}
-      {selectedBbox && (
+      {/* =================================================================== */}
+      {/* MODE 1: EXPLORE MAP (Upgraded Leaflet Interactive Map)              */}
+      {/* =================================================================== */}
+      {mode === 'explore' && (
         <div
-          data-testid="map-lasso-action-bar"
-          className="shrink-0 px-4 py-2 border-b border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/10 flex flex-wrap items-center justify-between gap-2 text-xs"
+          ref={mapHostRef}
+          data-testid="map-canvas"
+          onMouseDown={handleCanvasMouseDown}
+          onMouseMove={handleCanvasMouseMove}
+          onMouseUp={handleCanvasMouseUp}
+          className={`flex-1 relative overflow-hidden ${lassoMode ? 'cursor-crosshair' : ''}`}
         >
-          <div className="flex items-center gap-2 font-mono-tabular text-[11px]">
-            <Crosshair className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-            <span className="font-sans font-medium text-[var(--mm-fg)]">Selected Area:</span>
-            <span className="text-[var(--mm-fg-muted)]">
-              {formatCoord(selectedBbox.min_lat, 'N', 'S')} –{' '}
-              {formatCoord(selectedBbox.max_lat, 'N', 'S')},{' '}
-              {formatCoord(selectedBbox.min_lon, 'E', 'W')} –{' '}
-              {formatCoord(selectedBbox.max_lon, 'E', 'W')}
-            </span>
+          <LeafletMapCanvas
+            centerLat={centerLat}
+            centerLon={centerLon}
+            zoom={zoom}
+            layerStyle={layerStyle}
+            allowOnlineTiles={showOnlineTiles}
+            interactive={!lassoMode}
+            clusters={clusterData?.clusters ?? []}
+            onClusterClick={(cl) => void handleClusterClick(cl)}
+            selectedPin={
+              focusedPin ? { lat: focusedPin.lat, lon: focusedPin.lon } : null
+            }
+            routePoints={routePoints}
+            onBoundsChange={handleBoundsChange}
+            flyToSeq={flyToSeq}
+            testId="explore-leaflet-map"
+          />
+
+          {/* Layer Switcher Pill */}
+          <div className="absolute top-3 left-3 z-[400] flex items-center gap-0.5 p-0.5 bg-[#0f111a]/92 border border-[var(--mm-border)] mm-radius shadow-lg">
+            {(
+              [
+                { id: 'dark', label: 'Dark' },
+                { id: 'streets', label: 'Streets' },
+                { id: 'satellite', label: 'Satellite' },
+                { id: 'terrain', label: 'Terrain' },
+                { id: 'offline', label: 'Offline' },
+              ] as const
+            ).map((item) => {
+              const disabled = item.id !== 'offline' && !showOnlineTiles;
+              const active = (showOnlineTiles ? layerStyle : 'offline') === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-testid={`map-layer-${item.id}`}
+                  disabled={disabled}
+                  onClick={() => setLayerStyle(item.id)}
+                  className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors ${
+                    active
+                      ? 'bg-[var(--mm-accent)] text-[#0f111a]'
+                      : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] disabled:opacity-35'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onFilterByBbox(formatBboxQuery(selectedBbox))}
-              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 mm-radius"
-            >
-              <MapPin className="w-3.5 h-3.5" />
-              <span>Show Photos in Area</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSavingSmart((s) => !s)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius"
-            >
-              <BookmarkPlus className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-              <span>Save Area as Smart Collection</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedBbox(null);
-                setSavingSmart(false);
-                setSmartNotice(null);
+          {/* Active Lasso Drag Rectangle */}
+          {lassoDrag && (
+            <div
+              className="absolute z-[450] border-2 border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 pointer-events-none"
+              style={{
+                left: `${Math.min(lassoDrag.startX, lassoDrag.curX)}px`,
+                top: `${Math.min(lassoDrag.startY, lassoDrag.curY)}px`,
+                width: `${Math.abs(lassoDrag.curX - lassoDrag.startX)}px`,
+                height: `${Math.abs(lassoDrag.curY - lassoDrag.startY)}px`,
               }}
-              aria-label="Clear selected map area"
-              className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          {savingSmart && (
-            <form
-              onSubmit={(e) => void handleSaveAreaSmartCollection(e)}
-              className="w-full flex items-center gap-2 pt-2 mt-1 border-t border-[var(--mm-border)]/60"
-            >
-              <input
-                type="text"
-                value={smartName}
-                onChange={(e) => setSmartName(e.target.value)}
-                placeholder="Smart collection name (e.g. Kyoto Temple District)…"
-                aria-label="Map area smart collection name"
-                className="flex-1 h-7 px-2.5 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
-              />
-              <button
-                type="submit"
-                disabled={!smartName.trim()}
-                className="px-3 h-7 text-xs font-medium bg-[var(--mm-accent)] text-[#11121a] disabled:opacity-40 mm-radius"
-              >
-                Save Collection
-              </button>
-            </form>
+            />
           )}
 
-          {smartNotice && (
-            <div className="w-full text-[11px] text-[var(--mm-success)]">{smartNotice}</div>
+          {/* Zoom & Reset Controls */}
+          <div className="absolute bottom-4 right-4 z-[400] flex flex-col gap-1 bg-[var(--mm-bg-elevated)]/95 border border-[var(--mm-border)] p-1 mm-radius shadow-xl">
+            <button
+              type="button"
+              aria-label="Zoom in"
+              onClick={() => {
+                setZoom((z) => clamp(z + 1, MIN_ZOOM, MAX_ZOOM));
+                setFlyToSeq((s) => s + 1);
+              }}
+              className="p-1.5 hover:bg-[var(--mm-bg)] text-[var(--mm-fg)] rounded"
+            >
+              <Plus className="w-4 h-4" />
+            </button>
+            <div
+              data-testid="map-zoom-level"
+              className="text-[10px] font-mono-tabular text-center text-[var(--mm-fg-muted)] py-0.5"
+            >
+              z{Math.round(zoom)}
+            </div>
+            <button
+              type="button"
+              aria-label="Zoom out"
+              onClick={() => {
+                setZoom((z) => clamp(z - 1, MIN_ZOOM, MAX_ZOOM));
+                setFlyToSeq((s) => s + 1);
+              }}
+              className="p-1.5 hover:bg-[var(--mm-bg)] text-[var(--mm-fg)] rounded"
+            >
+              <Minus className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              aria-label="Reset map view"
+              title="Reset World View"
+              onClick={() => {
+                setCenterLat(25);
+                setCenterLon(-35);
+                setZoom(2);
+                setFocusedPin(null);
+                setSelectedBbox(null);
+                setSelectedClusterDrawer(null);
+                setFlyToSeq((s) => s + 1);
+              }}
+              className="p-1.5 border-t border-[var(--mm-border)] hover:bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* Selected Area Lasso Action Bar */}
+          {selectedBbox && (
+            <div
+              data-testid="map-lasso-action-bar"
+              className="absolute top-14 left-1/2 -translate-x-1/2 z-[460] flex flex-wrap items-center gap-2 px-3 py-2 bg-[var(--mm-bg-elevated)]/96 border border-[var(--mm-accent)] shadow-2xl mm-radius"
+            >
+              <span className="text-xs font-medium text-[var(--mm-accent)] inline-flex items-center gap-1">
+                <Crosshair className="w-3.5 h-3.5" />
+                Area Selected
+              </span>
+              <button
+                type="button"
+                onClick={() => onFilterByBbox(formatBboxQuery(selectedBbox))}
+                className="px-2.5 py-1 text-xs font-semibold bg-[var(--mm-accent)] text-[#0f111a] mm-radius hover:opacity-90"
+              >
+                Show Photos in Area
+              </button>
+              <form
+                onSubmit={(e) => void handleSaveSmartCollection(e)}
+                className="inline-flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  aria-label="Map area smart collection name"
+                  value={smartName}
+                  onChange={(e) => setSmartName(e.target.value)}
+                  placeholder="Smart collection name…"
+                  className="px-2 py-1 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius w-40"
+                />
+                <button
+                  type="submit"
+                  disabled={savingSmart || !smartName.trim()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius disabled:opacity-45"
+                >
+                  <BookmarkPlus className="w-3.5 h-3.5" />
+                  <span>Save Area as Smart Collection</span>
+                </button>
+              </form>
+              {smartNotice && (
+                <span className="text-xs text-[var(--mm-success)]">{smartNotice}</span>
+              )}
+              <button
+                type="button"
+                aria-label="Clear selected area"
+                onClick={() => setSelectedBbox(null)}
+                className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Cluster Photo Filmstrip Drawer */}
+          {selectedClusterDrawer && (
+            <div
+              data-testid="map-cluster-drawer"
+              className="absolute bottom-4 left-4 right-20 z-[450] bg-[var(--mm-bg-elevated)]/96 border border-[var(--mm-border)] shadow-2xl mm-radius p-3 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  <MapPin className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                  <span>{selectedClusterDrawer.label}</span>
+                  <span className="text-[var(--mm-fg-muted)] font-mono-tabular">
+                    ({selectedClusterDrawer.assets.length})
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onFilterByBbox(selectedClusterDrawer.bbox)}
+                    className="px-2 py-0.5 text-[11px] border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] mm-radius"
+                  >
+                    Open in Timeline
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Close cluster strip"
+                    onClick={() => setSelectedClusterDrawer(null)}
+                    className="p-0.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+              {selectedClusterDrawer.loading ? (
+                <div className="py-4 flex items-center justify-center gap-2 text-xs text-[var(--mm-fg-muted)]">
+                  <Loader2 className="w-4 h-4 animate-spin text-[var(--mm-accent)]" />
+                  <span>Loading photos at this spot…</span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                  {selectedClusterDrawer.assets.map((asset, idx) => (
+                    <button
+                      key={asset.id}
+                      type="button"
+                      onClick={() => onOpenLoupeWithAssets(selectedClusterDrawer.assets, idx)}
+                      className="shrink-0 w-16 h-16 rounded overflow-hidden border border-[var(--mm-border)] hover:border-[var(--mm-accent)] transition-colors bg-black/30"
+                      title={asset.filename}
+                    >
+                      <img
+                        src={asset.micro_url ?? undefined}
+                        alt={asset.filename}
+                        className="w-full h-full object-cover"
+                      />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {loading && !clusterData && (
+            <div className="absolute top-14 left-3 z-[400] px-2.5 py-1 text-xs bg-[var(--mm-bg-elevated)]/90 border border-[var(--mm-border)] mm-radius inline-flex items-center gap-1.5">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--mm-accent)]" />
+              <span>Loading map pins…</span>
+            </div>
+          )}
+
+          {error && (
+            <div className="absolute top-14 left-3 z-[400] px-3 py-1.5 text-xs bg-[var(--mm-bg-elevated)] border border-[var(--mm-danger)] text-[var(--mm-danger)] mm-radius">
+              {error}
+            </div>
           )}
         </div>
       )}
 
-      {/* Interactive Map Canvas */}
-      <div
-        ref={containerRef}
-        data-testid="map-canvas"
-        onMouseDown={handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseUp={finishInteraction}
-        onMouseLeave={finishInteraction}
-        onWheel={handleWheel}
-        className={`flex-1 relative overflow-hidden bg-[#0c0e14] ${
-          lassoMode ? 'cursor-crosshair' : panState ? 'cursor-grabbing' : 'cursor-grab'
-        }`}
-      >
-        {/* Optional Opt-In Online Tile Layer (Strictly off by default and blocked in Offline Mode) */}
-        {showOnlineTiles && (
-          <div className="absolute inset-0 pointer-events-none opacity-65">
-            {onlineTiles.map((t) => (
-              <img
-                key={t.key}
-                src={t.url}
-                alt=""
-                draggable={false}
-                style={{
-                  position: 'absolute',
-                  left: `${t.left}px`,
-                  top: `${t.top}px`,
-                  width: `${t.size}px`,
-                  height: `${t.size}px`,
-                }}
-              />
-            ))}
-          </div>
-        )}
-
-        {/* Pure Offline Vector Graticule + Continent Coastlines SVG */}
-        <svg
-          width="100%"
-          height="100%"
-          viewBox={`0 0 ${viewport.width} ${viewport.height}`}
-          className="absolute inset-0 w-full h-full pointer-events-none"
-          aria-hidden="true"
+      {/* =================================================================== */}
+      {/* MODE 2: NEEDS GPS STUDIO (AI Recommendations + Batch Map Tagging)   */}
+      {/* =================================================================== */}
+      {mode === 'needs_gps' && (
+        <div
+          data-testid="needs-gps-studio"
+          className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12"
         >
-          {/* Graticule Grid */}
-          {graticule.latLines.map((line) => (
-            <g key={`lat-${line.lat}`}>
-              <line
-                x1={0}
-                y1={line.y}
-                x2={viewport.width}
-                y2={line.y}
-                stroke="var(--mm-border)"
-                strokeOpacity={line.lat === 0 ? 0.5 : 0.25}
-                strokeDasharray={line.lat === 0 ? '4 4' : undefined}
-                strokeWidth={1}
-              />
-              <text
-                x={8}
-                y={line.y - 4}
-                fill="var(--mm-fg-muted)"
-                fillOpacity={0.55}
-                fontSize={10}
-                fontFamily="monospace"
-              >
-                {line.lat === 0 ? '0°' : `${Math.abs(line.lat)}°${line.lat > 0 ? 'N' : 'S'}`}
-              </text>
-            </g>
-          ))}
-          {graticule.lonLines.map((line) => (
-            <g key={`lon-${line.lon}`}>
-              <line
-                x1={line.x}
-                y1={0}
-                x2={line.x}
-                y2={viewport.height}
-                stroke="var(--mm-border)"
-                strokeOpacity={line.lon === 0 ? 0.45 : 0.22}
-                strokeWidth={1}
-              />
-              <text
-                x={line.x + 4}
-                y={viewport.height - 8}
-                fill="var(--mm-fg-muted)"
-                fillOpacity={0.55}
-                fontSize={10}
-                fontFamily="monospace"
-              >
-                {line.lon === 0 ? '0°' : `${Math.abs(line.lon)}°${line.lon > 0 ? 'E' : 'W'}`}
-              </text>
-            </g>
-          ))}
-
-          {/* Offline Vector Continents */}
-          {!showOnlineTiles &&
-            continentPaths.map((d, idx) => (
-              <path
-                key={idx}
-                d={d}
-                fill="var(--mm-bg-elevated)"
-                fillOpacity={0.85}
-                stroke="var(--mm-border)"
-                strokeOpacity={0.9}
-                strokeWidth={1.2}
-                strokeLinejoin="round"
-              />
-            ))}
-        </svg>
-
-        {/* Active Lasso Drag Preview Rectangle */}
-        {lassoDrag && (
-          <div
-            data-testid="map-lasso-rect"
-            style={{
-              left: `${Math.min(lassoDrag.startX, lassoDrag.curX)}px`,
-              top: `${Math.min(lassoDrag.startY, lassoDrag.curY)}px`,
-              width: `${Math.abs(lassoDrag.curX - lassoDrag.startX)}px`,
-              height: `${Math.abs(lassoDrag.curY - lassoDrag.startY)}px`,
-            }}
-            className="absolute z-20 border-2 border-dashed border-[var(--mm-accent)] bg-[var(--mm-accent)]/18 pointer-events-none"
-          />
-        )}
-
-        {/* Persisted Selected Geographic Area Box */}
-        {selectedBoxRect && !lassoDrag && (
-          <div
-            data-testid="map-selected-area-box"
-            style={{
-              left: `${selectedBoxRect.left}px`,
-              top: `${selectedBoxRect.top}px`,
-              width: `${selectedBoxRect.width}px`,
-              height: `${selectedBoxRect.height}px`,
-            }}
-            className="absolute z-10 border-2 border-[var(--mm-accent)] bg-[var(--mm-accent)]/14 pointer-events-none"
-          />
-        )}
-
-        {/* Thumbnail-Circle Cluster & Pin Markers */}
-        <div className="absolute inset-0 pointer-events-none">
-          {focusedPin && (() => {
-            const { x, y } = latLonToPx(focusedPin.lat, focusedPin.lon);
-            if (x < -40 || x > viewport.width + 40 || y < -40 || y > viewport.height + 40) {
-              return null;
-            }
-            return (
-              <div
-                data-testid="map-focused-pin"
-                style={{
-                  left: `${x}px`,
-                  top: `${y}px`,
-                  transform: 'translate(-50%, -50%)',
-                }}
-                className="absolute z-15 pointer-events-none flex items-center justify-center"
-              >
-                <span className="w-10 h-10 rounded-full border-2 border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 animate-ping absolute" />
-                <span className="w-3.5 h-3.5 rounded-full border-2 border-white bg-[var(--mm-accent)] shadow-lg" />
-              </div>
-            );
-          })()}
-          {clusters.map((cluster) => {
-            const { x, y } = latLonToPx(cluster.lat, cluster.lon);
-            if (x < -80 || x > viewport.width + 80 || y < -80 || y > viewport.height + 80) {
-              return null;
-            }
-            const sizePx = cluster.is_cluster
-              ? Math.min(60, 40 + Math.min(20, Math.floor(Math.log10(Math.max(1, cluster.count)) * 8)))
-              : 38;
-
-            return (
-              <button
-                key={cluster.id}
-                type="button"
-                data-testid={`map-cluster-${cluster.id}`}
-                onClick={() => void handleClusterClick(cluster)}
-                style={{
-                  left: `${x}px`,
-                  top: `${y}px`,
-                  transform: 'translate(-50%, -50%)',
-                }}
-                title={
-                  cluster.place_label
-                    ? `${cluster.place_label} (${cluster.count} ${cluster.count === 1 ? 'photo' : 'photos'})`
-                    : `${cluster.count} ${cluster.count === 1 ? 'photo' : 'photos'}`
-                }
-                className="group absolute pointer-events-auto flex flex-col items-center focus:outline-none z-10 hover:z-20"
-              >
-                <div
-                  style={{ width: `${sizePx}px`, height: `${sizePx}px` }}
-                  className="relative rounded-full overflow-hidden border-2 border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] shadow-lg transition-transform duration-150 group-hover:scale-110"
-                >
-                  {cluster.cover_micro_url ? (
-                    <img
-                      src={cluster.cover_micro_url}
-                      alt={cluster.place_label ?? 'Photo cluster'}
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-[var(--mm-accent)]">
-                      <MapPin className="w-4 h-4" />
-                    </div>
-                  )}
+          {/* Left Panel: Filters + Untagged Event Groups + AI Recommendations */}
+          <div className="lg:col-span-7 flex flex-col min-h-0 border-r border-[var(--mm-border)]">
+            {/* Studio Filter & EXIF Controls Bar */}
+            <div className="p-3 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60 space-y-2.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[160px]">
+                  <FolderOpen className="w-3.5 h-3.5 text-[var(--mm-fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    data-testid="needs-gps-folder-filter"
+                    value={untaggedFolder}
+                    onChange={(e) => setUntaggedFolder(e.target.value)}
+                    placeholder="Filter by folder name…"
+                    className="w-full pl-8 pr-2.5 py-1 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                  />
                 </div>
 
-                {/* Count Badge */}
-                {cluster.count > 1 && (
-                  <span className="absolute -top-1.5 -right-1.5 min-w-5 px-1.5 py-0.5 text-[10px] font-mono-tabular font-bold rounded-full bg-[var(--mm-accent)] text-[#11121a] shadow">
-                    {cluster.count.toLocaleString()}
-                  </span>
+                <select
+                  aria-label="Filter untagged photos by year"
+                  value={untaggedYear ?? ''}
+                  onChange={(e) =>
+                    setUntaggedYear(e.target.value ? Number(e.target.value) : null)
+                  }
+                  className="px-2 py-1 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+                >
+                  <option value="">All Years</option>
+                  {(untaggedData?.years ?? []).map((y) => (
+                    <option key={y.year} value={y.year}>
+                      {y.year} ({y.count.toLocaleString()})
+                    </option>
+                  ))}
+                </select>
+
+                <label className="inline-flex items-center gap-1 text-[11px] text-[var(--mm-fg-muted)]">
+                  <Clock className="w-3.5 h-3.5" />
+                  <span>Clock sync:</span>
+                  <select
+                    aria-label="Camera clock sync offset"
+                    data-testid="needs-gps-clock-offset"
+                    value={clockOffsetMinutes}
+                    onChange={(e) => setClockOffsetMinutes(Number(e.target.value))}
+                    className="px-1.5 py-1 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] text-[var(--mm-fg)] mm-radius"
+                  >
+                    <option value={-180}>-3h</option>
+                    <option value={-120}>-2h</option>
+                    <option value={-60}>-1h (DST)</option>
+                    <option value={0}>Exact (0m)</option>
+                    <option value={60}>+1h (DST)</option>
+                    <option value={120}>+2h</option>
+                    <option value={180}>+3h</option>
+                  </select>
+                </label>
+              </div>
+
+              {/* Camera Quick-Filter Pills (e.g. Sony cameras!) */}
+              {untaggedData && untaggedData.cameras.length > 0 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  <Camera className="w-3.5 h-3.5 text-[var(--mm-fg-muted)] shrink-0" />
+                  <button
+                    type="button"
+                    onClick={() => setUntaggedCamera('')}
+                    className={`shrink-0 px-2 py-0.5 text-[11px] rounded-full border transition-colors ${
+                      untaggedCamera === ''
+                        ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] font-medium'
+                        : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                    }`}
+                  >
+                    All Cameras
+                  </button>
+                  {untaggedData.cameras.slice(0, 10).map((c) => (
+                    <button
+                      key={c.camera}
+                      type="button"
+                      data-testid={`needs-gps-cam-${c.camera}`}
+                      onClick={() =>
+                        setUntaggedCamera((prev) => (prev === c.camera ? '' : c.camera))
+                      }
+                      className={`shrink-0 px-2 py-0.5 text-[11px] rounded-full border transition-colors ${
+                        untaggedCamera === c.camera
+                          ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] font-medium'
+                          : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                      }`}
+                    >
+                      {c.camera}{' '}
+                      <span className="font-mono-tabular opacity-75">
+                        ({c.count.toLocaleString()})
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Global EXIF & RAW Write Controls for 1-click Accepts */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--mm-border)]/60 text-[11px]">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={studioWriteExif}
+                    onChange={(e) => setStudioWriteExif(e.target.checked)}
+                    className="accent-[var(--mm-accent)]"
+                  />
+                  <HardDrive className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                  <span>Write GPS to file EXIF</span>
+                </label>
+
+                {studioWriteExif && (
+                  <div className="inline-flex items-center gap-2 text-[var(--mm-fg-muted)]">
+                    <span>RAW files:</span>
+                    <select
+                      aria-label="RAW file EXIF mode"
+                      value={studioRawMode}
+                      onChange={(e) => setStudioRawMode(e.target.value as RawExifMode)}
+                      className="px-1.5 py-0.5 text-[11px] bg-[var(--mm-bg)] border border-[var(--mm-border)] text-[var(--mm-fg)] mm-radius"
+                    >
+                      <option value="sidecar_xmp">XMP Sidecar (Recommended)</option>
+                      <option value="in_place">Write In-Place into RAW</option>
+                    </select>
+                  </div>
                 )}
+              </div>
 
-                {/* Place Name Pill */}
-                {cluster.place_label && (
-                  <span className="mt-1 px-1.5 py-0.5 text-[10px] font-medium bg-black/80 text-white border border-white/15 rounded whitespace-nowrap max-w-[140px] truncate shadow">
-                    {cluster.place_label}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
+              {studioToast && (
+                <div
+                  role="status"
+                  data-testid="needs-gps-toast"
+                  className="px-2.5 py-1.5 text-xs border border-[var(--mm-success)]/50 bg-[var(--mm-success)]/12 text-[var(--mm-success)] mm-radius flex items-center justify-between gap-2"
+                >
+                  <span>{studioToast}</span>
+                  <button
+                    type="button"
+                    onClick={() => setStudioToast(null)}
+                    className="p-0.5 opacity-80 hover:opacity-100"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
 
-        {/* Empty / Error / Loading Overlay Notices */}
-        {error && (
-          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 px-3 py-1.5 text-xs border border-[var(--mm-danger)]/50 bg-[var(--mm-bg-elevated)] text-[var(--mm-danger)] mm-radius shadow-lg">
-            {error}
-          </div>
-        )}
+            {/* Untagged Event Groups List */}
+            <div className="flex-1 overflow-y-auto p-3 space-y-3">
+              {loadingUntagged && !untaggedData ? (
+                <div className="py-12 flex flex-col items-center justify-center gap-2 text-xs text-[var(--mm-fg-muted)]">
+                  <Loader2 className="w-5 h-5 animate-spin text-[var(--mm-accent)]" />
+                  <span>Analyzing untagged photos for Phone Sync, Visual &amp; Folder clues…</span>
+                </div>
+              ) : !untaggedData || untaggedData.groups.length === 0 ? (
+                <div className="py-12 text-center space-y-2">
+                  <Check className="w-8 h-8 text-[var(--mm-success)] mx-auto" />
+                  <div className="text-sm font-medium">No untagged photos match these filters</div>
+                  <p className="text-xs text-[var(--mm-fg-muted)]">
+                    Every matching photo already has GPS coordinates.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {untaggedData.groups.map((g) => {
+                    const isFocused = focusedGroup?.group_key === g.group_key;
+                    const rec = g.top_recommendation;
+                    const isBusy = applyingGroupKey === g.group_key;
+                    const cloudHere =
+                      cloudGroupState?.groupKey === g.group_key ? cloudGroupState : null;
 
-        {!loading && !error && clusterData && clusterData.total_geotagged === 0 && (
-          <div className="absolute inset-0 flex items-center justify-center pointer-events-none p-4">
-            <div className="max-w-sm p-5 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/95 mm-radius text-center space-y-2 shadow-xl">
-              <Compass className="w-6 h-6 text-[var(--mm-accent)] mx-auto" />
-              <p className="text-sm font-medium">No geotagged photos yet</p>
-              <p className="text-xs text-[var(--mm-fg-muted)]">
-                Photos with GPS coordinates will automatically appear here on your offline world
-                map.
-              </p>
+                    return (
+                      <article
+                        key={g.group_key}
+                        data-testid={`untagged-group-${g.capture_day}`}
+                        onClick={() => handleFocusGroup(g)}
+                        className={`p-3 border mm-radius transition-colors cursor-pointer space-y-2.5 ${
+                          isFocused
+                            ? 'border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] shadow-md'
+                            : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60 hover:border-[var(--mm-accent)]/60'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-semibold text-[var(--mm-fg)]">
+                                {g.capture_day}
+                              </span>
+                              <span className="text-xs text-[var(--mm-accent)] font-medium truncate">
+                                {g.folder_name}
+                              </span>
+                              <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular rounded bg-[var(--mm-bg)] border border-[var(--mm-border)] text-[var(--mm-fg-muted)]">
+                                {g.camera_model}
+                              </span>
+                              {g.has_raw_files && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular rounded bg-[var(--mm-warning)]/15 text-[var(--mm-warning)] border border-[var(--mm-warning)]/40">
+                                  RAW
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <span className="shrink-0 text-xs font-mono-tabular text-[var(--mm-fg-muted)]">
+                            {g.photo_count} {g.photo_count === 1 ? 'photo' : 'photos'}
+                          </span>
+                        </div>
+
+                        {/* Photo Previews Strip */}
+                        <div className="flex items-center gap-1.5 overflow-x-auto">
+                          {g.previews.map((p) => (
+                            <img
+                              key={p.id}
+                              src={p.micro_url}
+                              alt={p.filename}
+                              title={p.filename}
+                              className="w-12 h-12 rounded object-cover border border-[var(--mm-border)] shrink-0 bg-black/30"
+                            />
+                          ))}
+                          {g.photo_count > g.previews.length && (
+                            <div className="w-12 h-12 rounded border border-[var(--mm-border)] bg-[var(--mm-bg)] flex items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] shrink-0">
+                              +{g.photo_count - g.previews.length}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* AI Recommendation Card */}
+                        {rec ? (
+                          <div className="p-2.5 border border-[var(--mm-success)]/40 bg-[var(--mm-success)]/8 mm-radius space-y-1.5">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold text-[var(--mm-fg)] flex items-center gap-1.5">
+                                  <Sparkles className="w-3.5 h-3.5 text-[var(--mm-success)] shrink-0" />
+                                  <span className="truncate">{rec.display_path}</span>
+                                </div>
+                                <div className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
+                                  {rec.reason}
+                                </div>
+                              </div>
+                              <span className="shrink-0 px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold rounded-full bg-[var(--mm-success)]/20 text-[var(--mm-success)]">
+                                {Math.round(rec.confidence * 100)}%
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
+                              <div className="flex items-center gap-1 flex-wrap">
+                                {rec.signals.map((sig) => (
+                                  <span
+                                    key={sig}
+                                    className="px-1.5 py-0.5 text-[10px] rounded bg-[var(--mm-bg)] border border-[var(--mm-border)] text-[var(--mm-accent)]"
+                                  >
+                                    {formatSignalChip(sig)}
+                                  </span>
+                                ))}
+                                {rec.evidence.slice(0, 3).map((ev) => (
+                                  <img
+                                    key={ev.asset_id}
+                                    src={ev.micro_url}
+                                    alt={ev.filename}
+                                    title={ev.camera ? `Matched ${ev.filename} (${ev.camera})` : ev.filename}
+                                    className="w-6 h-6 rounded object-cover border border-[var(--mm-success)]/50"
+                                  />
+                                ))}
+                              </div>
+                              <button
+                                type="button"
+                                data-testid={`untagged-accept-${g.capture_day}`}
+                                disabled={isBusy}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleAcceptGroupRecommendation(
+                                    g,
+                                    rec.lat,
+                                    rec.lon,
+                                    rec.place_name,
+                                  );
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold bg-[var(--mm-success)] text-[#0f111a] hover:opacity-90 mm-radius disabled:opacity-50"
+                              >
+                                {isBusy ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Check className="w-3 h-3" />
+                                )}
+                                <span>
+                                  Accept for {g.photo_count}{' '}
+                                  {g.photo_count === 1 ? 'Photo' : 'Photos'}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-[var(--mm-fg-muted)] italic">
+                            No nearby phone GPS or visual match found — use Cloud AI or Pick on Map.
+                          </div>
+                        )}
+
+                        {/* Inline Cloud AI Confirm Box */}
+                        {cloudHere && cloudHere.stage === 'confirm' && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="p-2.5 border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/10 mm-radius space-y-1.5 text-[11px]"
+                          >
+                            <div className="flex items-center justify-between font-semibold">
+                              <span>Ask Cloud AI ({cloudHere.modelId})</span>
+                              <span className="font-mono-tabular text-[var(--mm-accent)]">
+                                ~${(cloudHere.estUsd ?? 0).toFixed(4)}
+                              </span>
+                            </div>
+                            <p className="text-[var(--mm-fg-muted)]">{cloudHere.privacyNote}</p>
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setCloudGroupState(null)}
+                                className="px-2 py-0.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleConfirmCloudForGroup(g)}
+                                className="px-2.5 py-0.5 font-semibold bg-[var(--mm-accent)] text-[#0f111a] mm-radius"
+                              >
+                                Confirm &amp; Locate
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Secondary Group Actions */}
+                        <div className="flex items-center justify-end gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            disabled={offlineMode || Boolean(cloudHere)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleAskCloudForGroup(g);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/10 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 mm-radius disabled:opacity-45"
+                          >
+                            {cloudHere?.stage === 'running' || cloudHere?.stage === 'estimating' ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Cloud className="w-3 h-3" />
+                            )}
+                            <span>Ask Cloud AI</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`untagged-pick-map-${g.capture_day}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openGroupInGeoTagModal(g);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius"
+                          >
+                            <MapPin className="w-3 h-3 text-[var(--mm-accent)]" />
+                            <span>Pick on Map / Search…</span>
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+
+                  {untaggedData.has_more && untaggedData.next_offset != null && (
+                    <button
+                      type="button"
+                      disabled={loadingUntagged}
+                      onClick={() => void loadUntaggedGroups(untaggedData.next_offset!, true)}
+                      className="w-full py-2 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                    >
+                      {loadingUntagged ? 'Loading more…' : 'Load More Untagged Groups'}
+                    </button>
+                  )}
+                </>
+              )}
             </div>
           </div>
-        )}
 
-        {/* Bottom-Right Zoom & Reset Controls */}
-        <div className="absolute bottom-4 right-4 z-20 flex flex-col gap-1 bg-[var(--mm-bg-elevated)]/95 border border-[var(--mm-border)] p-1 mm-radius shadow-xl">
-          <button
-            type="button"
-            onClick={() => setZoom((z) => clamp(Math.round(z + 1), MIN_ZOOM, MAX_ZOOM))}
-            aria-label="Zoom in"
-            title="Zoom in"
-            className="w-7 h-7 flex items-center justify-center hover:bg-[var(--mm-bg)] text-[var(--mm-fg)] rounded"
-          >
-            <Plus className="w-4 h-4" />
-          </button>
-          <div
-            data-testid="map-zoom-level"
-            className="text-[10px] font-mono-tabular text-center text-[var(--mm-fg-muted)] py-0.5 border-y border-[var(--mm-border)]/60"
-          >
-            z{roundedZoom}
+          {/* Right Panel: Live Preview & Quick-Drop Map for Focused Untagged Group */}
+          <div className="lg:col-span-5 flex flex-col min-h-[320px] relative">
+            <LeafletMapCanvas
+              centerLat={studioMapCenter.lat}
+              centerLon={studioMapCenter.lon}
+              zoom={studioMapCenter.zoom}
+              layerStyle={layerStyle}
+              allowOnlineTiles={showOnlineTiles}
+              selectedPin={studioPin}
+              draggablePin={true}
+              onPinChange={(lat, lon) => setStudioPin({ lat, lon })}
+              candidatePins={studioCandidatePins}
+              onCandidatePinClick={(pin) => {
+                setStudioPin({ lat: pin.lat, lon: pin.lon, label: pin.label });
+                setStudioMapCenter({ lat: pin.lat, lon: pin.lon, zoom: 14 });
+                setStudioFlySeq((s) => s + 1);
+              }}
+              flyToSeq={studioFlySeq}
+              testId="needs-gps-leaflet-map"
+            />
+
+            {/* Quick Apply Overlay for Custom Map Click */}
+            {focusedGroup && studioPin && (
+              <div className="absolute bottom-4 left-4 right-4 z-[450] p-3 bg-[var(--mm-bg-elevated)]/96 border border-[var(--mm-accent)] shadow-2xl mm-radius flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold truncate">
+                    {studioPin.label || `${studioPin.lat.toFixed(5)}, ${studioPin.lon.toFixed(5)}`}
+                  </div>
+                  <div className="text-[11px] text-[var(--mm-fg-muted)] truncate">
+                    {focusedGroup.capture_day} · {focusedGroup.folder_name} ({focusedGroup.photo_count}{' '}
+                    {focusedGroup.photo_count === 1 ? 'photo' : 'photos'})
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={applyingGroupKey === focusedGroup.group_key}
+                  onClick={() =>
+                    void handleAcceptGroupRecommendation(
+                      focusedGroup,
+                      studioPin.lat,
+                      studioPin.lon,
+                      studioPin.label,
+                    )
+                  }
+                  className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[var(--mm-accent)] text-[#0f111a] hover:opacity-90 mm-radius disabled:opacity-50"
+                >
+                  {applyingGroupKey === focusedGroup.group_key ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Check className="w-3.5 h-3.5" />
+                  )}
+                  <span>Tag Group Here</span>
+                </button>
+              </div>
+            )}
           </div>
-          <button
-            type="button"
-            onClick={() => setZoom((z) => clamp(Math.round(z - 1), MIN_ZOOM, MAX_ZOOM))}
-            aria-label="Zoom out"
-            title="Zoom out"
-            className="w-7 h-7 flex items-center justify-center hover:bg-[var(--mm-bg)] text-[var(--mm-fg)] rounded"
-          >
-            <Minus className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={handleResetView}
-            aria-label="Reset map view"
-            title="Reset world view"
-            className="w-7 h-7 flex items-center justify-center hover:bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] rounded border-t border-[var(--mm-border)]/60 mt-0.5 pt-0.5"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-          </button>
         </div>
+      )}
 
-        {/* Bottom-Left Tip */}
-        <div className="absolute bottom-4 left-4 z-10 px-2.5 py-1 text-[10px] bg-[var(--mm-bg-elevated)]/90 border border-[var(--mm-border)]/80 text-[var(--mm-fg-muted)] mm-radius pointer-events-none">
-          Drag to pan · Scroll to zoom · Hold <kbd className="font-mono-tabular text-[var(--mm-fg)]">Shift</kbd> + drag to select an area
-        </div>
-      </div>
+      {/* GeoTagModal for fine-tuning any untagged group */}
+      {modalGroup && (
+        <GeoTagModal
+          open={true}
+          assets={modalGroup.assets}
+          initialLat={modalGroup.initialLat}
+          initialLon={modalGroup.initialLon}
+          initialPlaceName={modalGroup.initialPlaceName}
+          initialRecommendations={modalGroup.recommendations}
+          offlineMode={offlineMode}
+          mapOnlineTiles={mapOnlineTiles}
+          onEnableOnlineTiles={onEnableOnlineTiles}
+          onClose={() => setModalGroup(null)}
+          onTagged={(res) => {
+            setStudioToast(
+              `Tagged ${res.tagged_count} ${res.tagged_count === 1 ? 'photo' : 'photos'} → ${res.display_path}`,
+            );
+            setClusterRefreshSeq((s) => s + 1);
+            void loadUntaggedGroups(0, false);
+            onAssetsGeoTagged?.(res);
+          }}
+        />
+      )}
     </div>
   );
 }

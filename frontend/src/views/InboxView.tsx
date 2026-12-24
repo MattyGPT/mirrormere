@@ -54,6 +54,7 @@ import {
 export interface InboxViewProps {
   onOpenAsset: (asset: AssetSummary, list: AssetSummary[]) => void;
   onShareAssets?: (assetIds: number[], title?: string) => void;
+  onSetLocation?: (assets: AssetSummary[]) => void;
   onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
   onLibraryChanged?: () => void;
   refreshSignal?: number;
@@ -200,6 +201,7 @@ function removeAssetsFromGroups(
 export function InboxView({
   onOpenAsset,
   onShareAssets,
+  onSetLocation,
   onOpenCloudApproval,
   onLibraryChanged,
   refreshSignal = 0,
@@ -2149,6 +2151,21 @@ export function InboxView({
               <Trash2 className="w-3.5 h-3.5" />
               <span>Stage for Trash</span>
             </button>
+
+            {onSetLocation && (
+              <button
+                type="button"
+                data-testid="inbox-geotag-selected-btn"
+                onClick={() => {
+                  const chosen = allFlatAssets.filter((a) => selectedIds.has(a.id));
+                  if (chosen.length > 0) onSetLocation(chosen);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] transition-colors mm-radius whitespace-nowrap"
+              >
+                <MapPin className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                <span>Set Location</span>
+              </button>
+            )}
 
             {onShareAssets && (
               <button

@@ -86,6 +86,7 @@ import type {
   CloudApprovalResult,
 } from '../components/CloudApprovalModal';
 import { FacesZoomStrip } from '../components/FacesZoomStrip';
+import { LeafletMapCanvas } from '../components/LeafletMapCanvas';
 import { SaveVersionModal } from '../components/SaveVersionModal';
 import { SimilarPhotosModal } from '../components/SimilarPhotosModal';
 import { XmpExportModal } from '../components/XmpExportModal';
@@ -159,6 +160,12 @@ export interface LoupeViewProps {
   onOpenPerson?: (personId: number) => void;
   onShareAssets?: (assetIds: number[], title?: string) => void;
   onAssetDeleted?: (result: DeleteAssetResponse, deletedFilename: string) => void;
+  offlineMode?: boolean;
+  mapOnlineTiles?: boolean;
+  onSetLocation?: (
+    assets: AssetSummary[],
+    init?: { lat?: number | null; lon?: number | null; placeName?: string | null },
+  ) => void;
 }
 
 const GUIDED_LOOK_CHIPS = [
@@ -373,6 +380,9 @@ export function LoupeView({
   onOpenPerson,
   onShareAssets,
   onAssetDeleted,
+  offlineMode = false,
+  mapOnlineTiles = false,
+  onSetLocation,
 }: LoupeViewProps) {
   const handleOpenPerson = onOpenPerson ?? onViewPerson;
   const matchingDetail = detail && detail.id === summary.id ? detail : null;
@@ -4420,22 +4430,46 @@ export function LoupeView({
                   )}
                 </section>
 
-                {/* GeoNames Location Hierarchy */}
+                {/* GeoNames Location Hierarchy + Live Mini-Map */}
                 <section className="space-y-2 pt-3 border-t border-[var(--mm-border)]">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
                       <MapPin className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
                       <span>Location</span>
                     </div>
-                    {detail?.location?.source && (
-                      <span
-                        className={`px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold border rounded ${
-                          formatLocationBadge(detail.location.source).tone
-                        }`}
-                      >
-                        {formatLocationBadge(detail.location.source).label}
-                      </span>
-                    )}
+                    <div className="flex items-center gap-1.5">
+                      {detail?.location?.source && (
+                        <span
+                          className={`px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold border rounded ${
+                            formatLocationBadge(detail.location.source).tone
+                          }`}
+                        >
+                          {formatLocationBadge(detail.location.source).label}
+                        </span>
+                      )}
+                      {onSetLocation && (
+                        <button
+                          type="button"
+                          data-testid="inspector-set-location-btn"
+                          onClick={() =>
+                            onSetLocation([asset], {
+                              lat: detail?.metadata?.gps_lat ?? null,
+                              lon: detail?.metadata?.gps_lon ?? null,
+                              placeName:
+                                detail?.location?.locality ??
+                                detail?.location?.city ??
+                                null,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius transition-colors"
+                        >
+                          <MapPin className="w-2.5 h-2.5 text-[var(--mm-accent)]" />
+                          <span>
+                            {detail?.metadata?.gps_lat != null ? 'Edit GPS' : 'Add GPS'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {locationParts.length > 0 ? (
@@ -4497,7 +4531,65 @@ export function LoupeView({
                       )}
                     </div>
                   ) : (
-                    <p className="text-[11px] text-[var(--mm-fg-muted)]">No location resolved.</p>
+                    <div className="flex items-center justify-between gap-2 bg-[var(--mm-bg)]/50 border border-[var(--mm-border)]/60 p-2.5 mm-radius">
+                      <span className="text-[11px] text-[var(--mm-fg-muted)]">
+                        No GPS location yet.
+                      </span>
+                      {onSetLocation && (
+                        <button
+                          type="button"
+                          onClick={() => onSetLocation([asset])}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius"
+                        >
+                          <Sparkles className="w-3 h-3" />
+                          <span>Set or Suggest GPS</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Compact Local Mini-Map Preview */}
+                  {detail?.metadata?.gps_lat != null && detail?.metadata?.gps_lon != null && (
+                    <div
+                      data-testid="inspector-mini-map"
+                      className="relative h-36 w-full overflow-hidden border border-[var(--mm-border)] mm-radius bg-[#0e1320]"
+                    >
+                      <LeafletMapCanvas
+                        centerLat={detail.metadata.gps_lat}
+                        centerLon={detail.metadata.gps_lon}
+                        zoom={14}
+                        layerStyle="dark"
+                        allowOnlineTiles={mapOnlineTiles && !offlineMode}
+                        interactive={false}
+                        compact={true}
+                        selectedPin={{
+                          lat: detail.metadata.gps_lat,
+                          lon: detail.metadata.gps_lon,
+                        }}
+                        testId="inspector-mini-map-leaflet"
+                      />
+                      <div className="absolute bottom-1.5 left-1.5 right-1.5 z-[400] flex items-center justify-between gap-1 pointer-events-none">
+                        <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular bg-[#0f111a]/88 border border-[var(--mm-border)] text-[var(--mm-fg-muted)] rounded">
+                          {detail.metadata.gps_lat.toFixed(4)}, {detail.metadata.gps_lon.toFixed(4)}
+                        </span>
+                        {onOpenOnMap && (
+                          <button
+                            type="button"
+                            data-testid="inspector-mini-map-open-btn"
+                            onClick={() =>
+                              onOpenOnMap(
+                                detail.metadata!.gps_lat!,
+                                detail.metadata!.gps_lon!,
+                                asset.id,
+                              )
+                            }
+                            className="pointer-events-auto px-2 py-0.5 text-[10px] font-medium bg-[#0f111a]/92 hover:bg-[var(--mm-accent)] text-[var(--mm-accent)] hover:text-[#0f111a] border border-[var(--mm-accent)]/50 rounded transition-colors"
+                          >
+                            Open Full Map
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   )}
                 </section>
 

@@ -28,6 +28,7 @@ import {
 } from './components/CloudApprovalModal';
 import { CompareSelectedModal } from './components/CompareSelectedModal';
 import { DarkroomBriefingPanel } from './components/DarkroomBriefingPanel';
+import { GeoTagModal } from './components/GeoTagModal';
 import { LeftNavRail } from './components/LeftNavRail';
 import {
   type ActiveHybridSearch,
@@ -154,6 +155,12 @@ function MirrormereShell() {
   const [collectionsRefreshSeq, setCollectionsRefreshSeq] = useState(0);
   const [inboxRefreshSeq, setInboxRefreshSeq] = useState(0);
   const [foldersRefreshSeq, setFoldersRefreshSeq] = useState(0);
+  const [geoTagTarget, setGeoTagTarget] = useState<{
+    assets: AssetSummary[];
+    initialLat?: number | null;
+    initialLon?: number | null;
+    initialPlaceName?: string | null;
+  } | null>(null);
   const [offlineMode, setOfflineMode] = useState(false);
   const [mapOnlineTiles, setMapOnlineTiles] = useState(false);
   const [likenessRefsDefault, setLikenessRefsDefault] = useState(true);
@@ -1095,6 +1102,61 @@ function MirrormereShell() {
     ],
   );
 
+  const openGeoTagModal = useCallback(
+    (
+      targetAssets: AssetSummary[],
+      init?: { lat?: number | null; lon?: number | null; placeName?: string | null },
+    ) => {
+      if (targetAssets.length === 0) return;
+      setGeoTagTarget({
+        assets: targetAssets,
+        initialLat: init?.lat ?? null,
+        initialLon: init?.lon ?? null,
+        initialPlaceName: init?.placeName ?? null,
+      });
+    },
+    [],
+  );
+
+  const handleEnableOnlineMapTiles = useCallback(() => {
+    setMapOnlineTiles(true);
+    void apiClient.patchSettings({ map_online_tiles: 'true' }).catch(() => {});
+  }, []);
+
+  const handleAssetsGeoTagged = useCallback(
+    (result: {
+      tagged_count: number;
+      exif_written_count: number;
+      display_path: string;
+      results: Array<{ asset_id: number; status: string }>;
+    }) => {
+      const taggedIds = new Set(
+        result.results.filter((r) => r.status === 'tagged').map((r) => r.asset_id),
+      );
+      if (taggedIds.size > 0) {
+        const updateList = (list: AssetSummary[]) =>
+          list.map((a) =>
+            taggedIds.has(a.id) ? { ...a, location_short: result.display_path } : a,
+          );
+        setAssets(updateList);
+        setLoupeSourceAssets((prev) => (prev ? updateList(prev) : prev));
+        if (loupeDetail && taggedIds.has(loupeDetail.id)) {
+          void apiClient.getAsset(loupeDetail.id).then(setLoupeDetail).catch(() => {});
+        }
+        setInboxRefreshSeq((s) => s + 1);
+        setFoldersRefreshSeq((s) => s + 1);
+      }
+      setNanoToast({
+        id: Date.now(),
+        tone: 'success',
+        title:
+          `GPS tagged ${result.tagged_count} ${result.tagged_count === 1 ? 'photo' : 'photos'} → ${result.display_path}` +
+          (result.exif_written_count > 0 ? ' (EXIF written)' : ''),
+      });
+    },
+    [loupeDetail],
+  );
+
   const handleOpenLoupeWithAssets = (list: AssetSummary[], index: number) => {
     setLoupeSourceAssets(list);
     setLoupeIndex(index);
@@ -1462,6 +1524,7 @@ function MirrormereShell() {
               onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
               onBulkRetag={handleBulkRetag}
               onShareAssets={openShareModal}
+              onSetLocation={(chosen) => openGeoTagModal(chosen)}
               onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
               onCompareAssets={(selected) => setCompareAssets(selected)}
               onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
@@ -1484,6 +1547,7 @@ function MirrormereShell() {
             onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
             onBulkRetag={handleBulkRetag}
             onShareAssets={openShareModal}
+            onSetLocation={(chosen) => openGeoTagModal(chosen)}
             onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
             onCompareAssets={(selected) => setCompareAssets(selected)}
             refreshSignal={foldersRefreshSeq}
@@ -1502,6 +1566,7 @@ function MirrormereShell() {
               handleOpenLoupeWithAssets(targetList, idx);
             }}
             onShareAssets={openShareModal}
+            onSetLocation={(chosen) => openGeoTagModal(chosen)}
             onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
             onLibraryChanged={() => {
               void refreshLibraries();
@@ -1547,6 +1612,7 @@ function MirrormereShell() {
             libraries={libraries}
             offlineMode={offlineMode}
             mapOnlineTiles={mapOnlineTiles}
+            onEnableOnlineTiles={handleEnableOnlineMapTiles}
             initialFocus={initialMapFocus}
             onConsumedInitialFocus={() => setInitialMapFocus(null)}
             onFilterByBbox={(bbox) => {
@@ -1556,6 +1622,7 @@ function MirrormereShell() {
             }}
             onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
             onSavedSmartCollection={() => setCollectionsRefreshSeq((s) => s + 1)}
+            onAssetsGeoTagged={handleAssetsGeoTagged}
           />
         )}
 
@@ -1687,6 +1754,9 @@ function MirrormereShell() {
           onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
           onShareAssets={openShareModal}
           onAssetDeleted={handleLoupeAssetDeleted}
+          offlineMode={offlineMode}
+          mapOnlineTiles={mapOnlineTiles}
+          onSetLocation={openGeoTagModal}
           onBurstUpdated={() => {
             if (collapseBursts) {
               void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
@@ -2069,6 +2139,35 @@ function MirrormereShell() {
           setActiveView('shared_links');
         }}
       />
+
+      {geoTagTarget && (
+        <GeoTagModal
+          open={true}
+          assets={geoTagTarget.assets}
+          initialLat={geoTagTarget.initialLat}
+          initialLon={geoTagTarget.initialLon}
+          initialPlaceName={geoTagTarget.initialPlaceName}
+          offlineMode={offlineMode}
+          mapOnlineTiles={mapOnlineTiles}
+          onEnableOnlineTiles={handleEnableOnlineMapTiles}
+          onClose={() => setGeoTagTarget(null)}
+          onTagged={handleAssetsGeoTagged}
+          onCleared={(clearedIds) => {
+            const idSet = new Set(clearedIds);
+            setAssets((prev) =>
+              prev.map((a) => (idSet.has(a.id) ? { ...a, location_short: null } : a)),
+            );
+            if (loupeDetail && idSet.has(loupeDetail.id)) {
+              void apiClient.getAsset(loupeDetail.id).then(setLoupeDetail).catch(() => {});
+            }
+            setNanoToast({
+              id: Date.now(),
+              tone: 'success',
+              title: `Cleared GPS from ${clearedIds.length} ${clearedIds.length === 1 ? 'photo' : 'photos'}`,
+            });
+          }}
+        />
+      )}
 
       {/* Global Nano Banana 3 Live Progress Pills & Ready/Error Toasts */}
       {(pendingNanoJobs.length > 0 || nanoToast !== null) && (
