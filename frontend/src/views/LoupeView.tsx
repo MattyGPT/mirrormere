@@ -469,6 +469,16 @@ export function LoupeView({
   );
   const panMovedRef = useRef(false);
 
+  // Stage container measurement for true viewport Fit sizing (scales up small previews & down huge photos)
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+  const [naturalRatio, setNaturalRatio] = useState<{ assetId: number; ratio: number } | null>(
+    null,
+  );
+
   // Dirty-Edit Auto-Save Toast & Refs
   const [autoSaveNotice, setAutoSaveNotice] = useState<string | null>(null);
   const autoSaveTimerRef = useRef<number | null>(null);
@@ -624,6 +634,37 @@ export function LoupeView({
     panStartRef.current = null;
     setInternalCompareMode('original');
   }, [summary.id, activeBurstFrameId]);
+
+  // Measure Loupe stage dimensions via ResizeObserver so Fit truly fills the available viewport
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+
+    const updateSize = (w: number, h: number) => {
+      const nextW = Math.max(0, Math.floor(w));
+      const nextH = Math.max(0, Math.floor(h));
+      setStageSize((prev) =>
+        prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH },
+      );
+    };
+
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      updateSize(rect.width, rect.height);
+    }
+
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const { width, height } = entry.contentRect;
+      updateSize(width, height);
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
 
   // Standalone & hold-to-peek '\' compare shortcut (works with or without external onSetCompareMode)
   useEffect(() => {
@@ -1681,7 +1722,11 @@ export function LoupeView({
 
   const imageCandidates = useMemo(() => {
     const raw = activeBurstFrame
-      ? [activeBurstFrame.grid_url, activeBurstFrame.micro_url]
+      ? [
+          `/media/proxy/${activeBurstFrame.id}/loupe_2560`,
+          activeBurstFrame.grid_url,
+          activeBurstFrame.micro_url,
+        ]
       : [
           matchingDetail?.loupe_url,
           summary.grid_url,
@@ -1758,7 +1803,7 @@ export function LoupeView({
       return null;
     }
     const previewCandidates = activeBurstFrame
-      ? [activeBurstFrame.micro_url]
+      ? [activeBurstFrame.grid_url, activeBurstFrame.micro_url]
       : [summary.grid_url, summary.micro_url];
     for (const url of previewCandidates) {
       if (url && url !== displayImageUrl && !failedImageUrls.includes(url)) {
@@ -1775,6 +1820,40 @@ export function LoupeView({
     summary.micro_url,
     failedImageUrls,
   ]);
+
+  const effectiveAspectRatio = useMemo(() => {
+    if (naturalRatio && naturalRatio.assetId === asset.id && naturalRatio.ratio > 0) {
+      return naturalRatio.ratio;
+    }
+    if (
+      asset.aspect_ratio &&
+      Number.isFinite(asset.aspect_ratio) &&
+      asset.aspect_ratio > 0
+    ) {
+      return asset.aspect_ratio;
+    }
+    if (asset.width && asset.height && asset.width > 0 && asset.height > 0) {
+      return asset.width / asset.height;
+    }
+    return null;
+  }, [naturalRatio, asset.id, asset.aspect_ratio, asset.width, asset.height]);
+
+  const fittedBox = useMemo<{ width: number; height: number } | null>(() => {
+    const availW = stageSize.width;
+    const availH = stageSize.height;
+    if (availW <= 0 || availH <= 0 || !effectiveAspectRatio || effectiveAspectRatio <= 0) {
+      return null;
+    }
+    const stageRatio = availW / availH;
+    if (stageRatio > effectiveAspectRatio) {
+      const height = Math.max(1, Math.round(availH));
+      const width = Math.max(1, Math.round(availH * effectiveAspectRatio));
+      return { width, height };
+    }
+    const width = Math.max(1, Math.round(availW));
+    const height = Math.max(1, Math.round(availW / effectiveAspectRatio));
+    return { width, height };
+  }, [stageSize.width, stageSize.height, effectiveAspectRatio]);
 
   const videoSrc = matchingDetail?.original_url || matchingDetail?.loupe_url || '';
 
@@ -2228,7 +2307,12 @@ export function LoupeView({
               )}
 
             {/* Media Renderer */}
-            <div className="w-full h-full flex items-center justify-center p-4">
+            <div className="w-full h-full p-4">
+              <div
+                ref={stageRef}
+                data-testid="loupe-stage-area"
+                className="w-full h-full flex items-center justify-center"
+              >
               {isVideo ? (
                 <video
                   ref={videoRef}
@@ -2260,6 +2344,7 @@ export function LoupeView({
                   originalSrc={imageUrl}
                   variantSrc={activeVariant.variant_url}
                   alt={asset.filename}
+                  fittedSize={fittedBox}
                   originalLabel="Original"
                   variantLabel={
                     activeVariant.variant_type === 'best_take_synthesis'
@@ -2289,6 +2374,8 @@ export function LoupeView({
                     if (!panMovedRef.current) setActiveFaceId(null);
                   }}
                   style={{
+                    width: fittedBox ? `${fittedBox.width}px` : undefined,
+                    height: fittedBox ? `${fittedBox.height}px` : undefined,
                     transform:
                       zoomLevel > 1
                         ? `translate3d(${panOffset.x}px, ${panOffset.y}px, 0) scale(${zoomLevel})`
@@ -2296,7 +2383,9 @@ export function LoupeView({
                     transformOrigin: 'center center',
                     transition: isPanning ? 'none' : 'transform 140ms ease-out',
                   }}
-                  className={`relative inline-flex max-w-full max-h-full items-center justify-center ${
+                  className={`relative inline-flex ${
+                    fittedBox ? '' : 'max-w-full max-h-full'
+                  } items-center justify-center ${
                     zoomLevel > 1
                       ? isPanning
                         ? 'cursor-grabbing'
@@ -2314,7 +2403,11 @@ export function LoupeView({
                       data-testid="loupe-preview-underlay"
                       style={stageImageStyle}
                       onError={() => markImageFailed(progressiveUnderlayUrl)}
-                      className="max-w-full max-h-[calc(100vh-110px)] object-contain select-none block"
+                      className={
+                        fittedBox
+                          ? 'w-full h-full object-contain select-none block'
+                          : 'max-w-full max-h-[calc(100vh-110px)] object-contain select-none block'
+                      }
                     />
                   )}
                   <img
@@ -2323,12 +2416,21 @@ export function LoupeView({
                     alt={asset.filename}
                     draggable={false}
                     style={stageImageStyle}
-                    onLoad={() => markImageLoaded(displayImageUrl)}
+                    onLoad={(e) => {
+                      const natW = e.currentTarget.naturalWidth;
+                      const natH = e.currentTarget.naturalHeight;
+                      if (natW > 0 && natH > 0) {
+                        setNaturalRatio({ assetId: asset.id, ratio: natW / natH });
+                      }
+                      markImageLoaded(displayImageUrl);
+                    }}
                     onError={() => markImageFailed(displayImageUrl)}
                     className={
                       progressiveUnderlayUrl
                         ? 'absolute inset-0 w-full h-full object-contain select-none opacity-0 pointer-events-none'
-                        : 'max-w-full max-h-[calc(100vh-110px)] object-contain select-none block'
+                        : fittedBox
+                          ? 'w-full h-full object-contain select-none block'
+                          : 'max-w-full max-h-[calc(100vh-110px)] object-contain select-none block'
                     }
                   />
 
@@ -2542,6 +2644,7 @@ export function LoupeView({
                   Preview unavailable for {asset.filename}
                 </div>
               )}
+              </div>
             </div>
 
             {/* Compact Zoom Controls Pill (Fit / 100% / 200%) */}

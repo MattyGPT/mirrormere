@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { apiClient } from '../../api/client';
 import {
@@ -540,6 +540,105 @@ describe('LoupeSmarts UX Enhancements', () => {
       expect(screen.getByTestId('before-after-slider')).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('requests /media/proxy/{id}/loupe_2560 first for burst frames and scales loupe-zoom-container to fill viewport at Fit', () => {
+    const origResizeObserver = globalThis.ResizeObserver;
+    let resizeCallback: ResizeObserverCallback | null = null;
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        resizeCallback = cb;
+      }
+      observe(target: Element) {
+        resizeCallback?.(
+          [
+            {
+              target,
+              contentRect: {
+                width: 2400,
+                height: 1600,
+                top: 0,
+                left: 0,
+                bottom: 1600,
+                right: 2400,
+                x: 0,
+                y: 0,
+                toJSON: () => ({}),
+              },
+            } as ResizeObserverEntry,
+          ],
+          this as unknown as ResizeObserver,
+        );
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+
+    try {
+      const props = makeBaseProps();
+      const burstSummary = {
+        ...props.summary,
+        id: 201,
+        filename: 'BURST_01.JPG',
+        width: 4000,
+        height: 3000,
+        aspect_ratio: 4 / 3,
+        burst_group_id: 77,
+        grid_url: '/media/proxy/201/grid_640',
+        micro_url: '/media/proxy/201/micro_320',
+      };
+      const burstDetail = {
+        group: {
+          id: 77,
+          best_asset_id: 201,
+          frame_count: 2,
+          captured_start_utc: '2026-12-20T15:45:00Z',
+          captured_end_utc: '2026-12-20T15:45:01Z',
+        },
+        frames: [
+          { ...burstSummary, is_best: true },
+          {
+            ...burstSummary,
+            id: 202,
+            filename: 'BURST_02.JPG',
+            grid_url: '/media/proxy/202/grid_640',
+            micro_url: '/media/proxy/202/micro_320',
+            is_best: false,
+          },
+        ],
+      };
+
+      render(
+        <LoupeView
+          {...props}
+          summary={burstSummary}
+          detail={{ ...props.detail!, ...burstSummary, loupe_url: '/media/proxy/201/loupe_2560' }}
+          burstDetail={burstDetail}
+        />,
+      );
+
+      // Stage measured 2400x1600 with 4:3 aspect ratio -> fitted container scales up to 2133x1600
+      const zoomContainer = screen.getByTestId('loupe-zoom-container');
+      expect(zoomContainer.style.width).toBe('2133px');
+      expect(zoomContainer.style.height).toBe('1600px');
+
+      // Primary image requests loupe_2560 first (with grid_640 progressive underlay)
+      const primaryImg = within(zoomContainer).getByAltText('BURST_01.JPG') as HTMLImageElement;
+      expect(primaryImg.src).toContain('/media/proxy/201/loupe_2560');
+      const underlayImg = within(zoomContainer).getByTestId(
+        'loupe-preview-underlay',
+      ) as HTMLImageElement;
+      expect(underlayImg.src).toContain('/media/proxy/201/grid_640');
+      expect(underlayImg.className).toContain('w-full h-full object-contain');
+
+      // After primary image loads, it uses w-full h-full object-contain inside the fitted box
+      fireEvent.load(primaryImg);
+      expect(within(zoomContainer).queryByTestId('loupe-preview-underlay')).not.toBeInTheDocument();
+      expect(primaryImg.className).toContain('w-full h-full object-contain');
+    } finally {
+      globalThis.ResizeObserver = origResizeObserver;
     }
   });
 });

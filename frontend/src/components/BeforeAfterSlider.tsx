@@ -8,6 +8,7 @@ interface BeforeAfterSliderProps {
   originalLabel?: string;
   variantLabel?: string;
   imageStyle?: React.CSSProperties;
+  fittedSize?: { width: number; height: number } | null;
 }
 
 export function BeforeAfterSlider({
@@ -17,6 +18,7 @@ export function BeforeAfterSlider({
   originalLabel = 'Original',
   variantLabel = 'Cleaned',
   imageStyle,
+  fittedSize = null,
 }: BeforeAfterSliderProps) {
   const [position, setPosition] = useState(50);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -50,7 +52,16 @@ export function BeforeAfterSlider({
       onPointerCancel={() => {
         draggingRef.current = false;
       }}
-      className="relative inline-block max-w-full max-h-[calc(100vh-110px)] select-none overflow-hidden mm-radius border border-[var(--mm-border)] cursor-ew-resize"
+      style={
+        fittedSize && fittedSize.width > 0 && fittedSize.height > 0
+          ? { width: `${fittedSize.width}px`, height: `${fittedSize.height}px` }
+          : undefined
+      }
+      className={
+        fittedSize && fittedSize.width > 0 && fittedSize.height > 0
+          ? 'relative inline-block select-none overflow-hidden mm-radius border border-[var(--mm-border)] cursor-ew-resize'
+          : 'relative inline-block max-w-full max-h-[calc(100vh-110px)] select-none overflow-hidden mm-radius border border-[var(--mm-border)] cursor-ew-resize'
+      }
     >
       {/* Base Layer: Cleaned / Variant */}
       <img
@@ -58,7 +69,11 @@ export function BeforeAfterSlider({
         alt={`${alt} (${variantLabel})`}
         draggable={false}
         style={imageStyle}
-        className="block max-w-full max-h-[calc(100vh-110px)] object-contain"
+        className={
+          fittedSize && fittedSize.width > 0 && fittedSize.height > 0
+            ? 'block w-full h-full object-contain'
+            : 'block max-w-full max-h-[calc(100vh-110px)] object-contain'
+        }
       />
 
       {/* Clipped Top Layer: Original (left side up to position%) */}
