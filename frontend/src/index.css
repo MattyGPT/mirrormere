@@ -115,3 +115,20 @@ body,
 ::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--mm-fg-muted) 60%, transparent);
 }
+
+/* Dark theme Leaflet overrides (prevents bright #ddd poles & bright attribution bar) */
+.leaflet-container {
+  background: #0e1320 !important;
+  font-family: inherit;
+}
+
+.leaflet-control-attribution {
+  background: rgba(15, 17, 26, 0.78) !important;
+  color: #7882b0 !important;
+  font-size: 10px !important;
+  border-top-left-radius: 4px;
+}
+
+.leaflet-control-attribution a {
+  color: #7aa2f7 !important;
+}
