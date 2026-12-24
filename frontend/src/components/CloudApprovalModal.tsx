@@ -42,6 +42,8 @@ import {
 export interface CloudApprovalResult extends CloudApprovalOut {
   operation_type: CloudOperationType;
   asset_ids: number[];
+  base_asset_id?: number | null;
+  output_resolution?: CloudOutputResolution;
   instruction_prompt?: string | null;
 }
 
@@ -679,12 +681,20 @@ export function CloudApprovalModal({
         output_resolution: isImageOp ? resolution : undefined,
         user_confirmed: true,
         max_budget_usd: Math.max(0.05, Number((estimate.estimated_cost_usd * 1.5).toFixed(4))),
-        sync_execute: isBulkTagOp ? false : isSynthesizeOp || launch.syncExecute ? true : undefined,
+        sync_execute: isBulkTagOp
+          ? false
+          : launch.syncExecute !== undefined
+            ? launch.syncExecute
+            : isSynthesizeOp
+              ? true
+              : undefined,
       });
       const enriched: CloudApprovalResult = {
         ...res,
         operation_type: launch.operationType,
         asset_ids: launch.assets.map((a) => a.id),
+        base_asset_id: effectiveBaseId ?? null,
+        output_resolution: isImageOp ? resolution : undefined,
         provider: res.provider ?? activeProvider,
         model_id: res.model_id || effectiveModelId || '',
         instruction_prompt: effectiveInstruction ?? null,

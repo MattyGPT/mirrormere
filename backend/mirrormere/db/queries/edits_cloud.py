@@ -2283,6 +2283,30 @@ def get_cloud_approval_result(
                     provider=provider,
                     burst_group_id=bg_id,
                 )
+        elif operation_type in ("cloud_cleanup_nano", "cloud_synthesize_best"):
+            # Fallback for approvals completed before cloud_result was stored on jobs.payload_json
+            vrow = conn.execute(
+                """
+                SELECT id, asset_id, variant_type, width, height, model_id
+                FROM asset_variants
+                WHERE approval_id = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (int(approval_id),),
+            ).fetchone()
+            if vrow is not None:
+                vid = int(vrow["id"])
+                result_obj = {
+                    "variant_id": vid,
+                    "variant_url": f"/media/variant/{vid}",
+                    "asset_id": int(vrow["asset_id"]),
+                    "variant_type": str(vrow["variant_type"]),
+                    "width": int(vrow["width"]) if vrow["width"] is not None else None,
+                    "height": int(vrow["height"]) if vrow["height"] is not None else None,
+                    "model_id": str(vrow["model_id"] or model_id),
+                    "provider": provider,
+                }
 
     return CloudApprovalResultResponse(
         approval_id=int(ap_row["id"]),

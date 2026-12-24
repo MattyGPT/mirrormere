@@ -985,6 +985,8 @@ export interface CloudApprovalOut {
   enqueued_count?: number;
   variant_id?: number | null;
   variant_url?: string | null;
+  variant_width?: number | null;
+  variant_height?: number | null;
 }
 
 export interface CloudBurstScoreRankingItem {
@@ -1003,12 +1005,23 @@ export interface CloudBurstScoreResult {
   burst_group_id?: number | null;
 }
 
+export interface CloudImageGenerationResult {
+  variant_id: number;
+  variant_url?: string | null;
+  asset_id: number;
+  variant_type: string;
+  width?: number | null;
+  height?: number | null;
+  model_id: string;
+  provider: CloudProvider | string;
+}
+
 export interface CloudApprovalResultResponse {
   approval_id: number;
   operation_type: CloudOperationType | string;
   status: 'pending' | 'running' | 'succeeded' | 'failed';
   error?: string | null;
-  result?: CloudBurstScoreResult | null;
+  result?: CloudBurstScoreResult | CloudImageGenerationResult | null;
 }
 
 export interface CloudModelsRefreshRequest {

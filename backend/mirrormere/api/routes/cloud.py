@@ -211,6 +211,10 @@ async def approve_cloud_endpoint(request: Request, body: CloudApproveRequest) ->
             vid = int(exec_result["variant_id"])
             updates["variant_id"] = vid
             updates["variant_url"] = str(exec_result.get("variant_url") or f"/media/variant/{vid}")
+            if exec_result.get("width") is not None:
+                updates["variant_width"] = int(exec_result["width"])
+            if exec_result.get("height") is not None:
+                updates["variant_height"] = int(exec_result["height"])
 
         return approval.model_copy(update=updates)
 

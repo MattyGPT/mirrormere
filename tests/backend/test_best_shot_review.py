@@ -399,3 +399,247 @@ def test_burst_group_dto_and_asset_detail_expose_gemini_rationale_and_selection_
             assert detail_before.group.best_asset_id == s2
     finally:
         db.close()
+
+
+def test_google_genai_image_config_passes_resolution_and_retries_on_400(
+    monkeypatch: Any,
+) -> None:
+    """GoogleGenAITransport passes ImageConfig(image_size=...) for 1K/2K/4K and retries without image_config on 400."""
+    import io
+    from types import SimpleNamespace
+
+    from mirrormere.worker.handlers.cloud_gemini import (
+        GoogleGenAITransport,
+        _build_image_generation_config,
+    )
+
+    out_buf = io.BytesIO()
+    Image.new("RGB", (64, 48), color=(90, 140, 200)).save(out_buf, format="PNG")
+    fake_png = out_buf.getvalue()
+
+    def _make_resp() -> Any:
+        part = SimpleNamespace(inline_data=SimpleNamespace(data=fake_png))
+        cand = SimpleNamespace(content=SimpleNamespace(parts=[part]))
+        usage = SimpleNamespace(prompt_token_count=320, candidates_token_count=64)
+        return SimpleNamespace(candidates=[cand], usage_metadata=usage)
+
+    # 1. Verify _build_image_generation_config falls back cleanly when ImageConfig is missing
+    class _LegacyTypes:
+        class GenerateContentConfig:
+            def __init__(self, **kwargs: Any) -> None:
+                self.response_modalities = kwargs.get("response_modalities")
+                self.image_config = kwargs.get("image_config")
+
+    legacy_cfg = _build_image_generation_config(_LegacyTypes, "4K")
+    assert legacy_cfg.response_modalities == ["IMAGE"]
+    assert legacy_cfg.image_config is None
+
+    # 2. Verify generate_image_cleanup and generate_image_synthesis pass ImageConfig(image_size=...)
+    captured_configs: list[Any] = []
+
+    class _FakeModels:
+        def __init__(self, fail_first_with_400: bool = False) -> None:
+            self._fail_first = fail_first_with_400
+
+        def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+            captured_configs.append(config)
+            if self._fail_first:
+                self._fail_first = False
+                raise RuntimeError("400 INVALID_ARGUMENT: unknown field image_size in image_config")
+            return _make_resp()
+
+    transport = GoogleGenAITransport("AIza-test-image-size")
+
+    for res in ("1K", "2K", "4K"):
+        captured_configs.clear()
+        monkeypatch.setattr(
+            transport, "_client", lambda: SimpleNamespace(models=_FakeModels(False))
+        )
+        cleanup_resp = transport.generate_image_cleanup(
+            model_id="gemini-nano-banana-3",
+            instruction="Remove stray cable",
+            image_bytes=fake_png,
+            mime_type="image/png",
+            output_resolution=res,
+        )
+        assert cleanup_resp.width == 64
+        assert cleanup_resp.height == 48
+        assert len(captured_configs) == 1
+        assert captured_configs[0].response_modalities == ["IMAGE"]
+        assert captured_configs[0].image_config is not None
+        assert captured_configs[0].image_config.image_size == res
+
+        captured_configs.clear()
+        synth_resp = transport.generate_image_synthesis(
+            model_id="gemini-nano-banana-3",
+            instruction="Open eyes and sharp smiles",
+            images=[(fake_png, "image/png"), (fake_png, "image/png")],
+            output_resolution=res,
+        )
+        assert synth_resp.width == 64
+        assert synth_resp.height == 48
+        assert len(captured_configs) == 1
+        assert captured_configs[0].response_modalities == ["IMAGE"]
+        assert captured_configs[0].image_config is not None
+        assert captured_configs[0].image_config.image_size == res
+
+    # 3. Graceful fallback retry without image_config when API raises 400 rejecting image_size
+    for mode in ("cleanup", "synthesis"):
+        captured_configs.clear()
+        fake_models = _FakeModels(fail_first_with_400=True)
+        monkeypatch.setattr(transport, "_client", lambda fm=fake_models: SimpleNamespace(models=fm))
+        if mode == "cleanup":
+            resp = transport.generate_image_cleanup(
+                model_id="gemini-nano-banana-3",
+                instruction="Remove cable",
+                image_bytes=fake_png,
+                mime_type="image/png",
+                output_resolution="4K",
+            )
+        else:
+            resp = transport.generate_image_synthesis(
+                model_id="gemini-nano-banana-3",
+                instruction="Combine best expressions",
+                images=[(fake_png, "image/png"), (fake_png, "image/png")],
+                output_resolution="4K",
+            )
+        assert resp.width == 64
+        assert len(captured_configs) == 2
+        assert captured_configs[0].image_config is not None
+        assert captured_configs[0].image_config.image_size == "4K"
+        assert captured_configs[1].image_config is None
+        assert captured_configs[1].response_modalities == ["IMAGE"]
+
+
+def test_cloud_approval_result_endpoint_for_nano_cleanup_and_synthesize_best(
+    tmp_path: Path,
+) -> None:
+    """GET /api/cloud/approvals/{id}/result returns variant_id, asset_id, variant_type, width, height for Nano jobs."""
+    import io
+
+    cfg, db, _lib_id, ids = _create_seeded_db(tmp_path)
+    s1, s2, _s3, _other, _later = ids
+
+    set_secret(
+        GEMINI_API_KEY_NAME,
+        "AIza-test-nano-approval-result",
+        data_dir=cfg.data_dir,
+        use_keyring=False,
+    )
+    with db.write_tx() as wconn:
+        settings_q.patch_settings(wconn, {"offline_mode": "false"})
+
+    def _png_of_size(w: int, h: int, color: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), color=color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    cleanup_png = _png_of_size(1280, 960, (40, 120, 180))
+    synth_png = _png_of_size(1600, 1200, (120, 160, 70))
+
+    class _StubNanoTransport:
+        def generate_json(self, *args: Any, **kwargs: Any) -> CloudJsonResponse:
+            raise NotImplementedError
+
+        def generate_image_cleanup(
+            self,
+            model_id: str,
+            instruction: str,
+            image_bytes: bytes,
+            mime_type: str,
+            output_resolution: str,
+            reference_images: list[tuple[bytes, str]] | None = None,
+        ) -> CloudImageResponse:
+            return CloudImageResponse(
+                png_bytes=cleanup_png,
+                width=1280,
+                height=960,
+                input_tokens=400,
+                output_tokens=100,
+                http_status=200,
+            )
+
+        def generate_image_synthesis(
+            self,
+            *,
+            model_id: str,
+            instruction: str,
+            images: list[tuple[bytes, str]],
+            output_resolution: str = "2K",
+            reference_images: list[tuple[bytes, str]] | None = None,
+        ) -> CloudImageResponse:
+            return CloudImageResponse(
+                png_bytes=synth_png,
+                width=1600,
+                height=1200,
+                input_tokens=800,
+                output_tokens=150,
+                http_status=200,
+            )
+
+        def list_models(self) -> list[dict[str, Any]]:
+            return []
+
+        def test_key(self) -> tuple[bool, str]:
+            return True, "ok"
+
+    with db.write_tx() as wconn:
+        ap_cleanup = ec_q.create_cloud_approval_and_job(
+            wconn,
+            CloudApproveRequest(
+                operation_type="cloud_cleanup_nano",
+                provider="gemini",
+                asset_ids=[s1],
+                instruction="Remove background glare",
+                output_resolution="2K",
+                user_confirmed=True,
+            ),
+            data_dir=cfg.data_dir,
+            use_keyring=False,
+        )
+        ap_synth = ec_q.create_cloud_approval_and_job(
+            wconn,
+            CloudApproveRequest(
+                operation_type="cloud_synthesize_best",
+                provider="gemini",
+                asset_ids=[s1, s2],
+                base_asset_id=s2,
+                instruction="Best expressions",
+                output_resolution="4K",
+                user_confirmed=True,
+            ),
+            data_dir=cfg.data_dir,
+            use_keyring=False,
+        )
+
+    transport = _StubNanoTransport()
+    app = create_app(config=cfg, db=db, use_keyring=False)
+    client = TestClient(app)
+
+    try:
+        processed = run_worker_once(db, cfg, lanes=("cloud_optin",), cloud_transport=transport)
+        assert processed == 2
+
+        cleanup_res = client.get(f"/api/cloud/approvals/{ap_cleanup.approval_id}/result")
+        assert cleanup_res.status_code == 200
+        cbody = cleanup_res.json()
+        assert cbody["status"] == "succeeded"
+        assert cbody["operation_type"] == "cloud_cleanup_nano"
+        assert cbody["result"]["asset_id"] == s1
+        assert cbody["result"]["variant_type"] == "generative_cleanup"
+        assert cbody["result"]["width"] == 1280
+        assert cbody["result"]["height"] == 960
+        assert isinstance(cbody["result"]["variant_id"], int)
+
+        synth_res = client.get(f"/api/cloud/approvals/{ap_synth.approval_id}/result")
+        assert synth_res.status_code == 200
+        sbody = synth_res.json()
+        assert sbody["status"] == "succeeded"
+        assert sbody["operation_type"] == "cloud_synthesize_best"
+        assert sbody["result"]["asset_id"] == s2
+        assert sbody["result"]["variant_type"] == "best_take_synthesis"
+        assert sbody["result"]["width"] == 1600
+        assert sbody["result"]["height"] == 1200
+        assert isinstance(sbody["result"]["variant_id"], int)
+    finally:
+        db.close()

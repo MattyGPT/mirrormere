@@ -148,6 +148,134 @@ def _coerce_json_object(parsed: Any, *, provider_label: str, _depth: int = 0) ->
     )
 
 
+_VALID_IMAGE_SIZES = frozenset({"1K", "2K", "4K"})
+
+
+def _normalize_image_size(output_resolution: str | None) -> str | None:
+    """Normalize requested Nano Banana output resolution into a valid Gemini ImageConfig image_size."""
+    if not output_resolution:
+        return None
+    cleaned = str(output_resolution).strip().upper()
+    return cleaned if cleaned in _VALID_IMAGE_SIZES else None
+
+
+def _build_image_generation_config(
+    types_mod: Any,
+    output_resolution: str | None,
+    *,
+    include_image_config: bool = True,
+) -> Any:
+    """Build GenerateContentConfig requesting IMAGE output and optional ImageConfig(image_size=...)."""
+    normalized_res = _normalize_image_size(output_resolution)
+    if include_image_config and normalized_res and hasattr(types_mod, "ImageConfig"):
+        try:
+            return types_mod.GenerateContentConfig(
+                response_modalities=["IMAGE"],
+                image_config=types_mod.ImageConfig(image_size=normalized_res),
+            )
+        except (TypeError, ValueError) as exc:
+            logger.warning(
+                "Falling back to GenerateContentConfig without image_config for size=%s: %s",
+                normalized_res,
+                exc,
+            )
+    return types_mod.GenerateContentConfig(
+        response_modalities=["IMAGE"],
+    )
+
+
+def _is_image_config_rejection_error(exc: Exception) -> bool:
+    """Return True when an API 400 error specifically rejects image_config / image_size."""
+    msg = str(exc).lower()
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    is_400 = (
+        code == 400
+        or "400" in msg
+        or "invalid_argument" in msg
+        or "invalid argument" in msg
+    )
+    mentions_image_param = any(
+        token in msg for token in ("image_config", "image_size", "imageconfig", "imagesize")
+    )
+    return is_400 and mentions_image_param
+
+
+def _generate_image_with_config(
+    client: Any,
+    types_mod: Any,
+    *,
+    model_id: str,
+    contents: list[Any],
+    output_resolution: str | None,
+) -> Any:
+    """Call models.generate_content with ImageConfig(image_size=...), retrying once without it on 400 rejection."""
+    config = _build_image_generation_config(types_mod, output_resolution)
+    has_image_config = getattr(config, "image_config", None) is not None
+    try:
+        return client.models.generate_content(
+            model=model_id,
+            contents=contents,
+            config=config,
+        )
+    except Exception as exc:
+        if has_image_config and _is_image_config_rejection_error(exc):
+            logger.warning(
+                "Model %s rejected image_config/image_size (%s); retrying without image_config",
+                model_id,
+                exc,
+            )
+            fallback_config = _build_image_generation_config(
+                types_mod, output_resolution, include_image_config=False
+            )
+            return client.models.generate_content(
+                model=model_id,
+                contents=contents,
+                config=fallback_config,
+            )
+        raise
+
+
+def _persist_job_cloud_result(
+    wconn: Any,
+    *,
+    job_id: int | None,
+    approval_id: int,
+    cloud_result: dict[str, Any],
+) -> None:
+    """Merge structured `cloud_result` onto the approval's job `payload_json`."""
+    target_job_id = job_id
+    if target_job_id is None:
+        jrow = wconn.execute(
+            "SELECT id FROM jobs WHERE approval_id = ? ORDER BY id DESC LIMIT 1",
+            (approval_id,),
+        ).fetchone()
+        if jrow is not None:
+            target_job_id = int(jrow["id"])
+    if target_job_id is None:
+        return
+
+    jpayload_row = wconn.execute(
+        "SELECT payload_json FROM jobs WHERE id = ?",
+        (target_job_id,),
+    ).fetchone()
+    merged_payload: dict[str, Any] = {}
+    if jpayload_row is not None and jpayload_row["payload_json"]:
+        with contextlib.suppress(json.JSONDecodeError):
+            parsed_p = json.loads(str(jpayload_row["payload_json"]))
+            if isinstance(parsed_p, dict):
+                merged_payload = parsed_p
+    merged_payload["cloud_result"] = cloud_result
+    wconn.execute(
+        """
+        UPDATE jobs
+        SET payload_json = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?
+        """,
+        (json.dumps(merged_payload, separators=(",", ":")), target_job_id),
+    )
+
+
 class GoogleGenAITransport:
     """Default cloud transport backed by the official `google-genai` SDK."""
 
@@ -226,13 +354,12 @@ class GoogleGenAITransport:
         ]
         for ref_bytes, ref_mime in ref_list:
             contents.append(types.Part.from_bytes(data=ref_bytes, mime_type=ref_mime))
-        config = types.GenerateContentConfig(
-            response_modalities=["IMAGE"],
-        )
-        resp = client.models.generate_content(
-            model=model_id,
+        resp = _generate_image_with_config(
+            client,
+            types,
+            model_id=model_id,
             contents=contents,
-            config=config,
+            output_resolution=output_resolution,
         )
 
         raw_img_bytes: bytes | None = None
@@ -311,13 +438,12 @@ class GoogleGenAITransport:
         for ref_bytes, ref_mime in ref_list:
             contents.append(types.Part.from_bytes(data=ref_bytes, mime_type=ref_mime))
 
-        config = types.GenerateContentConfig(
-            response_modalities=["IMAGE"],
-        )
-        resp = client.models.generate_content(
-            model=model_id,
+        resp = _generate_image_with_config(
+            client,
+            types,
+            model_id=model_id,
             contents=contents,
-            config=config,
+            output_resolution=output_resolution,
         )
 
         raw_img_bytes: bytes | None = None
@@ -1515,35 +1641,12 @@ def execute_cloud_job(
                     "burst_group_id": updated_bg_id,
                 }
 
-                target_job_id = job_id
-                if target_job_id is None:
-                    jrow = wconn.execute(
-                        "SELECT id FROM jobs WHERE approval_id = ? ORDER BY id DESC LIMIT 1",
-                        (approval_id,),
-                    ).fetchone()
-                    if jrow is not None:
-                        target_job_id = int(jrow["id"])
-                if target_job_id is not None:
-                    jpayload_row = wconn.execute(
-                        "SELECT payload_json FROM jobs WHERE id = ?",
-                        (target_job_id,),
-                    ).fetchone()
-                    merged_payload: dict[str, Any] = {}
-                    if jpayload_row is not None and jpayload_row["payload_json"]:
-                        with contextlib.suppress(json.JSONDecodeError):
-                            parsed_p = json.loads(str(jpayload_row["payload_json"]))
-                            if isinstance(parsed_p, dict):
-                                merged_payload = parsed_p
-                    merged_payload["cloud_result"] = structured_result
-                    wconn.execute(
-                        """
-                        UPDATE jobs
-                        SET payload_json = ?,
-                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                        WHERE id = ?
-                        """,
-                        (json.dumps(merged_payload, separators=(",", ":")), target_job_id),
-                    )
+                _persist_job_cloud_result(
+                    wconn,
+                    job_id=job_id,
+                    approval_id=approval_id,
+                    cloud_result=structured_result,
+                )
 
                 ledger_id = record_ai_usage(
                     wconn,
@@ -1804,6 +1907,22 @@ def execute_cloud_job(
                     status="accepted",
                     is_active=True,
                 )
+                structured_result: dict[str, Any] = {
+                    "variant_id": variant.id,
+                    "variant_url": f"/media/variant/{variant.id}",
+                    "asset_id": target_asset_id,
+                    "variant_type": "generative_cleanup",
+                    "width": w_out,
+                    "height": h_out,
+                    "model_id": model_id,
+                    "provider": "gemini",
+                }
+                _persist_job_cloud_result(
+                    wconn,
+                    job_id=job_id,
+                    approval_id=approval_id,
+                    cloud_result=structured_result,
+                )
                 mark_approval_consumed(wconn, approval_id)
 
             return {
@@ -1811,6 +1930,9 @@ def execute_cloud_job(
                 "asset_id": target_asset_id,
                 "variant_id": variant.id,
                 "variant_url": f"/media/variant/{variant.id}",
+                "variant_type": "generative_cleanup",
+                "width": w_out,
+                "height": h_out,
                 "variant_path": str(target_path),
                 "reference_face_ids": ref_face_ids,
                 "usage_ledger_id": ledger_id,
@@ -1911,15 +2033,35 @@ def execute_cloud_job(
                     status="accepted",
                     is_active=True,
                 )
+                structured_result = {
+                    "variant_id": variant.id,
+                    "variant_url": f"/media/variant/{variant.id}",
+                    "asset_id": base_asset_id,
+                    "variant_type": "best_take_synthesis",
+                    "width": w_out,
+                    "height": h_out,
+                    "model_id": model_id,
+                    "provider": "gemini",
+                }
+                _persist_job_cloud_result(
+                    wconn,
+                    job_id=job_id,
+                    approval_id=approval_id,
+                    cloud_result=structured_result,
+                )
                 mark_approval_consumed(wconn, approval_id)
 
             return {
                 "operation_type": job_type,
+                "asset_id": base_asset_id,
                 "base_asset_id": base_asset_id,
                 "source_asset_ids": ordered_asset_ids,
                 "reference_face_ids": ref_face_ids,
                 "variant_id": variant.id,
                 "variant_url": f"/media/variant/{variant.id}",
+                "variant_type": "best_take_synthesis",
+                "width": w_out,
+                "height": h_out,
                 "variant_path": str(target_path),
                 "usage_ledger_id": ledger_id,
             }

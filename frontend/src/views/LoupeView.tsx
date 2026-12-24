@@ -136,6 +136,8 @@ export interface LoupeViewProps {
   onToggleEditMode?: () => void;
   compareMode?: 'original' | 'variant' | 'split';
   onSetCompareMode?: (mode: 'original' | 'variant' | 'split') => void;
+  initialVariantId?: number | null;
+  managedNanoPolling?: boolean;
   allowInPlaceXmp?: boolean;
   cloudProvider?: CloudProvider;
   lastCloudApproval?: CloudApprovalResult | null;
@@ -354,6 +356,8 @@ export function LoupeView({
   onToggleEditMode,
   compareMode: externalCompareMode,
   onSetCompareMode,
+  initialVariantId = null,
+  managedNanoPolling = false,
   allowInPlaceXmp = false,
   cloudProvider = 'gemini',
   lastCloudApproval = null,
@@ -419,7 +423,9 @@ export function LoupeView({
   const [guidedLookPrompt, setGuidedLookPrompt] = useState('');
   const [cleanupPrompt, setCleanupPrompt] = useState('');
   const [activeCloudJobs, setActiveCloudJobs] = useState<ActiveCloudJobOut[]>([]);
-  const [selectedVariantId, setSelectedVariantId] = useState<number | null>(null);
+  const [selectedVariantId, setSelectedVariantId] = useState<number | null>(
+    () => initialVariantId ?? detail?.variants?.[0]?.id ?? null,
+  );
   const [cleanupPollState, setCleanupPollState] = useState<{
     assetId: number;
     baselineVariantIds: number[];
@@ -815,8 +821,32 @@ export function LoupeView({
     setTasteError(null);
     setRecipeDraft(detail?.active_edit_stack?.recipe ?? DEFAULT_PARAMETRIC_RECIPE);
     const firstVariant = detail?.variants?.[0];
-    setSelectedVariantId(firstVariant ? firstVariant.id : null);
-  }, [summary.id, detail?.active_edit_stack, detail?.variants]);
+    setSelectedVariantId(initialVariantId ?? (firstVariant ? firstVariant.id : null));
+  }, [summary.id, detail?.active_edit_stack, detail?.variants, initialVariantId]);
+
+  // When a specific newly generated variant is requested (e.g. auto-open Before/After Split),
+  // select it immediately and fetch fresh edits if detail.variants doesn't include it yet.
+  useEffect(() => {
+    if (initialVariantId == null) return;
+    setSelectedVariantId(initialVariantId);
+    const knownVariants = editsData?.variants ?? detail?.variants ?? [];
+    if (knownVariants.some((v) => v.id === initialVariantId)) return;
+    let cancelled = false;
+    apiClient
+      .getAssetEdits(summary.id)
+      .then((res) => {
+        if (cancelled) return;
+        setEditsData(res);
+        setActiveCloudJobs(res.active_cloud_jobs ?? []);
+        if (res.variants.some((v) => v.id === initialVariantId)) {
+          setSelectedVariantId(initialVariantId);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [initialVariantId, summary.id, detail?.variants]);
 
   useEffect(() => {
     if (!showEditPanel) return;
@@ -888,7 +918,7 @@ export function LoupeView({
         .catch(() => {});
       return;
     }
-    if (isCleanupOp) {
+    if (isCleanupOp && !managedNanoPolling) {
       const currentVariants = editsData?.variants ?? detail?.variants ?? [];
       setCleanupPollState({
         assetId: summary.id,

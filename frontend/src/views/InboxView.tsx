@@ -56,6 +56,7 @@ export interface InboxViewProps {
   onShareAssets?: (assetIds: number[], title?: string) => void;
   onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
   onLibraryChanged?: () => void;
+  refreshSignal?: number;
 }
 
 interface ToastNotice {
@@ -201,6 +202,7 @@ export function InboxView({
   onShareAssets,
   onOpenCloudApproval,
   onLibraryChanged,
+  refreshSignal = 0,
 }: InboxViewProps) {
   const [inboxLibraries, setInboxLibraries] = useState<InboxLibrary[]>([]);
   const [mainLibraries, setMainLibraries] = useState<InboxLibrary[]>([]);
@@ -385,6 +387,12 @@ export function InboxView({
     void loadInbox({ libraryId: activeInboxId, offset: 0, append: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (refreshSignal <= 0) return;
+    void loadInbox({ libraryId: activeInboxId, offset: 0, append: false });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshSignal]);
 
   const visibleGroups = useMemo(() => {
     if (!duplicatesOnly) return groups;

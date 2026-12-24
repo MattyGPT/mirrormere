@@ -1121,6 +1121,8 @@ class CloudApprovalOut(BaseModel):
     max_proxy_long_edge: int
     variant_id: int | None = None
     variant_url: str | None = None
+    variant_width: int | None = None
+    variant_height: int | None = None
 
 
 class CloudBurstScoreRankingItem(BaseModel):

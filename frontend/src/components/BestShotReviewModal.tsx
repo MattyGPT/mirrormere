@@ -168,7 +168,7 @@ export function BestShotReviewModal({
         const res = await apiClient.getCloudApprovalResult(approvalId);
         if (cancelled) return;
         setPollStatus(res.status);
-        if (res.status === 'succeeded' && res.result) {
+        if (res.status === 'succeeded' && res.result && 'best_asset_id' in res.result) {
           stopPolling();
           setResult(res.result);
           setErrorMsg(null);

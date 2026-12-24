@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Sparkles, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Columns2, Loader2, Sparkles, X } from 'lucide-react';
 import { apiClient } from './api/client';
 import { MirrormereEventBus } from './api/events';
 import type {
@@ -7,6 +7,7 @@ import type {
   AssetFlag,
   AssetQueryParams,
   AssetSummary,
+  CloudImageGenerationResult,
   CloudProvider,
   CollectionOut,
   Library,
@@ -89,6 +90,37 @@ function buildAssetQuery(
   return params;
 }
 
+interface PendingNanoJob {
+  approvalId: number;
+  operationType: 'cloud_synthesize_best' | 'cloud_cleanup_nano';
+  primaryAssetId: number | null;
+  label: string;
+  startedAt: number;
+}
+
+interface NanoToastState {
+  id: number;
+  tone: 'success' | 'error';
+  title: string;
+  detail?: string;
+  assetId?: number | null;
+  variantId?: number | null;
+}
+
+const NANO_POLL_INTERVAL_MS = 2000;
+const NANO_POLL_TIMEOUT_MS = 120_000;
+
+function isCloudImageResult(
+  res: unknown,
+): res is CloudImageGenerationResult {
+  return (
+    typeof res === 'object' &&
+    res !== null &&
+    'asset_id' in res &&
+    'variant_id' in res
+  );
+}
+
 function MirrormereShell() {
   const { setServerTheme } = useTheme();
 
@@ -119,6 +151,7 @@ function MirrormereShell() {
   const [peopleUndoSignal, setPeopleUndoSignal] = useState(0);
   const [peopleRefreshSeq, setPeopleRefreshSeq] = useState(0);
   const [collectionsRefreshSeq, setCollectionsRefreshSeq] = useState(0);
+  const [inboxRefreshSeq, setInboxRefreshSeq] = useState(0);
   const [offlineMode, setOfflineMode] = useState(false);
   const [mapOnlineTiles, setMapOnlineTiles] = useState(false);
   const [likenessRefsDefault, setLikenessRefsDefault] = useState(true);
@@ -169,6 +202,9 @@ function MirrormereShell() {
   const [similarTargetAsset, setSimilarTargetAsset] = useState<AssetSummary | null>(null);
   const [editModeOpen, setEditModeOpen] = useState(false);
   const [compareMode, setCompareMode] = useState<'original' | 'variant' | 'split'>('original');
+  const [loupeInitialVariantId, setLoupeInitialVariantId] = useState<number | null>(null);
+  const [pendingNanoJobs, setPendingNanoJobs] = useState<PendingNanoJob[]>([]);
+  const [nanoToast, setNanoToast] = useState<NanoToastState | null>(null);
   const [cloudApprovalLaunch, setCloudApprovalLaunch] = useState<CloudApprovalLaunch | null>(null);
   const [lastCloudApproval, setLastCloudApproval] = useState<CloudApprovalResult | null>(null);
   const [bestShotReview, setBestShotReview] = useState<{
@@ -198,6 +234,9 @@ function MirrormereShell() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const assetReqIdRef = useRef(0);
   const timelineScrollTopRef = useRef(0);
+  const pendingNanoJobsRef = useRef<PendingNanoJob[]>(pendingNanoJobs);
+  pendingNanoJobsRef.current = pendingNanoJobs;
+  const nanoInFlightRef = useRef<Set<number>>(new Set());
 
   // Debounce inline search text
   useEffect(() => {
@@ -933,6 +972,8 @@ function MirrormereShell() {
       } else if (loupeIndex !== null) {
         setLoupeIndex(null);
         setLoupeSourceAssets(null);
+        setLoupeInitialVariantId(null);
+        setCompareMode('original');
       }
     },
   });
@@ -997,6 +1038,147 @@ function MirrormereShell() {
       // ignore missing/deleted asset
     }
   };
+
+  const openAssetInBeforeAfterSplit = useCallback(
+    async (assetId: number, variantId?: number | null) => {
+      setPipelineOpen(false);
+      setBestShotReview(null);
+      setCompareAssets(null);
+      setCloudApprovalLaunch(null);
+      setLoupeInitialVariantId(variantId ?? null);
+      setCompareMode('split');
+
+      try {
+        const freshDetail = await apiClient.getAsset(assetId);
+        const existingIdx = assets.findIndex((a) => a.id === assetId);
+        if (existingIdx >= 0 && askGridOverride === null) {
+          setLoupeSourceAssets(null);
+          setSelectedIndex(existingIdx);
+          setLoupeIndex(existingIdx);
+        } else {
+          setLoupeSourceAssets([freshDetail]);
+          setLoupeIndex(0);
+        }
+        setLoupeDetail(freshDetail);
+      } catch {
+        const existingIdx = assets.findIndex((a) => a.id === assetId);
+        if (existingIdx >= 0 && askGridOverride === null) {
+          setLoupeSourceAssets(null);
+          setSelectedIndex(existingIdx);
+          setLoupeIndex(existingIdx);
+        }
+      }
+    },
+    [assets, askGridOverride],
+  );
+
+  const handleNanoJobSucceeded = useCallback(
+    (opts: {
+      operationType: 'cloud_synthesize_best' | 'cloud_cleanup_nano';
+      assetId: number | null;
+      variantId: number | null;
+      width?: number | null;
+      height?: number | null;
+    }) => {
+      const baseTitle =
+        opts.operationType === 'cloud_synthesize_best' ? 'Best Take Ready' : 'AI Cleanup Ready';
+      const dims =
+        opts.width && opts.height ? ` (${opts.width}×${opts.height})` : '';
+      setNanoToast({
+        id: Date.now(),
+        tone: 'success',
+        title: `${baseTitle}${dims}`,
+        assetId: opts.assetId,
+        variantId: opts.variantId,
+      });
+      setInboxRefreshSeq((s) => s + 1);
+      void refreshPipeline();
+      if (activeView === 'timeline') {
+        void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
+      }
+      if (opts.assetId !== null) {
+        void openAssetInBeforeAfterSplit(opts.assetId, opts.variantId);
+      }
+    },
+    [
+      activeView,
+      collapseBursts,
+      effectiveFilters,
+      fetchFirstPage,
+      hybridSearch,
+      openAssetInBeforeAfterSplit,
+      refreshPipeline,
+    ],
+  );
+
+  const handleNanoJobSucceededRef = useRef(handleNanoJobSucceeded);
+  handleNanoJobSucceededRef.current = handleNanoJobSucceeded;
+
+  const hasPendingNanoJobs = pendingNanoJobs.length > 0;
+  useEffect(() => {
+    if (!hasPendingNanoJobs) return;
+    let cancelled = false;
+    const inFlight = nanoInFlightRef.current;
+
+    const pollPendingNanoJobs = async () => {
+      if (cancelled) return;
+      const snapshot = [...pendingNanoJobsRef.current];
+      const now = Date.now();
+
+      for (const job of snapshot) {
+        if (cancelled) return;
+        if (now - job.startedAt >= NANO_POLL_TIMEOUT_MS) {
+          setPendingNanoJobs((prev) => prev.filter((p) => p.approvalId !== job.approvalId));
+          setNanoToast({
+            id: Date.now(),
+            tone: 'error',
+            title: `${job.operationType === 'cloud_synthesize_best' ? 'Best Take' : 'AI Cleanup'} timed out`,
+            detail: 'Still running in the background — check Activity Queue for status.',
+          });
+          continue;
+        }
+        if (inFlight.has(job.approvalId)) continue;
+        inFlight.add(job.approvalId);
+        try {
+          const res = await apiClient.getCloudApprovalResult(job.approvalId);
+          if (cancelled) return;
+          if (res.status === 'succeeded') {
+            setPendingNanoJobs((prev) => prev.filter((p) => p.approvalId !== job.approvalId));
+            const imgResult = isCloudImageResult(res.result) ? res.result : null;
+            const targetAssetId = imgResult?.asset_id ?? job.primaryAssetId;
+            handleNanoJobSucceededRef.current({
+              operationType: job.operationType,
+              assetId: targetAssetId,
+              variantId: imgResult?.variant_id ?? null,
+              width: imgResult?.width ?? null,
+              height: imgResult?.height ?? null,
+            });
+          } else if (res.status === 'failed') {
+            setPendingNanoJobs((prev) => prev.filter((p) => p.approvalId !== job.approvalId));
+            setNanoToast({
+              id: Date.now(),
+              tone: 'error',
+              title: `${job.operationType === 'cloud_synthesize_best' ? 'Best Take' : 'AI Cleanup'} failed`,
+              detail: res.error || 'Nano Banana 3 generation failed.',
+            });
+          }
+        } catch {
+          // ignore transient poll errors until timeout
+        } finally {
+          inFlight.delete(job.approvalId);
+        }
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void pollPendingNanoJobs();
+    }, NANO_POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [hasPendingNanoJobs]);
 
   const handleViewAskAssetsInGrid = async (assetIds: number[], title: string) => {
     setAskOpen(false);
@@ -1212,6 +1394,7 @@ function MirrormereShell() {
 
         {activeView === 'inbox' && (
           <InboxView
+            refreshSignal={inboxRefreshSeq}
             onOpenAsset={(asset, list) => {
               const targetList = list.length > 0 ? list : [asset];
               const idx = Math.max(
@@ -1314,15 +1497,19 @@ function MirrormereShell() {
           onClose={() => {
             setLoupeIndex(null);
             setLoupeSourceAssets(null);
+            setLoupeInitialVariantId(null);
+            setCompareMode('original');
           }}
           onPrev={() => {
             if (loupeIndex > 0) {
+              setLoupeInitialVariantId(null);
               setLoupeIndex(loupeIndex - 1);
               if (!loupeSourceAssets) setSelectedIndex(loupeIndex - 1);
             }
           }}
           onNext={() => {
             if (loupeIndex < activeLoupeList.length - 1) {
+              setLoupeInitialVariantId(null);
               setLoupeIndex(loupeIndex + 1);
               if (!loupeSourceAssets) setSelectedIndex(loupeIndex + 1);
             }
@@ -1389,6 +1576,8 @@ function MirrormereShell() {
           onToggleEditMode={() => setEditModeOpen((prev) => !prev)}
           compareMode={compareMode}
           onSetCompareMode={setCompareMode}
+          initialVariantId={loupeInitialVariantId}
+          managedNanoPolling={true}
           allowInPlaceXmp={Boolean(
             libraries.find((l) => l.id === activeLoupeSummary.library_id)?.allow_in_place_xmp,
           )}
@@ -1585,10 +1774,10 @@ function MirrormereShell() {
         availableYears={availableYears}
         onClose={() => setCloudApprovalLaunch(null)}
         onApproved={(approved) => {
+          const currentLaunch = cloudApprovalLaunch;
           setLastCloudApproval(approved);
           void refreshPipeline();
           if (approved.operation_type === 'cloud_burst_score') {
-            const currentLaunch = cloudApprovalLaunch;
             setCloudApprovalLaunch(null);
             if (currentLaunch && !currentLaunch.bestShotContext?.handlesBestShotReview) {
               setBestShotReview({
@@ -1599,6 +1788,47 @@ function MirrormereShell() {
                 onStageOthersForTrash: currentLaunch.bestShotContext?.onStageOthersForTrash,
                 onAssetsPatched: currentLaunch.bestShotContext?.onAssetsPatched,
               });
+            }
+            return;
+          }
+          if (
+            approved.operation_type === 'cloud_synthesize_best' ||
+            approved.operation_type === 'cloud_cleanup_nano'
+          ) {
+            const primaryAssetId =
+              approved.base_asset_id ??
+              currentLaunch?.baseAssetId ??
+              approved.asset_ids[0] ??
+              null;
+            const resTag =
+              approved.output_resolution ?? currentLaunch?.initialOutputResolution ?? '4K';
+            const opLabel =
+              approved.operation_type === 'cloud_synthesize_best' ? 'Best Take' : 'AI Cleanup';
+
+            setCloudApprovalLaunch(null);
+            if (approved.variant_id != null) {
+              handleNanoJobSucceeded({
+                operationType: approved.operation_type,
+                assetId: primaryAssetId,
+                variantId: approved.variant_id,
+                width: approved.variant_width ?? null,
+                height: approved.variant_height ?? null,
+              });
+            } else if (approved.status.toLowerCase() !== 'failed') {
+              setBestShotReview(null);
+              setCompareAssets(null);
+              setPendingNanoJobs((prev) => [
+                ...prev.filter((j) => j.approvalId !== approved.approval_id),
+                {
+                  approvalId: approved.approval_id,
+                  operationType: approved.operation_type as
+                    | 'cloud_synthesize_best'
+                    | 'cloud_cleanup_nano',
+                  primaryAssetId,
+                  label: `${opLabel} (${resTag})`,
+                  startedAt: Date.now(),
+                },
+              ]);
             }
           }
         }}
@@ -1636,7 +1866,7 @@ function MirrormereShell() {
             assets: ordered,
             baseAssetId: winner.id,
             burstGroupId: bgId ?? undefined,
-            syncExecute: true,
+            syncExecute: false,
           });
         }}
       />
@@ -1707,7 +1937,7 @@ function MirrormereShell() {
             operationType: 'cloud_synthesize_best',
             assets: selected.slice(0, 6),
             baseAssetId: selected[0]?.id,
-            syncExecute: true,
+            syncExecute: false,
           });
         }}
       />
@@ -1740,6 +1970,88 @@ function MirrormereShell() {
           setActiveView('shared_links');
         }}
       />
+
+      {/* Global Nano Banana 3 Live Progress Pills & Ready/Error Toasts */}
+      {(pendingNanoJobs.length > 0 || nanoToast !== null) && (
+        <div className="fixed bottom-4 right-4 z-50 flex flex-col items-end gap-2 pointer-events-none max-w-sm">
+          {pendingNanoJobs.map((job) => (
+            <div
+              key={job.approvalId}
+              data-testid="nano-pending-pill"
+              role="status"
+              aria-live="polite"
+              className="pointer-events-auto inline-flex items-center gap-2 px-3 py-2 text-xs border border-[var(--mm-accent)]/50 bg-[var(--mm-bg-elevated)]/95 backdrop-blur-sm text-[var(--mm-fg)] shadow-xl rounded-full"
+            >
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--mm-accent)] shrink-0" />
+              <span className="font-medium">
+                Nano Banana 3 is generating {job.label}…
+              </span>
+            </div>
+          ))}
+
+          {nanoToast && nanoToast.tone === 'success' && (
+            <div
+              data-testid="nano-ready-toast"
+              role="status"
+              aria-live="polite"
+              className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2.5 text-xs border border-[var(--mm-success)]/50 bg-[var(--mm-bg-elevated)]/95 backdrop-blur-sm text-[var(--mm-fg)] shadow-2xl mm-radius"
+            >
+              <CheckCircle2 className="w-4 h-4 text-[var(--mm-success)] shrink-0" />
+              <span className="font-medium">{nanoToast.title}</span>
+              {nanoToast.assetId != null && (
+                <button
+                  type="button"
+                  data-testid="nano-ready-view-btn"
+                  onClick={() => {
+                    void openAssetInBeforeAfterSplit(
+                      nanoToast.assetId!,
+                      nanoToast.variantId ?? null,
+                    );
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 mm-radius shrink-0"
+                >
+                  <Columns2 className="w-3 h-3" />
+                  <span>View Before / After</span>
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="Dismiss notification"
+                onClick={() => setNanoToast(null)}
+                className="p-0.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {nanoToast && nanoToast.tone === 'error' && (
+            <div
+              data-testid="nano-error-toast"
+              role="alert"
+              className="pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 text-xs border border-[var(--mm-danger)]/50 bg-[var(--mm-bg-elevated)]/95 backdrop-blur-sm text-[var(--mm-danger)] shadow-2xl mm-radius"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-medium">{nanoToast.title}</div>
+                {nanoToast.detail && (
+                  <div className="text-[11px] text-[var(--mm-fg-muted)] break-words">
+                    {nanoToast.detail}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss error"
+                onClick={() => setNanoToast(null)}
+                className="p-0.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
