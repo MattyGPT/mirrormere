@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  Columns2,
   Copy,
   Edit3,
   Film,
@@ -16,6 +17,7 @@ import {
   Inbox,
   Loader2,
   MapPin,
+  Maximize2,
   RefreshCw,
   Share2,
   SlidersHorizontal,
@@ -42,6 +44,7 @@ import {
 } from '../api/inbox';
 import type { AssetSummary } from '../api/types';
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
+import { CompareSelectedModal } from '../components/CompareSelectedModal';
 import { deriveFolderName, FolderPickerModal } from '../components/FolderPickerModal';
 import {
   LibraryFolderPickerModal,
@@ -245,6 +248,7 @@ export function InboxView({
   const lastClickedAssetIdRef = useRef<number | null>(null);
   const [stagedFileFolders, setStagedFileFolders] = useState<Record<number, string>>({});
   const [stagedTrashIds, setStagedTrashIds] = useState<Set<number>>(() => new Set());
+  const [compareAssets, setCompareAssets] = useState<AssetSummary[] | null>(null);
 
   // Bottom bar execution state
   const [normalizeFilenames, setNormalizeFilenames] = useState(false);
@@ -440,6 +444,42 @@ export function InboxView({
   const readyToFileCount = stagedFileEntries.length;
   const stagedTrashCount = stagedTrashIds.size;
 
+  const selectedAssets = useMemo(
+    () =>
+      allFlatItems
+        .filter((item) => selectedIds.has(item.asset.id))
+        .map((item) => item.asset),
+    [allFlatItems, selectedIds],
+  );
+
+  const selectedGroupCount = useMemo(() => {
+    const groupIds = new Set<string>();
+    for (const id of selectedIds) {
+      const info = itemByAssetId.get(id);
+      if (info) groupIds.add(info.groupId);
+    }
+    return groupIds.size;
+  }, [itemByAssetId, selectedIds]);
+
+  // Clear selection on Escape when no inbox modal is open
+  useEffect(() => {
+    if (
+      selectedIds.size === 0 ||
+      compareAssets !== null ||
+      libraryPickerTarget !== null ||
+      folderPickerOpen
+    ) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedIds(new Set());
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [compareAssets, folderPickerOpen, libraryPickerTarget, selectedIds.size]);
+
   // Reset inline trash confirmation whenever stagedTrashCount drops to 0
   useEffect(() => {
     if (stagedTrashCount === 0 && confirmTrashOpen) {
@@ -509,6 +549,7 @@ export function InboxView({
       setGroupOverrideDrafts({});
       setNewFolderPaths(new Set());
       setLibraryPickerTarget(null);
+      setCompareAssets(null);
       setConfirmTrashOpen(false);
       void loadInbox({ libraryId: nextLibId, offset: 0, append: false });
     },
@@ -786,41 +827,112 @@ export function InboxView({
     onShareAssets(ids, groupTitle || activeInbox?.name || 'Phone Inbox Selection');
   }, [activeInbox?.name, groups, itemByAssetId, onShareAssets, selectedIds]);
 
+  const launchPickBestShot = useCallback(
+    (targetAssets: AssetSummary[]) => {
+      if (!onOpenCloudApproval || targetAssets.length < 2 || targetAssets.length > 12) return;
+      onOpenCloudApproval({
+        operationType: 'cloud_burst_score',
+        assets: targetAssets,
+        bestShotContext: {
+          source: 'inbox',
+          onStageOthersForTrash: (otherIds) => {
+            stageAssetsForTrash(otherIds);
+            showToast(
+              'success',
+              `Staged ${otherIds.length} other ${otherIds.length === 1 ? 'photo' : 'photos'} for Trash.`,
+            );
+          },
+          onAssetsPatched: (ids, patch) => {
+            if (!patch.flag) return;
+            const idSet = new Set(ids);
+            setGroups((prev) =>
+              prev.map((g) => ({
+                ...g,
+                items: g.items.map((it) =>
+                  idSet.has(it.asset.id)
+                    ? { ...it, asset: { ...it.asset, flag: patch.flag! } }
+                    : it,
+                ),
+              })),
+            );
+          },
+        },
+      });
+    },
+    [onOpenCloudApproval, showToast, stageAssetsForTrash],
+  );
+
   const handlePickBestShotSelected = useCallback(() => {
-    if (!onOpenCloudApproval || selectedIds.size < 2 || selectedIds.size > 12) return;
-    const selectedAssets = allFlatItems
-      .filter((item) => selectedIds.has(item.asset.id))
-      .map((item) => item.asset);
-    if (selectedAssets.length < 2) return;
-    onOpenCloudApproval({
-      operationType: 'cloud_burst_score',
-      assets: selectedAssets,
-      bestShotContext: {
-        source: 'inbox',
-        onStageOthersForTrash: (otherIds) => {
-          stageAssetsForTrash(otherIds);
-          showToast(
-            'success',
-            `Staged ${otherIds.length} other ${otherIds.length === 1 ? 'photo' : 'photos'} for Trash.`,
-          );
-        },
-        onAssetsPatched: (ids, patch) => {
-          if (!patch.flag) return;
-          const idSet = new Set(ids);
-          setGroups((prev) =>
-            prev.map((g) => ({
-              ...g,
-              items: g.items.map((it) =>
-                idSet.has(it.asset.id)
-                  ? { ...it, asset: { ...it.asset, flag: patch.flag! } }
-                  : it,
-              ),
-            })),
-          );
-        },
-      },
-    });
-  }, [allFlatItems, onOpenCloudApproval, selectedIds, showToast, stageAssetsForTrash]);
+    launchPickBestShot(selectedAssets);
+  }, [launchPickBestShot, selectedAssets]);
+
+  const handleOpenCompareSelected = useCallback(() => {
+    if (selectedAssets.length < 2 || selectedAssets.length > 12) return;
+    setCompareAssets(selectedAssets);
+  }, [selectedAssets]);
+
+  const handleComparePickWinner = useCallback(
+    (winnerId: number, otherIds: number[], rejectOrTrashOthers: boolean) => {
+      const winnerFilename =
+        itemByAssetId.get(winnerId)?.item.asset.filename ?? `Photo #${winnerId}`;
+      setStagedTrashIds((prev) => {
+        if (!prev.has(winnerId)) return prev;
+        const next = new Set(prev);
+        next.delete(winnerId);
+        return next;
+      });
+      if (rejectOrTrashOthers && otherIds.length > 0) {
+        stageAssetsForTrash(otherIds);
+        showToast(
+          'success',
+          `Kept ${winnerFilename} & staged ${otherIds.length} other ${otherIds.length === 1 ? 'photo' : 'photos'} for Trash.`,
+        );
+      } else {
+        showToast('success', `Kept ${winnerFilename}.`);
+      }
+      setSelectedIds(new Set());
+      setCompareAssets(null);
+    },
+    [itemByAssetId, showToast, stageAssetsForTrash],
+  );
+
+  const handleCompareStageTrashIds = useCallback(
+    (assetIds: number[]) => {
+      if (assetIds.length === 1 && assetIds[0] !== undefined) {
+        toggleAssetTrashStaging(assetIds[0]);
+      } else if (assetIds.length > 1) {
+        stageAssetsForTrash(assetIds);
+      }
+    },
+    [stageAssetsForTrash, toggleAssetTrashStaging],
+  );
+
+  const handleCompareAskAiPickBest = useCallback(
+    (assetIds: number[]) => {
+      const targetAssets = assetIds
+        .map((id) => itemByAssetId.get(id)?.item.asset)
+        .filter((a): a is AssetSummary => a !== undefined);
+      launchPickBestShot(targetAssets);
+    },
+    [itemByAssetId, launchPickBestShot],
+  );
+
+  const handleCompareSynthesizeBestTake = useCallback(
+    (assetIds: number[]) => {
+      if (!onOpenCloudApproval || assetIds.length < 2) return;
+      const targetAssets = assetIds
+        .map((id) => itemByAssetId.get(id)?.item.asset)
+        .filter((a): a is AssetSummary => a !== undefined);
+      if (targetAssets.length < 2) return;
+      onOpenCloudApproval({
+        operationType: 'cloud_synthesize_best',
+        assets: targetAssets.slice(0, 6),
+        baseAssetId: targetAssets[0]?.id,
+        syncExecute: true,
+      });
+    },
+    [itemByAssetId, onOpenCloudApproval],
+  );
 
   // Execute atomic File to Main Library
   const handleExecuteFiling = useCallback(async () => {
@@ -1335,67 +1447,6 @@ export function InboxView({
               </button>
             )}
           </div>
-
-          {/* Selection Action Bar */}
-          {selectedIds.size > 0 && (
-            <div
-              data-testid="inbox-selection-toolbar"
-              className="flex flex-wrap items-center gap-1.5"
-            >
-              <span className="text-[var(--mm-accent)] font-medium font-mono-tabular mr-1">
-                {selectedIds.size} selected
-              </span>
-              <button
-                type="button"
-                data-testid="stage-selected-file-btn"
-                onClick={handleStageSelectedForFiling}
-                className="inline-flex items-center gap-1 px-2 py-0.5 border border-emerald-500/45 bg-emerald-500/12 text-emerald-300 hover:bg-emerald-500/20 mm-radius"
-              >
-                <FolderInput className="w-3 h-3" />
-                <span>Stage for Filing</span>
-              </button>
-              <button
-                type="button"
-                data-testid="stage-selected-trash-btn"
-                onClick={handleStageSelectedForTrash}
-                className="inline-flex items-center gap-1 px-2 py-0.5 border border-[var(--mm-danger)]/45 bg-[var(--mm-danger)]/12 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/20 mm-radius"
-              >
-                <Trash2 className="w-3 h-3" />
-                <span>Stage for Trash</span>
-              </button>
-              {onOpenCloudApproval && selectedIds.size >= 2 && selectedIds.size <= 12 && (
-                <button
-                  type="button"
-                  data-testid="inbox-pick-best-shot-btn"
-                  onClick={handlePickBestShotSelected}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 font-medium border border-amber-400/55 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 mm-radius"
-                  title="Ask Cloud AI to compare these photos and pick the best shot"
-                >
-                  <Sparkles className="w-3 h-3" />
-                  <span>Pick Best Shot</span>
-                </button>
-              )}
-              {onShareAssets && (
-                <button
-                  type="button"
-                  data-testid="share-selected-btn"
-                  onClick={handleShareSelected}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 mm-radius"
-                >
-                  <Share2 className="w-3 h-3" />
-                  <span>Share Selected</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setSelectedIds(new Set())}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
-              >
-                <X className="w-3 h-3" />
-                <span>Clear</span>
-              </button>
-            </div>
-          )}
         </div>
       </header>
 
@@ -1440,8 +1491,13 @@ export function InboxView({
         </div>
       )}
 
-      {/* Scrollable Event-Grouped Triage Workspace */}
-      <main className="flex-1 overflow-y-auto px-4 py-4 space-y-5">
+      {/* Scrollable Event-Grouped Triage Workspace + Floating Selection Bar */}
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <main
+          className={`flex-1 overflow-y-auto px-4 py-4 space-y-5 ${
+            selectedIds.size > 0 ? 'pb-20' : ''
+          }`}
+        >
         {visibleGroups.length === 0 ? (
           <div
             data-testid="inbox-all-caught-up"
@@ -1731,17 +1787,26 @@ export function InboxView({
                         data-testid={`inbox-tile-${asset.id}`}
                         className={`group flex flex-col overflow-hidden bg-[var(--mm-bg)] border transition-colors mm-radius ${ringClass}`}
                       >
-                        {/* Thumbnail Surface */}
+                        {/* Thumbnail Surface (click anywhere to select, dblclick or pill to open full size) */}
                         <div
                           className="relative aspect-[4/3] w-full overflow-hidden select-none"
                           style={{ backgroundColor: placeholderBg(asset.blurhash_or_color) }}
                         >
                           <button
                             type="button"
-                            data-testid={`inbox-open-asset-${asset.id}`}
-                            onClick={() => onOpenAsset(asset, allFlatAssets)}
-                            className="block w-full h-full focus:outline-none"
-                            aria-label={`Open ${asset.filename} in Loupe`}
+                            data-testid={`inbox-select-surface-${asset.id}`}
+                            aria-pressed={isSelected}
+                            aria-label={
+                              isSelected
+                                ? `Deselect ${asset.filename}`
+                                : `Select ${asset.filename}`
+                            }
+                            onClick={(e) => handleToggleSelectAsset(asset.id, e.shiftKey)}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              onOpenAsset(asset, allFlatAssets);
+                            }}
+                            className="block w-full h-full focus:outline-none cursor-pointer"
                           >
                             <img
                               src={inboxThumbUrl(asset, 'grid_640')}
@@ -1753,10 +1818,14 @@ export function InboxView({
                             />
                           </button>
 
-                          {/* Selection Checkbox (supports Shift+Click range select) */}
+                          {/* Selection Checkbox (visually synced, supports Shift+Click without double-toggle) */}
                           <label
                             onClick={(e) => e.stopPropagation()}
-                            className="absolute top-1.5 left-1.5 z-10 inline-flex items-center justify-center w-5 h-5 rounded bg-black/65 border border-white/25 cursor-pointer hover:border-[var(--mm-accent)]"
+                            className={`absolute top-1.5 left-1.5 z-10 inline-flex items-center justify-center w-5 h-5 rounded border cursor-pointer transition-colors ${
+                              isSelected
+                                ? 'bg-[var(--mm-accent)] border-[var(--mm-accent)] text-[#11121a]'
+                                : 'bg-black/65 border-white/35 hover:border-[var(--mm-accent)]'
+                            }`}
                           >
                             <input
                               type="checkbox"
@@ -1770,9 +1839,7 @@ export function InboxView({
                               data-testid={`inbox-checkbox-${asset.id}`}
                               className="sr-only"
                             />
-                            {isSelected && (
-                              <Check className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-                            )}
+                            {isSelected && <Check className="w-3.5 h-3.5 stroke-[3]" />}
                           </label>
 
                           {/* Top-Right Status Badges */}
@@ -1807,36 +1874,54 @@ export function InboxView({
                             )}
                           </div>
 
-                          {/* Bottom Overlay Badges: Edited, AI Cleanup, Duplicate in Main */}
-                          <div className="absolute bottom-1.5 left-1.5 right-1.5 z-10 flex flex-wrap items-center gap-1 pointer-events-none">
-                            {item.has_edits && (
-                              <span
-                                data-testid={`inbox-edited-badge-${asset.id}`}
-                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium bg-indigo-600/90 text-white rounded"
-                              >
-                                <SlidersHorizontal className="w-2.5 h-2.5" />
-                                Edited
-                              </span>
-                            )}
-                            {item.has_variants && (
-                              <span
-                                data-testid={`inbox-variant-badge-${asset.id}`}
-                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium bg-purple-600/90 text-white rounded"
-                              >
-                                <Wand2 className="w-2.5 h-2.5" />
-                                AI Cleanup
-                              </span>
-                            )}
-                            {item.duplicate_in_main && (
-                              <span
-                                data-testid={`duplicate-in-main-badge-${asset.id}`}
-                                title={`Already in Main Library at ${item.duplicate_in_main.rel_path}`}
-                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-semibold bg-amber-500/95 text-[#11121a] rounded"
-                              >
-                                <AlertTriangle className="w-2.5 h-2.5" />
-                                Duplicate in Main
-                              </span>
-                            )}
+                          {/* Bottom Overlay: Status Badges (left) + Open Full Size Pill (right) */}
+                          <div className="absolute bottom-1.5 left-1.5 right-1.5 z-10 flex items-end justify-between gap-1 pointer-events-none">
+                            <div className="flex flex-wrap items-center gap-1 min-w-0">
+                              {item.has_edits && (
+                                <span
+                                  data-testid={`inbox-edited-badge-${asset.id}`}
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium bg-indigo-600/90 text-white rounded"
+                                >
+                                  <SlidersHorizontal className="w-2.5 h-2.5" />
+                                  Edited
+                                </span>
+                              )}
+                              {item.has_variants && (
+                                <span
+                                  data-testid={`inbox-variant-badge-${asset.id}`}
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium bg-purple-600/90 text-white rounded"
+                                >
+                                  <Wand2 className="w-2.5 h-2.5" />
+                                  AI Cleanup
+                                </span>
+                              )}
+                              {item.duplicate_in_main && (
+                                <span
+                                  data-testid={`duplicate-in-main-badge-${asset.id}`}
+                                  title={`Already in Main Library at ${item.duplicate_in_main.rel_path}`}
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-semibold bg-amber-500/95 text-[#11121a] rounded"
+                                >
+                                  <AlertTriangle className="w-2.5 h-2.5" />
+                                  Duplicate in Main
+                                </span>
+                              )}
+                            </div>
+
+                            <button
+                              type="button"
+                              data-testid={`inbox-open-asset-${asset.id}`}
+                              aria-label={`Open ${asset.filename} full size`}
+                              title="Open full size in Loupe"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenAsset(asset, allFlatAssets);
+                              }}
+                              onDoubleClick={(e) => e.stopPropagation()}
+                              className="pointer-events-auto shrink-0 inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium rounded-full bg-black/75 hover:bg-black/90 text-white/95 border border-white/20 hover:border-[var(--mm-accent)]/80 backdrop-blur-xs shadow opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
+                            >
+                              <Maximize2 className="w-2.5 h-2.5" />
+                              <span>Open Full Size</span>
+                            </button>
                           </div>
                         </div>
 
@@ -1984,7 +2069,103 @@ export function InboxView({
             </button>
           </div>
         )}
-      </main>
+        </main>
+
+        {/* Elevated Floating Selection Action Bar (centered right above bottom filing bar) */}
+        {selectedIds.size > 0 && (
+          <div
+            role="region"
+            aria-label="Inbox selection actions"
+            data-testid="inbox-selection-toolbar"
+            className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 max-w-[95%] flex flex-wrap items-center gap-2 px-3.5 py-2 border border-[var(--mm-accent)]/75 bg-[var(--mm-bg-elevated)]/95 backdrop-blur-md shadow-2xl ring-1 ring-[var(--mm-accent)]/25 mm-radius text-xs"
+          >
+            <span
+              data-testid="inbox-selection-count"
+              className={`inline-flex items-center gap-1.5 font-mono-tabular font-semibold whitespace-nowrap ${
+                selectedGroupCount > 1
+                  ? 'px-2 py-0.5 rounded bg-amber-500/18 border border-amber-400/50 text-amber-300'
+                  : 'text-[var(--mm-accent)]'
+              }`}
+            >
+              <span>
+                {selectedGroupCount > 1
+                  ? `${selectedIds.size} selected across ${selectedGroupCount} groups`
+                  : `${selectedIds.size} selected`}
+              </span>
+            </span>
+
+            <span className="h-4 w-px bg-[var(--mm-border)]" aria-hidden="true" />
+
+            {selectedIds.size >= 2 && selectedIds.size <= 12 && (
+              <button
+                type="button"
+                data-testid="inbox-compare-selected-btn"
+                onClick={handleOpenCompareSelected}
+                title="Compare selected photos side-by-side"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 transition-opacity mm-radius whitespace-nowrap"
+              >
+                <Columns2 className="w-3.5 h-3.5" />
+                <span>Compare</span>
+              </button>
+            )}
+
+            {onOpenCloudApproval && selectedIds.size >= 2 && selectedIds.size <= 12 && (
+              <button
+                type="button"
+                data-testid="inbox-pick-best-shot-btn"
+                onClick={handlePickBestShotSelected}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold border border-amber-400/65 bg-amber-500/18 text-amber-300 hover:bg-amber-500/28 transition-colors mm-radius whitespace-nowrap"
+                title="Ask Cloud AI to compare these photos and pick the best shot"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Pick Best Shot</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="stage-selected-file-btn"
+              onClick={handleStageSelectedForFiling}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-emerald-500/50 bg-emerald-500/14 text-emerald-300 hover:bg-emerald-500/24 transition-colors mm-radius whitespace-nowrap"
+            >
+              <FolderInput className="w-3.5 h-3.5" />
+              <span>Stage for Filing</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="stage-selected-trash-btn"
+              onClick={handleStageSelectedForTrash}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-danger)]/50 bg-[var(--mm-danger)]/14 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/24 transition-colors mm-radius whitespace-nowrap"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Stage for Trash</span>
+            </button>
+
+            {onShareAssets && (
+              <button
+                type="button"
+                data-testid="share-selected-btn"
+                onClick={handleShareSelected}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-accent)]/55 bg-[var(--mm-accent)]/14 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/24 transition-colors mm-radius whitespace-nowrap"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Share Selected</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="inbox-clear-selection-btn"
+              onClick={() => setSelectedIds(new Set())}
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-danger)]/60 transition-colors mm-radius whitespace-nowrap"
+            >
+              <X className="w-3 h-3" />
+              <span>Clear</span>
+            </button>
+          </div>
+        )}
+      </div>
 
       {/* Sticky Bottom Action & Filing Bar */}
       <footer
@@ -2108,6 +2289,23 @@ export function InboxView({
           onClose={() => setLibraryPickerTarget(null)}
         />
       )}
+
+      {/* Side-by-Side Photo Comparison Modal */}
+      <CompareSelectedModal
+        isOpen={compareAssets !== null && compareAssets.length > 0}
+        assets={compareAssets ?? []}
+        mode="inbox"
+        stagedTrashIds={stagedTrashIds}
+        onClose={() => setCompareAssets(null)}
+        onOpenAsset={(asset, list) => {
+          setCompareAssets(null);
+          onOpenAsset(asset, list);
+        }}
+        onPickWinner={handleComparePickWinner}
+        onStageTrashIds={handleCompareStageTrashIds}
+        onAskAiPickBest={onOpenCloudApproval ? handleCompareAskAiPickBest : undefined}
+        onSynthesizeBestTake={onOpenCloudApproval ? handleCompareSynthesizeBestTake : undefined}
+      />
     </div>
   );
 }

@@ -24,6 +24,7 @@ import {
   CloudApprovalModal,
   type CloudApprovalResult,
 } from './components/CloudApprovalModal';
+import { CompareSelectedModal } from './components/CompareSelectedModal';
 import { DarkroomBriefingPanel } from './components/DarkroomBriefingPanel';
 import { LeftNavRail } from './components/LeftNavRail';
 import {
@@ -178,6 +179,7 @@ function MirrormereShell() {
     onStageOthersForTrash?: (otherAssetIds: number[], winnerAssetId: number) => void;
     onAssetsPatched?: (assetIds: number[], patch: { flag?: AssetFlag }) => void;
   } | null>(null);
+  const [compareAssets, setCompareAssets] = useState<AssetSummary[] | null>(null);
   const [playToggleSeq, setPlayToggleSeq] = useState(0);
   const [burstStepSignal, setBurstStepSignal] = useState<{ dir: -1 | 1; seq: number } | null>(null);
   const [burstPickSignal, setBurstPickSignal] = useState(0);
@@ -736,6 +738,7 @@ function MirrormereShell() {
         shareModalState.open ||
         cloudApprovalLaunch !== null ||
         bestShotReview !== null ||
+        compareAssets !== null ||
         briefingOpen ||
         bulkXmpAssetIds !== null
       ? 'settings'
@@ -915,6 +918,8 @@ function MirrormereShell() {
         setCloudApprovalLaunch(null);
       } else if (bestShotReview !== null) {
         setBestShotReview(null);
+      } else if (compareAssets !== null) {
+        setCompareAssets(null);
       } else if (briefingOpen) {
         setBriefingOpen(false);
       } else if (askOpen) {
@@ -1179,6 +1184,7 @@ function MirrormereShell() {
               onBulkRetag={handleBulkRetag}
               onShareAssets={openShareModal}
               onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+              onCompareAssets={(selected) => setCompareAssets(selected)}
               onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
               initialScrollTop={timelineScrollTopRef.current}
               onScrollTopChange={(scrollTop) => {
@@ -1200,6 +1206,7 @@ function MirrormereShell() {
             onBulkRetag={handleBulkRetag}
             onShareAssets={openShareModal}
             onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+            onCompareAssets={(selected) => setCompareAssets(selected)}
           />
         )}
 
@@ -1629,6 +1636,77 @@ function MirrormereShell() {
             assets: ordered,
             baseAssetId: winner.id,
             burstGroupId: bgId ?? undefined,
+            syncExecute: true,
+          });
+        }}
+      />
+
+      <CompareSelectedModal
+        isOpen={compareAssets !== null && compareAssets.length > 0}
+        assets={compareAssets ?? []}
+        mode="library"
+        onClose={() => setCompareAssets(null)}
+        onOpenAsset={(asset, list) => {
+          const ordered = list.length > 0 ? list : [asset];
+          const idx = Math.max(
+            0,
+            ordered.findIndex((a) => a.id === asset.id),
+          );
+          setCompareAssets(null);
+          handleOpenLoupeWithAssets(ordered, idx);
+        }}
+        onPickWinner={async (winnerId, otherIds, rejectOrTrashOthers) => {
+          await Promise.all([
+            apiClient.patchAsset(winnerId, { flag: 'pick' }),
+            ...(rejectOrTrashOthers
+              ? otherIds.map((id) => apiClient.patchAsset(id, { flag: 'reject' }))
+              : []),
+          ]);
+          applyAssetsPatchLocal([winnerId], { flag: 'pick' });
+          if (rejectOrTrashOthers && otherIds.length > 0) {
+            applyAssetsPatchLocal(otherIds, { flag: 'reject' });
+          }
+          const rejectSet = new Set(rejectOrTrashOthers ? otherIds : []);
+          setCompareAssets((prev) =>
+            prev
+              ? prev.map((a) =>
+                  a.id === winnerId
+                    ? { ...a, flag: 'pick' }
+                    : rejectSet.has(a.id)
+                      ? { ...a, flag: 'reject' }
+                      : a,
+                )
+              : prev,
+          );
+        }}
+        onRejectAsset={async (assetId) => {
+          await apiClient.patchAsset(assetId, { flag: 'reject' });
+          applyAssetsPatchLocal([assetId], { flag: 'reject' });
+          setCompareAssets((prev) =>
+            prev ? prev.map((a) => (a.id === assetId ? { ...a, flag: 'reject' } : a)) : prev,
+          );
+        }}
+        onAskAiPickBest={(assetIds) => {
+          const idSet = new Set(assetIds);
+          const selected = (compareAssets ?? []).filter((a) => idSet.has(a.id));
+          if (selected.length < 2) return;
+          setCloudApprovalLaunch({
+            operationType: 'cloud_burst_score',
+            assets: selected,
+            bestShotContext: {
+              source: activeView === 'folders' ? 'folders' : 'timeline',
+              onAssetsPatched: applyAssetsPatchLocal,
+            },
+          });
+        }}
+        onSynthesizeBestTake={(assetIds) => {
+          const idSet = new Set(assetIds);
+          const selected = (compareAssets ?? []).filter((a) => idSet.has(a.id));
+          if (selected.length < 2) return;
+          setCloudApprovalLaunch({
+            operationType: 'cloud_synthesize_best',
+            assets: selected.slice(0, 6),
+            baseAssetId: selected[0]?.id,
             syncExecute: true,
           });
         }}

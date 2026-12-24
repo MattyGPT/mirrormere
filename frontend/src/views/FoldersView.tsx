@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Columns2,
   FileCode2,
   Film,
   Flag,
@@ -45,6 +46,7 @@ export interface FoldersViewProps {
   onBulkRetag?: (assetIds: number[]) => Promise<void> | void;
   onShareAssets?: (assetIds: number[], title?: string) => void;
   onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
+  onCompareAssets?: (assets: AssetSummary[]) => void;
 }
 
 interface FolderSelection {
@@ -205,6 +207,7 @@ export function FoldersView({
   onBulkRetag,
   onShareAssets,
   onOpenCloudApproval,
+  onCompareAssets,
 }: FoldersViewProps) {
   const [libraries, setLibraries] = useState<LibraryFolderRoot[]>([]);
   const [loadingTree, setLoadingTree] = useState(true);
@@ -1476,6 +1479,25 @@ export function FoldersView({
                 </div>
               )}
             </div>
+
+            {onCompareAssets && selectedIds.size >= 2 && selectedIds.size <= 12 && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="folders-compare-btn"
+                onClick={() => {
+                  const selectedAssets = assets.filter((a) => selectedIds.has(a.id));
+                  if (selectedAssets.length >= 2) {
+                    onCompareAssets(selectedAssets);
+                  }
+                }}
+                title="Compare selected photos side-by-side"
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/25 mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <Columns2 className="w-3 h-3" />
+                <span>Compare</span>
+              </button>
+            )}
 
             {onOpenCloudApproval && selectedIds.size >= 2 && selectedIds.size <= 12 && (
               <button

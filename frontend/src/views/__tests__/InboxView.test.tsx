@@ -448,6 +448,39 @@ describe('InboxView', () => {
     expect(onShareAssets).toHaveBeenCalledWith([501, 502, 503], 'Dec 20, 2026 · Seattle');
   });
 
+  it('toggles selection when clicking anywhere on photo thumbnails and opens Loupe via Open Full Size pill or double-click without toggling selection', async () => {
+    const onOpenAsset = vi.fn();
+    render(<InboxView onOpenAsset={onOpenAsset} />);
+
+    await screen.findByTestId('inbox-tile-501');
+
+    // Single-clicking photo surface selects it and syncs checkbox without calling onOpenAsset
+    fireEvent.click(screen.getByTestId('inbox-select-surface-501'));
+    expect(screen.getByTestId('inbox-checkbox-501')).toBeChecked();
+    expect(screen.getByTestId('inbox-selection-toolbar')).toHaveTextContent('1 selected');
+    expect(onOpenAsset).not.toHaveBeenCalled();
+
+    // Shift+clicking third photo surface selects contiguous range 501..503
+    fireEvent.click(screen.getByTestId('inbox-select-surface-503'), { shiftKey: true });
+    expect(screen.getByTestId('inbox-checkbox-502')).toBeChecked();
+    expect(screen.getByTestId('inbox-checkbox-503')).toBeChecked();
+    expect(screen.getByTestId('inbox-selection-toolbar')).toHaveTextContent('3 selected');
+
+    // Clicking "Open Full Size" pill opens Loupe without toggling selection
+    const openBtn = screen.getByTestId('inbox-open-asset-502');
+    expect(openBtn).toHaveTextContent('Open Full Size');
+    fireEvent.click(openBtn);
+    expect(onOpenAsset).toHaveBeenCalledTimes(1);
+    expect(onOpenAsset.mock.calls[0]![0]).toEqual(SAMPLE_GROUPS[0]!.items[1]!.asset);
+    expect(screen.getByTestId('inbox-selection-toolbar')).toHaveTextContent('3 selected');
+
+    // Double-clicking a photo thumbnail opens Loupe without altering selection
+    fireEvent.doubleClick(screen.getByTestId('inbox-select-surface-503'));
+    expect(onOpenAsset).toHaveBeenCalledTimes(2);
+    expect(onOpenAsset.mock.calls[1]![0]).toEqual(SAMPLE_GROUPS[0]!.items[2]!.asset);
+    expect(screen.getByTestId('inbox-selection-toolbar')).toHaveTextContent('3 selected');
+  });
+
   it('runs Auto-Suggest Folders, supports 1-click Accept, group folder override, and per-photo override', async () => {
     render(<InboxView onOpenAsset={vi.fn()} />);
     await screen.findByTestId('inbox-group-2026-12-20_0');
