@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from mirrormere.api.events import EventHub
@@ -224,6 +227,106 @@ def _resolve_geonames_path(request: Request) -> Any:
         return explicit
     config: BootstrapConfig | None = getattr(request.app.state, "config", None)
     return config.geonames_db_path if config is not None else None
+
+
+_ESRI_TILE_SERVICES: dict[str, tuple[str, str, str]] = {
+    "dark": (
+        "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        "jpg",
+        "image/jpeg",
+    ),
+    "dark_labels": (
+        "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}",
+        "png",
+        "image/png",
+    ),
+    "streets": (
+        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+        "jpg",
+        "image/jpeg",
+    ),
+    "satellite": (
+        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        "jpg",
+        "image/jpeg",
+    ),
+    "satellite_labels": (
+        "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
+        "png",
+        "image/png",
+    ),
+    "terrain": (
+        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
+        "jpg",
+        "image/jpeg",
+    ),
+}
+
+
+@router.get("/tiles/{style}/{z}/{x}/{y}")
+async def geo_tile_proxy_endpoint(
+    request: Request,
+    style: str,
+    z: int,
+    x: int,
+    y: int,
+) -> Response:
+    """Serve Esri ArcGIS basemap tiles through a local disk cache (zero localhost/Referer blocks)."""
+    spec = _ESRI_TILE_SERVICES.get(style)
+    if spec is None:
+        raise HTTPException(status_code=404, detail=f"Unknown map style: {style}")
+    if not (0 <= z <= 19) or x < 0 or y < 0 or x >= (1 << z) or y >= (1 << z):
+        raise HTTPException(status_code=400, detail="Tile coordinates out of bounds")
+
+    url_tpl, ext, default_ct = spec
+    config: BootstrapConfig | None = getattr(request.app.state, "config", None)
+    cache_path: Path | None = None
+    if config is not None:
+        cache_path = config.cache_dir / "map_tiles" / style / str(z) / str(x) / f"{y}.{ext}"
+        if cache_path.is_file():
+            return Response(
+                content=cache_path.read_bytes(),
+                media_type=default_ct,
+                headers={"Cache-Control": "public, max-age=2592000"},
+            )
+
+    db: Database = request.app.state.db
+    if _is_offline(db):
+        raise HTTPException(status_code=503, detail="Offline mode enabled and tile not cached")
+
+    tile_url = url_tpl.format(z=z, x=x, y=y)
+    client: httpx.AsyncClient | None = getattr(request.app.state, "geo_tile_async_client", None)
+    if client is None:
+        client = httpx.AsyncClient(
+            timeout=6.0,
+            follow_redirects=True,
+            headers={"User-Agent": "Mirrormere/1.0"},
+        )
+        request.app.state.geo_tile_async_client = client
+
+    try:
+        upstream = await client.get(tile_url)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Tile fetch failed: {exc}") from exc
+
+    if upstream.status_code != 200 or not upstream.content:
+        raise HTTPException(status_code=upstream.status_code if upstream.status_code >= 400 else 502)
+
+    ct = upstream.headers.get("content-type", default_ct).split(";")[0].strip() or default_ct
+    if cache_path is not None:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = cache_path.with_suffix(f".{ext}.tmp")
+            tmp_path.write_bytes(upstream.content)
+            tmp_path.replace(cache_path)
+        except OSError:
+            pass
+
+    return Response(
+        content=upstream.content,
+        media_type=ct,
+        headers={"Cache-Control": "public, max-age=2592000"},
+    )
 
 
 @router.get("/search", response_model=GeoSearchResponse)

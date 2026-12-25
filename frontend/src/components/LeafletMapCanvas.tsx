@@ -54,36 +54,40 @@ export interface LeafletMapCanvasProps {
 
 interface TileConfig {
   url: string;
+  labelUrl?: string;
   attribution: string;
   maxZoom: number;
-  subdomains?: string;
+  maxNativeZoom: number;
 }
 
 const TILE_LAYERS: Record<Exclude<MapLayerStyle, 'offline'>, TileConfig> = {
   dark: {
-    url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-    attribution: '&copy; OpenStreetMap contributors',
+    url: '/api/geo/tiles/dark/{z}/{x}/{y}',
+    labelUrl: '/api/geo/tiles/dark_labels/{z}/{x}/{y}',
+    attribution: 'Tiles &copy; Esri &mdash; Dark Gray Canvas',
     maxZoom: 19,
+    maxNativeZoom: 16,
   },
   streets: {
-    url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-    attribution: '&copy; OpenStreetMap contributors',
+    url: '/api/geo/tiles/streets/{z}/{x}/{y}',
+    attribution: 'Tiles &copy; Esri &mdash; World Street Map',
     maxZoom: 19,
+    maxNativeZoom: 18,
   },
   satellite: {
-    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-    attribution: 'Tiles &copy; Esri &mdash; Earthstar Geographics',
-    maxZoom: 18,
+    url: '/api/geo/tiles/satellite/{z}/{x}/{y}',
+    labelUrl: '/api/geo/tiles/satellite_labels/{z}/{x}/{y}',
+    attribution: 'Tiles &copy; Esri &mdash; World Imagery',
+    maxZoom: 19,
+    maxNativeZoom: 18,
   },
   terrain: {
-    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
-    attribution: 'Tiles &copy; Esri &mdash; Topo',
-    maxZoom: 18,
+    url: '/api/geo/tiles/terrain/{z}/{x}/{y}',
+    attribution: 'Tiles &copy; Esri &mdash; World Topo',
+    maxZoom: 19,
+    maxNativeZoom: 18,
   },
 };
-
-const SATELLITE_LABELS_URL =
-  'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}';
 
 // Detailed offline world vector landmass GeoJSON-style polygons [lat, lon] for zero-network fallback
 const OFFLINE_LANDMASS_RINGS: Array<Array<[number, number]>> = [
@@ -346,7 +350,7 @@ export function LeafletMapCanvas({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Sync base layer (online OSM / Esri Satellite / Esri Topo tiles vs offline vector polygons)
+  // Sync base layer (local-cached Esri basemaps vs offline vector polygons)
   useEffect(() => {
     const map = mapRef.current;
     const offlineGroup = offlineGroupRef.current;
@@ -367,10 +371,7 @@ export function LeafletMapCanvas({
 
     const tilePane = map.getPane('tilePane');
     if (tilePane) {
-      tilePane.style.filter =
-        effectiveStyle === 'dark'
-          ? 'invert(100%) hue-rotate(195deg) brightness(92%) contrast(90%) saturate(85%)'
-          : '';
+      tilePane.style.filter = '';
     }
 
     if (effectiveStyle === 'offline') {
@@ -390,15 +391,16 @@ export function LeafletMapCanvas({
     const layer = L.tileLayer(cfg.url, {
       attribution: cfg.attribution,
       maxZoom: cfg.maxZoom,
-      ...(cfg.subdomains ? { subdomains: cfg.subdomains } : {}),
+      maxNativeZoom: cfg.maxNativeZoom,
     });
     layer.addTo(map);
     tileLayerRef.current = layer;
 
-    if (effectiveStyle === 'satellite') {
-      const labels = L.tileLayer(SATELLITE_LABELS_URL, {
-        maxZoom: 18,
-        opacity: 0.85,
+    if (cfg.labelUrl) {
+      const labels = L.tileLayer(cfg.labelUrl, {
+        maxZoom: cfg.maxZoom,
+        maxNativeZoom: cfg.maxNativeZoom,
+        opacity: 0.9,
       });
       labels.addTo(map);
       labelLayerRef.current = labels;
