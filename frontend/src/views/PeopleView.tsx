@@ -35,6 +35,7 @@ import type {
   PersonSummaryOut,
 } from '../api/types';
 import { FaceContextModal } from '../components/FaceContextModal';
+import { StarRatingBadge } from '../components/StarRatingBadge';
 import { formatUndoAction } from '../utils/labels';
 
 const UNNAMED_GROUPS_PAGE_SIZE = 24;
@@ -489,6 +490,9 @@ export function PeopleView({
   const [showAllSuggestions, setShowAllSuggestions] = useState(false);
   const lastSelectedSuggestionIdRef = useRef<number | null>(null);
 
+  // Global "Approve All Suggestions" inline confirmation state
+  const [confirmApproveAllSuggestions, setConfirmApproveAllSuggestions] = useState(false);
+
   // Progressive pagination for Unnamed Face Groups (prevents mounting thousands of face <img>s at once)
   const [visibleClusterCount, setVisibleClusterCount] = useState(UNNAMED_GROUPS_PAGE_SIZE);
   const overviewScrollRef = useRef<HTMLDivElement | null>(null);
@@ -785,6 +789,7 @@ export function PeopleView({
   useEffect(() => {
     setShowAllSuggestions(false);
     setSelectedSuggestionIds([]);
+    setConfirmApproveAllSuggestions(false);
     lastSelectedSuggestionIdRef.current = null;
     lastSelectedFaceIdRef.current = null;
     if (selectedPersonId !== null) {
@@ -1979,6 +1984,98 @@ export function PeopleView({
     runSuggestionBatchAction('reject', selectedSuggestionIds);
   const handleRejectAllSuggestions = () => runSuggestionBatchAction('reject', null);
 
+  const handleConfirmAllGlobalSuggestions = async () => {
+    const prevOverview = overviewRef.current;
+    if (!prevOverview) return;
+    const clearedTotal = prevOverview.people.reduce((acc, p) => acc + p.suggestion_count, 0);
+    const pendingTotal = clearedTotal > 0 ? clearedTotal : prevOverview.stats.suggested_faces;
+    if (pendingTotal <= 0) return;
+
+    setConfirmApproveAllSuggestions(false);
+    setBusy('confirm-all-global');
+    inFlightMutationsRef.current += 1;
+
+    // 0ms optimistic update: clear suggestion badges & bump face counts immediately
+    commitOverviewUpdate((prev) => {
+      const prevCleared = prev.people.reduce((acc, p) => acc + p.suggestion_count, 0);
+      const delta = prevCleared > 0 ? prevCleared : prev.stats.suggested_faces;
+      return {
+        ...prev,
+        people: sortPeopleList(
+          prev.people.map((p) =>
+            p.suggestion_count > 0
+              ? {
+                  ...p,
+                  face_count: p.face_count + p.suggestion_count,
+                  suggestion_count: 0,
+                }
+              : p,
+          ),
+        ),
+        stats: {
+          ...prev.stats,
+          suggested_faces: Math.max(0, prev.stats.suggested_faces - delta),
+          assigned_faces: prev.stats.assigned_faces + delta,
+        },
+      };
+    });
+
+    try {
+      const res = await apiClient.confirmAllSuggestions(entityFilter);
+      const updatedPeople = res.updated_people ?? [];
+      commitOverviewUpdate((prev) => {
+        let nextPeople = prev.people;
+        for (const updated of updatedPeople) {
+          nextPeople = upsertPersonForFilter(nextPeople, updated, entityFilter);
+        }
+        return {
+          ...prev,
+          people: nextPeople,
+          latest_undo_batch_uuid: res.batch_uuid ?? prev.latest_undo_batch_uuid,
+          stats: {
+            ...prev.stats,
+            suggested_faces: Math.max(
+              0,
+              prevOverview.stats.suggested_faces - res.confirmed_count,
+            ),
+            assigned_faces: prevOverview.stats.assigned_faces + res.confirmed_count,
+          },
+        };
+      });
+      if (res.confirmed_count === 0) {
+        showToast('No pending face suggestions to approve');
+      } else {
+        const hasPets = updatedPeople.some((p) => p.entity_type === 'pet');
+        const hasPeople = updatedPeople.some((p) => (p.entity_type ?? 'person') === 'person');
+        const entityNoun =
+          entityFilter === 'pet' || (hasPets && !hasPeople)
+            ? res.affected_people_count === 1
+              ? 'pet'
+              : 'pets'
+            : hasPets && hasPeople
+              ? 'people & pets'
+              : res.affected_people_count === 1
+                ? 'person'
+                : 'people';
+        showToast(
+          `Approved ${res.confirmed_count.toLocaleString()} suggestion${res.confirmed_count === 1 ? '' : 's'} across ${res.affected_people_count.toLocaleString()} ${entityNoun} (Ctrl+Z to undo)`,
+        );
+      }
+    } catch (err) {
+      // Clean rollback on failure
+      overviewRef.current = prevOverview;
+      setOverview(prevOverview);
+      if (entityFilter === 'all') {
+        onPeopleChanged?.(prevOverview.people);
+      }
+      showToast(formatPeopleError(err, 'Failed to approve all suggestions').text, 'error');
+    } finally {
+      setBusy(null);
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      flushPendingSilentRefresh();
+    }
+  };
+
   const handlePinExemplar = async (faceId: number, setAsCover = false) => {
     if (!personDetail) return;
     setBusy(`pin-${faceId}`);
@@ -2066,6 +2163,14 @@ export function PeopleView({
   };
 
   const people = overview?.people ?? [];
+  const peopleWithSuggestions = people.filter((p) => p.suggestion_count > 0);
+  const peopleWithSuggestionsCount = peopleWithSuggestions.length;
+  const peopleSuggestionSum = peopleWithSuggestions.reduce(
+    (acc, p) => acc + p.suggestion_count,
+    0,
+  );
+  const totalPendingSuggestions =
+    peopleSuggestionSum > 0 ? peopleSuggestionSum : (overview?.stats.suggested_faces ?? 0);
   const trimmedPeopleQuery = peopleSearchQuery.trim().toLowerCase();
   const filteredPeople = trimmedPeopleQuery
     ? people.filter((p) => p.name.toLowerCase().includes(trimmedPeopleQuery))
@@ -2092,6 +2197,7 @@ export function PeopleView({
     setVisibleClusterCount(UNNAMED_GROUPS_PAGE_SIZE);
     setSelectedClusterIds([]);
     lastSelectedClusterIdRef.current = null;
+    setConfirmApproveAllSuggestions(false);
   }, [entityFilter]);
 
   useEffect(() => {
@@ -2584,7 +2690,7 @@ export function PeopleView({
                             key={asset.id}
                             type="button"
                             onClick={() => onOpenLoupeWithAssets(personAssets, idx)}
-                            className="aspect-square overflow-hidden mm-radius border border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] cursor-pointer text-left"
+                            className="relative aspect-square overflow-hidden mm-radius border border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] cursor-pointer text-left"
                           >
                             {asset.grid_url || asset.micro_url ? (
                               <img
@@ -2598,6 +2704,13 @@ export function PeopleView({
                               <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)] px-1">
                                 {asset.filename}
                               </div>
+                            )}
+                            {asset.rating > 0 && (
+                              <StarRatingBadge
+                                rating={asset.rating}
+                                testId={`person-tile-stars-${asset.id}`}
+                                className="absolute bottom-1.5 right-1.5 z-10"
+                              />
                             )}
                           </button>
                         ))}
@@ -2872,7 +2985,26 @@ export function PeopleView({
           )}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          {totalPendingSuggestions > 0 && (
+            <button
+              type="button"
+              data-testid="approve-all-suggestions-btn"
+              disabled={busy !== null}
+              aria-expanded={confirmApproveAllSuggestions}
+              onClick={() => setConfirmApproveAllSuggestions((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium border border-[var(--mm-success)]/55 bg-[var(--mm-success)]/14 text-[var(--mm-success)] hover:bg-[var(--mm-success)]/22 mm-radius transition-colors disabled:opacity-50"
+              title={`Approve all ${totalPendingSuggestions.toLocaleString()} pending face suggestions`}
+            >
+              <CheckCheck className="w-3.5 h-3.5" />
+              <span>
+                {busy === 'confirm-all-global'
+                  ? 'Approving…'
+                  : `Approve All Suggestions (${totalPendingSuggestions.toLocaleString()})`}
+              </span>
+            </button>
+          )}
+
           {canUndo && (
             <button
               type="button"
@@ -2923,6 +3055,68 @@ export function PeopleView({
           </button>
         </div>
       </header>
+
+      {/* Inline Confirmation for Approve All Suggestions */}
+      {confirmApproveAllSuggestions && totalPendingSuggestions > 0 && (() => {
+        const hasPetSuggestions = peopleWithSuggestions.some((p) => p.entity_type === 'pet');
+        const hasPersonSuggestions = peopleWithSuggestions.some(
+          (p) => (p.entity_type ?? 'person') === 'person',
+        );
+        const scopeNoun =
+          entityFilter === 'pet' || (hasPetSuggestions && !hasPersonSuggestions)
+            ? peopleWithSuggestionsCount === 1
+              ? 'pet'
+              : 'pets'
+            : hasPetSuggestions && hasPersonSuggestions
+              ? 'people & pets'
+              : peopleWithSuggestionsCount === 1
+                ? 'person'
+                : 'people';
+
+        return (
+          <div
+            data-testid="approve-all-suggestions-confirm"
+            className="shrink-0 px-4 py-2.5 border-b border-[var(--mm-warning)]/45 bg-[var(--mm-warning)]/12 text-xs flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="space-y-0.5 text-[var(--mm-fg)]">
+              <div className="font-semibold text-[var(--mm-warning)]">
+                Approve all {totalPendingSuggestions.toLocaleString()} pending{' '}
+                {entityFilter === 'pet' ? 'pet ' : 'face '}
+                suggestion{totalPendingSuggestions === 1 ? '' : 's'}
+                {peopleWithSuggestionsCount > 0
+                  ? ` across ${peopleWithSuggestionsCount.toLocaleString()} ${scopeNoun}`
+                  : ''}
+                ?
+              </div>
+              <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                Confirms every pending suggestion in one atomic batch and updates recognition
+                prototypes &amp; search. Press Ctrl+Z anytime to undo the entire batch.
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                data-testid="cancel-approve-all-suggestions-btn"
+                disabled={busy !== null}
+                onClick={() => setConfirmApproveAllSuggestions(false)}
+                className="px-2.5 py-1 text-xs border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-approve-all-suggestions-btn"
+                disabled={busy !== null}
+                onClick={() => void handleConfirmAllGlobalSuggestions()}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium bg-[var(--mm-success)] text-[#11121a] hover:opacity-90 mm-radius disabled:opacity-50"
+              >
+                <CheckCheck className="w-3.5 h-3.5" />
+                <span>Approve All ({totalPendingSuggestions.toLocaleString()})</span>
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Toast Banner */}
       {toast && (

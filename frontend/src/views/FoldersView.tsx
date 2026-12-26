@@ -35,6 +35,7 @@ import {
 } from '../api/folders';
 import type { AssetFlag, AssetSummary, CollectionOut } from '../api/types';
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
+import { StarRatingBadge } from '../components/StarRatingBadge';
 
 export interface FoldersViewProps {
   onOpenAsset?: (asset: AssetSummary, loadedAssets: AssetSummary[]) => void;
@@ -1298,30 +1299,28 @@ export function FoldersView({
                           </div>
                         )}
 
-                        {/* Bottom Metadata / Rating Strip */}
+                        {/* Superimposed Star Rating Badge (only shown when rating > 0) */}
+                        {asset.rating > 0 && (
+                          <StarRatingBadge
+                            rating={asset.rating}
+                            testId={`folder-tile-stars-${asset.id}`}
+                            className="absolute bottom-1.5 right-1.5 z-10"
+                          />
+                        )}
+
+                        {/* Bottom Metadata Strip (hover / keyboard focus) */}
                         <div
-                          className={`absolute inset-x-0 bottom-0 px-2 py-1.5 bg-gradient-to-t from-black/80 via-black/40 to-transparent flex items-end justify-between gap-1 transition-opacity ${
-                            asset.rating > 0 || isFocused
-                              ? 'opacity-100'
-                              : 'opacity-0 group-hover:opacity-100'
+                          className={`pointer-events-none absolute inset-x-0 bottom-0 px-2 py-1.5 bg-gradient-to-t from-black/80 via-black/40 to-transparent flex items-end justify-between gap-1 transition-opacity ${
+                            isFocused ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
                           }`}
                         >
-                          <span className="min-w-0 truncate text-[10px] text-white/90">
+                          <span
+                            className={`min-w-0 truncate text-[10px] text-white/90 ${
+                              asset.rating > 0 ? 'pr-20' : ''
+                            }`}
+                          >
                             {asset.filename || formatShortDate(asset.captured_at)}
                           </span>
-                          {asset.rating > 0 && (
-                            <span
-                              className="flex items-center gap-0.5 shrink-0"
-                              aria-label={`Rated ${asset.rating} stars`}
-                            >
-                              {Array.from({ length: asset.rating }).map((_, s) => (
-                                <Star
-                                  key={s}
-                                  className="w-2.5 h-2.5 fill-[var(--mm-warning)] text-[var(--mm-warning)]"
-                                />
-                              ))}
-                            </span>
-                          )}
                         </div>
                       </div>
                     );

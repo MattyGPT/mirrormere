@@ -3,6 +3,7 @@ import { ArrowLeft, Calendar, Compass, Globe, MapPin, RefreshCw, Share2 } from '
 import { apiClient } from '../api/client';
 import type { AssetSummary, CollectionOut, TripRoutePoint } from '../api/types';
 import { StaticGalleryModal } from '../components/StaticGalleryModal';
+import { StarRatingBadge } from '../components/StarRatingBadge';
 import { TripRouteMap } from '../components/TripRouteMap';
 
 interface TripsViewProps {
@@ -241,7 +242,7 @@ export function TripsView({ onOpenLoupeWithAssets, onShareAssets }: TripsViewPro
                     key={asset.id}
                     data-testid={`trip-asset-tile-${asset.id}`}
                     onClick={() => onOpenLoupeWithAssets(tripAssets, idx)}
-                    className="aspect-square overflow-hidden mm-radius border border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)] cursor-pointer bg-[var(--mm-bg-elevated)]"
+                    className="relative aspect-square overflow-hidden mm-radius border border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)] cursor-pointer bg-[var(--mm-bg-elevated)]"
                   >
                     {asset.grid_url || asset.micro_url ? (
                       <img
@@ -253,6 +254,13 @@ export function TripsView({ onOpenLoupeWithAssets, onShareAssets }: TripsViewPro
                       <div className="w-full h-full flex items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] px-2">
                         {asset.filename}
                       </div>
+                    )}
+                    {asset.rating > 0 && (
+                      <StarRatingBadge
+                        rating={asset.rating}
+                        testId={`trip-tile-stars-${asset.id}`}
+                        className="absolute bottom-1.5 right-1.5 z-10"
+                      />
                     )}
                   </div>
                 ))}

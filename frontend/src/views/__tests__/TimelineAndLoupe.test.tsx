@@ -160,6 +160,11 @@ describe('TimelineView & LoupeView', () => {
 
     expect(screen.getByTestId('asset-tile-101')).toBeInTheDocument();
     expect(screen.getByTestId('asset-tile-102')).toBeInTheDocument();
+    // Rated asset (5 stars) shows superimposed star badge; unrated asset (0 stars) shows none
+    const starBadge = screen.getByTestId('tile-stars-101');
+    expect(starBadge).toHaveAttribute('aria-label', 'Rated 5 stars');
+    expect(starBadge.querySelectorAll('svg')).toHaveLength(5);
+    expect(screen.queryByTestId('tile-stars-102')).not.toBeInTheDocument();
     expect(screen.getByText('LIVE')).toBeInTheDocument();
     expect(screen.getByText('RAW')).toBeInTheDocument();
     expect(screen.getByText('0:14')).toBeInTheDocument();

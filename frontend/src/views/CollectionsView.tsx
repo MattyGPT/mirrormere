@@ -21,6 +21,7 @@ import type {
   SmartRuleOp,
 } from '../api/types';
 import { StaticGalleryModal } from '../components/StaticGalleryModal';
+import { StarRatingBadge } from '../components/StarRatingBadge';
 import {
   formatCollectionKind,
   formatFlagLabel,
@@ -1187,6 +1188,13 @@ export function CollectionsView({
                         <div className="w-full h-full flex items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] px-2">
                           {asset.filename}
                         </div>
+                      )}
+                      {asset.rating > 0 && (
+                        <StarRatingBadge
+                          rating={asset.rating}
+                          testId={`collection-tile-stars-${asset.id}`}
+                          className="absolute bottom-1.5 right-1.5 z-10"
+                        />
                       )}
                       {selectedCollection.kind === 'manual' && (
                         <button

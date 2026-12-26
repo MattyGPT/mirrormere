@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { CalendarHeart, ChevronLeft, ChevronRight, EyeOff, RotateCcw, X } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type { AssetSummary, OnThisDayResponse, OnThisDayYearGroup } from '../api/types';
+import { StarRatingBadge } from '../components/StarRatingBadge';
 
 interface OnThisDayViewProps {
   onOpenLoupeWithAssets: (assets: AssetSummary[], index: number) => void;
@@ -298,7 +299,7 @@ export function OnThisDayView({ onOpenLoupeWithAssets }: OnThisDayViewProps) {
                     key={asset.id}
                     type="button"
                     onClick={() => onOpenLoupeWithAssets(group.assets, idx)}
-                    className="aspect-square overflow-hidden mm-radius border border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] cursor-pointer text-left"
+                    className="relative aspect-square overflow-hidden mm-radius border border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] cursor-pointer text-left"
                   >
                     {asset.grid_url || asset.micro_url ? (
                       <img
@@ -310,6 +311,13 @@ export function OnThisDayView({ onOpenLoupeWithAssets }: OnThisDayViewProps) {
                       <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)] px-1">
                         {asset.filename}
                       </div>
+                    )}
+                    {asset.rating > 0 && (
+                      <StarRatingBadge
+                        rating={asset.rating}
+                        testId={`otd-tile-stars-${asset.id}`}
+                        className="absolute bottom-1.5 right-1.5 z-10"
+                      />
                     )}
                   </button>
                 ))}
