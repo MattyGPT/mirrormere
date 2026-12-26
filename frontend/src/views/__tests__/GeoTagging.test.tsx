@@ -262,6 +262,99 @@ describe('GeoTagModal, Map Needs GPS Studio & Loupe Mini-Map', () => {
     expect(await screen.findByTestId('needs-gps-toast')).toHaveTextContent(/Tagged 2 photos/i);
   });
 
+  it('MapView Needs GPS studio lets user ignore a group and toggle Ignored view to restore it', async () => {
+    vi.spyOn(apiClient, 'getMapClusters').mockResolvedValue({
+      clusters: [],
+      total_geotagged: 100,
+      total_in_viewport: 100,
+    });
+    vi.spyOn(apiClient, 'getCollections').mockResolvedValue({ items: [] });
+
+    const sampleGroup = {
+      group_key: '2026-06-10|1|2026/Scans|Unknown',
+      capture_day: '2026-06-10',
+      library_id: 1,
+      dir_path: '2026/Scans',
+      folder_name: 'Scans',
+      camera_model: 'Unknown',
+      photo_count: 2,
+      has_raw_files: false,
+      first_captured_at: '2026-06-10T10:00:00Z',
+      last_captured_at: '2026-06-10T10:01:00Z',
+      asset_ids: [901, 902],
+      previews: [
+        {
+          id: 901,
+          filename: 'scan1.jpg',
+          captured_at: '2026-06-10T10:00:00Z',
+          micro_url: '/media/proxy/901/micro_320',
+          grid_url: '/media/proxy/901/grid_640',
+        },
+      ],
+      top_recommendation: null,
+      recommendations: [],
+    };
+
+    const getUntaggedSpy = vi
+      .spyOn(geoApi, 'getUntaggedGroups')
+      .mockImplementation(async (params) => {
+        if (params?.show_ignored) {
+          return {
+            total_untagged_assets: 2,
+            ignored_count: 2,
+            has_more: false,
+            next_offset: null,
+            cameras: [],
+            years: [],
+            groups: [sampleGroup],
+          };
+        }
+        return {
+          total_untagged_assets: 2,
+          ignored_count: 0,
+          has_more: false,
+          next_offset: null,
+          cameras: [],
+          years: [],
+          groups: [sampleGroup],
+        };
+      });
+    const ignoreSpy = vi
+      .spyOn(geoApi, 'ignoreUntaggedAssets')
+      .mockResolvedValue({ count: 2 });
+    const unignoreSpy = vi
+      .spyOn(geoApi, 'unignoreUntaggedAssets')
+      .mockResolvedValue({ count: 2 });
+
+    render(
+      <MapView
+        libraries={[{ id: 1, name: 'Photos', root_path: '/photos' }]}
+        offlineMode={false}
+        mapOnlineTiles={true}
+        onFilterByBbox={vi.fn()}
+        onOpenLoupeWithAssets={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('map-mode-needs-gps'));
+    expect(await screen.findByTestId('untagged-ignore-2026-06-10')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('untagged-ignore-2026-06-10'));
+    await waitFor(() => {
+      expect(ignoreSpy).toHaveBeenCalledWith([901, 902]);
+    });
+
+    fireEvent.click(screen.getByTestId('needs-gps-toggle-ignored'));
+    await waitFor(() => {
+      expect(getUntaggedSpy).toHaveBeenCalledWith(expect.objectContaining({ show_ignored: true }));
+    });
+    const restoreBtn = await screen.findByTestId('untagged-restore-2026-06-10');
+    fireEvent.click(restoreBtn);
+    await waitFor(() => {
+      expect(unignoreSpy).toHaveBeenCalledWith([901, 902]);
+    });
+  });
+
   it('LoupeView Inspector renders local Mini-Map with Open Full Map and Edit GPS actions', async () => {
     vi.spyOn(apiClient, 'getAssetEdits').mockResolvedValue({
       asset_id: 802,

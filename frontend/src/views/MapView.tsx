@@ -8,6 +8,8 @@ import {
   Cloud,
   Compass,
   Crosshair,
+  Eye,
+  EyeOff,
   FolderOpen,
   Globe,
   HardDrive,
@@ -32,10 +34,12 @@ import {
   type GeoSearchItem,
   type GeoTagResponse,
   getUntaggedGroups,
+  ignoreUntaggedAssets,
   type RawExifMode,
   runCloudGeo,
   searchGeo,
   tagAssetsGeo,
+  unignoreUntaggedAssets,
   type UntaggedGroup,
   type UntaggedGroupsResponse,
 } from '../api/geo';
@@ -220,6 +224,7 @@ export function MapView({
   const [untaggedCamera, setUntaggedCamera] = useState<string>('');
   const [untaggedYear, setUntaggedYear] = useState<number | null>(null);
   const [untaggedFolder, setUntaggedFolder] = useState<string>('');
+  const [showIgnored, setShowIgnored] = useState<boolean>(false);
   const [clockOffsetMinutes, setClockOffsetMinutes] = useState<number>(0);
   const [studioWriteExif, setStudioWriteExif] = useState<boolean>(true);
   const [studioRawMode, setStudioRawMode] = useState<RawExifMode>('sidecar_xmp');
@@ -375,6 +380,7 @@ export function MapView({
           camera: untaggedCamera || null,
           year: untaggedYear,
           folder_query: untaggedFolder.trim() || null,
+          show_ignored: showIgnored,
           window_hours: 6,
           clock_offset_minutes: clockOffsetMinutes,
           limit: 18,
@@ -411,7 +417,7 @@ export function MapView({
         setLoadingUntagged(false);
       }
     },
-    [libraryId, untaggedCamera, untaggedYear, untaggedFolder, clockOffsetMinutes],
+    [libraryId, untaggedCamera, untaggedYear, untaggedFolder, showIgnored, clockOffsetMinutes],
   );
 
   useEffect(() => {
@@ -610,15 +616,22 @@ export function MapView({
         place_name: placeName ?? null,
         write_exif: studioWriteExif,
         raw_mode: studioRawMode,
+        background: studioWriteExif,
       });
       if (res.tagged_count === 0 && res.failed_count > 0) {
         const firstErr = res.results.find((r) => r.error)?.error || 'EXIF write failed';
         setStudioToast(`Failed to tag group: ${firstErr}`);
         return;
       }
+      const exifSuffix =
+        (res.exif_queued_count ?? 0) > 0
+          ? ` (saving ${res.exif_queued_count} EXIF in background…)`
+          : res.exif_written_count > 0
+            ? ` (${res.exif_written_count} EXIF written)`
+            : '';
       setStudioToast(
         `Tagged ${res.tagged_count} ${res.tagged_count === 1 ? 'photo' : 'photos'} → ${res.display_path}` +
-          (res.exif_written_count > 0 ? ` (${res.exif_written_count} EXIF written)` : '') +
+          exifSuffix +
           (res.failed_count > 0 ? ` · ${res.failed_count} failed` : ''),
       );
       setUntaggedData((prev) =>
@@ -636,6 +649,38 @@ export function MapView({
       setStudioToast(`Failed to tag group: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setApplyingGroupKey(null);
+    }
+  };
+
+  const handleIgnoreOrRestoreGroup = async (g: UntaggedGroup, restore: boolean) => {
+    setStudioToast(null);
+    try {
+      if (restore) {
+        await unignoreUntaggedAssets(g.asset_ids);
+        setStudioToast(
+          `Restored ${g.photo_count} ${g.photo_count === 1 ? 'photo' : 'photos'} back to Needs GPS`,
+        );
+      } else {
+        await ignoreUntaggedAssets(g.asset_ids);
+        setStudioToast(
+          `Ignored ${g.photo_count} ${g.photo_count === 1 ? 'photo' : 'photos'} (viewable anytime in Ignored)`,
+        );
+      }
+      setUntaggedData((prev) =>
+        prev
+          ? {
+              ...prev,
+              total_untagged_assets: Math.max(0, prev.total_untagged_assets - g.photo_count),
+              ignored_count: Math.max(
+                0,
+                (prev.ignored_count ?? 0) + (restore ? -g.photo_count : g.photo_count),
+              ),
+              groups: prev.groups.filter((item) => item.group_key !== g.group_key),
+            }
+          : prev,
+      );
+    } catch (err) {
+      setStudioToast(`Action failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -1298,6 +1343,26 @@ export function MapView({
                     <option value={180}>+3h</option>
                   </select>
                 </label>
+
+                <button
+                  type="button"
+                  data-testid="needs-gps-toggle-ignored"
+                  onClick={() => setShowIgnored((v) => !v)}
+                  className={`inline-flex items-center gap-1 px-2 py-1 text-xs border mm-radius transition-colors ${
+                    showIgnored
+                      ? 'border-[var(--mm-warning)] bg-[var(--mm-warning)]/15 text-[var(--mm-warning)] font-medium'
+                      : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                  }`}
+                  title="Show or hide ignored untagged photo groups"
+                >
+                  {showIgnored ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                  <span>
+                    {showIgnored ? 'Viewing Ignored' : 'Ignored'}
+                    {(untaggedData?.ignored_count ?? 0) > 0
+                      ? ` (${(untaggedData?.ignored_count ?? 0).toLocaleString()})`
+                      : ''}
+                  </span>
+                </button>
               </div>
 
               {/* Camera Quick-Filter Pills (e.g. Sony cameras!) */}
@@ -1613,35 +1678,63 @@ export function MapView({
                         )}
 
                         {/* Secondary Group Actions */}
-                        <div className="flex items-center justify-end gap-2 pt-0.5">
+                        <div className="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
                           <button
                             type="button"
-                            disabled={offlineMode || Boolean(cloudHere)}
+                            data-testid={`untagged-${showIgnored ? 'restore' : 'ignore'}-${g.capture_day}`}
                             onClick={(e) => {
                               e.stopPropagation();
-                              void handleAskCloudForGroup(g);
+                              void handleIgnoreOrRestoreGroup(g, showIgnored);
                             }}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/10 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 mm-radius disabled:opacity-45"
+                            title={
+                              showIgnored
+                                ? 'Restore this group back to Needs GPS'
+                                : 'Ignore this group so it no longer appears in Needs GPS'
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-warning)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-warning)] mm-radius transition-colors"
                           >
-                            {cloudHere?.stage === 'running' || cloudHere?.stage === 'estimating' ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
+                            {showIgnored ? (
+                              <>
+                                <Eye className="w-3 h-3" />
+                                <span>Restore</span>
+                              </>
                             ) : (
-                              <Cloud className="w-3 h-3" />
+                              <>
+                                <EyeOff className="w-3 h-3" />
+                                <span>Ignore</span>
+                              </>
                             )}
-                            <span>Ask Cloud AI</span>
                           </button>
-                          <button
-                            type="button"
-                            data-testid={`untagged-pick-map-${g.capture_day}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              openGroupInGeoTagModal(g);
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius"
-                          >
-                            <MapPin className="w-3 h-3 text-[var(--mm-accent)]" />
-                            <span>Pick on Map / Search…</span>
-                          </button>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={offlineMode || Boolean(cloudHere)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleAskCloudForGroup(g);
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/10 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 mm-radius disabled:opacity-45"
+                            >
+                              {cloudHere?.stage === 'running' || cloudHere?.stage === 'estimating' ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Cloud className="w-3 h-3" />
+                              )}
+                              <span>Ask Cloud AI</span>
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`untagged-pick-map-${g.capture_day}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openGroupInGeoTagModal(g);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius"
+                            >
+                              <MapPin className="w-3 h-3 text-[var(--mm-accent)]" />
+                              <span>Pick on Map / Search…</span>
+                            </button>
+                          </div>
                         </div>
                       </article>
                     );

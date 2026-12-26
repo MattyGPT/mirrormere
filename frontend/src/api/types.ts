@@ -335,6 +335,7 @@ export type SseEventName =
   | 'pipeline_progress'
   | 'asset_updated'
   | 'asset_deleted'
+  | 'exif_write_progress'
   | 'people_updated'
   | 'scan_progress'
   | 'settings_updated';
@@ -698,6 +699,14 @@ export interface ConfirmAllSuggestionsResponse {
   confirmed_face_ids?: number[];
   batch_uuid: string | null;
   person?: PersonSummaryOut | null;
+}
+
+export interface ConfirmAllGlobalSuggestionsResponse {
+  confirmed_count: number;
+  affected_people_count: number;
+  affected_person_ids: number[];
+  batch_uuid: string | null;
+  updated_people?: PersonSummaryOut[];
 }
 
 export interface RejectSuggestionsResponse {

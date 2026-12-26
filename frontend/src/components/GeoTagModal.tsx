@@ -380,6 +380,7 @@ export function GeoTagModal({
         place_name: placeName.trim() || null,
         write_exif: writeExif,
         raw_mode: rawMode,
+        background: writeExif,
       });
       if (res.tagged_count === 0 && res.failed_count > 0) {
         setError(res.results[0]?.error || 'Failed to write GPS tag.');

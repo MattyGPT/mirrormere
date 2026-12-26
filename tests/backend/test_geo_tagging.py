@@ -577,3 +577,125 @@ def test_saved_place_home_relabels_existing_nearby_photos_and_keeps_far_photos(
     assert listed.status_code == 200
     assert len(listed.json()["items"]) == 1
     assert listed.json()["items"][0]["name"] == "Home"
+
+
+def test_background_batched_exif_write_returns_fast_and_writes_files(tmp_path: Path) -> None:
+    import time
+
+    cfg, db = _setup_env(tmp_path)
+    lib_root = tmp_path / "photos"
+    lib_id = _insert_library(db, lib_root)
+
+    id1, p1 = _insert_asset(db, lib_id, lib_root, "2026/Batch/img1.jpg", camera_model="ILCE-7CR")
+    id2, p2 = _insert_asset(db, lib_id, lib_root, "2026/Batch/img2.jpg", camera_model="ILCE-7CR")
+
+    client = _make_client(cfg, db)
+    resp = client.post(
+        "/api/geo/tag",
+        json={
+            "asset_ids": [id1, id2],
+            "lat": 40.4406,
+            "lon": -79.9959,
+            "place_name": "Downtown",
+            "write_exif": True,
+            "background": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["tagged_count"] == 2
+    assert body["exif_queued_count"] == 2
+
+    # Wait for background ExifTool batch to finish
+    deadline = time.monotonic() + 15.0
+    status = None
+    while time.monotonic() < deadline:
+        q = client.get("/api/geo/exif-queue")
+        assert q.status_code == 200
+        status = q.json()
+        if not status["active"] and status["done"] >= 2:
+            break
+        time.sleep(0.1)
+
+    assert status is not None
+    assert status["active"] is False
+    assert status["done"] >= 2
+    assert status["failed"] == 0
+
+    exiftool_bin = shutil.which("exiftool") or "/usr/bin/vendor_perl/exiftool"
+    if Path(exiftool_bin).is_file():
+        for path in (p1, p2):
+            probe = subprocess.run(
+                [exiftool_bin, "-n", "-s3", "-GPSLatitude", "-GPSLongitude", str(path)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            lines = [ln.strip() for ln in probe.stdout.splitlines() if ln.strip()]
+            assert len(lines) == 2
+            assert abs(float(lines[0]) - 40.4406) < 0.001
+            assert abs(float(lines[1]) - (-79.9959)) < 0.001
+
+
+def test_ignore_and_restore_untagged_groups(tmp_path: Path) -> None:
+    cfg, db = _setup_env(tmp_path)
+    lib_root = tmp_path / "photos"
+    lib_id = _insert_library(db, lib_root)
+
+    id1, _ = _insert_asset(
+        db,
+        lib_id,
+        lib_root,
+        "2026/Scans/scan1.jpg",
+        captured_at_utc="2026-06-10T10:00:00Z",
+        camera_model="Unknown",
+    )
+    id2, _ = _insert_asset(
+        db,
+        lib_id,
+        lib_root,
+        "2026/Scans/scan2.jpg",
+        captured_at_utc="2026-06-10T10:01:00Z",
+        camera_model="Unknown",
+    )
+    id3, _ = _insert_asset(
+        db,
+        lib_id,
+        lib_root,
+        "2026/Park/park1.jpg",
+        captured_at_utc="2026-06-11T14:00:00Z",
+        camera_model="ILCE-7CR",
+    )
+
+    client = _make_client(cfg, db)
+    before = client.get("/api/geo/untagged-groups").json()
+    assert before["total_untagged_assets"] == 3
+    assert before["ignored_count"] == 0
+    assert len(before["groups"]) == 2
+
+    # Ignore the Scans group
+    ign = client.post("/api/geo/ignore", json={"asset_ids": [id1, id2]})
+    assert ign.status_code == 200, ign.text
+    assert ign.json()["count"] == 2
+
+    after = client.get("/api/geo/untagged-groups").json()
+    assert after["total_untagged_assets"] == 1
+    assert after["ignored_count"] == 2
+    assert len(after["groups"]) == 1
+    assert after["groups"][0]["asset_ids"] == [id3]
+
+    # Toggle show_ignored=true to inspect ignored items
+    ignored_view = client.get("/api/geo/untagged-groups?show_ignored=true").json()
+    assert ignored_view["ignored_count"] == 2
+    assert len(ignored_view["groups"]) == 1
+    assert set(ignored_view["groups"][0]["asset_ids"]) == {id1, id2}
+
+    # Restore ignored items
+    rest = client.post("/api/geo/unignore", json={"asset_ids": [id1, id2]})
+    assert rest.status_code == 200, rest.text
+    assert rest.json()["count"] == 2
+
+    restored_view = client.get("/api/geo/untagged-groups").json()
+    assert restored_view["total_untagged_assets"] == 3
+    assert restored_view["ignored_count"] == 0
+    assert len(restored_view["groups"]) == 2

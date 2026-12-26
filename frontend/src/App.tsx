@@ -163,6 +163,14 @@ function MirrormereShell() {
     initialPlaceName?: string | null;
   } | null>(null);
   const [editDateTarget, setEditDateTarget] = useState<AssetSummary[] | null>(null);
+  const [exifQueuePill, setExifQueuePill] = useState<{
+    active: boolean;
+    total: number;
+    done: number;
+    failed: number;
+    label: string;
+    last_error: string | null;
+  } | null>(null);
   const [offlineMode, setOfflineMode] = useState(false);
   const [mapOnlineTiles, setMapOnlineTiles] = useState(false);
   const [likenessRefsDefault, setLikenessRefsDefault] = useState(true);
@@ -668,6 +676,18 @@ function MirrormereShell() {
       });
     });
 
+    const unsubExifQueue = bus.on<{
+      active: boolean;
+      total: number;
+      done: number;
+      failed: number;
+      label: string;
+      last_error: string | null;
+    }>('exif_write_progress', (payload) => {
+      if (!payload || payload.total <= 0) return;
+      setExifQueuePill(payload);
+    });
+
     const unsubScan = bus.on('scan_progress', () => {
       void refreshBuckets(effectiveFilters.libraryId);
       void refreshLibraries();
@@ -698,6 +718,7 @@ function MirrormereShell() {
       unsubPipeline();
       unsubAsset();
       unsubAssetDeleted();
+      unsubExifQueue();
       unsubScan();
       unsubPeople();
       unsubSettings();
@@ -711,6 +732,15 @@ function MirrormereShell() {
     refreshPeopleList,
     effectiveFilters.libraryId,
   ]);
+
+  // Auto-dismiss completed background EXIF pill when there are no errors
+  useEffect(() => {
+    if (!exifQueuePill || exifQueuePill.active || exifQueuePill.failed > 0) return;
+    const timer = setTimeout(() => {
+      setExifQueuePill((prev) => (prev && !prev.active && prev.failed === 0 ? null : prev));
+    }, 4500);
+    return () => clearTimeout(timer);
+  }, [exifQueuePill]);
 
   // Optimistic Rating / Flag Mutation
   const activeAsset =
@@ -1129,6 +1159,7 @@ function MirrormereShell() {
     (result: {
       tagged_count: number;
       exif_written_count: number;
+      exif_queued_count?: number;
       display_path: string;
       results: Array<{ asset_id: number; status: string }>;
     }) => {
@@ -1148,12 +1179,18 @@ function MirrormereShell() {
         setInboxRefreshSeq((s) => s + 1);
         setFoldersRefreshSeq((s) => s + 1);
       }
+      const exifSuffix =
+        (result.exif_queued_count ?? 0) > 0
+          ? ' (saving EXIF in background…)'
+          : result.exif_written_count > 0
+            ? ' (EXIF written)'
+            : '';
       setNanoToast({
         id: Date.now(),
         tone: 'success',
         title:
           `GPS tagged ${result.tagged_count} ${result.tagged_count === 1 ? 'photo' : 'photos'} → ${result.display_path}` +
-          (result.exif_written_count > 0 ? ' (EXIF written)' : ''),
+          exifSuffix,
       });
     },
     [loupeDetail],
@@ -1168,6 +1205,7 @@ function MirrormereShell() {
     (result: {
       updated_count: number;
       exif_written_count: number;
+      exif_queued_count?: number;
       captured_at: string;
       results: Array<{ asset_id: number; status: string }>;
     }) => {
@@ -1188,12 +1226,18 @@ function MirrormereShell() {
         setInboxRefreshSeq((s) => s + 1);
         void refreshBuckets(effectiveFilters.libraryId);
       }
+      const exifSuffix =
+        (result.exif_queued_count ?? 0) > 0
+          ? ' (saving EXIF in background…)'
+          : result.exif_written_count > 0
+            ? ' (EXIF written)'
+            : '';
       setNanoToast({
         id: Date.now(),
         tone: 'success',
         title:
           `Updated date on ${result.updated_count} ${result.updated_count === 1 ? 'photo' : 'photos'} → ${result.captured_at.slice(0, 10)}` +
-          (result.exif_written_count > 0 ? ' (EXIF written)' : ''),
+          exifSuffix,
       });
     },
     [loupeDetail, effectiveFilters.libraryId, refreshBuckets],
@@ -2223,9 +2267,47 @@ function MirrormereShell() {
         />
       )}
 
-      {/* Global Nano Banana 3 Live Progress Pills & Ready/Error Toasts */}
-      {(pendingNanoJobs.length > 0 || nanoToast !== null) && (
+      {/* Global Background EXIF & Nano Banana Live Progress Pills */}
+      {(pendingNanoJobs.length > 0 || nanoToast !== null || exifQueuePill !== null) && (
         <div className="fixed bottom-4 right-4 z-50 flex flex-col items-end gap-2 pointer-events-none max-w-sm">
+          {exifQueuePill && (
+            <div
+              role="status"
+              data-testid="exif-queue-pill"
+              className={`pointer-events-auto flex items-center gap-2 px-3 py-2 text-xs border shadow-xl mm-radius ${
+                exifQueuePill.active
+                  ? 'border-[var(--mm-accent)]/60 bg-[var(--mm-bg-elevated)]/96 text-[var(--mm-fg)]'
+                  : exifQueuePill.failed > 0
+                    ? 'border-[var(--mm-danger)]/60 bg-[var(--mm-bg-elevated)]/96 text-[var(--mm-danger)]'
+                    : 'border-[var(--mm-success)]/60 bg-[var(--mm-bg-elevated)]/96 text-[var(--mm-success)]'
+              }`}
+            >
+              {exifQueuePill.active ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--mm-accent)] shrink-0" />
+              ) : exifQueuePill.failed > 0 ? (
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="truncate">
+                {exifQueuePill.active
+                  ? `${exifQueuePill.label} (${exifQueuePill.done}/${exifQueuePill.total})…`
+                  : exifQueuePill.failed > 0
+                    ? `EXIF saved ${exifQueuePill.done}/${exifQueuePill.total} (${exifQueuePill.failed} failed)`
+                    : `Saved EXIF to ${exifQueuePill.done} ${exifQueuePill.done === 1 ? 'file' : 'files'}`}
+              </span>
+              {!exifQueuePill.active && (
+                <button
+                  type="button"
+                  aria-label="Dismiss EXIF status"
+                  onClick={() => setExifQueuePill(null)}
+                  className="p-0.5 opacity-75 hover:opacity-100"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          )}
           {pendingNanoJobs.map((job) => (
             <div
               key={job.approvalId}

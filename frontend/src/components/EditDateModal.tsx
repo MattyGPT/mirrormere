@@ -117,6 +117,7 @@ export function EditDateModal({ open, assets, onClose, onUpdated }: EditDateModa
         write_exif: writeExif,
         raw_mode: rawMode,
         sync_file_mtime: syncFileMtime,
+        background: writeExif,
       });
       if (res.updated_count === 0 && res.failed_count > 0) {
         setError(res.results.find((r) => r.error)?.error || 'Failed to update capture date.');

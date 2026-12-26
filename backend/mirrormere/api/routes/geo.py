@@ -76,6 +76,7 @@ class GeoTagRequest(BaseModel):
     place_name: str | None = Field(default=None, max_length=200)
     write_exif: bool = True
     raw_mode: Literal["sidecar_xmp", "in_place"] = "sidecar_xmp"
+    background: bool = False
 
 
 class GeoTagItemResultOut(BaseModel):
@@ -90,6 +91,7 @@ class GeoTagItemResultOut(BaseModel):
 class GeoTagResponse(BaseModel):
     tagged_count: int
     exif_written_count: int
+    exif_queued_count: int = 0
     sidecar_written_count: int
     failed_count: int
     display_path: str
@@ -178,11 +180,30 @@ class YearFacetOut(BaseModel):
 
 class UntaggedGroupsResponse(BaseModel):
     total_untagged_assets: int
+    ignored_count: int = 0
     groups: list[UntaggedGroupOut] = Field(default_factory=list)
     has_more: bool = False
     next_offset: int | None = None
     cameras: list[CameraFacetOut] = Field(default_factory=list)
     years: list[YearFacetOut] = Field(default_factory=list)
+
+
+class GeoIgnoreRequest(BaseModel):
+    asset_ids: list[int] = Field(min_length=1, max_length=500)
+
+
+class GeoIgnoreResponse(BaseModel):
+    count: int
+
+
+class ExifQueueStatusOut(BaseModel):
+    active: bool = False
+    total: int = 0
+    done: int = 0
+    failed: int = 0
+    remaining: int = 0
+    label: str = ""
+    last_error: str | None = None
 
 
 class CloudGeoEstimateRequest(BaseModel):
@@ -238,6 +259,7 @@ class UpdateCaptureDateRequest(BaseModel):
     write_exif: bool = True
     raw_mode: Literal["sidecar_xmp", "in_place"] = "sidecar_xmp"
     sync_file_mtime: bool = True
+    background: bool = False
 
 
 class UpdateCaptureDateItemOut(BaseModel):
@@ -250,6 +272,7 @@ class UpdateCaptureDateItemOut(BaseModel):
 class UpdateCaptureDateResponse(BaseModel):
     updated_count: int
     exif_written_count: int
+    exif_queued_count: int = 0
     failed_count: int
     captured_at: str
     results: list[UpdateCaptureDateItemOut] = Field(default_factory=list)
@@ -298,6 +321,15 @@ def _resolve_geonames_path(request: Request) -> Any:
         return explicit
     config: BootstrapConfig | None = getattr(request.app.state, "config", None)
     return config.geonames_db_path if config is not None else None
+
+
+def _get_exif_queue(request: Request) -> geo_tagger.BackgroundExifQueue:
+    q = getattr(request.app.state, "geo_exif_queue", None)
+    if q is None:
+        hub: EventHub | None = getattr(request.app.state, "event_hub", None)
+        q = geo_tagger.BackgroundExifQueue(publish_fn=hub.publish if hub is not None else None)
+        request.app.state.geo_exif_queue = q
+    return q
 
 
 _ESRI_TILE_SERVICES: dict[str, tuple[str, str, str]] = {
@@ -462,10 +494,11 @@ async def geo_tag_endpoint(
     request: Request,
     payload: GeoTagRequest,
 ) -> GeoTagResponse:
-    """Write GPS tags to catalog + R-Tree + FTS5 + file EXIF/XMP."""
+    """Write GPS tags to catalog + R-Tree + FTS5 + file EXIF/XMP (supports instant background EXIF)."""
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
     exif_writer_fn = getattr(request.app.state, "geo_exif_writer_fn", None)
+    exif_queue = _get_exif_queue(request) if payload.background else None
 
     result = await asyncio.to_thread(
         geo_tagger.apply_gps_to_assets,
@@ -477,6 +510,8 @@ async def geo_tag_endpoint(
         place_name=payload.place_name,
         write_exif=payload.write_exif,
         raw_mode=payload.raw_mode,
+        background=payload.background,
+        background_queue=exif_queue,
         geonames_db_path=_resolve_geonames_path(request),
         exif_writer_fn=exif_writer_fn,
     )
@@ -528,6 +563,7 @@ async def geo_untagged_groups_endpoint(
     camera: Annotated[str | None, Query()] = None,
     year: Annotated[int | None, Query()] = None,
     folder_query: Annotated[str | None, Query()] = None,
+    show_ignored: Annotated[bool, Query()] = False,
     window_hours: Annotated[float, Query(ge=0.25, le=48.0)] = 6.0,
     clock_offset_minutes: Annotated[int, Query(ge=-1440, le=1440)] = 0,
     limit: Annotated[int, Query(ge=1, le=60)] = 20,
@@ -546,6 +582,7 @@ async def geo_untagged_groups_endpoint(
                 camera=camera,
                 year=year,
                 folder_query=folder_query,
+                show_ignored=show_ignored,
                 window_hours=window_hours,
                 clock_offset_minutes=clock_offset_minutes,
                 limit=limit,
@@ -554,6 +591,29 @@ async def geo_untagged_groups_endpoint(
 
     data = await asyncio.to_thread(_run)
     return UntaggedGroupsResponse(**data)
+
+
+@router.post("/ignore", response_model=GeoIgnoreResponse)
+def geo_ignore_endpoint(request: Request, payload: GeoIgnoreRequest) -> GeoIgnoreResponse:
+    """Hide untagged asset(s) from the Needs GPS queue (recoverable anytime)."""
+    db: Database = request.app.state.db
+    count = geo_tagger.ignore_untagged_assets(db, payload.asset_ids)
+    return GeoIgnoreResponse(count=count)
+
+
+@router.post("/unignore", response_model=GeoIgnoreResponse)
+def geo_unignore_endpoint(request: Request, payload: GeoIgnoreRequest) -> GeoIgnoreResponse:
+    """Restore ignored untagged asset(s) back into the Needs GPS queue."""
+    db: Database = request.app.state.db
+    count = geo_tagger.unignore_untagged_assets(db, payload.asset_ids)
+    return GeoIgnoreResponse(count=count)
+
+
+@router.get("/exif-queue", response_model=ExifQueueStatusOut)
+def geo_exif_queue_status_endpoint(request: Request) -> ExifQueueStatusOut:
+    """Return live status of the background batched ExifTool writer queue."""
+    q = _get_exif_queue(request)
+    return ExifQueueStatusOut(**q.status())
 
 
 @router.post("/recommendations", response_model=GeoRecommendationsResponse)
@@ -645,10 +705,11 @@ async def geo_update_date_endpoint(
     request: Request,
     payload: UpdateCaptureDateRequest,
 ) -> UpdateCaptureDateResponse:
-    """Update capture date on asset(s) (catalog + EXIF DateTimeOriginal/CreateDate + optional mtime)."""
+    """Update capture date on asset(s) (catalog + batched/background EXIF DateTimeOriginal/CreateDate)."""
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
     writer_fn = getattr(request.app.state, "geo_date_writer_fn", None)
+    exif_queue = _get_exif_queue(request) if payload.background else None
     try:
         result = await asyncio.to_thread(
             geo_tagger.apply_capture_date_to_assets,
@@ -658,6 +719,8 @@ async def geo_update_date_endpoint(
             write_exif=payload.write_exif,
             raw_mode=payload.raw_mode,
             sync_file_mtime=payload.sync_file_mtime,
+            background=payload.background,
+            background_queue=exif_queue,
             exif_date_writer_fn=writer_fn,
         )
     except ValueError as exc:

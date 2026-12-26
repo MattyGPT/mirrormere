@@ -54,11 +54,13 @@ export interface GeoTagRequest {
   place_name?: string | null;
   write_exif?: boolean;
   raw_mode?: RawExifMode;
+  background?: boolean;
 }
 
 export interface GeoTagResponse {
   tagged_count: number;
   exif_written_count: number;
+  exif_queued_count?: number;
   sidecar_written_count: number;
   failed_count: number;
   display_path: string;
@@ -133,6 +135,7 @@ export interface UntaggedGroup {
 
 export interface UntaggedGroupsResponse {
   total_untagged_assets: number;
+  ignored_count?: number;
   groups: UntaggedGroup[];
   has_more: boolean;
   next_offset: number | null;
@@ -249,6 +252,7 @@ export async function getUntaggedGroups(params?: {
   camera?: string | null;
   year?: number | null;
   folder_query?: string | null;
+  show_ignored?: boolean;
   window_hours?: number;
   clock_offset_minutes?: number;
   limit?: number;
@@ -259,6 +263,7 @@ export async function getUntaggedGroups(params?: {
   if (params?.camera) sp.set('camera', params.camera);
   if (params?.year != null) sp.set('year', String(params.year));
   if (params?.folder_query) sp.set('folder_query', params.folder_query);
+  if (params?.show_ignored) sp.set('show_ignored', 'true');
   if (params?.window_hours != null) sp.set('window_hours', String(params.window_hours));
   if (params?.clock_offset_minutes != null) {
     sp.set('clock_offset_minutes', String(params.clock_offset_minutes));
@@ -304,11 +309,13 @@ export interface UpdateCaptureDateRequest {
   write_exif?: boolean;
   raw_mode?: RawExifMode;
   sync_file_mtime?: boolean;
+  background?: boolean;
 }
 
 export interface UpdateCaptureDateResponse {
   updated_count: number;
   exif_written_count: number;
+  exif_queued_count?: number;
   failed_count: number;
   captured_at: string;
   results: Array<{
@@ -383,4 +390,32 @@ export async function deleteSavedPlace(placeId: string): Promise<SavedPlace[]> {
     { method: 'DELETE' },
   );
   return res.items ?? [];
+}
+
+export async function ignoreUntaggedAssets(assetIds: number[]): Promise<{ count: number }> {
+  return geoRequest<{ count: number }>('/api/geo/ignore', {
+    method: 'POST',
+    body: JSON.stringify({ asset_ids: assetIds }),
+  });
+}
+
+export async function unignoreUntaggedAssets(assetIds: number[]): Promise<{ count: number }> {
+  return geoRequest<{ count: number }>('/api/geo/unignore', {
+    method: 'POST',
+    body: JSON.stringify({ asset_ids: assetIds }),
+  });
+}
+
+export interface ExifQueueStatus {
+  active: boolean;
+  total: number;
+  done: number;
+  failed: number;
+  remaining: number;
+  label: string;
+  last_error: string | null;
+}
+
+export async function getExifQueueStatus(): Promise<ExifQueueStatus> {
+  return geoRequest<ExifQueueStatus>('/api/geo/exif-queue');
 }

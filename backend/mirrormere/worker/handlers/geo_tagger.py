@@ -7,10 +7,12 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -723,6 +725,512 @@ def write_gps_exif(
     }
 
 
+def _gps_exif_tag_args(
+    *,
+    lat: float | None,
+    lon: float | None,
+    altitude: float | None = None,
+    is_video: bool = False,
+    clear: bool = False,
+) -> list[str]:
+    tag_args: list[str] = []
+    if clear:
+        tag_args.extend(
+            [
+                "-GPSLatitude=",
+                "-GPSLatitudeRef=",
+                "-GPSLongitude=",
+                "-GPSLongitudeRef=",
+                "-GPSAltitude=",
+                "-GPSAltitudeRef=",
+            ]
+        )
+        if is_video:
+            tag_args.extend(["-Keys:GPSCoordinates=", "-UserData:GPSCoordinates="])
+        return tag_args
+
+    assert lat is not None and lon is not None
+    lat_ref = "N" if lat >= 0 else "S"
+    lon_ref = "E" if lon >= 0 else "W"
+    tag_args.extend(
+        [
+            "-n",
+            f"-GPSLatitude={abs(lat):.7f}",
+            f"-GPSLatitudeRef={lat_ref}",
+            f"-GPSLongitude={abs(lon):.7f}",
+            f"-GPSLongitudeRef={lon_ref}",
+        ]
+    )
+    if altitude is not None:
+        tag_args.extend(
+            [
+                f"-GPSAltitude={abs(altitude):.2f}",
+                f"-GPSAltitudeRef={1 if altitude < 0 else 0}",
+            ]
+        )
+    if is_video:
+        alt_val = altitude if altitude is not None else 0.0
+        tag_args.extend(
+            [
+                f"-Keys:GPSCoordinates={lat:.7f} {lon:.7f} {alt_val:.2f}",
+                f"-UserData:GPSCoordinates={lat:.7f} {lon:.7f} {alt_val:.2f}",
+            ]
+        )
+    return tag_args
+
+
+def write_gps_exif_batch(
+    items: list[tuple[int, Path]],
+    *,
+    lat: float | None,
+    lon: float | None,
+    altitude: float | None = None,
+    raw_mode: RawExifMode = "sidecar_xmp",
+    clear: bool = False,
+    chunk_size: int = 40,
+    on_chunk_done: Callable[[int, int], None] | None = None,
+) -> tuple[list[tuple[int, dict[str, Any]]], list[tuple[int, str]]]:
+    """Batch-write GPS EXIF across many files in minimal ExifTool invocations (~20x faster).
+
+    Returns (succeeded_list[(asset_id, write_info)], failed_list[(asset_id, error_msg)]).
+    """
+    exiftool_bin = _find_exiftool_bin()
+    if not exiftool_bin:
+        return [], [(aid, "exiftool is not installed on this system") for aid, _ in items]
+
+    succeeded: list[tuple[int, dict[str, Any]]] = []
+    failed: list[tuple[int, str]] = []
+
+    # Partition into homogeneous groups so each ExifTool command writes up to chunk_size files at once
+    in_place_photos: list[tuple[int, Path]] = []
+    in_place_videos: list[tuple[int, Path]] = []
+    sidecar_existing: list[tuple[int, Path, Path]] = []
+    sidecar_new: list[tuple[int, Path, Path]] = []
+
+    for aid, path in items:
+        if not path.is_file():
+            failed.append((aid, f"Source file not found: {path.name}"))
+            continue
+        ext = path.suffix.lower()
+        if ext in RAW_EXTENSIONS and raw_mode == "sidecar_xmp":
+            sc = path.with_suffix(".xmp")
+            if sc.exists():
+                sidecar_existing.append((aid, path, sc))
+            else:
+                sidecar_new.append((aid, path, sc))
+        elif ext in VIDEO_EXTENSIONS:
+            in_place_videos.append((aid, path))
+        else:
+            in_place_photos.append((aid, path))
+
+    def _run_in_place_chunks(group: list[tuple[int, Path]], is_video: bool) -> None:
+        tag_args = _gps_exif_tag_args(
+            lat=lat, lon=lon, altitude=altitude, is_video=is_video, clear=clear
+        )
+        for i in range(0, len(group), chunk_size):
+            chunk = group[i : i + chunk_size]
+            cmd = [
+                exiftool_bin,
+                "-overwrite_original_in_place",
+                "-P",
+                *tag_args,
+                *[str(p) for _, p in chunk],
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode == 0:
+                for aid, p in chunk:
+                    st = p.stat()
+                    succeeded.append(
+                        (
+                            aid,
+                            {
+                                "target_path": str(p),
+                                "wrote_sidecar": False,
+                                "modified_in_place": True,
+                                "file_size": int(st.st_size),
+                                "mtime_ns": int(st.st_mtime_ns),
+                                "sha256": _sha256_file(p),
+                            },
+                        )
+                    )
+            else:
+                # Fallback per-file so a single corrupt file never blocks the rest of the batch
+                for aid, p in chunk:
+                    try:
+                        info = write_gps_exif(
+                            p,
+                            lat=lat,
+                            lon=lon,
+                            altitude=altitude,
+                            raw_mode=raw_mode,
+                            clear=clear,
+                        )
+                        succeeded.append((aid, info))
+                    except Exception as exc:
+                        failed.append((aid, str(exc)))
+            if on_chunk_done:
+                on_chunk_done(len(succeeded), len(failed))
+
+    _run_in_place_chunks(in_place_photos, is_video=False)
+    _run_in_place_chunks(in_place_videos, is_video=True)
+
+    # Batch existing RAW XMP sidecars
+    sc_tags = _gps_exif_tag_args(lat=lat, lon=lon, altitude=altitude, is_video=False, clear=clear)
+    for i in range(0, len(sidecar_existing), chunk_size):
+        chunk = sidecar_existing[i : i + chunk_size]
+        cmd = [
+            exiftool_bin,
+            "-overwrite_original_in_place",
+            "-P",
+            *sc_tags,
+            *[str(sc) for _, _, sc in chunk],
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode == 0:
+            for aid, _, sc in chunk:
+                succeeded.append(
+                    (
+                        aid,
+                        {
+                            "target_path": str(sc),
+                            "wrote_sidecar": True,
+                            "modified_in_place": False,
+                            "file_size": None,
+                            "mtime_ns": None,
+                            "sha256": None,
+                        },
+                    )
+                )
+        else:
+            for aid, p, _ in chunk:
+                try:
+                    info = write_gps_exif(
+                        p, lat=lat, lon=lon, altitude=altitude, raw_mode=raw_mode, clear=clear
+                    )
+                    succeeded.append((aid, info))
+                except Exception as exc:
+                    failed.append((aid, str(exc)))
+        if on_chunk_done:
+            on_chunk_done(len(succeeded), len(failed))
+
+    # Batch creating new RAW XMP sidecars via -o %d%f.xmp
+    for i in range(0, len(sidecar_new), chunk_size):
+        chunk = sidecar_new[i : i + chunk_size]
+        cmd = [
+            exiftool_bin,
+            "-P",
+            *sc_tags,
+            "-o",
+            "%d%f.xmp",
+            *[str(p) for _, p, _ in chunk],
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode == 0:
+            for aid, _, sc in chunk:
+                succeeded.append(
+                    (
+                        aid,
+                        {
+                            "target_path": str(sc),
+                            "wrote_sidecar": True,
+                            "modified_in_place": False,
+                            "file_size": None,
+                            "mtime_ns": None,
+                            "sha256": None,
+                        },
+                    )
+                )
+        else:
+            for aid, p, _ in chunk:
+                try:
+                    info = write_gps_exif(
+                        p, lat=lat, lon=lon, altitude=altitude, raw_mode=raw_mode, clear=clear
+                    )
+                    succeeded.append((aid, info))
+                except Exception as exc:
+                    failed.append((aid, str(exc)))
+        if on_chunk_done:
+            on_chunk_done(len(succeeded), len(failed))
+
+    return succeeded, failed
+
+
+def write_capture_date_exif_batch(
+    items: list[tuple[int, Path]],
+    *,
+    captured_dt: datetime,
+    raw_mode: RawExifMode = "sidecar_xmp",
+    sync_file_mtime: bool = True,
+    chunk_size: int = 40,
+    on_chunk_done: Callable[[int, int], None] | None = None,
+) -> tuple[list[tuple[int, dict[str, Any]]], list[tuple[int, str]]]:
+    """Batch-write EXIF DateTimeOriginal/CreateDate across many files in minimal ExifTool calls."""
+    exiftool_bin = _find_exiftool_bin()
+    if not exiftool_bin:
+        return [], [(aid, "exiftool is not installed on this system") for aid, _ in items]
+
+    dt_utc = captured_dt.astimezone(UTC)
+    exif_dt_str = dt_utc.strftime("%Y:%m:%d %H:%M:%S")
+    iso_dt_str = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    preserve_flag = [] if sync_file_mtime else ["-P"]
+
+    succeeded: list[tuple[int, dict[str, Any]]] = []
+    failed: list[tuple[int, str]] = []
+
+    in_place_photos: list[tuple[int, Path]] = []
+    in_place_videos: list[tuple[int, Path]] = []
+    other_items: list[tuple[int, Path]] = []
+
+    for aid, path in items:
+        if not path.is_file():
+            failed.append((aid, f"Source file not found: {path.name}"))
+            continue
+        ext = path.suffix.lower()
+        if ext in RAW_EXTENSIONS and raw_mode == "sidecar_xmp":
+            other_items.append((aid, path))
+        elif ext in VIDEO_EXTENSIONS:
+            in_place_videos.append((aid, path))
+        else:
+            in_place_photos.append((aid, path))
+
+    def _run_chunks(group: list[tuple[int, Path]], is_video: bool) -> None:
+        tag_args = [
+            f"-DateTimeOriginal={exif_dt_str}",
+            f"-CreateDate={exif_dt_str}",
+            f"-ModifyDate={exif_dt_str}",
+        ]
+        if is_video:
+            tag_args.extend(
+                [
+                    f"-QuickTime:CreateDate={exif_dt_str}",
+                    f"-QuickTime:ModifyDate={exif_dt_str}",
+                    f"-QuickTime:MediaCreateDate={exif_dt_str}",
+                    f"-Keys:CreationDate={iso_dt_str}",
+                ]
+            )
+        for i in range(0, len(group), chunk_size):
+            chunk = group[i : i + chunk_size]
+            cmd = [
+                exiftool_bin,
+                "-overwrite_original_in_place",
+                *preserve_flag,
+                *tag_args,
+                *[str(p) for _, p in chunk],
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode == 0:
+                ts = dt_utc.timestamp()
+                for aid, p in chunk:
+                    if sync_file_mtime:
+                        with contextlib.suppress(OSError):
+                            os.utime(p, (ts, ts))
+                    st = p.stat()
+                    succeeded.append(
+                        (
+                            aid,
+                            {
+                                "target_path": str(p),
+                                "wrote_sidecar": False,
+                                "modified_in_place": True,
+                                "file_size": int(st.st_size),
+                                "mtime_ns": int(st.st_mtime_ns),
+                                "sha256": _sha256_file(p),
+                            },
+                        )
+                    )
+            else:
+                for aid, p in chunk:
+                    try:
+                        info = write_capture_date_exif(
+                            p,
+                            captured_dt=captured_dt,
+                            raw_mode=raw_mode,
+                            sync_file_mtime=sync_file_mtime,
+                        )
+                        succeeded.append((aid, info))
+                    except Exception as exc:
+                        failed.append((aid, str(exc)))
+            if on_chunk_done:
+                on_chunk_done(len(succeeded), len(failed))
+
+    _run_chunks(in_place_photos, is_video=False)
+    _run_chunks(in_place_videos, is_video=True)
+
+    for aid, p in other_items:
+        try:
+            info = write_capture_date_exif(
+                p,
+                captured_dt=captured_dt,
+                raw_mode=raw_mode,
+                sync_file_mtime=sync_file_mtime,
+            )
+            succeeded.append((aid, info))
+        except Exception as exc:
+            failed.append((aid, str(exc)))
+        if on_chunk_done:
+            on_chunk_done(len(succeeded), len(failed))
+
+    return succeeded, failed
+
+
+class BackgroundExifQueue:
+    """Single-worker daemon thread that executes batched ExifTool writes without blocking HTTP requests."""
+
+    def __init__(self, *, publish_fn: Callable[[str, dict[str, Any]], None] | None = None) -> None:
+        self._q: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._lock = threading.Lock()
+        self._publish_fn = publish_fn
+        self._total = 0
+        self._done = 0
+        self._failed = 0
+        self._active = False
+        self._last_label = ""
+        self._last_error: str | None = None
+        self._thread: threading.Thread | None = None
+
+    def _ensure_started(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="mirrormere-exif-writer",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "active": self._active,
+                "total": self._total,
+                "done": self._done,
+                "failed": self._failed,
+                "remaining": max(0, self._total - self._done - self._failed),
+                "label": self._last_label,
+                "last_error": self._last_error,
+            }
+
+    def _broadcast(self) -> None:
+        if self._publish_fn is not None:
+            with contextlib.suppress(Exception):
+                self._publish_fn("exif_write_progress", self.status())
+
+    def enqueue(self, job: dict[str, Any]) -> dict[str, Any]:
+        self._ensure_started()
+        count = len(job.get("items") or [])
+        with self._lock:
+            if not self._active:
+                self._total = count
+                self._done = 0
+                self._failed = 0
+                self._last_error = None
+                self._active = True
+            else:
+                self._total += count
+            self._last_label = str(job.get("label") or "Writing EXIF metadata")
+        self._q.put(job)
+        self._broadcast()
+        return self.status()
+
+    def _run_loop(self) -> None:
+        while True:
+            job = self._q.get()
+            try:
+                self._execute_job(job)
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = str(exc)
+            finally:
+                self._q.task_done()
+                with self._lock:
+                    if self._q.empty():
+                        self._active = False
+                self._broadcast()
+
+    def _execute_job(self, job: dict[str, Any]) -> None:
+        db: Database = job["db"]
+        kind: str = job["kind"]
+        items: list[tuple[int, Path]] = job["items"]
+        prev_done = 0
+        prev_failed = 0
+
+        def _on_chunk(cur_done: int, cur_failed: int) -> None:
+            nonlocal prev_done, prev_failed
+            dd = cur_done - prev_done
+            df = cur_failed - prev_failed
+            prev_done = cur_done
+            prev_failed = cur_failed
+            with self._lock:
+                self._done += dd
+                self._failed += df
+            self._broadcast()
+
+        if kind == "gps":
+            succeeded, failed = write_gps_exif_batch(
+                items,
+                lat=job.get("lat"),
+                lon=job.get("lon"),
+                altitude=job.get("altitude"),
+                raw_mode=job.get("raw_mode", "sidecar_xmp"),
+                clear=bool(job.get("clear", False)),
+                on_chunk_done=_on_chunk,
+            )
+        elif kind == "date":
+            succeeded, failed = write_capture_date_exif_batch(
+                items,
+                captured_dt=job["captured_dt"],
+                raw_mode=job.get("raw_mode", "sidecar_xmp"),
+                sync_file_mtime=bool(job.get("sync_file_mtime", True)),
+                on_chunk_done=_on_chunk,
+            )
+        else:
+            return
+
+        if failed:
+            with self._lock:
+                self._last_error = failed[0][1]
+
+        # Sync updated file_size / mtime_ns / sha256 into SQLite so scanner never re-ingests
+        in_place_updates = [
+            (aid, info)
+            for aid, info in succeeded
+            if info.get("modified_in_place") and info.get("file_size") is not None
+        ]
+        if in_place_updates:
+            with db.write_tx() as wconn:
+                for aid, info in in_place_updates:
+                    if info.get("sha256"):
+                        wconn.execute(
+                            """
+                            UPDATE assets
+                            SET file_size = ?, mtime_ns = ?, sha256 = ?,
+                                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                            WHERE id = ?
+                            """,
+                            (
+                                int(info["file_size"]),
+                                int(info["mtime_ns"]),
+                                str(info["sha256"]),
+                                aid,
+                            ),
+                        )
+                    else:
+                        wconn.execute(
+                            """
+                            UPDATE assets
+                            SET file_size = ?, mtime_ns = ?,
+                                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                            WHERE id = ?
+                            """,
+                            (
+                                int(info["file_size"]),
+                                int(info["mtime_ns"]),
+                                aid,
+                            ),
+                        )
+
+
 def _record_recent_location(
     conn: sqlite3.Connection,
     *,
@@ -799,18 +1307,23 @@ def apply_gps_to_assets(
     place_name: str | None = None,
     write_exif: bool = True,
     raw_mode: RawExifMode = "sidecar_xmp",
+    background: bool = False,
+    background_queue: BackgroundExifQueue | None = None,
     geonames_db_path: Path | None = None,
     exif_writer_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Assign GPS coordinates to one or more assets (catalog + R-Tree + FTS5 + ExifTool EXIF/XMP)."""
+    """Assign GPS coordinates to one or more assets (instant catalog + batched/background ExifTool)."""
     unique_ids = list(dict.fromkeys(int(aid) for aid in asset_ids))
     if not unique_ids:
         return {
             "tagged_count": 0,
             "exif_written_count": 0,
+            "exif_queued_count": 0,
             "sidecar_written_count": 0,
             "failed_count": 0,
             "display_path": f"{lat:.5f}, {lon:.5f}",
+            "lat": round(lat, 6),
+            "lon": round(lon, 6),
             "results": [],
         }
 
@@ -830,8 +1343,6 @@ def apply_gps_to_assets(
     )
     recent_label = explicit_place or landmark or city_name or display_path
 
-    writer = exif_writer_fn or write_gps_exif
-
     ph = ",".join("?" for _ in unique_ids)
     with db.read_conn() as rconn:
         rows = rconn.execute(
@@ -847,10 +1358,12 @@ def apply_gps_to_assets(
 
     tagged_count = 0
     exif_written_count = 0
+    exif_queued_count = 0
     sidecar_written_count = 0
     failed_count = 0
     results: list[dict[str, Any]] = []
     db_updates: list[tuple[int, dict[str, Any] | None]] = []
+    valid_targets: list[tuple[int, Path]] = []
 
     for aid in unique_ids:
         row = row_by_id.get(aid)
@@ -881,23 +1394,49 @@ def apply_gps_to_assets(
                 }
             )
             continue
+        valid_targets.append((aid, source_path))
 
-        write_info: dict[str, Any] | None = None
-        exif_err: str | None = None
-        if write_exif:
-            try:
-                write_info = writer(
-                    source_path,
-                    lat=lat,
-                    lon=lon,
-                    altitude=altitude,
-                    raw_mode=raw_mode,
-                    clear=False,
+    # Fast path 1: Background EXIF queue (instant catalog update + batched background ExifTool!)
+    use_bg = bool(write_exif and background and background_queue is not None and exif_writer_fn is None)
+    if use_bg:
+        if not _find_exiftool_bin():
+            for aid, _ in valid_targets:
+                failed_count += 1
+                results.append(
+                    {
+                        "asset_id": aid,
+                        "status": "failed",
+                        "exif_written": False,
+                        "wrote_sidecar": False,
+                        "error": "exiftool is not installed on this system",
+                    }
                 )
-            except Exception as exc:
-                exif_err = str(exc)
-
-        if exif_err is not None:
+        else:
+            for aid, _ in valid_targets:
+                db_updates.append((aid, None))
+                tagged_count += 1
+                exif_queued_count += 1
+                results.append(
+                    {
+                        "asset_id": aid,
+                        "status": "tagged",
+                        "exif_written": False,
+                        "wrote_sidecar": False,
+                        "target_path": None,
+                        "error": None,
+                    }
+                )
+    elif write_exif and exif_writer_fn is None:
+        # Fast path 2: Synchronous batched ExifTool (~20x faster than 1 process per file)
+        succ, errs = write_gps_exif_batch(
+            valid_targets,
+            lat=lat,
+            lon=lon,
+            altitude=altitude,
+            raw_mode=raw_mode,
+            clear=False,
+        )
+        for aid, err_msg in errs:
             failed_count += 1
             results.append(
                 {
@@ -905,33 +1444,75 @@ def apply_gps_to_assets(
                     "status": "failed",
                     "exif_written": False,
                     "wrote_sidecar": False,
-                    "error": exif_err,
+                    "error": err_msg,
                 }
             )
-            continue
-
-        db_updates.append((aid, write_info))
-        tagged_count += 1
-        wrote_sidecar = bool(write_info and write_info.get("wrote_sidecar"))
-        exif_written = bool(write_info is not None)
-        if exif_written:
+        for aid, write_info in succ:
+            db_updates.append((aid, write_info))
+            tagged_count += 1
             exif_written_count += 1
-        if wrote_sidecar:
-            sidecar_written_count += 1
-        results.append(
-            {
-                "asset_id": aid,
-                "status": "tagged",
-                "exif_written": exif_written,
-                "wrote_sidecar": wrote_sidecar,
-                "target_path": write_info.get("target_path") if write_info else None,
-                "error": None,
-            }
-        )
+            wrote_sc = bool(write_info.get("wrote_sidecar"))
+            if wrote_sc:
+                sidecar_written_count += 1
+            results.append(
+                {
+                    "asset_id": aid,
+                    "status": "tagged",
+                    "exif_written": True,
+                    "wrote_sidecar": wrote_sc,
+                    "target_path": write_info.get("target_path"),
+                    "error": None,
+                }
+            )
+    else:
+        # Catalog-only or injectable test writer
+        for aid, source_path in valid_targets:
+            write_info: dict[str, Any] | None = None
+            if write_exif and exif_writer_fn is not None:
+                try:
+                    write_info = exif_writer_fn(
+                        source_path,
+                        lat=lat,
+                        lon=lon,
+                        altitude=altitude,
+                        raw_mode=raw_mode,
+                        clear=False,
+                    )
+                except Exception as exc:
+                    failed_count += 1
+                    results.append(
+                        {
+                            "asset_id": aid,
+                            "status": "failed",
+                            "exif_written": False,
+                            "wrote_sidecar": False,
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+            db_updates.append((aid, write_info))
+            tagged_count += 1
+            wrote_sc = bool(write_info and write_info.get("wrote_sidecar"))
+            if write_info is not None:
+                exif_written_count += 1
+            if wrote_sc:
+                sidecar_written_count += 1
+            results.append(
+                {
+                    "asset_id": aid,
+                    "status": "tagged",
+                    "exif_written": write_info is not None,
+                    "wrote_sidecar": wrote_sc,
+                    "target_path": write_info.get("target_path") if write_info else None,
+                    "error": None,
+                }
+            )
 
     if db_updates:
         with db.write_tx() as wconn:
+            _ensure_geo_ignored_table(wconn)
             for aid, write_info in db_updates:
+                wconn.execute("DELETE FROM geo_ignored_assets WHERE asset_id = ?", (aid,))
                 if write_info and write_info.get("modified_in_place"):
                     wconn.execute(
                         """
@@ -1022,9 +1603,25 @@ def apply_gps_to_assets(
                 city_name=city_name,
             )
 
+    if use_bg and background_queue is not None and exif_queued_count > 0:
+        background_queue.enqueue(
+            {
+                "db": db,
+                "kind": "gps",
+                "items": valid_targets,
+                "lat": lat,
+                "lon": lon,
+                "altitude": altitude,
+                "raw_mode": raw_mode,
+                "clear": False,
+                "label": f"Writing GPS EXIF → {recent_label}",
+            }
+        )
+
     return {
         "tagged_count": tagged_count,
         "exif_written_count": exif_written_count,
+        "exif_queued_count": exif_queued_count,
         "sidecar_written_count": sidecar_written_count,
         "failed_count": failed_count,
         "display_path": display_path,
@@ -1680,6 +2277,51 @@ def recommend_gps_for_assets(
 # ---------------------------------------------------------------------------
 
 
+def _ensure_geo_ignored_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS geo_ignored_assets (
+            asset_id   INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+            ignored_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        ) STRICT
+        """
+    )
+
+
+def _has_geo_ignored_table(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='geo_ignored_assets'"
+    ).fetchone()
+    return row is not None
+
+
+def ignore_untagged_assets(db: Database, asset_ids: list[int]) -> int:
+    unique_ids = list(dict.fromkeys(int(a) for a in asset_ids))
+    if not unique_ids:
+        return 0
+    with db.write_tx() as wconn:
+        _ensure_geo_ignored_table(wconn)
+        wconn.executemany(
+            "INSERT OR IGNORE INTO geo_ignored_assets (asset_id) VALUES (?)",
+            [(aid,) for aid in unique_ids],
+        )
+    return len(unique_ids)
+
+
+def unignore_untagged_assets(db: Database, asset_ids: list[int]) -> int:
+    unique_ids = list(dict.fromkeys(int(a) for a in asset_ids))
+    if not unique_ids:
+        return 0
+    with db.write_tx() as wconn:
+        _ensure_geo_ignored_table(wconn)
+        ph = ",".join("?" for _ in unique_ids)
+        cur = wconn.execute(
+            f"DELETE FROM geo_ignored_assets WHERE asset_id IN ({ph})",
+            unique_ids,
+        )
+        return int(cur.rowcount or 0)
+
+
 def list_untagged_groups(
     conn: sqlite3.Connection,
     *,
@@ -1688,17 +2330,27 @@ def list_untagged_groups(
     camera: str | None = None,
     year: int | None = None,
     folder_query: str | None = None,
+    show_ignored: bool = False,
     window_hours: float = 6.0,
     clock_offset_minutes: int = 0,
     limit: int = 24,
     offset: int = 0,
 ) -> dict[str, Any]:
     """Group untagged photos by (day, folder, camera) with instant local GPS recommendations."""
+    has_ig_table = _has_geo_ignored_table(conn)
+    ig_join = "LEFT JOIN geo_ignored_assets gi ON gi.asset_id = a.id" if has_ig_table else ""
+    ig_filter = (
+        ("gi.asset_id IS NOT NULL" if show_ignored else "gi.asset_id IS NULL")
+        if has_ig_table
+        else ("1 = 0" if show_ignored else "1 = 1")
+    )
+
     where = [
         "a.status = 'active'",
         "a.primary_asset_id IS NULL",
         "r.asset_id IS NULL",
         "(m.gps_lat IS NULL OR m.gps_lon IS NULL)",
+        ig_filter,
     ]
     params: list[Any] = []
     if library_id is not None:
@@ -1723,11 +2375,38 @@ def list_untagged_groups(
             FROM assets a
             LEFT JOIN rtree_asset_gps r ON r.asset_id = a.id
             LEFT JOIN asset_metadata m ON m.asset_id = a.id
+            {ig_join}
             WHERE {where_sql}
             """,
             params,
         ).fetchone()[0]
     )
+
+    ignored_count = 0
+    if has_ig_table:
+        ig_where = [
+            "a.status = 'active'",
+            "a.primary_asset_id IS NULL",
+            "r.asset_id IS NULL",
+            "(m.gps_lat IS NULL OR m.gps_lon IS NULL)",
+        ]
+        ig_params: list[Any] = []
+        if library_id is not None:
+            ig_where.append("a.library_id = ?")
+            ig_params.append(int(library_id))
+        ignored_count = int(
+            conn.execute(
+                f"""
+                SELECT COUNT(*)
+                FROM geo_ignored_assets gi
+                JOIN assets a ON a.id = gi.asset_id
+                LEFT JOIN rtree_asset_gps r ON r.asset_id = a.id
+                LEFT JOIN asset_metadata m ON m.asset_id = a.id
+                WHERE {" AND ".join(ig_where)}
+                """,
+                ig_params,
+            ).fetchone()[0]
+        )
 
     # Facets (top cameras & years missing GPS across the library filter)
     facet_where = [
@@ -1735,6 +2414,7 @@ def list_untagged_groups(
         "a.primary_asset_id IS NULL",
         "r.asset_id IS NULL",
         "(m.gps_lat IS NULL OR m.gps_lon IS NULL)",
+        ig_filter,
     ]
     facet_params: list[Any] = []
     if library_id is not None:
@@ -1750,6 +2430,7 @@ def list_untagged_groups(
         FROM assets a
         LEFT JOIN rtree_asset_gps r ON r.asset_id = a.id
         LEFT JOIN asset_metadata m ON m.asset_id = a.id
+        {ig_join}
         WHERE {facet_sql}
         GROUP BY camera_model
         ORDER BY cnt DESC
@@ -1764,6 +2445,7 @@ def list_untagged_groups(
         FROM assets a
         LEFT JOIN rtree_asset_gps r ON r.asset_id = a.id
         LEFT JOIN asset_metadata m ON m.asset_id = a.id
+        {ig_join}
         WHERE {facet_sql} AND a.captured_year IS NOT NULL
         GROUP BY a.captured_year
         ORDER BY a.captured_year DESC
@@ -1789,6 +2471,7 @@ def list_untagged_groups(
         FROM assets a
         LEFT JOIN rtree_asset_gps r ON r.asset_id = a.id
         LEFT JOIN asset_metadata m ON m.asset_id = a.id
+        {ig_join}
         WHERE {where_sql}
         GROUP BY capture_day, a.library_id, dir_path, camera_model
         ORDER BY last_at DESC
@@ -1813,15 +2496,17 @@ def list_untagged_groups(
         day_start = f"{day}T00:00:00"
         day_end = f"{day}T23:59:59.999999Z"
         member_rows = conn.execute(
-            """
+            f"""
             SELECT a.id, a.filename, a.rel_path, a.captured_at_utc, a.media_type, a.ext
             FROM assets a
             LEFT JOIN rtree_asset_gps r ON r.asset_id = a.id
             LEFT JOIN asset_metadata m ON m.asset_id = a.id
+            {ig_join}
             WHERE a.status = 'active'
               AND a.primary_asset_id IS NULL
               AND r.asset_id IS NULL
               AND (m.gps_lat IS NULL OR m.gps_lon IS NULL)
+              AND {ig_filter}
               AND a.captured_at_utc >= ?
               AND a.captured_at_utc <= ?
               AND a.library_id = ?
@@ -1897,6 +2582,7 @@ def list_untagged_groups(
 
     return {
         "total_untagged_assets": total_untagged,
+        "ignored_count": ignored_count,
         "groups": groups_out,
         "has_more": has_more,
         "next_offset": safe_offset + len(groups_out) if has_more else None,
@@ -2267,8 +2953,6 @@ def write_capture_date_exif(
         "mtime_ns": int(st.st_mtime_ns),
         "sha256": _sha256_file(source_path),
     }
-
-
 def suggest_capture_date_for_assets(
     conn: sqlite3.Connection,
     *,
@@ -2349,9 +3033,11 @@ def apply_capture_date_to_assets(
     write_exif: bool = True,
     raw_mode: RawExifMode = "sidecar_xmp",
     sync_file_mtime: bool = True,
+    background: bool = False,
+    background_queue: BackgroundExifQueue | None = None,
     exif_date_writer_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Update capture date on one or more assets (catalog + EXIF DateTimeOriginal + optional mtime)."""
+    """Update capture date on one or more assets (instant catalog + batched/background ExifTool)."""
     parsed_dt = _parse_iso_utc(captured_at)
     if parsed_dt is None:
         raise ValueError(f"Invalid ISO-8601 capture date: {captured_at!r}")
@@ -2366,12 +3052,12 @@ def apply_capture_date_to_assets(
         return {
             "updated_count": 0,
             "exif_written_count": 0,
+            "exif_queued_count": 0,
             "failed_count": 0,
             "captured_at": iso_utc,
             "results": [],
         }
 
-    writer = exif_date_writer_fn or write_capture_date_exif
     ph = ",".join("?" for _ in unique_ids)
     with db.read_conn() as rconn:
         rows = rconn.execute(
@@ -2387,9 +3073,11 @@ def apply_capture_date_to_assets(
 
     updated_count = 0
     exif_written_count = 0
+    exif_queued_count = 0
     failed_count = 0
     results: list[dict[str, Any]] = []
     db_updates: list[tuple[int, dict[str, Any] | None]] = []
+    valid_targets: list[tuple[int, Path]] = []
 
     for aid in unique_ids:
         row = row_by_id.get(aid)
@@ -2404,37 +3092,66 @@ def apply_capture_date_to_assets(
             failed_count += 1
             results.append({"asset_id": aid, "status": "failed", "exif_written": False, "error": "Path escapes library root"})
             continue
+        valid_targets.append((aid, source_path))
 
-        write_info: dict[str, Any] | None = None
-        if write_exif:
-            try:
-                write_info = writer(
-                    source_path,
-                    captured_dt=parsed_dt,
-                    raw_mode=raw_mode,
-                    sync_file_mtime=sync_file_mtime,
-                )
-            except Exception as exc:
+    use_bg = bool(write_exif and background and background_queue is not None and exif_date_writer_fn is None)
+    if use_bg:
+        if not _find_exiftool_bin():
+            for aid, _ in valid_targets:
                 failed_count += 1
-                results.append({"asset_id": aid, "status": "failed", "exif_written": False, "error": str(exc)})
-                continue
-        elif sync_file_mtime and source_path.is_file():
-            ts = parsed_dt.astimezone(UTC).timestamp()
-            with contextlib.suppress(OSError):
-                os.utime(source_path, (ts, ts))
-            st = source_path.stat()
-            write_info = {
-                "modified_in_place": True,
-                "file_size": int(st.st_size),
-                "mtime_ns": int(st.st_mtime_ns),
-                "sha256": None,
-            }
-
-        db_updates.append((aid, write_info))
-        updated_count += 1
-        if write_exif and write_info is not None:
+                results.append({"asset_id": aid, "status": "failed", "exif_written": False, "error": "exiftool is not installed on this system"})
+        else:
+            for aid, _ in valid_targets:
+                db_updates.append((aid, None))
+                updated_count += 1
+                exif_queued_count += 1
+                results.append({"asset_id": aid, "status": "updated", "exif_written": False, "error": None})
+    elif write_exif and exif_date_writer_fn is None:
+        succ, errs = write_capture_date_exif_batch(
+            valid_targets,
+            captured_dt=parsed_dt,
+            raw_mode=raw_mode,
+            sync_file_mtime=sync_file_mtime,
+        )
+        for aid, err_msg in errs:
+            failed_count += 1
+            results.append({"asset_id": aid, "status": "failed", "exif_written": False, "error": err_msg})
+        for aid, write_info in succ:
+            db_updates.append((aid, write_info))
+            updated_count += 1
             exif_written_count += 1
-        results.append({"asset_id": aid, "status": "updated", "exif_written": bool(write_exif and write_info), "error": None})
+            results.append({"asset_id": aid, "status": "updated", "exif_written": True, "error": None})
+    else:
+        for aid, source_path in valid_targets:
+            write_info: dict[str, Any] | None = None
+            if write_exif and exif_date_writer_fn is not None:
+                try:
+                    write_info = exif_date_writer_fn(
+                        source_path,
+                        captured_dt=parsed_dt,
+                        raw_mode=raw_mode,
+                        sync_file_mtime=sync_file_mtime,
+                    )
+                except Exception as exc:
+                    failed_count += 1
+                    results.append({"asset_id": aid, "status": "failed", "exif_written": False, "error": str(exc)})
+                    continue
+            elif sync_file_mtime and source_path.is_file():
+                ts = parsed_dt.astimezone(UTC).timestamp()
+                with contextlib.suppress(OSError):
+                    os.utime(source_path, (ts, ts))
+                st = source_path.stat()
+                write_info = {
+                    "modified_in_place": True,
+                    "file_size": int(st.st_size),
+                    "mtime_ns": int(st.st_mtime_ns),
+                    "sha256": None,
+                }
+            db_updates.append((aid, write_info))
+            updated_count += 1
+            if write_exif and write_info is not None:
+                exif_written_count += 1
+            results.append({"asset_id": aid, "status": "updated", "exif_written": bool(write_exif and write_info), "error": None})
 
     if db_updates:
         with db.write_tx() as wconn:
@@ -2491,9 +3208,23 @@ def apply_capture_date_to_assets(
                     )
                 assets_q.sync_asset_search_doc(wconn, aid)
 
+    if use_bg and background_queue is not None and exif_queued_count > 0:
+        background_queue.enqueue(
+            {
+                "db": db,
+                "kind": "date",
+                "items": valid_targets,
+                "captured_dt": parsed_dt,
+                "raw_mode": raw_mode,
+                "sync_file_mtime": sync_file_mtime,
+                "label": f"Writing date EXIF → {iso_utc[:10]}",
+            }
+        )
+
     return {
         "updated_count": updated_count,
         "exif_written_count": exif_written_count,
+        "exif_queued_count": exif_queued_count,
         "failed_count": failed_count,
         "captured_at": iso_utc,
         "results": results,
