@@ -292,7 +292,13 @@ class ExifToolPool:
         timeout_s: float = 10.0,
     ) -> None:
         self.pool_size = max(1, int(pool_size))
-        self._bin = exiftool_bin if exiftool_bin is not None else shutil.which("exiftool")
+        self._bin = exiftool_bin if exiftool_bin is not None else (
+            shutil.which("exiftool")
+            or next(
+                (p for p in ("/usr/bin/vendor_perl/exiftool", "/usr/bin/site_perl/exiftool", "/usr/local/bin/exiftool") if Path(p).is_file()),
+                None,
+            )
+        )
         self._timeout_s = timeout_s
         self._daemons: list[_ExifToolDaemon] = []
         self._queue: queue.Queue[_ExifToolDaemon] = queue.Queue()

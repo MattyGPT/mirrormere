@@ -769,7 +769,10 @@ def apply_exif_and_software_tag(
     if out_resolved == orig_resolved:
         raise RuntimeError("Refusing to write EXIF metadata onto original file!")
 
-    exiftool_bin = shutil.which("exiftool")
+    exiftool_bin = shutil.which("exiftool") or next(
+        (p for p in ("/usr/bin/vendor_perl/exiftool", "/usr/bin/site_perl/exiftool", "/usr/local/bin/exiftool") if Path(p).is_file()),
+        None,
+    )
     if not exiftool_bin:
         logger.warning("exiftool not found in PATH; skipping EXIF preservation on %s", rendered_path.name)
         return "Mirrormere" if append_mirrormere_exif else None

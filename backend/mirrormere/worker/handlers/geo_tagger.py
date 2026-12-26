@@ -578,6 +578,23 @@ def reverse_geocode_coords(
 # ---------------------------------------------------------------------------
 
 
+def _find_exiftool_bin() -> str | None:
+    """Locate exiftool even when /usr/bin/vendor_perl is omitted from service PATH (Arch/Omarchy)."""
+    found = shutil.which("exiftool")
+    if found:
+        return found
+    for candidate in (
+        "/usr/bin/vendor_perl/exiftool",
+        "/usr/bin/site_perl/exiftool",
+        "/usr/bin/core_perl/exiftool",
+        "/usr/local/bin/exiftool",
+        "/usr/bin/exiftool",
+    ):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
 def write_gps_exif(
     source_path: Path,
     *,
@@ -591,7 +608,7 @@ def write_gps_exif(
 
     Returns dict with keys: target_path, wrote_sidecar, modified_in_place, file_size, mtime_ns, sha256.
     """
-    exiftool_bin = shutil.which("exiftool")
+    exiftool_bin = _find_exiftool_bin()
     if not exiftool_bin:
         raise RuntimeError("exiftool is not installed on this system")
     if not source_path.is_file():

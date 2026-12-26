@@ -607,9 +607,15 @@ export function MapView({
         write_exif: studioWriteExif,
         raw_mode: studioRawMode,
       });
+      if (res.tagged_count === 0 && res.failed_count > 0) {
+        const firstErr = res.results.find((r) => r.error)?.error || 'EXIF write failed';
+        setStudioToast(`Failed to tag group: ${firstErr}`);
+        return;
+      }
       setStudioToast(
         `Tagged ${res.tagged_count} ${res.tagged_count === 1 ? 'photo' : 'photos'} → ${res.display_path}` +
-          (res.exif_written_count > 0 ? ` (${res.exif_written_count} EXIF written)` : ''),
+          (res.exif_written_count > 0 ? ` (${res.exif_written_count} EXIF written)` : '') +
+          (res.failed_count > 0 ? ` · ${res.failed_count} failed` : ''),
       );
       setUntaggedData((prev) =>
         prev
