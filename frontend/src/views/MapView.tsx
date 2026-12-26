@@ -22,6 +22,7 @@ import {
   SquareDashedMousePointer,
   WifiOff,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import {
@@ -692,13 +693,15 @@ export function MapView({
     }
   };
 
-  const openGroupInGeoTagModal = (g: UntaggedGroup) => {
-    const stubAssets: AssetSummary[] = g.asset_ids.map((id, idx) => {
+  const buildGroupAssetSummaries = (g: UntaggedGroup): AssetSummary[] =>
+    g.asset_ids.map((id, idx) => {
       const prev = g.previews[idx];
       return {
         id,
         library_id: g.library_id,
-        rel_path: g.dir_path ? `${g.dir_path}/${prev?.filename ?? `photo_${id}.jpg`}` : (prev?.filename ?? `photo_${id}.jpg`),
+        rel_path: g.dir_path
+          ? `${g.dir_path}/${prev?.filename ?? `photo_${id}.jpg`}`
+          : (prev?.filename ?? `photo_${id}.jpg`),
         filename: prev?.filename ?? `photo_${id}.jpg`,
         media_type: 'photo',
         width: null,
@@ -716,8 +719,25 @@ export function MapView({
         grid_url: prev?.grid_url ?? `/media/proxy/${id}/grid_640`,
       };
     });
+
+  const openGroupInLoupe = (g: UntaggedGroup, startIndex = 0) => {
+    const list = buildGroupAssetSummaries(g);
+    if (list.length === 0) return;
+    onOpenLoupeWithAssets(list, Math.min(startIndex, list.length - 1));
+  };
+
+  const openEvidenceInLoupe = async (assetId: number) => {
+    try {
+      const detail = await apiClient.getAsset(assetId);
+      onOpenLoupeWithAssets([detail], 0);
+    } catch {
+      // ignore if asset cannot be fetched
+    }
+  };
+
+  const openGroupInGeoTagModal = (g: UntaggedGroup) => {
     setModalGroup({
-      assets: stubAssets,
+      assets: buildGroupAssetSummaries(g),
       initialLat: g.top_recommendation?.lat ?? studioPin?.lat ?? null,
       initialLon: g.top_recommendation?.lon ?? studioPin?.lon ?? null,
       initialPlaceName: g.top_recommendation?.place_name ?? studioPin?.label ?? null,
@@ -1421,21 +1441,43 @@ export function MapView({
                           </span>
                         </div>
 
-                        {/* Photo Previews Strip */}
-                        <div className="flex items-center gap-1.5 overflow-x-auto">
-                          {g.previews.map((p) => (
-                            <img
+                        {/* Clickable Photo Previews Strip (opens full Loupe to inspect details) */}
+                        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                          {g.previews.map((p, pIdx) => (
+                            <button
                               key={p.id}
-                              src={p.micro_url}
-                              alt={p.filename}
-                              title={p.filename}
-                              className="w-12 h-12 rounded object-cover border border-[var(--mm-border)] shrink-0 bg-black/30"
-                            />
+                              type="button"
+                              data-testid={`untagged-preview-${p.id}`}
+                              title={`Click to view ${p.filename} full size`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openGroupInLoupe(g, pIdx);
+                              }}
+                              className="group/thumb relative w-16 h-16 rounded overflow-hidden border border-[var(--mm-border)] hover:border-[var(--mm-accent)] shrink-0 bg-black/30 focus:outline-none focus:ring-1 focus:ring-[var(--mm-accent)]"
+                            >
+                              <img
+                                src={p.micro_url}
+                                alt={p.filename}
+                                className="w-full h-full object-cover group-hover/thumb:scale-105 transition-transform"
+                              />
+                              <span className="absolute inset-0 bg-black/0 group-hover/thumb:bg-black/35 transition-colors flex items-center justify-center">
+                                <ZoomIn className="w-4 h-4 text-white opacity-0 group-hover/thumb:opacity-100 transition-opacity drop-shadow" />
+                              </span>
+                            </button>
                           ))}
                           {g.photo_count > g.previews.length && (
-                            <div className="w-12 h-12 rounded border border-[var(--mm-border)] bg-[var(--mm-bg)] flex items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] shrink-0">
-                              +{g.photo_count - g.previews.length}
-                            </div>
+                            <button
+                              type="button"
+                              title={`Browse all ${g.photo_count} photos in Loupe`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openGroupInLoupe(g, g.previews.length);
+                              }}
+                              className="w-16 h-16 rounded border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] hover:bg-[var(--mm-accent)]/12 flex flex-col items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] shrink-0 transition-colors"
+                            >
+                              <span>+{g.photo_count - g.previews.length}</span>
+                              <span className="text-[9px] font-sans">Inspect</span>
+                            </button>
                           )}
                         </div>
 
@@ -1467,13 +1509,26 @@ export function MapView({
                                   </span>
                                 ))}
                                 {rec.evidence.slice(0, 3).map((ev) => (
-                                  <img
+                                  <button
                                     key={ev.asset_id}
-                                    src={ev.micro_url}
-                                    alt={ev.filename}
-                                    title={ev.camera ? `Matched ${ev.filename} (${ev.camera})` : ev.filename}
-                                    className="w-6 h-6 rounded object-cover border border-[var(--mm-success)]/50"
-                                  />
+                                    type="button"
+                                    title={
+                                      ev.camera
+                                        ? `Inspect matched photo: ${ev.filename} (${ev.camera})`
+                                        : `Inspect matched photo: ${ev.filename}`
+                                    }
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void openEvidenceInLoupe(ev.asset_id);
+                                    }}
+                                    className="w-8 h-8 rounded overflow-hidden border border-[var(--mm-success)]/50 hover:border-[var(--mm-accent)] shrink-0 transition-colors"
+                                  >
+                                    <img
+                                      src={ev.micro_url}
+                                      alt={ev.filename}
+                                      className="w-full h-full object-cover"
+                                    />
+                                  </button>
                                 ))}
                               </div>
                               <button

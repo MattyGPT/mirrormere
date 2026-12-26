@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Cloud,
   Compass,
@@ -16,6 +18,7 @@ import {
   Sparkles,
   Trash2,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import {
   clearAssetsGeo,
@@ -142,6 +145,12 @@ export function GeoTagModal({
   const [clearing, setClearing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // In-modal Full-Size Photo Preview Lightbox (inspect without losing map pin!)
+  const [lightbox, setLightbox] = useState<{
+    items: Array<{ id: number; filename: string; subtitle?: string }>;
+    index: number;
+  } | null>(null);
+
   const searchTimerRef = useRef<number | null>(null);
 
   // Reset state whenever modal opens for a new asset set
@@ -209,10 +218,34 @@ export function GeoTagModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, clockOffsetMinutes, assetIds.join(',')]);
 
-  // Capture Escape so it closes only this modal
+  // Capture Escape (closes Lightbox first, else closes GeoTagModal) + Arrow keys in Lightbox
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (lightbox) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setLightbox(null);
+          return;
+        }
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setLightbox((prev) =>
+            prev ? { ...prev, index: Math.max(0, prev.index - 1) } : null,
+          );
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setLightbox((prev) =>
+            prev ? { ...prev, index: Math.min(prev.items.length - 1, prev.index + 1) } : null,
+          );
+          return;
+        }
+      }
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -221,7 +254,7 @@ export function GeoTagModal({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, saving, clearing, onClose]);
+  }, [open, lightbox, saving, clearing, onClose]);
 
   // Debounced place / address / POI search
   useEffect(() => {
@@ -618,21 +651,55 @@ export function GeoTagModal({
 
           {/* Right: Selected Pin Details + AI Recommendations + Cloud AI + EXIF Options */}
           <div className="lg:col-span-5 flex flex-col min-h-0 overflow-y-auto p-4 space-y-4 bg-[var(--mm-bg-elevated)]">
-            {/* Preview Strip */}
+            {/* Clickable Preview Strip (opens high-res lightbox without losing map pin) */}
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-              {assets.slice(0, 7).map((a) => (
-                <img
+              {assets.slice(0, 7).map((a, idx) => (
+                <button
                   key={a.id}
-                  src={a.micro_url ?? undefined}
-                  alt={a.filename}
-                  title={a.filename}
-                  className="w-11 h-11 rounded object-cover border border-[var(--mm-border)] shrink-0 bg-black/30"
-                />
+                  type="button"
+                  data-testid={`geotag-preview-${a.id}`}
+                  title={`Click to inspect ${a.filename} full size`}
+                  onClick={() =>
+                    setLightbox({
+                      items: assets.map((item) => ({
+                        id: item.id,
+                        filename: item.filename,
+                        subtitle: item.captured_at?.replace('T', ' ').slice(0, 19),
+                      })),
+                      index: idx,
+                    })
+                  }
+                  className="group/thumb relative w-14 h-14 rounded overflow-hidden border border-[var(--mm-border)] hover:border-[var(--mm-accent)] shrink-0 bg-black/30"
+                >
+                  <img
+                    src={a.micro_url ?? undefined}
+                    alt={a.filename}
+                    className="w-full h-full object-cover group-hover/thumb:scale-105 transition-transform"
+                  />
+                  <span className="absolute inset-0 bg-black/0 group-hover/thumb:bg-black/35 transition-colors flex items-center justify-center">
+                    <ZoomIn className="w-4 h-4 text-white opacity-0 group-hover/thumb:opacity-100 transition-opacity drop-shadow" />
+                  </span>
+                </button>
               ))}
               {assets.length > 7 && (
-                <div className="w-11 h-11 rounded border border-[var(--mm-border)] bg-[var(--mm-bg)] flex items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] shrink-0">
-                  +{assets.length - 7}
-                </div>
+                <button
+                  type="button"
+                  title={`Browse all ${assets.length} selected photos full size`}
+                  onClick={() =>
+                    setLightbox({
+                      items: assets.map((item) => ({
+                        id: item.id,
+                        filename: item.filename,
+                        subtitle: item.captured_at?.replace('T', ' ').slice(0, 19),
+                      })),
+                      index: 7,
+                    })
+                  }
+                  className="w-14 h-14 rounded border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] hover:bg-[var(--mm-accent)]/12 flex flex-col items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] shrink-0 transition-colors"
+                >
+                  <span>+{assets.length - 7}</span>
+                  <span className="text-[9px] font-sans">View</span>
+                </button>
               )}
             </div>
 
@@ -787,14 +854,53 @@ export function GeoTagModal({
                         </div>
                         {rec.evidence.length > 0 && (
                           <div className="flex items-center gap-1.5 pt-0.5">
-                            {rec.evidence.slice(0, 4).map((ev) => (
-                              <img
+                            {rec.evidence.slice(0, 4).map((ev, evIdx) => (
+                              <span
                                 key={ev.asset_id}
-                                src={ev.micro_url}
-                                alt={ev.filename}
-                                title={ev.camera ? `${ev.filename} (${ev.camera})` : ev.filename}
-                                className="w-7 h-7 rounded object-cover border border-[var(--mm-border)]"
-                              />
+                                role="button"
+                                tabIndex={0}
+                                title={
+                                  ev.camera
+                                    ? `Inspect matched photo: ${ev.filename} (${ev.camera})`
+                                    : `Inspect matched photo: ${ev.filename}`
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setLightbox({
+                                    items: rec.evidence.map((m) => ({
+                                      id: m.asset_id,
+                                      filename: m.filename,
+                                      subtitle: m.camera
+                                        ? `Matched evidence · ${m.camera}`
+                                        : 'Matched evidence photo',
+                                    })),
+                                    index: evIdx,
+                                  });
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setLightbox({
+                                      items: rec.evidence.map((m) => ({
+                                        id: m.asset_id,
+                                        filename: m.filename,
+                                        subtitle: m.camera
+                                          ? `Matched evidence · ${m.camera}`
+                                          : 'Matched evidence photo',
+                                      })),
+                                      index: evIdx,
+                                    });
+                                  }
+                                }}
+                                className="w-9 h-9 rounded overflow-hidden border border-[var(--mm-border)] hover:border-[var(--mm-accent)] inline-block shrink-0"
+                              >
+                                <img
+                                  src={ev.micro_url}
+                                  alt={ev.filename}
+                                  className="w-full h-full object-cover"
+                                />
+                              </span>
                             ))}
                           </div>
                         )}
@@ -1005,6 +1111,95 @@ export function GeoTagModal({
           </div>
         </footer>
       </div>
+      {/* High-Res In-Modal Photo Preview Lightbox */}
+      {lightbox && lightbox.items[lightbox.index] && (
+        <div
+          data-testid="geotag-photo-lightbox"
+          className="fixed inset-0 z-[70] bg-black/90 backdrop-blur-sm flex flex-col p-4"
+          onClick={(e) => {
+            e.stopPropagation();
+            setLightbox(null);
+          }}
+        >
+          <div
+            className="flex items-center justify-between gap-3 pb-3 text-xs text-white"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="min-w-0">
+              <div className="font-semibold truncate">
+                {lightbox.items[lightbox.index]!.filename}
+              </div>
+              <div className="text-[11px] text-white/65 font-mono-tabular">
+                {lightbox.index + 1} / {lightbox.items.length}
+                {lightbox.items[lightbox.index]!.subtitle
+                  ? ` · ${lightbox.items[lightbox.index]!.subtitle}`
+                  : ''}
+              </div>
+            </div>
+            <button
+              type="button"
+              aria-label="Close photo preview"
+              onClick={() => setLightbox(null)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-white/25 hover:border-white/60 bg-black/50 text-white mm-radius"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Close (Esc)</span>
+            </button>
+          </div>
+
+          <div
+            className="flex-1 min-h-0 relative flex items-center justify-center"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {lightbox.items.length > 1 && (
+              <button
+                type="button"
+                aria-label="Previous photo"
+                disabled={lightbox.index === 0}
+                onClick={() =>
+                  setLightbox((prev) =>
+                    prev ? { ...prev, index: Math.max(0, prev.index - 1) } : null,
+                  )
+                }
+                className="absolute left-2 z-10 p-2 rounded-full bg-black/65 hover:bg-black/90 text-white border border-white/20 disabled:opacity-25"
+              >
+                <ChevronLeft className="w-5 h-5" />
+              </button>
+            )}
+
+            <img
+              src={`/media/proxy/${lightbox.items[lightbox.index]!.id}/loupe_2560`}
+              alt={lightbox.items[lightbox.index]!.filename}
+              onError={(e) => {
+                const target = e.currentTarget;
+                if (!target.dataset.fallback) {
+                  target.dataset.fallback = '1';
+                  target.src = `/media/proxy/${lightbox.items[lightbox.index]!.id}/grid_640`;
+                }
+              }}
+              className="max-w-full max-h-full object-contain rounded shadow-2xl select-none"
+            />
+
+            {lightbox.items.length > 1 && (
+              <button
+                type="button"
+                aria-label="Next photo"
+                disabled={lightbox.index >= lightbox.items.length - 1}
+                onClick={() =>
+                  setLightbox((prev) =>
+                    prev
+                      ? { ...prev, index: Math.min(prev.items.length - 1, prev.index + 1) }
+                      : null,
+                  )
+                }
+                className="absolute right-2 z-10 p-2 rounded-full bg-black/65 hover:bg-black/90 text-white border border-white/20 disabled:opacity-25"
+              >
+                <ChevronRight className="w-5 h-5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
