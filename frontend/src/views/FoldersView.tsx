@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Calendar,
   Check,
   ChevronDown,
   ChevronRight,
@@ -47,6 +48,7 @@ export interface FoldersViewProps {
   onBulkRetag?: (assetIds: number[]) => Promise<void> | void;
   onShareAssets?: (assetIds: number[], title?: string) => void;
   onSetLocation?: (assets: AssetSummary[]) => void;
+  onEditDate?: (assets: AssetSummary[]) => void;
   onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
   onCompareAssets?: (assets: AssetSummary[]) => void;
   refreshSignal?: number;
@@ -210,6 +212,7 @@ export function FoldersView({
   onBulkRetag,
   onShareAssets,
   onSetLocation,
+  onEditDate,
   onOpenCloudApproval,
   onCompareAssets,
   refreshSignal = 0,
@@ -1551,6 +1554,23 @@ export function FoldersView({
               >
                 <MapPin className="w-3 h-3 text-[var(--mm-accent)]" />
                 <span>Set Location</span>
+              </button>
+            )}
+
+            {onEditDate && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="bulk-edit-date-btn"
+                onClick={() => {
+                  const chosen = assets.filter((a) => selectedIds.has(a.id));
+                  if (chosen.length > 0) onEditDate(chosen);
+                }}
+                title="Edit capture date & EXIF DateTimeOriginal for selected photos"
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <Calendar className="w-3 h-3 text-[var(--mm-accent)]" />
+                <span>Edit Date</span>
               </button>
             )}
 

@@ -71,6 +71,7 @@ afterEach(() => {
 describe('GeoTagModal, Map Needs GPS Studio & Loupe Mini-Map', () => {
   it('GeoTagModal loads AI recommendations, toggles RAW mode, runs Cloud AI, and saves GPS + EXIF', async () => {
     vi.spyOn(geoApi, 'getRecentLocations').mockResolvedValue([]);
+    vi.spyOn(geoApi, 'getSavedPlaces').mockResolvedValue([]);
     vi.spyOn(geoApi, 'getGeoRecommendations').mockResolvedValue([
       {
         lat: 40.4406,

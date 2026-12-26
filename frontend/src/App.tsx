@@ -28,6 +28,7 @@ import {
 } from './components/CloudApprovalModal';
 import { CompareSelectedModal } from './components/CompareSelectedModal';
 import { DarkroomBriefingPanel } from './components/DarkroomBriefingPanel';
+import { EditDateModal } from './components/EditDateModal';
 import { GeoTagModal } from './components/GeoTagModal';
 import { LeftNavRail } from './components/LeftNavRail';
 import {
@@ -161,6 +162,7 @@ function MirrormereShell() {
     initialLon?: number | null;
     initialPlaceName?: string | null;
   } | null>(null);
+  const [editDateTarget, setEditDateTarget] = useState<AssetSummary[] | null>(null);
   const [offlineMode, setOfflineMode] = useState(false);
   const [mapOnlineTiles, setMapOnlineTiles] = useState(false);
   const [likenessRefsDefault, setLikenessRefsDefault] = useState(true);
@@ -1157,6 +1159,46 @@ function MirrormereShell() {
     [loupeDetail],
   );
 
+  const openEditDateModal = useCallback((targetAssets: AssetSummary[]) => {
+    if (targetAssets.length === 0) return;
+    setEditDateTarget(targetAssets);
+  }, []);
+
+  const handleAssetsDateUpdated = useCallback(
+    (result: {
+      updated_count: number;
+      exif_written_count: number;
+      captured_at: string;
+      results: Array<{ asset_id: number; status: string }>;
+    }) => {
+      const updatedIds = new Set(
+        result.results.filter((r) => r.status === 'updated').map((r) => r.asset_id),
+      );
+      if (updatedIds.size > 0) {
+        const updateList = (list: AssetSummary[]) =>
+          list.map((a) =>
+            updatedIds.has(a.id) ? { ...a, captured_at: result.captured_at } : a,
+          );
+        setAssets(updateList);
+        setLoupeSourceAssets((prev) => (prev ? updateList(prev) : prev));
+        if (loupeDetail && updatedIds.has(loupeDetail.id)) {
+          void apiClient.getAsset(loupeDetail.id).then(setLoupeDetail).catch(() => {});
+        }
+        setFoldersRefreshSeq((s) => s + 1);
+        setInboxRefreshSeq((s) => s + 1);
+        void refreshBuckets(effectiveFilters.libraryId);
+      }
+      setNanoToast({
+        id: Date.now(),
+        tone: 'success',
+        title:
+          `Updated date on ${result.updated_count} ${result.updated_count === 1 ? 'photo' : 'photos'} → ${result.captured_at.slice(0, 10)}` +
+          (result.exif_written_count > 0 ? ' (EXIF written)' : ''),
+      });
+    },
+    [loupeDetail, effectiveFilters.libraryId, refreshBuckets],
+  );
+
   const handleOpenLoupeWithAssets = (list: AssetSummary[], index: number) => {
     setLoupeSourceAssets(list);
     setLoupeIndex(index);
@@ -1525,6 +1567,7 @@ function MirrormereShell() {
               onBulkRetag={handleBulkRetag}
               onShareAssets={openShareModal}
               onSetLocation={(chosen) => openGeoTagModal(chosen)}
+              onEditDate={openEditDateModal}
               onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
               onCompareAssets={(selected) => setCompareAssets(selected)}
               onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
@@ -1548,6 +1591,7 @@ function MirrormereShell() {
             onBulkRetag={handleBulkRetag}
             onShareAssets={openShareModal}
             onSetLocation={(chosen) => openGeoTagModal(chosen)}
+            onEditDate={openEditDateModal}
             onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
             onCompareAssets={(selected) => setCompareAssets(selected)}
             refreshSignal={foldersRefreshSeq}
@@ -1757,6 +1801,7 @@ function MirrormereShell() {
           offlineMode={offlineMode}
           mapOnlineTiles={mapOnlineTiles}
           onSetLocation={openGeoTagModal}
+          onEditDate={openEditDateModal}
           onBurstUpdated={() => {
             if (collapseBursts) {
               void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
@@ -2166,6 +2211,15 @@ function MirrormereShell() {
               title: `Cleared GPS from ${clearedIds.length} ${clearedIds.length === 1 ? 'photo' : 'photos'}`,
             });
           }}
+        />
+      )}
+
+      {editDateTarget && (
+        <EditDateModal
+          open={true}
+          assets={editDateTarget}
+          onClose={() => setEditDateTarget(null)}
+          onUpdated={handleAssetsDateUpdated}
         />
       )}
 

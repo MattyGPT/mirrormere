@@ -426,3 +426,154 @@ def test_search_direct_coordinates_offline(tmp_path: Path) -> None:
     assert len(items) == 1
     assert abs(items[0]["lat"] - 40.4406) < 0.001
     assert abs(items[0]["lon"] - (-79.9959)) < 0.001
+
+
+def test_folder_year_guard_blocks_cross_year_phone_sync_and_date_editor_fixes_exif(
+    tmp_path: Path,
+) -> None:
+    cfg, db = _setup_env(tmp_path)
+    lib_root = tmp_path / "photos"
+    lib_id = _insert_library(db, lib_root)
+
+    # Real 2026 Sony shoot with GPS
+    _insert_asset(
+        db,
+        lib_id,
+        lib_root,
+        "2026/2026-12-06/sony.jpg",
+        captured_at_utc="2026-12-06T18:00:00Z",
+        camera_make="Sony",
+        camera_model="ILCE-7CR",
+        gps_lat=40.6082,
+        gps_lon=-80.1065,
+        display_path="United States > Pennsylvania > Franklin Park > Saints John and Paul",
+    )
+    # Real 2022 sibling in the 2022 folder
+    _insert_asset(
+        db,
+        lib_id,
+        lib_root,
+        "2022/Garland Shoot/sibling_ok.jpg",
+        captured_at_utc="2022-05-23T18:25:00Z",
+    )
+    # Stripped-EXIF 2022 photo whose FileModifyDate fell back to 2026-12-06
+    bad_id, bad_path = _insert_asset(
+        db,
+        lib_id,
+        lib_root,
+        "2022/Garland Shoot/stripped.jpg",
+        captured_at_utc="2026-12-06T18:05:00Z",
+    )
+
+    client = _make_client(cfg, db)
+
+    # 1. Phone Sync must NOT match 2026 Sony shot because folder says 2022/
+    rec = client.post(
+        "/api/geo/recommendations",
+        json={"asset_ids": [bad_id], "window_hours": 6.0, "include_visual": False},
+    )
+    assert rec.status_code == 200
+    assert all("temporal_sync" not in r["signals"] for r in rec.json()["recommendations"])
+
+    # 2. Date suggestions recommend the 2022-05-23 folder sibling date
+    sug = client.post("/api/geo/date-suggestions", json={"asset_ids": [bad_id]})
+    assert sug.status_code == 200
+    sug_body = sug.json()
+    assert sug_body["folder_year"] == 2022
+    assert any(s["captured_at"].startswith("2022-05-23") for s in sug_body["suggestions"])
+
+    # 3. Updating capture date writes real EXIF DateTimeOriginal + updates DB + file mtime
+    upd = client.post(
+        "/api/geo/date",
+        json={
+            "asset_ids": [bad_id],
+            "captured_at": "2022-05-23T18:25:00Z",
+            "write_exif": True,
+            "sync_file_mtime": True,
+        },
+    )
+    assert upd.status_code == 200, upd.text
+    assert upd.json()["updated_count"] == 1
+    assert upd.json()["exif_written_count"] == 1
+    with db.read_conn() as conn:
+        row = conn.execute(
+            "SELECT captured_at_utc, captured_year, captured_month, captured_day FROM assets WHERE id = ?",
+            (bad_id,),
+        ).fetchone()
+        assert row["captured_year"] == 2022
+        assert row["captured_month"] == 5
+        assert row["captured_day"] == 23
+
+    exiftool_bin = shutil.which("exiftool") or "/usr/bin/vendor_perl/exiftool"
+    if Path(exiftool_bin).is_file():
+        probe = subprocess.run(
+            [exiftool_bin, "-s3", "-DateTimeOriginal", str(bad_path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert probe.stdout.strip().startswith("2022:05:23")
+
+
+def test_saved_place_home_relabels_existing_nearby_photos_and_keeps_far_photos(
+    tmp_path: Path,
+) -> None:
+    cfg, db = _setup_env(tmp_path)
+    lib_root = tmp_path / "photos"
+    lib_id = _insert_library(db, lib_root)
+
+    near_id, _ = _insert_asset(
+        db,
+        lib_id,
+        lib_root,
+        "2026/home_1.jpg",
+        gps_lat=40.50010,
+        gps_lon=-79.80010,
+        display_path="United States > Pennsylvania > Exampletown > Nearby Church",
+    )
+    far_id, _ = _insert_asset(
+        db,
+        lib_id,
+        lib_root,
+        "2026/downtown.jpg",
+        gps_lat=40.44062,
+        gps_lon=-79.99589,
+        display_path="United States > Pennsylvania > Pittsburgh > Downtown",
+    )
+
+    client = _make_client(cfg, db)
+    resp = client.post(
+        "/api/geo/saved-places",
+        json={
+            "id": "home",
+            "name": "Home",
+            "lat": 40.50010,
+            "lon": -79.80010,
+            "radius_m": 250,
+            "is_home": True,
+            "apply_to_existing": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["relabeled_count"] == 1
+    assert body["place"]["is_home"] is True
+
+    with db.read_conn() as conn:
+        near_loc = conn.execute(
+            "SELECT neighborhood_or_landmark, display_path FROM asset_locations WHERE asset_id = ?",
+            (near_id,),
+        ).fetchone()
+        far_loc = conn.execute(
+            "SELECT display_path FROM asset_locations WHERE asset_id = ?",
+            (far_id,),
+        ).fetchone()
+        assert near_loc["neighborhood_or_landmark"] == "Home"
+        assert "Home" in near_loc["display_path"]
+        assert "Nearby Church" not in near_loc["display_path"]
+        assert "Downtown" in far_loc["display_path"]
+
+    listed = client.get("/api/geo/saved-places")
+    assert listed.status_code == 200
+    assert len(listed.json()["items"]) == 1
+    assert listed.json()["items"][0]["name"] == "Home"

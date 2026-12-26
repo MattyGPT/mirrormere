@@ -216,6 +216,77 @@ class CloudGeoRecommendResponse(BaseModel):
     recommendation: GeoRecommendationOut | None = None
 
 
+class DateSuggestionOut(BaseModel):
+    captured_at: str
+    label: str
+    source: str
+    count: int = 0
+
+
+class DateSuggestionsRequest(BaseModel):
+    asset_ids: list[int] = Field(min_length=1, max_length=100)
+
+
+class DateSuggestionsResponse(BaseModel):
+    suggestions: list[DateSuggestionOut] = Field(default_factory=list)
+    folder_year: int | None = None
+
+
+class UpdateCaptureDateRequest(BaseModel):
+    asset_ids: list[int] = Field(min_length=1, max_length=500)
+    captured_at: str = Field(min_length=10, max_length=64)
+    write_exif: bool = True
+    raw_mode: Literal["sidecar_xmp", "in_place"] = "sidecar_xmp"
+    sync_file_mtime: bool = True
+
+
+class UpdateCaptureDateItemOut(BaseModel):
+    asset_id: int
+    status: Literal["updated", "failed"]
+    exif_written: bool = False
+    error: str | None = None
+
+
+class UpdateCaptureDateResponse(BaseModel):
+    updated_count: int
+    exif_written_count: int
+    failed_count: int
+    captured_at: str
+    results: list[UpdateCaptureDateItemOut] = Field(default_factory=list)
+
+
+class SavedPlaceOut(BaseModel):
+    id: str
+    name: str
+    address: str | None = None
+    lat: float
+    lon: float
+    radius_m: float = 250.0
+    is_home: bool = False
+    display_path: str = ""
+
+
+class SavedPlacesListResponse(BaseModel):
+    items: list[SavedPlaceOut] = Field(default_factory=list)
+
+
+class UpsertSavedPlaceRequest(BaseModel):
+    id: str | None = None
+    name: str = Field(min_length=1, max_length=120)
+    address: str | None = Field(default=None, max_length=240)
+    lat: float = Field(ge=-90.0, le=90.0)
+    lon: float = Field(ge=-180.0, le=180.0)
+    radius_m: float = Field(default=250.0, ge=25.0, le=10000.0)
+    is_home: bool = False
+    apply_to_existing: bool = True
+
+
+class UpsertSavedPlaceResponse(BaseModel):
+    place: SavedPlaceOut
+    items: list[SavedPlaceOut] = Field(default_factory=list)
+    relabeled_count: int = 0
+
+
 def _is_offline(db: Database) -> bool:
     with db.read_conn() as conn:
         return (settings_q.get_setting(conn, "offline_mode", "false") or "false").lower() == "true"
@@ -555,3 +626,98 @@ async def geo_cloud_recommend_endpoint(
         raise HTTPException(status_code=502, detail=f"Cloud AI geolocation failed: {exc}") from exc
 
     return CloudGeoRecommendResponse(**data)
+
+
+@router.post("/date-suggestions", response_model=DateSuggestionsResponse)
+def geo_date_suggestions_endpoint(
+    request: Request,
+    payload: DateSuggestionsRequest,
+) -> DateSuggestionsResponse:
+    """Suggest capture dates based on sibling photos in the same folder or folder year."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        data = geo_tagger.suggest_capture_date_for_assets(conn, asset_ids=payload.asset_ids)
+    return DateSuggestionsResponse(**data)
+
+
+@router.post("/date", response_model=UpdateCaptureDateResponse)
+async def geo_update_date_endpoint(
+    request: Request,
+    payload: UpdateCaptureDateRequest,
+) -> UpdateCaptureDateResponse:
+    """Update capture date on asset(s) (catalog + EXIF DateTimeOriginal/CreateDate + optional mtime)."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+    writer_fn = getattr(request.app.state, "geo_date_writer_fn", None)
+    try:
+        result = await asyncio.to_thread(
+            geo_tagger.apply_capture_date_to_assets,
+            db,
+            asset_ids=payload.asset_ids,
+            captured_at=payload.captured_at,
+            write_exif=payload.write_exif,
+            raw_mode=payload.raw_mode,
+            sync_file_mtime=payload.sync_file_mtime,
+            exif_date_writer_fn=writer_fn,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    for item in result["results"]:
+        if item["status"] == "updated":
+            hub.publish(
+                "asset_updated",
+                {
+                    "id": item["asset_id"],
+                    "asset_id": item["asset_id"],
+                    "captured_at": result["captured_at"],
+                },
+            )
+    return UpdateCaptureDateResponse(**result)
+
+
+@router.get("/saved-places", response_model=SavedPlacesListResponse)
+def geo_list_saved_places_endpoint(request: Request) -> SavedPlacesListResponse:
+    """List user-defined Saved Places (Home, Work, Family, etc.)."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        items = geo_tagger.list_saved_places(conn)
+    return SavedPlacesListResponse(items=items)
+
+
+@router.post("/saved-places", response_model=UpsertSavedPlaceResponse)
+async def geo_upsert_saved_place_endpoint(
+    request: Request,
+    payload: UpsertSavedPlaceRequest,
+) -> UpsertSavedPlaceResponse:
+    """Create or update a Saved Place (e.g. Home) and retroactively relabel matching photos."""
+    db: Database = request.app.state.db
+    res = await asyncio.to_thread(
+        geo_tagger.upsert_saved_place,
+        db,
+        place_id=payload.id,
+        name=payload.name,
+        lat=payload.lat,
+        lon=payload.lon,
+        radius_m=payload.radius_m,
+        address=payload.address,
+        is_home=payload.is_home,
+        apply_to_existing=payload.apply_to_existing,
+        geonames_db_path=_resolve_geonames_path(request),
+    )
+    return UpsertSavedPlaceResponse(
+        place=res["place"],
+        items=res["places"],
+        relabeled_count=res["relabeled_count"],
+    )
+
+
+@router.delete("/saved-places/{place_id}", response_model=SavedPlacesListResponse)
+def geo_delete_saved_place_endpoint(
+    request: Request,
+    place_id: str,
+) -> SavedPlacesListResponse:
+    """Remove a Saved Place."""
+    db: Database = request.app.state.db
+    remaining = geo_tagger.delete_saved_place(db, place_id)
+    return SavedPlacesListResponse(items=remaining)

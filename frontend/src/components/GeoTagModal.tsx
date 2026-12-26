@@ -10,6 +10,7 @@ import {
   FolderOpen,
   Globe,
   HardDrive,
+  Home,
   Loader2,
   MapPin,
   Minus,
@@ -30,10 +31,13 @@ import {
   type GeoTagResponse,
   getGeoRecommendations,
   getRecentLocations,
+  getSavedPlaces,
   type RawExifMode,
   type RecentLocation,
   reverseGeo,
   runCloudGeo,
+  type SavedPlace,
+  saveSavedPlace,
   searchGeo,
   tagAssetsGeo,
 } from '../api/geo';
@@ -119,8 +123,11 @@ export function GeoTagModal({
   const [searchResults, setSearchResults] = useState<GeoSearchItem[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
 
-  // Recent locations
+  // Recent locations & Saved Places (Home, etc.)
   const [recentLocations, setRecentLocations] = useState<RecentLocation[]>([]);
+  const [savedPlaces, setSavedPlaces] = useState<SavedPlace[]>([]);
+  const [savingPlaceNotice, setSavingPlaceNotice] = useState<string | null>(null);
+  const [savingPlaceBusy, setSavingPlaceBusy] = useState(false);
 
   // Local AI Recommendations + Clock Offset
   const [recommendations, setRecommendations] = useState<GeoRecommendation[]>(
@@ -184,6 +191,10 @@ export function GeoTagModal({
     void getRecentLocations()
       .then(setRecentLocations)
       .catch(() => setRecentLocations([]));
+    void getSavedPlaces()
+      .then(setSavedPlaces)
+      .catch(() => setSavedPlaces([]));
+    setSavingPlaceNotice(null);
   }, [open, initialLat, initialLon, initialPlaceName, initialRecommendations, assetIds.join(',')]);
 
   // Fetch local multi-signal AI recommendations whenever modal opens or clock offset changes
@@ -534,13 +545,36 @@ export function GeoTagModal({
                 </div>
               )}
 
-              {/* Recent locations quick chips */}
-              {recentLocations.length > 0 && (
+              {/* Saved Places (Home, etc.) + Recent locations quick chips */}
+              {(savedPlaces.length > 0 || recentLocations.length > 0) && (
                 <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5">
-                  <span className="text-[10px] uppercase tracking-wider text-[var(--mm-fg-muted)] shrink-0">
-                    Recent:
-                  </span>
-                  {recentLocations.slice(0, 5).map((loc, idx) => (
+                  {savedPlaces.map((sp) => (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      data-testid={`geotag-saved-place-${sp.id}`}
+                      onClick={() => {
+                        setMapCenter({ lat: sp.lat, lon: sp.lon, zoom: 15 });
+                        setFlyToSeq((s) => s + 1);
+                        handlePinPlaced(sp.lat, sp.lon, sp.name, sp.display_path || sp.name);
+                      }}
+                      className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-success)]/50 bg-[var(--mm-success)]/12 text-[var(--mm-success)] hover:bg-[var(--mm-success)]/22 rounded-full transition-colors"
+                      title={sp.address || sp.display_path}
+                    >
+                      {sp.is_home ? (
+                        <Home className="w-2.5 h-2.5" />
+                      ) : (
+                        <MapPin className="w-2.5 h-2.5" />
+                      )}
+                      <span className="max-w-[130px] truncate">{sp.name}</span>
+                    </button>
+                  ))}
+                  {recentLocations.length > 0 && (
+                    <span className="text-[10px] uppercase tracking-wider text-[var(--mm-fg-muted)] shrink-0 ml-1">
+                      Recent:
+                    </span>
+                  )}
+                  {recentLocations.slice(0, 4).map((loc, idx) => (
                     <button
                       key={`${loc.lat}-${loc.lon}-${idx}`}
                       type="button"
@@ -756,10 +790,85 @@ export function GeoTagModal({
                       data-testid="geotag-place-input"
                       value={placeName}
                       onChange={(e) => setPlaceName(e.target.value)}
-                      placeholder="e.g. PNC Park, Epiphany Church, Home…"
+                      placeholder="e.g. PNC Park, Home, Cabin…"
                       className="mt-0.5 w-full px-2 py-1 text-xs bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
                     />
                   </label>
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      data-testid="geotag-set-home-btn"
+                      disabled={savingPlaceBusy}
+                      onClick={async () => {
+                        setSavingPlaceBusy(true);
+                        setSavingPlaceNotice(null);
+                        try {
+                          const res = await saveSavedPlace({
+                            id: 'home',
+                            name: 'Home',
+                            address: resolvedPath || null,
+                            lat: pinLat,
+                            lon: pinLon,
+                            radius_m: 250,
+                            is_home: true,
+                            apply_to_existing: true,
+                          });
+                          setSavedPlaces(res.items);
+                          setPlaceName('Home');
+                          setResolvedPath(res.place.display_path || 'Home');
+                          setSavingPlaceNotice(
+                            `Saved as Home · updated ${res.relabeled_count.toLocaleString()} nearby photos`,
+                          );
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setSavingPlaceBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium border border-[var(--mm-success)]/50 bg-[var(--mm-success)]/12 text-[var(--mm-success)] hover:bg-[var(--mm-success)]/22 mm-radius disabled:opacity-45"
+                    >
+                      <Home className="w-3 h-3" />
+                      <span>Set as Home (relabels nearby photos)</span>
+                    </button>
+                    {placeName.trim() && placeName.trim().toLowerCase() !== 'home' && (
+                      <button
+                        type="button"
+                        disabled={savingPlaceBusy}
+                        onClick={async () => {
+                          setSavingPlaceBusy(true);
+                          setSavingPlaceNotice(null);
+                          try {
+                            const res = await saveSavedPlace({
+                              name: placeName.trim(),
+                              address: resolvedPath || null,
+                              lat: pinLat,
+                              lon: pinLon,
+                              radius_m: 200,
+                              is_home: false,
+                              apply_to_existing: true,
+                            });
+                            setSavedPlaces(res.items);
+                            setSavingPlaceNotice(
+                              `Saved "${res.place.name}" · updated ${res.relabeled_count.toLocaleString()} nearby photos`,
+                            );
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setSavingPlaceBusy(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[10px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius disabled:opacity-45"
+                      >
+                        <MapPin className="w-3 h-3 text-[var(--mm-accent)]" />
+                        <span>Save &ldquo;{placeName.trim()}&rdquo; as Named Place</span>
+                      </button>
+                    )}
+                  </div>
+                  {savingPlaceNotice && (
+                    <div className="text-[11px] text-[var(--mm-success)]">
+                      {savingPlaceNotice}
+                    </div>
+                  )}
                 </>
               ) : (
                 <div className="text-xs text-[var(--mm-fg-muted)]">

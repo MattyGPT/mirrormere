@@ -71,6 +71,17 @@ def resolve_asset_location(
         ):
             return False
 
+        from mirrormere.db.geonames import _build_display_path
+        from mirrormere.worker.handlers.geo_tagger import match_saved_place
+
+        saved = match_saved_place(wconn, lat, lon)
+        eff_landmark = str(saved["name"]) if saved else match.neighborhood_or_landmark
+        eff_display = (
+            _build_display_path(match.country_name, match.admin1_name, match.city_name, eff_landmark)
+            if saved
+            else match.display_path
+        )
+
         wconn.execute(
             """
             INSERT INTO asset_locations (
@@ -112,8 +123,8 @@ def resolve_asset_location(
                 match.admin1_name,
                 match.admin2_name,
                 match.city_name,
-                match.neighborhood_or_landmark,
-                match.display_path,
+                eff_landmark,
+                eff_display,
                 match.resolved_lat,
                 match.resolved_lon,
                 match.distance_km,

@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import sqlite3
@@ -64,6 +65,7 @@ RAW_EXTENSIONS = frozenset(
 VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".m4v", ".3gp"})
 
 RECENT_LOCATIONS_SETTING_KEY = "geo_recent_locations_json"
+SAVED_PLACES_SETTING_KEY = "geo_saved_places_json"
 MAX_RECENT_LOCATIONS = 12
 
 _HTTP_USER_AGENT = "Mirrormere/1.0 (Local-First Photo Studio)"
@@ -182,6 +184,29 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
 
 def _fmt_iso_utc(dt: datetime) -> str:
     return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _extract_folder_year(dir_path: str | None) -> int | None:
+    """Extract a leading or standalone 4-digit year (1900-2099) from a folder path if present."""
+    if not dir_path:
+        return None
+    for part in dir_path.replace("\\", "/").split("/"):
+        m = re.match(r"^(19\d{2}|20\d{2})(?:\b|[-_\s/])", part.strip())
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _has_folder_year_mismatch(dir_path: str | None, captured_at_utc: str | None) -> bool:
+    """Return True when a folder clearly encodes a year that conflicts with the asset's fallback timestamp."""
+    folder_year = _extract_folder_year(dir_path)
+    if folder_year is None or not captured_at_utc or len(captured_at_utc) < 4:
+        return False
+    try:
+        cap_year = int(captured_at_utc[:4])
+    except ValueError:
+        return False
+    return abs(cap_year - folder_year) >= 1
 
 
 def _clean_place_label(parts: list[str | None]) -> str:
@@ -789,10 +814,12 @@ def apply_gps_to_assets(
             "results": [],
         }
 
-    # Resolve location hierarchy once from offline geonames.db
+    # Resolve location hierarchy once from offline geonames.db (and honor Saved Places like Home!)
     rev = reverse_geocode_coords(lat, lon, geonames_db_path=geonames_db_path, allow_online=False)
+    with db.read_conn() as rconn:
+        matched_saved = match_saved_place(rconn, lat, lon)
     explicit_place = (place_name or "").strip() or None
-    landmark = explicit_place or rev["neighborhood_or_landmark"]
+    landmark = explicit_place or (str(matched_saved["name"]) if matched_saved else rev["neighborhood_or_landmark"])
     city_name = rev["city_name"]
     if explicit_place and city_name and explicit_place.lower() == city_name.lower():
         landmark = None
@@ -1599,16 +1626,20 @@ def recommend_gps_for_assets(
     for row in sample_rows:
         aid = int(row["id"])
         local_cands: list[dict[str, Any]] = []
+        row_dir = str(row["dir_path"] or "")
+        row_cap = str(row["captured_at_utc"] or "")
 
-        t_cand = _recommend_temporal_sync(
-            conn,
-            asset_id=aid,
-            captured_at_utc=str(row["captured_at_utc"]),
-            window_hours=window_hours,
-            clock_offset_minutes=clock_offset_minutes,
-        )
-        if t_cand:
-            local_cands.append(t_cand)
+        # Guard Phone Sync against stripped-EXIF exports whose FileModifyDate year conflicts with folder year
+        if not _has_folder_year_mismatch(row_dir, row_cap):
+            t_cand = _recommend_temporal_sync(
+                conn,
+                asset_id=aid,
+                captured_at_utc=row_cap,
+                window_hours=window_hours,
+                clock_offset_minutes=clock_offset_minutes,
+            )
+            if t_cand:
+                local_cands.append(t_cand)
 
         if include_visual and str(row["media_type"]) == "photo":
             v_cand = _recommend_visual_similarity(conn, asset_id=aid)
@@ -2145,3 +2176,510 @@ def run_cloud_geo_recommendation(
         "clues": clues,
         "recommendation": recommendation,
     }
+
+
+# ---------------------------------------------------------------------------
+# 6. Edit Capture Date (EXIF DateTimeOriginal + Catalog Sync + Sibling Suggestions)
+# ---------------------------------------------------------------------------
+
+
+def write_capture_date_exif(
+    source_path: Path,
+    *,
+    captured_dt: datetime,
+    raw_mode: RawExifMode = "sidecar_xmp",
+    sync_file_mtime: bool = True,
+) -> dict[str, Any]:
+    """Write EXIF DateTimeOriginal/CreateDate/ModifyDate via ExifTool and optionally sync file mtime."""
+    exiftool_bin = _find_exiftool_bin()
+    if not exiftool_bin:
+        raise RuntimeError("exiftool is not installed on this system")
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Source file not found: {source_path}")
+
+    ext = source_path.suffix.lower()
+    is_raw = ext in RAW_EXTENSIONS
+    is_video = ext in VIDEO_EXTENSIONS
+    use_sidecar = is_raw and raw_mode == "sidecar_xmp"
+
+    dt_utc = captured_dt.astimezone(UTC)
+    exif_dt_str = dt_utc.strftime("%Y:%m:%d %H:%M:%S")
+    iso_dt_str = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    tag_args = [
+        f"-DateTimeOriginal={exif_dt_str}",
+        f"-CreateDate={exif_dt_str}",
+        f"-ModifyDate={exif_dt_str}",
+    ]
+    if is_video:
+        tag_args.extend(
+            [
+                f"-QuickTime:CreateDate={exif_dt_str}",
+                f"-QuickTime:ModifyDate={exif_dt_str}",
+                f"-QuickTime:MediaCreateDate={exif_dt_str}",
+                f"-Keys:CreationDate={iso_dt_str}",
+            ]
+        )
+
+    preserve_flag = [] if sync_file_mtime else ["-P"]
+
+    if use_sidecar:
+        sidecar_path = source_path.with_suffix(".xmp")
+        if sidecar_path.exists():
+            cmd = [exiftool_bin, "-overwrite_original_in_place", *preserve_flag, *tag_args, str(sidecar_path)]
+        else:
+            cmd = [exiftool_bin, *preserve_flag, *tag_args, "-o", str(sidecar_path), str(source_path)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"ExifTool sidecar date write failed for {source_path.name}: {err}")
+        if sync_file_mtime:
+            ts = dt_utc.timestamp()
+            with contextlib.suppress(OSError):
+                os.utime(source_path, (ts, ts))
+        st = source_path.stat()
+        return {
+            "target_path": str(sidecar_path),
+            "wrote_sidecar": True,
+            "modified_in_place": sync_file_mtime,
+            "file_size": int(st.st_size),
+            "mtime_ns": int(st.st_mtime_ns),
+            "sha256": None,
+        }
+
+    cmd = [exiftool_bin, "-overwrite_original_in_place", *preserve_flag, *tag_args, str(source_path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"ExifTool date write failed for {source_path.name}: {err}")
+
+    if sync_file_mtime:
+        ts = dt_utc.timestamp()
+        with contextlib.suppress(OSError):
+            os.utime(source_path, (ts, ts))
+
+    st = source_path.stat()
+    return {
+        "target_path": str(source_path),
+        "wrote_sidecar": False,
+        "modified_in_place": True,
+        "file_size": int(st.st_size),
+        "mtime_ns": int(st.st_mtime_ns),
+        "sha256": _sha256_file(source_path),
+    }
+
+
+def suggest_capture_date_for_assets(
+    conn: sqlite3.Connection,
+    *,
+    asset_ids: list[int],
+) -> dict[str, Any]:
+    """Suggest a capture date from sibling photos in the same folder or matching folder year."""
+    unique_ids = list(dict.fromkeys(int(a) for a in asset_ids))[:50]
+    if not unique_ids:
+        return {"suggestions": [], "folder_year": None}
+
+    ph = ",".join("?" for _ in unique_ids)
+    rows = conn.execute(
+        f"SELECT id, library_id, dir_path, captured_at_utc FROM assets WHERE id IN ({ph}) AND status = 'active'",
+        unique_ids,
+    ).fetchall()
+    if not rows:
+        return {"suggestions": [], "folder_year": None}
+
+    first = rows[0]
+    lib_id = int(first["library_id"])
+    dir_path = str(first["dir_path"] or "")
+    folder_year = _extract_folder_year(dir_path)
+    suggestions: list[dict[str, Any]] = []
+
+    if dir_path:
+        # Look for sibling photos in the exact same folder (excluding selected IDs)
+        sib_rows = conn.execute(
+            f"""
+            SELECT substr(captured_at_utc, 1, 10) AS day,
+                   MIN(captured_at_utc) AS sample_iso,
+                   COUNT(*) AS cnt
+            FROM assets
+            WHERE library_id = ?
+              AND dir_path = ?
+              AND status = 'active'
+              AND primary_asset_id IS NULL
+              AND id NOT IN ({ph})
+            GROUP BY day
+            ORDER BY
+                CASE WHEN ? IS NOT NULL AND CAST(substr(captured_at_utc, 1, 4) AS INTEGER) = ? THEN 0 ELSE 1 END ASC,
+                cnt DESC
+            LIMIT 3
+            """,
+            [lib_id, dir_path, *unique_ids, folder_year, folder_year],
+        ).fetchall()
+        leaf = dir_path.rsplit("/", 1)[-1]
+        for sr in sib_rows:
+            cnt = int(sr["cnt"])
+            day = str(sr["day"])
+            sample_iso = str(sr["sample_iso"])
+            suggestions.append(
+                {
+                    "captured_at": sample_iso,
+                    "label": f"{day} ({cnt} sibling {'photo' if cnt == 1 else 'photos'} in '{leaf}')",
+                    "source": "folder_siblings",
+                    "count": cnt,
+                }
+            )
+
+    if folder_year is not None and not any(s["captured_at"].startswith(f"{folder_year}-") for s in suggestions):
+        suggestions.append(
+            {
+                "captured_at": f"{folder_year}-06-15T12:00:00Z",
+                "label": f"Folder year {folder_year} ({dir_path.rsplit('/', 1)[-1]})",
+                "source": "folder_year",
+                "count": 0,
+            }
+        )
+
+    return {"suggestions": suggestions, "folder_year": folder_year}
+
+
+def apply_capture_date_to_assets(
+    db: Database,
+    *,
+    asset_ids: list[int],
+    captured_at: str,
+    write_exif: bool = True,
+    raw_mode: RawExifMode = "sidecar_xmp",
+    sync_file_mtime: bool = True,
+    exif_date_writer_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Update capture date on one or more assets (catalog + EXIF DateTimeOriginal + optional mtime)."""
+    parsed_dt = _parse_iso_utc(captured_at)
+    if parsed_dt is None:
+        raise ValueError(f"Invalid ISO-8601 capture date: {captured_at!r}")
+
+    iso_utc = parsed_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    cap_year = parsed_dt.astimezone(UTC).year
+    cap_month = parsed_dt.astimezone(UTC).month
+    cap_day = parsed_dt.astimezone(UTC).day
+
+    unique_ids = list(dict.fromkeys(int(a) for a in asset_ids))
+    if not unique_ids:
+        return {
+            "updated_count": 0,
+            "exif_written_count": 0,
+            "failed_count": 0,
+            "captured_at": iso_utc,
+            "results": [],
+        }
+
+    writer = exif_date_writer_fn or write_capture_date_exif
+    ph = ",".join("?" for _ in unique_ids)
+    with db.read_conn() as rconn:
+        rows = rconn.execute(
+            f"""
+            SELECT a.id, a.rel_path, l.root_path
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.id IN ({ph}) AND a.status != 'ignored'
+            """,
+            unique_ids,
+        ).fetchall()
+    row_by_id = {int(r["id"]): dict(r) for r in rows}
+
+    updated_count = 0
+    exif_written_count = 0
+    failed_count = 0
+    results: list[dict[str, Any]] = []
+    db_updates: list[tuple[int, dict[str, Any] | None]] = []
+
+    for aid in unique_ids:
+        row = row_by_id.get(aid)
+        if row is None:
+            failed_count += 1
+            results.append({"asset_id": aid, "status": "failed", "exif_written": False, "error": "Asset not found"})
+            continue
+
+        lib_root = Path(str(row["root_path"])).resolve()
+        source_path = (lib_root / str(row["rel_path"])).resolve()
+        if not source_path.is_relative_to(lib_root):
+            failed_count += 1
+            results.append({"asset_id": aid, "status": "failed", "exif_written": False, "error": "Path escapes library root"})
+            continue
+
+        write_info: dict[str, Any] | None = None
+        if write_exif:
+            try:
+                write_info = writer(
+                    source_path,
+                    captured_dt=parsed_dt,
+                    raw_mode=raw_mode,
+                    sync_file_mtime=sync_file_mtime,
+                )
+            except Exception as exc:
+                failed_count += 1
+                results.append({"asset_id": aid, "status": "failed", "exif_written": False, "error": str(exc)})
+                continue
+        elif sync_file_mtime and source_path.is_file():
+            ts = parsed_dt.astimezone(UTC).timestamp()
+            with contextlib.suppress(OSError):
+                os.utime(source_path, (ts, ts))
+            st = source_path.stat()
+            write_info = {
+                "modified_in_place": True,
+                "file_size": int(st.st_size),
+                "mtime_ns": int(st.st_mtime_ns),
+                "sha256": None,
+            }
+
+        db_updates.append((aid, write_info))
+        updated_count += 1
+        if write_exif and write_info is not None:
+            exif_written_count += 1
+        results.append({"asset_id": aid, "status": "updated", "exif_written": bool(write_exif and write_info), "error": None})
+
+    if db_updates:
+        with db.write_tx() as wconn:
+            for aid, write_info in db_updates:
+                if write_info and write_info.get("modified_in_place"):
+                    if write_info.get("sha256"):
+                        wconn.execute(
+                            """
+                            UPDATE assets
+                            SET captured_at_utc = ?, captured_year = ?, captured_month = ?, captured_day = ?,
+                                file_size = ?, mtime_ns = ?, sha256 = ?,
+                                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                            WHERE id = ?
+                            """,
+                            (
+                                iso_utc,
+                                cap_year,
+                                cap_month,
+                                cap_day,
+                                int(write_info["file_size"]),
+                                int(write_info["mtime_ns"]),
+                                str(write_info["sha256"]),
+                                aid,
+                            ),
+                        )
+                    else:
+                        wconn.execute(
+                            """
+                            UPDATE assets
+                            SET captured_at_utc = ?, captured_year = ?, captured_month = ?, captured_day = ?,
+                                file_size = ?, mtime_ns = ?,
+                                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                            WHERE id = ?
+                            """,
+                            (
+                                iso_utc,
+                                cap_year,
+                                cap_month,
+                                cap_day,
+                                int(write_info["file_size"]),
+                                int(write_info["mtime_ns"]),
+                                aid,
+                            ),
+                        )
+                else:
+                    wconn.execute(
+                        """
+                        UPDATE assets
+                        SET captured_at_utc = ?, captured_year = ?, captured_month = ?, captured_day = ?,
+                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        WHERE id = ?
+                        """,
+                        (iso_utc, cap_year, cap_month, cap_day, aid),
+                    )
+                assets_q.sync_asset_search_doc(wconn, aid)
+
+    return {
+        "updated_count": updated_count,
+        "exif_written_count": exif_written_count,
+        "failed_count": failed_count,
+        "captured_at": iso_utc,
+        "results": results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Saved Named Places (Home, Work, Family, etc.) & Bulk Retroactive Relabeling
+# ---------------------------------------------------------------------------
+
+
+def list_saved_places(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return user-defined named places (e.g., Home) sorted with Home first."""
+    raw = settings_q.get_setting(conn, SAVED_PLACES_SETTING_KEY, "[]") or "[]"
+    try:
+        items = json.loads(raw)
+        if not isinstance(items, list):
+            return []
+    except json.JSONDecodeError:
+        return []
+    cleaned = [item for item in items if isinstance(item, dict) and item.get("name")]
+    cleaned.sort(key=lambda p: (0 if p.get("is_home") else 1, str(p.get("name", "")).lower()))
+    return cleaned
+
+
+def _save_saved_places(conn: sqlite3.Connection, places: list[dict[str, Any]]) -> None:
+    conn.execute(
+        """
+        INSERT INTO app_settings (key, value_json, updated_at)
+        VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value_json = excluded.value_json,
+            updated_at = excluded.updated_at
+        """,
+        (SAVED_PLACES_SETTING_KEY, json.dumps(places)),
+    )
+
+
+def match_saved_place(
+    conn: sqlite3.Connection,
+    lat: float,
+    lon: float,
+) -> dict[str, Any] | None:
+    """Return the closest Saved Place whose radius_m covers (lat, lon), or None."""
+    best: tuple[float, dict[str, Any]] | None = None
+    for place in list_saved_places(conn):
+        try:
+            plat = float(place["lat"])
+            plon = float(place["lon"])
+            radius_m = max(25.0, float(place.get("radius_m", 250.0)))
+        except (KeyError, TypeError, ValueError):
+            continue
+        dist_m = haversine_km(lat, lon, plat, plon) * 1000.0
+        if dist_m <= radius_m and (best is None or dist_m < best[0]):
+            best = (dist_m, place)
+    return best[1] if best is not None else None
+
+
+def upsert_saved_place(
+    db: Database,
+    *,
+    place_id: str | None,
+    name: str,
+    lat: float,
+    lon: float,
+    radius_m: float = 250.0,
+    address: str | None = None,
+    is_home: bool = False,
+    apply_to_existing: bool = True,
+    geonames_db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Create or update a Saved Place (e.g. Home) and optionally relabel matching existing photos."""
+    cleaned_name = name.strip()
+    if not cleaned_name:
+        raise ValueError("Place name is required")
+    safe_radius_m = max(25.0, min(10_000.0, float(radius_m)))
+    pid = (place_id or "").strip() or (
+        "home" if is_home else f"place-{int(time.time() * 1000)}"
+    )
+
+    rev = reverse_geocode_coords(lat, lon, geonames_db_path=geonames_db_path, allow_online=False)
+    display_path = (
+        _build_display_path(rev["country_name"], rev["admin1_name"], rev["city_name"], cleaned_name)
+        or cleaned_name
+    )
+
+    entry = {
+        "id": pid,
+        "name": cleaned_name,
+        "address": (address or "").strip() or None,
+        "lat": round(float(lat), 6),
+        "lon": round(float(lon), 6),
+        "radius_m": round(safe_radius_m, 1),
+        "is_home": bool(is_home),
+        "display_path": display_path,
+    }
+
+    relabeled_count = 0
+    with db.write_tx() as wconn:
+        existing = list_saved_places(wconn)
+        next_places: list[dict[str, Any]] = []
+        for item in existing:
+            if str(item.get("id")) == pid:
+                continue
+            if is_home and item.get("is_home"):
+                item = {**item, "is_home": False}
+            next_places.append(item)
+        next_places.append(entry)
+        next_places.sort(key=lambda p: (0 if p.get("is_home") else 1, str(p.get("name", "")).lower()))
+        _save_saved_places(wconn, next_places)
+
+        if apply_to_existing:
+            cos_lat = max(0.1, math.cos(math.radians(lat)))
+            dlat = (safe_radius_m / 1000.0) / 111.0
+            dlon = dlat / cos_lat
+            cand_rows = wconn.execute(
+                """
+                SELECT r.asset_id, r.min_lat AS lat, r.min_lon AS lon
+                FROM rtree_asset_gps r
+                JOIN assets a ON a.id = r.asset_id
+                WHERE a.status = 'active'
+                  AND r.min_lat BETWEEN ? AND ?
+                  AND r.min_lon BETWEEN ? AND ?
+                """,
+                (lat - dlat, lat + dlat, lon - dlon, lon + dlon),
+            ).fetchall()
+
+            matched_ids: list[int] = []
+            for cr in cand_rows:
+                if haversine_km(lat, lon, float(cr["lat"]), float(cr["lon"])) * 1000.0 <= safe_radius_m:
+                    matched_ids.append(int(cr["asset_id"]))
+
+            for aid in matched_ids:
+                wconn.execute(
+                    """
+                    INSERT INTO asset_locations (
+                        asset_id, geoname_id,
+                        country_code, country_name, admin1_name, admin2_name,
+                        city_name, neighborhood_or_landmark, display_path,
+                        resolved_lat, resolved_lon, distance_km,
+                        source, confidence, is_user_locked, updated_at
+                    )
+                    VALUES (
+                        ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?,
+                        ?, ?, 0.0,
+                        'user_override', 1.0, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    )
+                    ON CONFLICT(asset_id) DO UPDATE SET
+                        country_code = COALESCE(excluded.country_code, asset_locations.country_code),
+                        country_name = COALESCE(excluded.country_name, asset_locations.country_name),
+                        admin1_name = COALESCE(excluded.admin1_name, asset_locations.admin1_name),
+                        admin2_name = COALESCE(excluded.admin2_name, asset_locations.admin2_name),
+                        city_name = COALESCE(excluded.city_name, asset_locations.city_name),
+                        neighborhood_or_landmark = excluded.neighborhood_or_landmark,
+                        display_path = excluded.display_path,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        aid,
+                        rev["geoname_id"],
+                        rev["country_code"],
+                        rev["country_name"],
+                        rev["admin1_name"],
+                        rev["admin2_name"],
+                        rev["city_name"],
+                        cleaned_name,
+                        display_path,
+                        float(lat),
+                        float(lon),
+                    ),
+                )
+                assets_q.sync_asset_search_doc(wconn, aid)
+                relabeled_count += 1
+
+    return {
+        "place": entry,
+        "places": next_places,
+        "relabeled_count": relabeled_count,
+    }
+
+
+def delete_saved_place(db: Database, place_id: str) -> list[dict[str, Any]]:
+    """Remove a Saved Place by ID."""
+    with db.write_tx() as wconn:
+        remaining = [p for p in list_saved_places(wconn) if str(p.get("id")) != place_id]
+        _save_saved_places(wconn, remaining)
+        return remaining

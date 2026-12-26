@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Calendar,
   Camera,
   Check,
   ChevronLeft,
@@ -166,6 +167,7 @@ export interface LoupeViewProps {
     assets: AssetSummary[],
     init?: { lat?: number | null; lon?: number | null; placeName?: string | null },
   ) => void;
+  onEditDate?: (assets: AssetSummary[]) => void;
 }
 
 const GUIDED_LOOK_CHIPS = [
@@ -383,6 +385,7 @@ export function LoupeView({
   offlineMode = false,
   mapOnlineTiles = false,
   onSetLocation,
+  onEditDate,
 }: LoupeViewProps) {
   const handleOpenPerson = onOpenPerson ?? onViewPerson;
   const matchingDetail = detail && detail.id === summary.id ? detail : null;
@@ -4221,6 +4224,18 @@ export function LoupeView({
                     }
                     return <span>{formattedDate}</span>;
                   })()}
+                {onEditDate && (
+                  <button
+                    type="button"
+                    data-testid="inspector-edit-date-btn"
+                    onClick={() => onEditDate([asset])}
+                    title="Edit capture date & EXIF DateTimeOriginal"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-sans border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] mm-radius transition-colors"
+                  >
+                    <Calendar className="w-2.5 h-2.5" />
+                    <span>Edit Date</span>
+                  </button>
+                )}
               </div>
             </section>
 

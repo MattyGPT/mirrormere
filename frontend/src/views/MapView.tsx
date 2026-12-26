@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookmarkPlus,
+  Calendar,
   Camera,
   Check,
   Clock,
@@ -45,6 +46,7 @@ import type {
   MapClusterOut,
   MapClustersResponse,
 } from '../api/types';
+import { EditDateModal } from '../components/EditDateModal';
 import { GeoTagModal } from '../components/GeoTagModal';
 import {
   LeafletMapCanvas,
@@ -251,6 +253,7 @@ export function MapView({
     initialPlaceName?: string | null;
     recommendations?: GeoRecommendation[];
   } | null>(null);
+  const [dateModalAssets, setDateModalAssets] = useState<AssetSummary[] | null>(null);
 
   // Load trips list for route overlay selector
   useEffect(() => {
@@ -1423,6 +1426,19 @@ export function MapView({
                               <span className="text-xs font-semibold text-[var(--mm-fg)]">
                                 {g.capture_day}
                               </span>
+                              <button
+                                type="button"
+                                data-testid={`untagged-edit-date-${g.capture_day}`}
+                                title="Edit capture date for this group"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setDateModalAssets(buildGroupAssetSummaries(g));
+                                }}
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] rounded transition-colors"
+                              >
+                                <Calendar className="w-2.5 h-2.5" />
+                                <span>Fix Date</span>
+                              </button>
                               <span className="text-xs text-[var(--mm-accent)] font-medium truncate">
                                 {g.folder_name}
                               </span>
@@ -1725,6 +1741,21 @@ export function MapView({
             setClusterRefreshSeq((s) => s + 1);
             void loadUntaggedGroups(0, false);
             onAssetsGeoTagged?.(res);
+          }}
+        />
+      )}
+      {/* EditDateModal for fixing wrong/stripped capture dates on an untagged group */}
+      {dateModalAssets && (
+        <EditDateModal
+          open={true}
+          assets={dateModalAssets}
+          onClose={() => setDateModalAssets(null)}
+          onUpdated={(res) => {
+            setStudioToast(
+              `Updated date on ${res.updated_count} ${res.updated_count === 1 ? 'photo' : 'photos'} → ${res.captured_at.slice(0, 10)}` +
+                (res.exif_written_count > 0 ? ' (EXIF written)' : ''),
+            );
+            void loadUntaggedGroups(0, false);
           }}
         />
       )}

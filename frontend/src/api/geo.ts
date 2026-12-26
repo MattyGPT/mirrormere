@@ -285,3 +285,102 @@ export async function runCloudGeo(
     body: JSON.stringify({ asset_ids: assetIds, confirm }),
   });
 }
+
+export interface DateSuggestion {
+  captured_at: string;
+  label: string;
+  source: string;
+  count: number;
+}
+
+export interface DateSuggestionsResponse {
+  suggestions: DateSuggestion[];
+  folder_year: number | null;
+}
+
+export interface UpdateCaptureDateRequest {
+  asset_ids: number[];
+  captured_at: string;
+  write_exif?: boolean;
+  raw_mode?: RawExifMode;
+  sync_file_mtime?: boolean;
+}
+
+export interface UpdateCaptureDateResponse {
+  updated_count: number;
+  exif_written_count: number;
+  failed_count: number;
+  captured_at: string;
+  results: Array<{
+    asset_id: number;
+    status: 'updated' | 'failed';
+    exif_written: boolean;
+    error?: string | null;
+  }>;
+}
+
+export async function getDateSuggestions(assetIds: number[]): Promise<DateSuggestionsResponse> {
+  return geoRequest<DateSuggestionsResponse>('/api/geo/date-suggestions', {
+    method: 'POST',
+    body: JSON.stringify({ asset_ids: assetIds }),
+  });
+}
+
+export async function updateAssetsCaptureDate(
+  payload: UpdateCaptureDateRequest,
+): Promise<UpdateCaptureDateResponse> {
+  return geoRequest<UpdateCaptureDateResponse>('/api/geo/date', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface SavedPlace {
+  id: string;
+  name: string;
+  address: string | null;
+  lat: number;
+  lon: number;
+  radius_m: number;
+  is_home: boolean;
+  display_path: string;
+}
+
+export interface UpsertSavedPlaceRequest {
+  id?: string | null;
+  name: string;
+  address?: string | null;
+  lat: number;
+  lon: number;
+  radius_m?: number;
+  is_home?: boolean;
+  apply_to_existing?: boolean;
+}
+
+export interface UpsertSavedPlaceResponse {
+  place: SavedPlace;
+  items: SavedPlace[];
+  relabeled_count: number;
+}
+
+export async function getSavedPlaces(): Promise<SavedPlace[]> {
+  const res = await geoRequest<{ items: SavedPlace[] }>('/api/geo/saved-places');
+  return res.items ?? [];
+}
+
+export async function saveSavedPlace(
+  payload: UpsertSavedPlaceRequest,
+): Promise<UpsertSavedPlaceResponse> {
+  return geoRequest<UpsertSavedPlaceResponse>('/api/geo/saved-places', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteSavedPlace(placeId: string): Promise<SavedPlace[]> {
+  const res = await geoRequest<{ items: SavedPlace[] }>(
+    `/api/geo/saved-places/${encodeURIComponent(placeId)}`,
+    { method: 'DELETE' },
+  );
+  return res.items ?? [];
+}
