@@ -46,6 +46,8 @@ import app.mirrormere.android.data.model.ShareLinkOut
 import app.mirrormere.android.data.model.SuggestFoldersRequest
 import app.mirrormere.android.data.model.SuggestFoldersResponse
 import app.mirrormere.android.data.model.TimelineBucketsResponse
+import app.mirrormere.android.data.model.TrashAssetsRequest
+import app.mirrormere.android.data.model.TrashAssetsResponse
 import app.mirrormere.android.data.model.UntaggedGroupsResponse
 import app.mirrormere.android.data.model.UpdateCaptureDateRequest
 import app.mirrormere.android.data.model.UpdateCaptureDateResponse
@@ -231,6 +233,11 @@ interface MirrormereApi {
     suspend fun fileInboxAssets(
         @Body payload: FileAssetsRequest,
     ): FileAssetsResponse
+
+    @POST("api/inbox/trash")
+    suspend fun trashInboxAssets(
+        @Body payload: TrashAssetsRequest,
+    ): TrashAssetsResponse
 
     // --- Ask Mirrormere & Cloud Nano Banana AI ---
 

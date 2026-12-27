@@ -3,6 +3,7 @@ package app.mirrormere.android
 import app.mirrormere.android.data.api.ApiClientFactory
 import app.mirrormere.android.data.model.AskResponse
 import app.mirrormere.android.data.model.AssetListResponse
+import app.mirrormere.android.data.model.InboxOverviewResponse
 import app.mirrormere.android.data.model.MapClustersResponse
 import app.mirrormere.android.data.model.MobileCapabilities
 import app.mirrormere.android.data.model.SuggestFoldersResponse
@@ -89,9 +90,17 @@ class ApiModelsTest {
         assertTrue(ask.answer.contains("sunset"))
 
         val filing = ApiClientFactory.json.decodeFromString<SuggestFoldersResponse>(
-            """{"target_library_id":1,"suggestions":[{"asset_id":5,"suggested_folder":"2026/Christmas","confidence":0.92,"reason":"Date + family match"}]}"""
+            """{"target_library_id":1,"existing_folders":["2026/Christmas","2026/Winter"],"suggestions":[{"asset_id":5,"suggested_folder":"2026/Christmas","confidence":0.92,"reason":"Date + family match","alternatives":[{"folder":"2026/Winter","confidence":0.6,"reason":"Same month"}]}]}"""
         )
         assertEquals("2026/Christmas", filing.suggestions[0].suggestedFolder)
+        assertEquals(2, filing.existingFolders.size)
+        assertEquals("2026/Winter", filing.suggestions[0].alternatives[0].folder)
+
+        val inbox = ApiClientFactory.json.decodeFromString<InboxOverviewResponse>(
+            """{"main_libraries":[{"id":1,"name":"Main Photos","role":"main","asset_count":100000}],"total_items":2,"groups":[{"group_id":"g1","title":"Dec 26","date_label":"2026-12-26","location_label":"Pittsburgh","item_count":2,"items":[]}]}"""
+        )
+        assertEquals(1, inbox.mainLibraries[0].id)
+        assertEquals("Pittsburgh", inbox.groups[0].locationLabel)
     }
 
     @Test

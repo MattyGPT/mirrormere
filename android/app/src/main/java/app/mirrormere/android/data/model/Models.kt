@@ -408,6 +408,16 @@ data class OnThisDayResponse(
 // --- Inbox & Smart Folder Filing ---
 
 @Serializable
+data class InboxLibraryOut(
+    val id: Int,
+    val name: String = "",
+    @SerialName("root_path") val rootPath: String = "",
+    val role: String = "main",
+    @SerialName("asset_count") val assetCount: Int = 0,
+    @SerialName("indexed_count") val indexedCount: Int = 0,
+)
+
+@Serializable
 data class InboxItem(
     val asset: AssetSummary,
     @SerialName("library_id") val libraryId: Int = 1,
@@ -420,12 +430,15 @@ data class InboxEventGroup(
     @SerialName("group_id") val groupId: String,
     val title: String,
     @SerialName("date_label") val dateLabel: String = "",
+    @SerialName("location_label") val locationLabel: String? = null,
     @SerialName("item_count") val itemCount: Int = 0,
     val items: List<InboxItem> = emptyList(),
 )
 
 @Serializable
 data class InboxOverviewResponse(
+    @SerialName("inbox_libraries") val inboxLibraries: List<InboxLibraryOut> = emptyList(),
+    @SerialName("main_libraries") val mainLibraries: List<InboxLibraryOut> = emptyList(),
     @SerialName("total_items") val totalItems: Int = 0,
     val groups: List<InboxEventGroup> = emptyList(),
 )
@@ -433,6 +446,15 @@ data class InboxOverviewResponse(
 @Serializable
 data class SuggestFoldersRequest(
     @SerialName("asset_ids") val assetIds: List<Long>,
+    @SerialName("target_library_id") val targetLibraryId: Int? = null,
+)
+
+@Serializable
+data class FolderAlternativeOut(
+    val folder: String,
+    @SerialName("is_new_folder") val isNewFolder: Boolean = false,
+    val confidence: Double = 0.0,
+    val reason: String = "",
 )
 
 @Serializable
@@ -442,11 +464,13 @@ data class FolderSuggestionOut(
     @SerialName("is_new_folder") val isNewFolder: Boolean = false,
     val confidence: Double = 0.0,
     val reason: String = "",
+    val alternatives: List<FolderAlternativeOut> = emptyList(),
 )
 
 @Serializable
 data class SuggestFoldersResponse(
     @SerialName("target_library_id") val targetLibraryId: Int,
+    @SerialName("existing_folders") val existingFolders: List<String> = emptyList(),
     val suggestions: List<FolderSuggestionOut> = emptyList(),
 )
 
@@ -466,6 +490,18 @@ data class FileAssetsRequest(
 @Serializable
 data class FileAssetsResponse(
     @SerialName("moved_count") val movedCount: Int = 0,
+    @SerialName("failed_count") val failedCount: Int = 0,
+)
+
+@Serializable
+data class TrashAssetsRequest(
+    @SerialName("asset_ids") val assetIds: List<Long>,
+    val confirm: Boolean = true,
+)
+
+@Serializable
+data class TrashAssetsResponse(
+    @SerialName("trashed_count") val trashedCount: Int = 0,
     @SerialName("failed_count") val failedCount: Int = 0,
 )
 

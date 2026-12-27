@@ -41,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -170,12 +171,12 @@ private fun MirrormereRoot(
     sharedUris: List<Uri>,
     onConsumedSharedUris: () -> Unit,
 ) {
-    var connected by remember { mutableStateOf(app.prefs.isConnected) }
-    var activeTab by remember { mutableStateOf(BottomTab.TIMELINE) }
+    var connected by rememberSaveable { mutableStateOf(app.prefs.isConnected) }
+    var activeTab by rememberSaveable { mutableStateOf(BottomTab.TIMELINE) }
     var readOnly by remember { mutableStateOf(false) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var loupeSession by remember { mutableStateOf<Pair<List<AssetSummary>, Int>?>(null) }
-    var askOpen by remember { mutableStateOf(false) }
+    var askOpen by rememberSaveable { mutableStateOf(false) }
 
     if (connected && !biometricUnlocked) {
         Box(
