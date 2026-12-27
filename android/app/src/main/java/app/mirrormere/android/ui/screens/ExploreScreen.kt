@@ -1,6 +1,7 @@
 package app.mirrormere.android.ui.screens
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -90,6 +91,10 @@ fun ExploreScreen(
     var gpsSheetGroup by remember { mutableStateOf<UntaggedGroup?>(null) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    BackHandler(enabled = selectedPerson != null) {
+        selectedPerson = null
+    }
 
     suspend fun loadPeople() {
         loading = true

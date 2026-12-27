@@ -352,13 +352,14 @@ class LocalhostSecurityMiddleware:
             return
 
         # 5. Mutating request checks: Sec-Fetch-Site, Origin, and CSRF token
-        #    Bearer-authenticated native/CLI API clients are immune to browser CSRF and bypass CSRF header checks.
+        #    Per-device API bearer tokens (`mmt_*`, auth_method == 'bearer_token') are immune to browser CSRF;
+        #    legacy static `--bearer-token` keeps CSRF enforcement for existing companion web clients.
         if method in MUTATING_METHODS and not is_public_share:
             if auth_method is None and headers.get(b"authorization"):
                 auth_method = self._authenticate_request(headers, scope)
-            is_bearer_client = auth_method in ("bearer_token", "static_bearer")
+            is_device_api_token = auth_method == "bearer_token"
 
-            if not is_bearer_client:
+            if not is_device_api_token:
                 sec_fetch_site = headers.get(b"sec-fetch-site")
                 if sec_fetch_site is not None:
                     sfs_val = sec_fetch_site.decode("latin-1").strip().lower()

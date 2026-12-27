@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,8 +22,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -123,6 +126,11 @@ fun LoupeScreen(
     var showGpsSheet by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var busyAction by remember { mutableStateOf(false) }
+
+    // Support Android system Back button & edge-swipe gesture to exit Loupe cleanly
+    BackHandler(enabled = !showInfoSheet && !showGpsSheet && !confirmDelete) {
+        onClose()
+    }
 
     LaunchedEffect(currentSummary?.id) {
         if (currentSummary != null) {
@@ -244,14 +252,15 @@ fun LoupeScreen(
             }
         }
 
-        // Top Overlay Bar
+        // Top Overlay Bar (respects Android 15 edge-to-edge status bar inset)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.65f))
+                .background(Color.Black.copy(alpha = 0.72f))
+                .statusBarsPadding()
                 .padding(horizontal = 6.dp, vertical = 6.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
@@ -297,13 +306,14 @@ fun LoupeScreen(
             }
         }
 
-        // Bottom Controls: Stars, Pick/Reject, Share Link, AI Studio, Trash
+        // Bottom Controls: Stars, Pick/Reject, Share Link, AI Studio, Trash (respects nav bar inset)
         if (currentSummary != null) {
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.78f))
+                    .background(Color.Black.copy(alpha = 0.80f))
+                    .navigationBarsPadding()
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
                 Row(
