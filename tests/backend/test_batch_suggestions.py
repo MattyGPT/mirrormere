@@ -250,3 +250,209 @@ def test_batch_confirm_selected_reject_selected_reject_all_and_undo(tmp_path: Pa
             assert final_detail["face_count"] == 1
     finally:
         db.close()
+
+
+def test_confirm_all_global_suggestions_entity_scoping_and_undo(tmp_path: Path) -> None:
+    """Global Approve All Suggestions confirms across active people/pets, respects entity_type, and undoes atomically."""
+    db, cfg = _make_env(tmp_path)
+    try:
+        base_alex = _unit_vec(10)
+        base_evie = _unit_vec(20)
+        base_milo = _unit_vec(30)
+        base_hidden = _unit_vec(40)
+
+        with db.write_tx() as wconn:
+            lib = libs_q.create_library(
+                wconn, LibraryCreate(name="Main", root_path=str(tmp_path / "photos"))
+            )
+
+            # Seed Alex (person), Evie (person), Milo (pet), and HiddenGuy (is_hidden=1)
+            alex_seed = _insert_face(wconn, _insert_asset(wconn, lib.id, "alex_seed.jpg"), base_alex)
+            alex_id = int(faces_q.assign_face(wconn, alex_seed, new_person_name="Alex")["face"].person_id)
+
+            evie_seed = _insert_face(wconn, _insert_asset(wconn, lib.id, "evie_seed.jpg"), base_evie)
+            evie_id = int(faces_q.assign_face(wconn, evie_seed, new_person_name="Evie")["face"].person_id)
+
+            milo_seed = faces_q.upsert_face_detection(
+                wconn,
+                asset_id=_insert_asset(wconn, lib.id, "milo_seed.jpg"),
+                bbox_x=0.2,
+                bbox_y=0.2,
+                bbox_w=0.25,
+                bbox_h=0.25,
+                landmarks_5pt=[[0.25, 0.25], [0.35, 0.25], [0.30, 0.32], [0.26, 0.40], [0.34, 0.40]],
+                det_score=0.95,
+                quality_score=0.9,
+                embedding_f32=base_milo.tobytes(),
+                entity_type="pet",
+            )
+            milo_id = int(
+                faces_q.assign_face(
+                    wconn, milo_seed, new_person_name="Milo", entity_type="pet"
+                )["face"].person_id
+            )
+
+            hidden_seed = _insert_face(
+                wconn, _insert_asset(wconn, lib.id, "hidden_seed.jpg"), base_hidden
+            )
+            hidden_id = int(
+                faces_q.assign_face(wconn, hidden_seed, new_person_name="HiddenGuy")["face"].person_id
+            )
+            wconn.execute("UPDATE people SET is_hidden = 1 WHERE id = ?", (hidden_id,))
+
+            def _add_suggestions(
+                person_id: int,
+                prefix: str,
+                base_vec: np.ndarray,
+                count: int,
+                *,
+                entity_type: str = "person",
+            ) -> list[int]:
+                fids: list[int] = []
+                for idx in range(count):
+                    aid = _insert_asset(wconn, lib.id, f"{prefix}_{idx}.jpg")
+                    fid = faces_q.upsert_face_detection(
+                        wconn,
+                        asset_id=aid,
+                        bbox_x=0.2,
+                        bbox_y=0.2,
+                        bbox_w=0.2,
+                        bbox_h=0.25,
+                        landmarks_5pt=[
+                            [0.25, 0.25],
+                            [0.35, 0.25],
+                            [0.30, 0.32],
+                            [0.26, 0.40],
+                            [0.34, 0.40],
+                        ],
+                        det_score=0.94,
+                        quality_score=0.88,
+                        embedding_f32=_unit_vec(500 + person_id * 10 + idx, 0.04, base_vec).tobytes(),
+                        entity_type=entity_type,
+                    )
+                    wconn.execute(
+                        """
+                        UPDATE face_detections
+                        SET assignment_state = 'auto_suggested',
+                            suggested_person_id = ?,
+                            suggestion_confidence = ?
+                        WHERE id = ?
+                        """,
+                        (person_id, 0.80 - idx * 0.02, fid),
+                    )
+                    faces_q._sync_vec_face_row(wconn, fid)
+                    fids.append(fid)
+                return fids
+
+            alex_sugs = _add_suggestions(alex_id, "alex_sug", base_alex, 3)
+            evie_sugs = _add_suggestions(evie_id, "evie_sug", base_evie, 2)
+            milo_sugs = _add_suggestions(milo_id, "milo_sug", base_milo, 2, entity_type="pet")
+            hidden_sugs = _add_suggestions(hidden_id, "hidden_sug", base_hidden, 1)
+
+        app = create_app(db=db, config=cfg)
+        with TestClient(app) as client:
+            headers = _csrf_headers(client)
+
+            # 1. Confirm only pet suggestions -> touches Milo, leaves Alex & Evie pending
+            pet_resp = client.post(
+                "/api/people/suggestions/confirm-all",
+                json={"entity_type": "pet"},
+                headers=headers,
+            )
+            assert pet_resp.status_code == 200
+            pet_body = pet_resp.json()
+            assert pet_body["confirmed_count"] == 2
+            assert pet_body["affected_people_count"] == 1
+            assert pet_body["affected_person_ids"] == [milo_id]
+            assert pet_body["batch_uuid"]
+            assert len(pet_body["updated_people"]) == 1
+            assert pet_body["updated_people"][0]["id"] == milo_id
+            assert pet_body["updated_people"][0]["face_count"] == 3
+            assert pet_body["updated_people"][0]["suggestion_count"] == 0
+
+            # Alex & Evie still have pending suggestions
+            assert client.get(f"/api/people/{alex_id}").json()["suggestion_count"] == 3
+            assert client.get(f"/api/people/{evie_id}").json()["suggestion_count"] == 2
+
+            # Undo pet-only approval -> restores Milo's 2 suggestions
+            undo_pet = client.post("/api/people/undo", json={}, headers=headers)
+            assert undo_pet.status_code == 200
+            assert undo_pet.json()["action_type"] == "confirm_all_suggestions"
+            assert undo_pet.json()["affected_faces"] == 2
+            assert undo_pet.json()["affected_people"] == 1
+            assert client.get(f"/api/people/{milo_id}").json()["suggestion_count"] == 2
+
+            # 2. Confirm ALL suggestions across active people & pets (excludes HiddenGuy)
+            all_resp = client.post(
+                "/api/people/suggestions/confirm-all",
+                json={},
+                headers=headers,
+            )
+            assert all_resp.status_code == 200
+            all_body = all_resp.json()
+            assert all_body["confirmed_count"] == 7
+            assert all_body["affected_people_count"] == 3
+            assert sorted(all_body["affected_person_ids"]) == sorted([alex_id, evie_id, milo_id])
+            assert all_body["batch_uuid"]
+            by_id = {p["id"]: p for p in all_body["updated_people"]}
+            assert by_id[alex_id]["face_count"] == 4
+            assert by_id[alex_id]["suggestion_count"] == 0
+            assert by_id[evie_id]["face_count"] == 3
+            assert by_id[evie_id]["suggestion_count"] == 0
+            assert by_id[milo_id]["face_count"] == 3
+            assert by_id[milo_id]["suggestion_count"] == 0
+
+            # Hidden person's suggestion remains untouched, and vec_face_embeddings synced for confirmed faces
+            with db.read_conn() as rconn:
+                hidden_row = rconn.execute(
+                    "SELECT assignment_state, suggested_person_id FROM face_detections WHERE id = ?",
+                    (hidden_sugs[0],),
+                ).fetchone()
+                assert hidden_row["assignment_state"] == "auto_suggested"
+                assert int(hidden_row["suggested_person_id"]) == hidden_id
+
+                for fid, expected_pid in [
+                    (alex_sugs[0], alex_id),
+                    (evie_sugs[0], evie_id),
+                    (milo_sugs[0], milo_id),
+                ]:
+                    vec_row = rconn.execute(
+                        "SELECT person_id, assignment_state FROM vec_face_embeddings WHERE face_id = ?",
+                        (fid,),
+                    ).fetchone()
+                    assert int(vec_row["person_id"]) == expected_pid
+                    assert vec_row["assignment_state"] == "user_confirmed"
+
+            # 3. Calling again is a clean no-op with no audit entry
+            noop_resp = client.post(
+                "/api/people/suggestions/confirm-all",
+                json={"entity_type": "all"},
+                headers=headers,
+            )
+            assert noop_resp.status_code == 200
+            assert noop_resp.json()["confirmed_count"] == 0
+            assert noop_resp.json()["affected_people_count"] == 0
+            assert noop_resp.json()["batch_uuid"] is None
+            assert noop_resp.json()["updated_people"] == []
+
+            # 4. Single Undo reverts the entire 7-face, 3-person batch bit-for-bit
+            undo_all = client.post("/api/people/undo", json={}, headers=headers)
+            assert undo_all.status_code == 200
+            assert undo_all.json()["action_type"] == "confirm_all_suggestions"
+            assert undo_all.json()["affected_faces"] == 7
+            assert undo_all.json()["affected_people"] == 3
+
+            assert client.get(f"/api/people/{alex_id}").json()["suggestion_count"] == 3
+            assert client.get(f"/api/people/{evie_id}").json()["suggestion_count"] == 2
+            assert client.get(f"/api/people/{milo_id}").json()["suggestion_count"] == 2
+
+            with db.read_conn() as rconn:
+                for fid in [*alex_sugs, *evie_sugs, *milo_sugs]:
+                    vec_row = rconn.execute(
+                        "SELECT person_id, assignment_state FROM vec_face_embeddings WHERE face_id = ?",
+                        (fid,),
+                    ).fetchone()
+                    assert int(vec_row["person_id"]) == 0
+                    assert vec_row["assignment_state"] == "auto_suggested"
+    finally:
+        db.close()

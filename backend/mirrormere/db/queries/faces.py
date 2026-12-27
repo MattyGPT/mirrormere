@@ -538,6 +538,81 @@ def _get_person_summary_row(conn: sqlite3.Connection, person_id: int) -> PersonS
     )
 
 
+def _get_person_summary_rows(
+    conn: sqlite3.Connection,
+    person_ids: Sequence[int],
+) -> list[PersonSummaryOut]:
+    """Fetch PersonSummaryOut rows for multiple person IDs in chunked batched queries."""
+    uniq = sorted({int(pid) for pid in person_ids})
+    if not uniq:
+        return []
+    summaries: list[PersonSummaryOut] = []
+    for chunk in _chunked(uniq):
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            WITH face_stats AS (
+                SELECT
+                    fd.person_id,
+                    COUNT(*) AS face_count,
+                    COUNT(DISTINCT CASE WHEN a.status = 'active' THEN fd.asset_id END) AS asset_count
+                FROM face_detections fd
+                JOIN assets a ON a.id = fd.asset_id
+                WHERE fd.person_id IN ({ph})
+                  AND fd.assignment_state IN ('auto_assigned', 'user_confirmed')
+                GROUP BY fd.person_id
+            ),
+            sug_stats AS (
+                SELECT
+                    suggested_person_id AS person_id,
+                    COUNT(*) AS suggestion_count
+                FROM face_detections
+                WHERE suggested_person_id IN ({ph})
+                  AND assignment_state = 'auto_suggested'
+                GROUP BY suggested_person_id
+            )
+            SELECT
+                p.id,
+                p.display_name,
+                p.entity_type,
+                p.cover_face_id,
+                p.is_favorite,
+                p.created_at,
+                COALESCE(fs.face_count, 0) AS face_count,
+                COALESCE(fs.asset_count, 0) AS asset_count,
+                COALESCE(ss.suggestion_count, 0) AS suggestion_count
+            FROM people p
+            LEFT JOIN face_stats fs ON fs.person_id = p.id
+            LEFT JOIN sug_stats ss ON ss.person_id = p.id
+            WHERE p.id IN ({ph})
+            ORDER BY p.is_favorite DESC, (p.confirmed_face_count + p.auto_face_count) DESC, p.sort_name ASC, p.id ASC
+            """,
+            [*chunk, *chunk, *chunk],
+        ).fetchall()
+        for r in rows:
+            cover_id = int(r["cover_face_id"]) if r["cover_face_id"] is not None else None
+            et: EntityType = (
+                r["entity_type"]
+                if r["entity_type"] in _VALID_ENTITY_TYPES
+                else "person"
+            )
+            summaries.append(
+                PersonSummaryOut(
+                    id=int(r["id"]),
+                    name=str(r["display_name"]),
+                    entity_type=et,
+                    face_count=int(r["face_count"]),
+                    asset_count=int(r["asset_count"]),
+                    suggestion_count=int(r["suggestion_count"]),
+                    cover_face_id=cover_id,
+                    cover_crop_url=f"/media/face/{cover_id}" if cover_id is not None else None,
+                    is_favorite=bool(r["is_favorite"]),
+                    created_at=str(r["created_at"]),
+                )
+            )
+    return summaries
+
+
 def _refresh_person_counts(conn: sqlite3.Connection, person_id: int) -> None:
     row = conn.execute(
         """
@@ -2816,6 +2891,118 @@ def confirm_all_person_suggestions(
         face_ids=None,
         sync_search_threshold=sync_search_threshold,
     )
+
+
+def confirm_all_suggestions(
+    conn: sqlite3.Connection,
+    *,
+    entity_type: EntityType | None = None,
+    sync_search_threshold: int | None = None,
+) -> dict[str, Any]:
+    """Confirm all pending auto_suggested faces across active people/pets in one atomic undoable batch."""
+    et_filter = _validate_entity_type(entity_type) if entity_type is not None else None
+    filter_sql = "AND p.entity_type = ?" if et_filter is not None else ""
+    params: tuple[Any, ...] = (et_filter,) if et_filter is not None else ()
+
+    rows = conn.execute(
+        f"""
+        SELECT fd.id, fd.asset_id, fd.suggested_person_id
+        FROM face_detections fd
+        JOIN people p ON p.id = fd.suggested_person_id
+        WHERE fd.assignment_state = 'auto_suggested'
+          AND fd.suggested_person_id IS NOT NULL
+          AND p.is_hidden = 0
+          AND p.merged_into_person_id IS NULL
+          {filter_sql}
+        ORDER BY fd.id ASC
+        """,
+        params,
+    ).fetchall()
+
+    if not rows:
+        return {
+            "confirmed_count": 0,
+            "affected_people_count": 0,
+            "affected_person_ids": [],
+            "batch_uuid": None,
+            "updated_people": [],
+            "changed_asset_ids": [],
+            "deferred_search_asset_ids": [],
+        }
+
+    matched_face_ids = [int(r["id"]) for r in rows]
+    asset_ids = {int(r["asset_id"]) for r in rows}
+    faces_by_person: dict[int, list[int]] = {}
+    for r in rows:
+        pid = int(r["suggested_person_id"])
+        faces_by_person.setdefault(pid, []).append(int(r["id"]))
+    affected_person_ids = sorted(faces_by_person.keys())
+
+    snapshot = {
+        "faces": _snapshot_faces(conn, matched_face_ids),
+        "people": _snapshot_people(conn, affected_person_ids),
+        "created_person_ids": [],
+        "clusters": [],
+        "added_negative_constraints": [],
+        "removed_negative_constraints": [],
+    }
+
+    for chunk in _chunked(matched_face_ids):
+        ph = ",".join("?" for _ in chunk)
+        conn.execute(
+            f"""
+            UPDATE face_detections
+            SET person_id = suggested_person_id,
+                assignment_state = 'user_confirmed',
+                assignment_confidence = 1.0,
+                suggested_person_id = NULL,
+                suggestion_confidence = NULL,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id IN ({ph})
+            """,
+            chunk,
+        )
+
+    for pid, fids in faces_by_person.items():
+        _bulk_update_vec_faces_uniform(
+            conn,
+            fids,
+            person_id=pid,
+            assignment_state="user_confirmed",
+        )
+
+    for pid in affected_person_ids:
+        rebuild_person_prototypes(conn, pid)
+
+    changed_asset_ids, deferred_search_asset_ids = _sync_or_defer_assets_search_docs(
+        conn, asset_ids, sync_search_threshold
+    )
+
+    batch_uuid = uuid.uuid4().hex
+    _record_audit_snapshot(
+        conn,
+        batch_uuid=batch_uuid,
+        db_action="confirm_face",
+        action_type="confirm_all_suggestions",
+        snapshot=snapshot,
+        after_summary={
+            "confirmed_count": len(matched_face_ids),
+            "affected_people_count": len(affected_person_ids),
+            "entity_type": et_filter or "all",
+        },
+        target_person_id=None,
+    )
+
+    updated_people = _get_person_summary_rows(conn, affected_person_ids)
+    return {
+        "confirmed_count": len(matched_face_ids),
+        "affected_people_count": len(affected_person_ids),
+        "affected_person_ids": affected_person_ids,
+        "batch_uuid": batch_uuid,
+        "updated_people": updated_people,
+        "changed_asset_ids": changed_asset_ids,
+        "deferred_search_asset_ids": deferred_search_asset_ids,
+    }
 
 
 def reject_person_suggestions(

@@ -20,6 +20,7 @@ from mirrormere.models import (
     ClusterIgnoreRequest,
     ClusterNameRequest,
     ClusterUnignoreRequest,
+    ConfirmAllSuggestionsRequest,
     FaceAssignRequest,
     FaceDetectionOut,
     FacePinRequest,
@@ -231,6 +232,51 @@ def undo_face_action_endpoint(
         affected_faces=result.affected_faces,
         affected_people=result.affected_people,
     )
+
+
+@router.post("/api/people/suggestions/confirm-all")
+def confirm_all_suggestions_endpoint(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    body: ConfirmAllSuggestionsRequest | None = None,
+) -> dict[str, Any]:
+    """Confirm all pending face suggestions across all active people/pets in one undoable batch."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+    requested_entity_type = body.entity_type if body is not None else "all"
+    resolved_entity_type = None if requested_entity_type == "all" else requested_entity_type
+    changed: list[int] = []
+    deferred: list[int] = []
+    try:
+        with db.write_tx() as conn:
+            result = faces_q.confirm_all_suggestions(
+                conn,
+                entity_type=resolved_entity_type,
+                sync_search_threshold=_INLINE_SEARCH_SYNC_LIMIT,
+            )
+            changed = _enqueue_text_embeds(conn, result.get("changed_asset_ids", []))
+            deferred = list(result.get("deferred_search_asset_ids", []))
+    except ValueError as exc:
+        _raise_for_value_error(exc)
+
+    if result["confirmed_count"] > 0:
+        _post_face_mutation(
+            db,
+            hub,
+            background_tasks,
+            action="confirm_all_suggestions",
+            person_id=None,
+            changed_asset_ids=changed,
+            deferred_asset_ids=deferred,
+        )
+    updated_people: list[PersonSummaryOut] = result.get("updated_people", [])
+    return {
+        "confirmed_count": result["confirmed_count"],
+        "affected_people_count": result["affected_people_count"],
+        "affected_person_ids": result["affected_person_ids"],
+        "batch_uuid": result["batch_uuid"],
+        "updated_people": [p.model_dump() for p in updated_people],
+    }
 
 
 def _enqueue_recluster_job(db: Database) -> tuple[int, bool]:

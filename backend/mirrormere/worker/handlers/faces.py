@@ -18,12 +18,13 @@ from typing import Any, Protocol
 import cv2
 import httpx
 import numpy as np
+import pyvips
+from PIL import Image, ImageOps
+
 try:
     import onnxruntime as ort
 except ImportError:  # pragma: no cover - optional in lightweight read-only standby container
     ort = None  # type: ignore[assignment]
-import pyvips
-from PIL import Image, ImageOps
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database, is_sqlite_lock_error

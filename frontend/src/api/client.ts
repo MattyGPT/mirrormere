@@ -32,6 +32,7 @@ import type {
   CollectionListResponse,
   CollectionOut,
   CollectionUpdateRequest,
+  ConfirmAllGlobalSuggestionsResponse,
   ConfirmAllSuggestionsResponse,
   DarkroomBriefingResponse,
   DeadLetterBulkActionResponse,
@@ -732,6 +733,15 @@ export const apiClient = {
         body: JSON.stringify(payload),
       },
     );
+  },
+
+  async confirmAllSuggestions(
+    entityType: EntityTypeFilter = 'all',
+  ): Promise<ConfirmAllGlobalSuggestionsResponse> {
+    return request<ConfirmAllGlobalSuggestionsResponse>('/api/people/suggestions/confirm-all', {
+      method: 'POST',
+      body: JSON.stringify({ entity_type: entityType }),
+    });
   },
 
   async confirmAllPersonSuggestions(personId: number): Promise<ConfirmAllSuggestionsResponse> {

@@ -259,4 +259,85 @@ describe('Review Suggestions Multi-Row Grid & Batch Selection/Actions', () => {
       expect(screen.getByTestId('suggestion-face-2000')).toBeInTheDocument();
     });
   });
+
+  it('approves all face suggestions from People overview with inline confirmation, undo toast, and rollback on error', async () => {
+    const personMatt: PersonSummaryOut = {
+      id: 2,
+      name: 'Matt',
+      entity_type: 'person',
+      face_count: 20,
+      asset_count: 18,
+      suggestion_count: 12,
+      cover_face_id: 502,
+      cover_crop_url: '/media/face/502',
+      is_favorite: false,
+      created_at: '2026-12-18T14:00:00Z',
+    };
+
+    vi.spyOn(apiClient, 'getPeople').mockResolvedValue({
+      people: [PERSON_EVIE, personMatt],
+      clusters: [],
+      latest_undo_batch_uuid: null,
+      stats: {
+        total_faces: 87,
+        assigned_faces: 30,
+        suggested_faces: 57,
+        unnamed_clusters: 0,
+        named_people: 2,
+      },
+    });
+
+    const confirmAllGlobalSpy = vi
+      .spyOn(apiClient, 'confirmAllSuggestions')
+      .mockRejectedValueOnce(new Error('503 Busy'))
+      .mockResolvedValueOnce({
+        confirmed_count: 57,
+        affected_people_count: 2,
+        affected_person_ids: [1, 2],
+        batch_uuid: 'batch-global-57',
+        updated_people: [
+          { ...PERSON_EVIE, face_count: 55, asset_count: 50, suggestion_count: 0 },
+          { ...personMatt, face_count: 32, asset_count: 29, suggestion_count: 0 },
+        ],
+      });
+
+    render(<PeopleView onOpenLoupeWithAssets={vi.fn()} />);
+
+    const headerBtn = await screen.findByTestId('approve-all-suggestions-btn');
+    expect(headerBtn).toHaveTextContent('Approve All Suggestions (57)');
+
+    // Clicking opens inline two-step confirmation banner; Cancel dismisses without API call
+    fireEvent.click(headerBtn);
+    const confirmBanner = screen.getByTestId('approve-all-suggestions-confirm');
+    expect(confirmBanner).toHaveTextContent('57 pending face suggestions across 2 people');
+    fireEvent.click(screen.getByTestId('cancel-approve-all-suggestions-btn'));
+    expect(screen.queryByTestId('approve-all-suggestions-confirm')).not.toBeInTheDocument();
+    expect(confirmAllGlobalSpy).not.toHaveBeenCalled();
+
+    // First attempt fails -> rolls back cleanly and shows error toast
+    fireEvent.click(screen.getByTestId('approve-all-suggestions-btn'));
+    fireEvent.click(screen.getByTestId('confirm-approve-all-suggestions-btn'));
+
+    expect(await screen.findByTestId('people-toast')).toHaveTextContent(
+      'Failed to approve all suggestions: 503 Busy',
+    );
+    expect(screen.getByTestId('approve-all-suggestions-btn')).toHaveTextContent(
+      'Approve All Suggestions (57)',
+    );
+
+    // Second attempt succeeds -> clears suggestions, updates counts, exposes Undo
+    fireEvent.click(screen.getByTestId('approve-all-suggestions-btn'));
+    fireEvent.click(screen.getByTestId('confirm-approve-all-suggestions-btn'));
+
+    await waitFor(() => {
+      expect(confirmAllGlobalSpy).toHaveBeenLastCalledWith('all');
+      expect(screen.queryByTestId('approve-all-suggestions-btn')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('people-toast')).toHaveTextContent(
+      'Approved 57 suggestions across 2 people (Ctrl+Z to undo)',
+    );
+    expect(screen.getByText('Undo (Ctrl+Z)')).toBeInTheDocument();
+    expect(screen.getByText('50 photos')).toBeInTheDocument();
+    expect(screen.getByText('29 photos')).toBeInTheDocument();
+  });
 });

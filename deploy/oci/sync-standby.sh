@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Safe incremental sync of Mirrormere catalog.db + WebP proxies to OCI Standby.
-# NEVER syncs original photo folders (/home/mgarland/photos).
+# NEVER syncs original photo folders ($HOME/photos).
 # Safe to run while Mirrormere is live (uses SQLite online `.backup` snapshot).
 # ==============================================================================
 set -euo pipefail

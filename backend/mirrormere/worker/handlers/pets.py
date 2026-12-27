@@ -14,11 +14,12 @@ from typing import Any, Protocol
 
 import cv2
 import numpy as np
+from PIL import Image
+
 try:
     import onnxruntime as ort
 except ImportError:  # pragma: no cover - optional in lightweight read-only standby container
     ort = None  # type: ignore[assignment]
-from PIL import Image
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
