@@ -43,6 +43,8 @@ export interface BootstrapResponse {
   settings_version: number;
   libraries: Library[];
   offline_mode: boolean;
+  is_remote?: boolean;
+  read_only?: boolean;
 }
 
 export interface AssetSummary {

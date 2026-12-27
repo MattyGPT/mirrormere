@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Columns2, Loader2, Sparkles, X } from 'lucide-react';
-import { apiClient } from './api/client';
+import { AlertTriangle, CheckCircle2, Columns2, Loader2, Lock, Sparkles, X } from 'lucide-react';
+import { type AuthStatusResponse, getAuthStatus, logoutSession } from './api/auth';
+import { apiClient, CSRF_HEADER, getCsrfToken } from './api/client';
 import { MirrormereEventBus } from './api/events';
 import type {
   AssetDetail,
@@ -20,6 +21,7 @@ import type {
   TimelineBucket,
 } from './api/types';
 import { AskDrawer } from './components/AskDrawer';
+import { AuthGate } from './components/AuthGate';
 import { BestShotReviewModal } from './components/BestShotReviewModal';
 import {
   type CloudApprovalLaunch,
@@ -215,7 +217,15 @@ function MirrormereShell() {
   const [loupeIndex, setLoupeIndex] = useState<number | null>(null);
   const [loupeDetail, setLoupeDetail] = useState<AssetDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(
+    () => (typeof window !== 'undefined' ? window.innerWidth >= 900 : true),
+  );
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authGateActive, setAuthGateActive] = useState(false);
+  const [authRefreshSeq, setAuthRefreshSeq] = useState(0);
+  const [isRemoteMode, setIsRemoteMode] = useState(false);
+  const [readOnlyMode, setReadOnlyMode] = useState(false);
+  const mobileUploadInputRef = useRef<HTMLInputElement | null>(null);
   const [facesOverlayOpen, setFacesOverlayOpen] = useState(false);
   const [facesZoomToggleSeq, setFacesZoomToggleSeq] = useState(0);
   const [similarTargetAsset, setSimilarTargetAsset] = useState<AssetSummary | null>(null);
@@ -441,25 +451,43 @@ function MirrormereShell() {
     collapseBursts,
   ]);
 
-  // Initial Bootstrap
+  // Initial Auth Check + Bootstrap
   useEffect(() => {
     let cancelled = false;
     setBootstrapping(true);
-    apiClient
-      .getBootstrap()
-      .then((boot) => {
+
+    (async () => {
+      try {
+        const st = await getAuthStatus();
+        if (cancelled) return;
+        setAuthStatus(st);
+        setIsRemoteMode(Boolean(st.is_remote));
+        setReadOnlyMode(Boolean(st.read_only));
+        if (st.is_remote && !st.authenticated) {
+          setAuthGateActive(true);
+          setBootstrapping(false);
+          return;
+        }
+        setAuthGateActive(false);
+      } catch {
+        // Older mocked test environments may not stub /api/auth/status; proceed to bootstrap
+        if (!cancelled) setAuthGateActive(false);
+      }
+
+      try {
+        const boot = await apiClient.getBootstrap();
         if (cancelled) return;
         if (boot.theme) setServerTheme(boot.theme);
         setLibraries(boot.libraries ?? []);
         setOfflineMode(Boolean(boot.offline_mode));
+        if (typeof boot.is_remote === 'boolean') setIsRemoteMode(boot.is_remote);
+        if (typeof boot.read_only === 'boolean') setReadOnlyMode(boot.read_only);
         setBootstrapError(null);
-      })
-      .catch((err) => {
+      } catch (err) {
         if (!cancelled) {
           setBootstrapError(String(err));
         }
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) {
           setBootstrapping(false);
           void refreshPipeline();
@@ -505,12 +533,77 @@ function MirrormereShell() {
             })
             .catch(() => {});
         }
-      });
+      }
+    })();
 
     return () => {
       cancelled = true;
     };
-  }, [setServerTheme, refreshPipeline, refreshManualCollections, refreshPeopleList]);
+  }, [authRefreshSeq, setServerTheme, refreshPipeline, refreshManualCollections, refreshPeopleList]);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await logoutSession();
+    } finally {
+      setAuthRefreshSeq((s) => s + 1);
+    }
+  }, []);
+
+  const handleMobileUploadFiles = useCallback(
+    async (fileList: FileList | null) => {
+      if (!fileList || fileList.length === 0) return;
+      const files = Array.from(fileList);
+      let uploaded = 0;
+      let duplicates = 0;
+      let failed = 0;
+      setNanoToast({
+        id: Date.now(),
+        tone: 'success',
+        title: `Uploading ${files.length} ${files.length === 1 ? 'file' : 'files'} to Inbox…`,
+      });
+      const csrf = getCsrfToken();
+      for (const file of files) {
+        try {
+          const headers: Record<string, string> = {
+            'X-Mirrormere-Filename': file.name,
+            'Content-Type': file.type || 'application/octet-stream',
+          };
+          if (file.lastModified) {
+            headers['X-Mirrormere-Captured-At'] = new Date(file.lastModified).toISOString();
+          }
+          if (csrf) {
+            headers[CSRF_HEADER] = csrf;
+          }
+          const resp = await fetch('/api/mobile/upload', {
+            method: 'POST',
+            headers,
+            body: file,
+            credentials: 'same-origin',
+          });
+          if (!resp.ok) {
+            failed += 1;
+            continue;
+          }
+          const data = (await resp.json()) as { status?: string };
+          if (data.status === 'duplicate') {
+            duplicates += 1;
+          } else {
+            uploaded += 1;
+          }
+        } catch {
+          failed += 1;
+        }
+      }
+      setInboxRefreshSeq((s) => s + 1);
+      void refreshLibraries();
+      setNanoToast({
+        id: Date.now(),
+        tone: failed > 0 && uploaded === 0 ? 'error' : 'success',
+        title: `Uploaded ${uploaded}${duplicates > 0 ? ` (${duplicates} already backed up)` : ''}${failed > 0 ? `, ${failed} failed` : ''}`,
+      });
+    },
+    [refreshLibraries],
+  );
 
   // Fetch assets & buckets when filters, hybridSearch, or collapseBursts change
   useEffect(() => {
@@ -1492,8 +1585,31 @@ function MirrormereShell() {
     return Array.from(years).sort((a, b) => b - a);
   }, [buckets]);
 
+  if (authGateActive && authStatus) {
+    return (
+      <AuthGate
+        status={authStatus}
+        onAuthenticated={() => {
+          setAuthGateActive(false);
+          setAuthRefreshSeq((s) => s + 1);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="h-full w-full flex relative overflow-hidden">
+      <input
+        ref={mobileUploadInputRef}
+        type="file"
+        accept="image/*,video/*"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          void handleMobileUploadFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
       {bootstrapError && (
         <div className="fixed bottom-3 left-16 z-50 px-3 py-2 text-xs border border-[var(--mm-danger)]/50 bg-[var(--mm-bg-elevated)] text-[var(--mm-danger)] mm-radius shadow-lg">
           Cannot reach Mirrormere server ({bootstrapError})
@@ -1518,10 +1634,27 @@ function MirrormereShell() {
         onOpenSettings={() => handleOpenSettings(0)}
         pipelineActiveCount={pipelineActiveCount}
         inboxCount={inboxCount}
+        isRemote={isRemoteMode}
+        readOnly={readOnlyMode}
+        onLogout={() => void handleLogout()}
+        onTriggerMobileUpload={() => mobileUploadInputRef.current?.click()}
       />
 
       {/* Primary Content Area */}
       <main className="flex-1 min-w-0 h-full overflow-hidden pb-14 md:pb-0 flex flex-col">
+        {readOnlyMode && (
+          <div
+            data-testid="read-only-standby-banner"
+            className="shrink-0 px-3 py-1.5 border-b border-amber-400/35 bg-amber-500/12 flex items-center justify-between gap-2 text-xs text-amber-200"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Lock className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              <span className="truncate">
+                Home PC offline — browsing cached OCI standby library (read-only)
+              </span>
+            </div>
+          </div>
+        )}
         {activeView === 'timeline' && askGridOverride && (
           <div
             data-testid="ask-cited-grid-banner"

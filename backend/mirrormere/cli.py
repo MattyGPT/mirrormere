@@ -343,12 +343,25 @@ def serve(
         envvar="MIRRORMERE_BEARER_TOKEN",
         help="Bearer token required when --allow-remote is enabled.",
     ),
+    public_hosts: str | None = typer.Option(
+        None,
+        "--public-hosts",
+        envvar="MIRRORMERE_PUBLIC_HOSTS",
+        help="Comma-separated public hostnames allowed through reverse proxy (e.g. mirrormere.app,www.mirrormere.app).",
+    ),
+    read_only: bool = typer.Option(
+        False,
+        "--read-only",
+        envvar="MIRRORMERE_READ_ONLY",
+        help="Run in read-only standby replica mode (blocks mutating endpoints).",
+    ),
 ) -> None:
     """Run the Mirrormere FastAPI server (strictly loopback by default)."""
     config = load_bootstrap_config()
     bind_port = port if port is not None else config.port
     effective_allow_remote = allow_remote
     effective_bearer_token = bearer_token
+    parsed_public_hosts = [h.strip() for h in (public_hosts or "").split(",") if h.strip()]
 
     if bind_tailscale:
         if host is not None:
@@ -374,23 +387,30 @@ def serve(
     else:
         bind_host = host if host is not None else config.bind_host
 
-    try:
-        validate_bind_host(
-            bind_host,
-            allow_remote=effective_allow_remote,
-            bearer_token=effective_bearer_token,
-        )
-    except ValueError as exc:
-        typer.secho(f"Security error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=2) from exc
+    # Allow 0.0.0.0 / non-loopback bind when --allow-remote + either --bearer-token OR --public-hosts (Passkey/MFA auth)
+    if effective_allow_remote and parsed_public_hosts and not effective_bearer_token:
+        pass
+    else:
+        try:
+            validate_bind_host(
+                bind_host,
+                allow_remote=effective_allow_remote,
+                bearer_token=effective_bearer_token,
+            )
+        except ValueError as exc:
+            typer.secho(f"Security error: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=2) from exc
 
-    extra_hosts = (bind_host,) if effective_allow_remote else ()
+    extra_hosts_list: list[str] = list(parsed_public_hosts)
+    if effective_allow_remote and bind_host not in ("0.0.0.0", "::"):
+        extra_hosts_list.append(bind_host)
     fastapi_app = create_app(
         config=config,
         allowed_ports=(bind_port, 5173),
-        extra_allowed_hosts=extra_hosts,
+        extra_allowed_hosts=tuple(dict.fromkeys(extra_hosts_list)),
         allow_test_hosts=False,
-        bearer_token=effective_bearer_token if effective_allow_remote else None,
+        bearer_token=effective_bearer_token if (effective_allow_remote and effective_bearer_token) else None,
+        read_only_mode=read_only,
     )
     uvicorn.run(fastapi_app, host=bind_host, port=bind_port, log_level="info")
 

@@ -129,6 +129,8 @@ class BootstrapResponse(BaseModel):
     settings_version: int
     libraries: list[LibraryOut]
     offline_mode: bool
+    is_remote: bool = False
+    read_only: bool = False
 
 
 class AssetSummary(BaseModel):
@@ -917,6 +919,10 @@ class FaceRejectRequest(BaseModel):
 
 class PersonSuggestionsBatchRequest(BaseModel):
     face_ids: list[int] | None = None
+
+
+class ConfirmAllSuggestionsRequest(BaseModel):
+    entity_type: Literal["all", "person", "pet"] = "all"
 
 
 class PersonMergeRequest(BaseModel):

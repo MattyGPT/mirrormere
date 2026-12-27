@@ -1,0 +1,79 @@
+# ==============================================================================
+# Mirrormere Hybrid OCI Edge Stack (mirrormere.app)
+# Mirrors /opt/emily-archives & frogcrawl pattern:
+#   - Zero public ports open on OCI (bound strictly to 127.0.0.1:8096 + Cloudflare Tunnel)
+#   - Primary upstream: Home PC over Tailscale (full read/write, originals, GPU/Cloud AI)
+#   - Automatic failover: OCI Read-Only Standby Replica (synced catalog.db + WebP proxies)
+# ==============================================================================
+
+services:
+  mirrormere-standby:
+    build:
+      context: ../..
+      dockerfile: deploy/oci/Dockerfile.standby
+    image: mirrormere-standby:latest
+    container_name: mirrormere-standby
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    cpus: "1.5"
+    pids_limit: 128
+    environment:
+      - MIRRORMERE_READ_ONLY=1
+      - MIRRORMERE_PUBLIC_HOSTS=${MIRRORMERE_PUBLIC_HOSTS:-mirrormere.app,www.mirrormere.app}
+      - MIRRORMERE_RP_ID=${MIRRORMERE_RP_ID:-mirrormere.app}
+      - MIRRORMERE_PUBLIC_ORIGIN=${MIRRORMERE_PUBLIC_ORIGIN:-https://mirrormere.app}
+    volumes:
+      - /opt/mirrormere-edge/data:/data
+      - /opt/mirrormere-edge/cache:/cache:ro
+    networks:
+      - mirrormere_internal
+
+  mirrormere-edge:
+    image: nginx:1.27-alpine
+    container_name: mirrormere-edge
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8096:8080"
+    environment:
+      - HOME_TAILSCALE_IP=${HOME_TAILSCALE_IP:?Set HOME_TAILSCALE_IP in deploy/oci/.env}
+    volumes:
+      - ./nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+    depends_on:
+      - mirrormere-standby
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/edge-healthz | grep -q ok"]
+      interval: 20s
+      timeout: 4s
+      retries: 3
+    networks:
+      - mirrormere_internal
+
+  mirrormere-tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: mirrormere-tunnel
+    profiles:
+      - tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: "${MIRRORMERE_TUNNEL_TOKEN:?Set MIRRORMERE_TUNNEL_TOKEN in deploy/oci/.env}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    pids_limit: 64
+    depends_on:
+      mirrormere-edge:
+        condition: service_healthy
+    networks:
+      - mirrormere_internal
+
+networks:
+  mirrormere_internal:
+    driver: bridge

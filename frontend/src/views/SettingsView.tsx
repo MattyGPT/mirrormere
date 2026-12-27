@@ -36,6 +36,7 @@ import type {
   VerifyHealthOut,
 } from '../api/types';
 import { FolderPickerModal, deriveFolderName } from '../components/FolderPickerModal';
+import { SecuritySettingsPanel } from '../components/SecuritySettingsPanel';
 import { type ThemeMode, useTheme } from '../theme/ThemeProvider';
 import {
   filterVisionModels,
@@ -69,6 +70,7 @@ const TABS = [
   { id: 3, label: 'Faces & Location', icon: Globe },
   { id: 4, label: 'Performance', icon: Gauge },
   { id: 5, label: 'Appearance & Data', icon: Palette },
+  { id: 6, label: 'Remote & Security', icon: ShieldCheck },
 ] as const;
 
 const REASONING_MODEL_PRESETS = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-3.8-flash'];
@@ -3224,6 +3226,8 @@ export function SettingsView({
                     </div>
                   </div>
                 )}
+
+                {activeTab === 6 && <SecuritySettingsPanel />}
               </>
             )}
           </div>

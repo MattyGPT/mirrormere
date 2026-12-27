@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -31,6 +32,7 @@ from mirrormere.api.routes import (
     libraries,
     map_ocr,
     media,
+    mobile,
     ops,
     people_faces,
     pipeline,
@@ -38,7 +40,12 @@ from mirrormere.api.routes import (
     settings,
     sharing,
 )
-from mirrormere.api.security import LocalhostSecurityMiddleware, generate_csrf_token
+from mirrormere.api.routes import auth as auth_routes
+from mirrormere.api.security import (
+    LocalhostSecurityMiddleware,
+    generate_csrf_token,
+    is_loopback_host,
+)
 from mirrormere.api.theme import OmarchyThemeWatcher, load_theme
 from mirrormere.config import BootstrapConfig, get_repo_root, load_bootstrap_config
 from mirrormere.db.connection import Database
@@ -70,6 +77,7 @@ def create_app(
     extra_allowed_hosts: Iterable[str] = (),
     allow_test_hosts: bool = True,
     bearer_token: str | None = None,
+    read_only_mode: bool | None = None,
     theme_dir: Path | None = None,
     enable_theme_watcher: bool = True,
     allow_hyprctl: bool = True,
@@ -95,10 +103,21 @@ def create_app(
     session_csrf = csrf_token if csrf_token is not None else generate_csrf_token()
     event_hub = EventHub()
 
+    resolved_read_only = (
+        read_only_mode
+        if read_only_mode is not None
+        else os.environ.get("MIRRORMERE_READ_ONLY", "").strip().lower() in ("1", "true", "yes")
+    )
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        resolved_config.ensure_directories()
-        database.migrate(backups_dir=resolved_config.backups_dir)
+        if not resolved_read_only:
+            resolved_config.ensure_directories()
+            database.migrate(backups_dir=resolved_config.backups_dir)
+            from mirrormere import auth as auth_core
+
+            with database.write_tx() as conn:
+                auth_core.ensure_auth_tables(conn)
         event_hub.bind_loop(asyncio.get_running_loop())
 
         watcher: OmarchyThemeWatcher | None = None
@@ -162,6 +181,16 @@ def create_app(
     app.state.llama_status_cache = {}
     app.state.pipeline_last_fingerprint = None
     app.state.hardware_profile = None
+    app.state.read_only_mode = resolved_read_only
+
+    @app.get("/api/healthz", tags=["health"])
+    def healthz_endpoint() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "app": APP_NAME,
+            "version": __version__,
+            "read_only": resolved_read_only,
+        }
 
     @app.get("/api/bootstrap", response_model=BootstrapResponse, tags=["bootstrap"])
     def bootstrap_endpoint(request: Request) -> BootstrapResponse:
@@ -176,6 +205,10 @@ def create_app(
             request.app.state.theme_dir,
             allow_hyprctl=request.app.state.allow_hyprctl,
         )
+        raw_host = request.headers.get("host", "127.0.0.1").split(":", 1)[0].strip().lower()
+        is_remote = request.headers.get("x-mirrormere-edge") == "1" or (
+            not is_loopback_host(raw_host) and raw_host != "testserver"
+        )
         return BootstrapResponse(
             app_name=APP_NAME,
             version=__version__,
@@ -184,6 +217,8 @@ def create_app(
             settings_version=settings_version,
             libraries=libs,
             offline_mode=offline_mode,
+            is_remote=is_remote,
+            read_only=resolved_read_only,
         )
 
     @app.get("/api/theme", response_model=ThemeResponse, tags=["theme"])
@@ -195,6 +230,8 @@ def create_app(
         )
 
     app.include_router(events_router)
+    app.include_router(auth_routes.router)
+    app.include_router(mobile.router)
     app.include_router(assets.router)
     app.include_router(folders.router)
     app.include_router(search.router)
@@ -251,14 +288,24 @@ def create_app(
 
             return FileResponse(index_html)
 
-    # Wrap with strict localhost security middleware (Host allowlist, Origin/Sec-Fetch-Site, CSRF)
+    # Merge env-configured public hosts (e.g. MIRRORMERE_PUBLIC_HOSTS="mirrormere.app,www.mirrormere.app")
+    env_hosts = [
+        h.strip()
+        for h in os.environ.get("MIRRORMERE_PUBLIC_HOSTS", "").split(",")
+        if h.strip()
+    ]
+    merged_extra_hosts = tuple(dict.fromkeys([*extra_allowed_hosts, *env_hosts]))
+
+    # Wrap with strict security middleware (Host allowlist, Passkey/MFA/Bearer remote auth, CSRF, Read-Only guard)
     app.add_middleware(
         LocalhostSecurityMiddleware,
         csrf_token=session_csrf,
         allowed_ports=allowed_ports,
-        extra_allowed_hosts=extra_allowed_hosts,
+        extra_allowed_hosts=merged_extra_hosts,
         allow_test_hosts=allow_test_hosts,
         bearer_token=bearer_token,
+        db=database,
+        read_only_mode=resolved_read_only,
     )
 
     return app

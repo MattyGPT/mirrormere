@@ -31,6 +31,9 @@ dependencies = [
     "google-genai>=1.0.0",
     "reportlab>=4.2.0",
     "zstandard>=0.23.0",
+    "webauthn>=2.5.0",
+    "pyotp>=2.9.0",
+    "segno>=1.6.1",
 ]
 
 [dependency-groups]

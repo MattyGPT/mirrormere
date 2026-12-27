@@ -7,9 +7,12 @@ import ipaddress
 import json
 import secrets
 from collections.abc import Iterable
+from http.cookies import SimpleCookie
 from urllib.parse import urlparse
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from mirrormere import auth as auth_core
 
 CSRF_HEADER = "X-Mirrormere-CSRF"
 _CSRF_HEADER_BYTES = CSRF_HEADER.lower().encode("ascii")
@@ -18,6 +21,33 @@ MUTATING_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
 LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
 TEST_HOSTNAMES = frozenset({"testserver"})
 ALLOWED_SEC_FETCH_SITES = frozenset({"same-origin", "none"})
+
+_PUBLIC_AUTH_PATHS = frozenset(
+    {
+        "/api/healthz",
+        "/api/theme",
+        "/api/auth/status",
+        "/api/auth/setup",
+        "/api/auth/login",
+        "/api/auth/logout",
+        "/api/auth/mfa/verify",
+        "/api/auth/passkey/login/options",
+        "/api/auth/passkey/login/verify",
+    }
+)
+
+_READ_ONLY_ALLOWED_MUTATION_PATHS = frozenset(
+    {
+        "/api/auth/login",
+        "/api/auth/logout",
+        "/api/auth/mfa/verify",
+        "/api/auth/passkey/login/options",
+        "/api/auth/passkey/login/verify",
+        "/api/search",
+        "/api/geo/recommendations",
+        "/api/geo/date-suggestions",
+    }
+)
 
 
 def generate_csrf_token() -> str:
@@ -111,7 +141,35 @@ def _host_is_allowed(
         return False
     if hostname in TEST_HOSTNAMES:
         return True
+    if not is_loopback_host(hostname) and port in (None, 80, 443):
+        return True
     return not (allowed_ports is not None and port is not None and port not in allowed_ports)
+
+
+def _extract_cookie(headers: dict[bytes, bytes], name: str) -> str | None:
+    raw = headers.get(b"cookie")
+    if not raw:
+        return None
+    jar = SimpleCookie()
+    try:
+        jar.load(raw.decode("latin-1"))
+    except Exception:
+        return None
+    morsel = jar.get(name)
+    return morsel.value if morsel is not None else None
+
+
+def _extract_client_ip(headers: dict[bytes, bytes], scope: Scope) -> str:
+    cf_ip = headers.get(b"cf-connecting-ip")
+    if cf_ip:
+        return cf_ip.decode("latin-1").strip()
+    xff = headers.get(b"x-forwarded-for")
+    if xff:
+        return xff.decode("latin-1").split(",")[0].strip()
+    client = scope.get("client")
+    if client and len(client) >= 1:
+        return str(client[0])
+    return "127.0.0.1"
 
 
 async def _send_json_error(
@@ -152,6 +210,8 @@ class LocalhostSecurityMiddleware:
         extra_allowed_hosts: Iterable[str] = (),
         allow_test_hosts: bool = True,
         bearer_token: str | None = None,
+        db: object | None = None,
+        read_only_mode: bool = False,
     ) -> None:
         self.app = app
         self.csrf_token = csrf_token
@@ -165,6 +225,39 @@ class LocalhostSecurityMiddleware:
                 hostnames.add(cleaned)
         self.allowed_hostnames = frozenset(hostnames)
         self.bearer_token = bearer_token.strip() if bearer_token else None
+        self.db = db
+        self.read_only_mode = read_only_mode
+
+    def _authenticate_request(self, headers: dict[bytes, bytes], scope: Scope) -> str | None:
+        """Return auth method ('bearer_token' | 'static_bearer' | 'session') or None."""
+        auth_raw = headers.get(b"authorization", b"").decode("latin-1").strip()
+        if auth_raw:
+            parts = auth_raw.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                raw_bearer = parts[1].strip()
+                if self.bearer_token is not None and hmac.compare_digest(raw_bearer, self.bearer_token):
+                    return "static_bearer"
+                if self.db is not None:
+                    principal = auth_core.verify_api_bearer_token(
+                        self.db,  # type: ignore[arg-type]
+                        raw_bearer,
+                        client_ip=_extract_client_ip(headers, scope),
+                        read_only_db=self.read_only_mode,
+                    )
+                    if principal is not None:
+                        return "bearer_token"
+
+        if self.db is not None:
+            sess_cookie = _extract_cookie(headers, auth_core.SESSION_COOKIE_NAME)
+            if sess_cookie:
+                principal = auth_core.verify_session_token(
+                    self.db,  # type: ignore[arg-type]
+                    sess_cookie,
+                    require_mfa_verified=True,
+                )
+                if principal is not None:
+                    return "session"
+        return None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -190,74 +283,114 @@ class LocalhostSecurityMiddleware:
             await _send_json_error(send, 403, "Forbidden Host header")
             return
 
+        hostname = parsed_host[0]
         is_public_share = _is_public_share_path(path)
+        is_protected_surface = (
+            path == "/api"
+            or path.startswith("/api/")
+            or path == "/media"
+            or path.startswith("/media/")
+        )
+        is_remote = (
+            headers.get(b"x-mirrormere-edge", b"").decode("latin-1").strip() == "1"
+            or (not is_loopback_host(hostname) and hostname not in TEST_HOSTNAMES)
+        )
 
-        # 2. Optional remote/Tailscale bearer authentication on /api/* and /media/*
-        #    (allows / SPA shell, /manifest.webmanifest, /icon.svg, /assets/*, and /s/*
-        #     public shared album links, which enforce their own 24-byte token, expiry,
-        #     revocation, optional password + HttpOnly HMAC cookie, and asset membership)
+        auth_method: str | None = None
+
+        # 2. Authentication gate:
+        #    - Always enforced on remote hosts (e.g. mirrormere.app / Tailscale) via session cookie
+        #      (Passkey / Password+TOTP MFA) OR revocable per-device Bearer token.
+        #    - Also enforced whenever legacy static --bearer-token is configured.
+        #    - Public share routes (/s/*) and public auth/health routes remain reachable as designed.
         if (
             not is_public_share
-            and self.bearer_token is not None
-            and (
-                path == "/api"
-                or path.startswith("/api/")
-                or path == "/media"
-                or path.startswith("/media/")
-            )
+            and is_protected_surface
+            and path not in _PUBLIC_AUTH_PATHS
+            and (is_remote or self.bearer_token is not None)
         ):
-            auth_raw = headers.get(b"authorization", b"").decode("latin-1").strip()
-            parts = auth_raw.split(None, 1)
-            token_ok = (
-                len(parts) == 2
-                and parts[0].lower() == "bearer"
-                and hmac.compare_digest(parts[1].strip(), self.bearer_token)
-            )
-            if not token_ok:
+            auth_method = self._authenticate_request(headers, scope)
+            if auth_method is None:
                 await _send_json_error(
                     send,
                     401,
-                    "Missing or invalid bearer token",
+                    "Authentication required",
                     extra_headers=[(b"www-authenticate", b'Bearer realm="Mirrormere"')],
                 )
                 return
 
-        # 3. Mutating request checks: Sec-Fetch-Site, Origin, and CSRF token
-        #    Public share unlock forms (POST /s/{token}/unlock) bypass CSRF/bearer checks
-        #    while all /api/* endpoints (including /api/share/* and /api/inbox/*) remain strictly protected.
+        # 3. Never expose raw host filesystem directory browser over remote access
+        if is_remote and (path == "/api/fs" or path.startswith("/api/fs/")):
+            await _send_json_error(send, 403, "Local filesystem browsing is disabled over remote access")
+            return
+
+        # 4. Read-only standby replica guard (used on OCI standby when home PC is asleep)
+        if (
+            self.read_only_mode
+            and method in MUTATING_METHODS
+            and not is_public_share
+            and path not in _READ_ONLY_ALLOWED_MUTATION_PATHS
+        ):
+            body = json.dumps(
+                {
+                    "detail": "Home PC is offline — Mirrormere is currently in read-only standby mode.",
+                    "read_only": True,
+                }
+            ).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 503,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                        (b"cache-control", b"no-store"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        # 5. Mutating request checks: Sec-Fetch-Site, Origin, and CSRF token
+        #    Bearer-authenticated native/CLI API clients are immune to browser CSRF and bypass CSRF header checks.
         if method in MUTATING_METHODS and not is_public_share:
-            sec_fetch_site = headers.get(b"sec-fetch-site")
-            if sec_fetch_site is not None:
-                sfs_val = sec_fetch_site.decode("latin-1").strip().lower()
-                if sfs_val not in ALLOWED_SEC_FETCH_SITES:
-                    await _send_json_error(send, 403, f"Cross-site request blocked ({sfs_val})")
-                    return
+            if auth_method is None and headers.get(b"authorization"):
+                auth_method = self._authenticate_request(headers, scope)
+            is_bearer_client = auth_method in ("bearer_token", "static_bearer")
 
-            origin_bytes = headers.get(b"origin")
-            if origin_bytes is not None:
-                origin_val = origin_bytes.decode("latin-1").strip()
-                if not origin_val or origin_val.lower() == "null":
-                    await _send_json_error(send, 403, "Forbidden Origin header")
-                    return
-                parsed_origin = urlparse(origin_val)
-                origin_host = (parsed_origin.hostname or "").lower()
-                if (
-                    parsed_origin.scheme not in ("http", "https")
-                    or not _host_is_allowed(
-                        origin_host,
-                        parsed_origin.port,
-                        allowed_hostnames=self.allowed_hostnames,
-                        allowed_ports=self.allowed_ports,
-                    )
-                ):
-                    await _send_json_error(send, 403, "Forbidden Origin header")
-                    return
+            if not is_bearer_client:
+                sec_fetch_site = headers.get(b"sec-fetch-site")
+                if sec_fetch_site is not None:
+                    sfs_val = sec_fetch_site.decode("latin-1").strip().lower()
+                    if sfs_val not in ALLOWED_SEC_FETCH_SITES:
+                        await _send_json_error(send, 403, f"Cross-site request blocked ({sfs_val})")
+                        return
 
-            if path.startswith("/api/"):
-                provided_csrf = headers.get(_CSRF_HEADER_BYTES, b"").decode("latin-1").strip()
-                if not provided_csrf or not hmac.compare_digest(provided_csrf, self.csrf_token):
-                    await _send_json_error(send, 403, "Invalid or missing CSRF token")
-                    return
+                origin_bytes = headers.get(b"origin")
+                if origin_bytes is not None:
+                    origin_val = origin_bytes.decode("latin-1").strip()
+                    if not origin_val or origin_val.lower() == "null":
+                        await _send_json_error(send, 403, "Forbidden Origin header")
+                        return
+                    parsed_origin = urlparse(origin_val)
+                    origin_host = (parsed_origin.hostname or "").lower()
+                    if (
+                        parsed_origin.scheme not in ("http", "https")
+                        or not _host_is_allowed(
+                            origin_host,
+                            parsed_origin.port,
+                            allowed_hostnames=self.allowed_hostnames,
+                            allowed_ports=self.allowed_ports,
+                        )
+                    ):
+                        await _send_json_error(send, 403, "Forbidden Origin header")
+                        return
+
+                if path.startswith("/api/"):
+                    provided_csrf = headers.get(_CSRF_HEADER_BYTES, b"").decode("latin-1").strip()
+                    if not provided_csrf or not hmac.compare_digest(provided_csrf, self.csrf_token):
+                        await _send_json_error(send, 403, "Invalid or missing CSRF token")
+                        return
 
         async def send_with_security_headers(message: Message) -> None:
             if message["type"] == "http.response.start":

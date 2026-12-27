@@ -1,0 +1,67 @@
+# Mirrormere Hybrid Edge Proxy — routes to Home PC over Tailscale when awake,
+# and automatically fails over to OCI Read-Only Standby Replica when home is asleep.
+
+upstream mirrormere_hybrid {
+    server ${HOME_TAILSCALE_IP}:8742 max_fails=2 fail_timeout=15s;
+    server mirrormere-standby:8742 backup;
+    keepalive 16;
+}
+
+server {
+    listen 8080;
+    server_name _;
+
+    client_max_body_size 512m;
+
+    # Container healthcheck
+    location = /edge-healthz {
+        access_log off;
+        add_header Content-Type text/plain;
+        return 200 "ok\n";
+    }
+
+    # Server-Sent Events (SSE) — disable buffering & allow long-lived stream
+    location = /api/events {
+        proxy_pass http://mirrormere_hybrid;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Mirrormere-Edge "1";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 3600s;
+        proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;
+    }
+
+    # Streaming mobile uploads — never buffer 500MB files in Nginx RAM
+    location = /api/mobile/upload {
+        proxy_pass http://mirrormere_hybrid;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Mirrormere-Edge "1";
+        proxy_request_buffering off;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 300s;
+    }
+
+    # All API, Media, Public Share (/s/*), and SPA requests
+    location / {
+        proxy_pass http://mirrormere_hybrid;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Mirrormere-Edge "1";
+        proxy_connect_timeout 2s;
+        proxy_send_timeout 120s;
+        proxy_read_timeout 120s;
+        proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;
+    }
+}
