@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import app.mirrormere.android.data.model.AssetSummary
+import app.mirrormere.android.ui.screens.AskScreen
 import app.mirrormere.android.ui.screens.ConnectScreen
 import app.mirrormere.android.ui.screens.ExploreScreen
 import app.mirrormere.android.ui.screens.InboxScreen
@@ -174,6 +175,7 @@ private fun MirrormereRoot(
     var readOnly by remember { mutableStateOf(false) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var loupeSession by remember { mutableStateOf<Pair<List<AssetSummary>, Int>?>(null) }
+    var askOpen by remember { mutableStateOf(false) }
 
     if (connected && !biometricUnlocked) {
         Box(
@@ -241,6 +243,16 @@ private fun MirrormereRoot(
         return
     }
 
+    if (askOpen) {
+        AskScreen(
+            api = app.getApi(),
+            baseUrl = app.prefs.serverUrl,
+            onClose = { askOpen = false },
+            onOpenLoupe = { list, idx -> loupeSession = list to idx },
+        )
+        return
+    }
+
     Scaffold(
         containerColor = MirrormereColors.Bg,
         bottomBar = {
@@ -302,9 +314,12 @@ private fun MirrormereRoot(
                 when (activeTab) {
                     BottomTab.TIMELINE -> TimelineScreen(
                         api = app.getApi(),
+                        okHttpClient = app.getOkHttpClient(),
                         baseUrl = app.prefs.serverUrl,
+                        readOnly = readOnly,
                         refreshTick = refreshTick,
                         onOpenLoupe = { list, idx -> loupeSession = list to idx },
+                        onOpenAsk = { askOpen = true },
                     )
                     BottomTab.SEARCH -> SearchScreen(
                         api = app.getApi(),

@@ -1,5 +1,8 @@
 package app.mirrormere.android.data.api
 
+import app.mirrormere.android.data.model.AddCollectionItemsRequest
+import app.mirrormere.android.data.model.AskRequest
+import app.mirrormere.android.data.model.AskResponse
 import app.mirrormere.android.data.model.AssetDetail
 import app.mirrormere.android.data.model.AssetListResponse
 import app.mirrormere.android.data.model.AssetPatchRequest
@@ -7,9 +10,21 @@ import app.mirrormere.android.data.model.AssetSummary
 import app.mirrormere.android.data.model.AuthStatusDto
 import app.mirrormere.android.data.model.CheckHashesRequest
 import app.mirrormere.android.data.model.CheckHashesResponse
+import app.mirrormere.android.data.model.CloudApprovalOut
+import app.mirrormere.android.data.model.CloudApprovalResultResponse
+import app.mirrormere.android.data.model.CloudApproveRequest
+import app.mirrormere.android.data.model.CloudEstimateRequest
+import app.mirrormere.android.data.model.CloudEstimateResponse
+import app.mirrormere.android.data.model.CollectionListResponse
 import app.mirrormere.android.data.model.CreateTokenRequest
 import app.mirrormere.android.data.model.CreatedTokenResponse
+import app.mirrormere.android.data.model.DateSuggestionsRequest
+import app.mirrormere.android.data.model.DateSuggestionsResponse
 import app.mirrormere.android.data.model.DeleteAssetRequest
+import app.mirrormere.android.data.model.FileAssetsRequest
+import app.mirrormere.android.data.model.FileAssetsResponse
+import app.mirrormere.android.data.model.FolderAssetsResponse
+import app.mirrormere.android.data.model.FolderTreeResponse
 import app.mirrormere.android.data.model.GeoIgnoreRequest
 import app.mirrormere.android.data.model.GeoRecommendationsRequest
 import app.mirrormere.android.data.model.GeoRecommendationsResponse
@@ -19,14 +34,21 @@ import app.mirrormere.android.data.model.GeoTagResponse
 import app.mirrormere.android.data.model.InboxOverviewResponse
 import app.mirrormere.android.data.model.LoginRequest
 import app.mirrormere.android.data.model.LoginResponse
+import app.mirrormere.android.data.model.MapClustersResponse
 import app.mirrormere.android.data.model.MfaVerifyRequest
 import app.mirrormere.android.data.model.MobileCapabilities
 import app.mirrormere.android.data.model.MobileUploadResponse
+import app.mirrormere.android.data.model.OnThisDayResponse
 import app.mirrormere.android.data.model.PeopleOverviewResponse
 import app.mirrormere.android.data.model.SearchResponse
 import app.mirrormere.android.data.model.ShareLinkCreateRequest
 import app.mirrormere.android.data.model.ShareLinkOut
+import app.mirrormere.android.data.model.SuggestFoldersRequest
+import app.mirrormere.android.data.model.SuggestFoldersResponse
+import app.mirrormere.android.data.model.TimelineBucketsResponse
 import app.mirrormere.android.data.model.UntaggedGroupsResponse
+import app.mirrormere.android.data.model.UpdateCaptureDateRequest
+import app.mirrormere.android.data.model.UpdateCaptureDateResponse
 import okhttp3.RequestBody
 import retrofit2.http.Body
 import retrofit2.http.GET
@@ -61,6 +83,8 @@ interface MirrormereApi {
         @Body payload: CreateTokenRequest,
     ): CreatedTokenResponse
 
+    // --- Assets & Timeline ---
+
     @GET("api/assets")
     suspend fun listAssets(
         @Query("cursor") cursor: String? = null,
@@ -68,8 +92,13 @@ interface MirrormereApi {
         @Query("flag") flag: String? = null,
         @Query("min_rating") minRating: Int? = null,
         @Query("media_type") mediaType: String? = null,
+        @Query("year") year: Int? = null,
+        @Query("month") month: Int? = null,
         @Query("collapse_bursts") collapseBursts: Boolean = true,
     ): AssetListResponse
+
+    @GET("api/assets/timeline-buckets")
+    suspend fun getTimelineBuckets(): TimelineBucketsResponse
 
     @GET("api/assets/{id}")
     suspend fun getAssetDetail(@Path("id") assetId: Long): AssetDetail
@@ -89,6 +118,8 @@ interface MirrormereApi {
     @POST("api/assets/{id}/retag-vlm")
     suspend fun retagAssetVlm(@Path("id") assetId: Long)
 
+    // --- Search ---
+
     @GET("api/search")
     suspend fun search(
         @Query("q") query: String? = null,
@@ -96,9 +127,12 @@ interface MirrormereApi {
         @Query("min_rating") minRating: Int? = null,
         @Query("media_type") mediaType: String? = null,
         @Query("exclude_clutter") excludeClutter: Boolean? = null,
+        @Query("bbox") bbox: String? = null,
         @Query("limit") limit: Int = 90,
         @Query("cursor") cursor: String? = null,
     ): SearchResponse
+
+    // --- People ---
 
     @GET("api/people")
     suspend fun getPeopleOverview(): PeopleOverviewResponse
@@ -106,9 +140,20 @@ interface MirrormereApi {
     @GET("api/people/{id}/assets")
     suspend fun getPersonAssets(
         @Path("id") personId: Long,
-        @Query("limit") limit: Int = 90,
+        @Query("limit") limit: Int = 120,
         @Query("cursor") cursor: String? = null,
     ): AssetListResponse
+
+    // --- Map, GPS & Dates ---
+
+    @GET("api/map/clusters")
+    suspend fun getMapClusters(
+        @Query("min_lat") minLat: Double,
+        @Query("max_lat") maxLat: Double,
+        @Query("min_lon") minLon: Double,
+        @Query("max_lon") maxLon: Double,
+        @Query("zoom") zoom: Int,
+    ): MapClustersResponse
 
     @GET("api/geo/untagged-groups")
     suspend fun getUntaggedGroups(
@@ -130,8 +175,78 @@ interface MirrormereApi {
     @POST("api/geo/ignore")
     suspend fun ignoreUntagged(@Body payload: GeoIgnoreRequest)
 
-    @GET("api/inbox/overview")
+    @POST("api/geo/date-suggestions")
+    suspend fun getDateSuggestions(
+        @Body payload: DateSuggestionsRequest,
+    ): DateSuggestionsResponse
+
+    @POST("api/geo/date")
+    suspend fun updateCaptureDate(
+        @Body payload: UpdateCaptureDateRequest,
+    ): UpdateCaptureDateResponse
+
+    // --- Folders, Collections, Trips & Memories ---
+
+    @GET("api/folders/tree")
+    suspend fun getFolderTree(): FolderTreeResponse
+
+    @GET("api/folders/assets")
+    suspend fun getFolderAssets(
+        @Query("library_id") libraryId: Int,
+        @Query("folder_path") folderPath: String = "",
+        @Query("include_subfolders") includeSubfolders: Boolean = false,
+        @Query("limit") limit: Int = 120,
+        @Query("offset") offset: Int = 0,
+    ): FolderAssetsResponse
+
+    @GET("api/collections")
+    suspend fun getCollections(@Query("kind") kind: String? = null): CollectionListResponse
+
+    @GET("api/collections/{id}/assets")
+    suspend fun getCollectionAssets(
+        @Path("id") collectionId: Long,
+        @Query("limit") limit: Int = 120,
+    ): AssetListResponse
+
+    @POST("api/collections/{id}/items")
+    suspend fun addCollectionItems(
+        @Path("id") collectionId: Long,
+        @Body payload: AddCollectionItemsRequest,
+    )
+
+    @GET("api/memories/on-this-day")
+    suspend fun getOnThisDay(): OnThisDayResponse
+
+    // --- Inbox & Smart Filing ---
+
+    @GET("api/inbox/items")
     suspend fun getInboxOverview(@Query("limit") limit: Int = 60): InboxOverviewResponse
+
+    @POST("api/inbox/suggest-folders")
+    suspend fun suggestInboxFolders(
+        @Body payload: SuggestFoldersRequest,
+    ): SuggestFoldersResponse
+
+    @POST("api/inbox/file")
+    suspend fun fileInboxAssets(
+        @Body payload: FileAssetsRequest,
+    ): FileAssetsResponse
+
+    // --- Ask Mirrormere & Cloud Nano Banana AI ---
+
+    @POST("api/ask")
+    suspend fun askMirrormere(@Body payload: AskRequest): AskResponse
+
+    @POST("api/cloud/estimate")
+    suspend fun estimateCloud(@Body payload: CloudEstimateRequest): CloudEstimateResponse
+
+    @POST("api/cloud/approve")
+    suspend fun approveCloud(@Body payload: CloudApproveRequest): CloudApprovalOut
+
+    @GET("api/cloud/approvals/{id}/result")
+    suspend fun getCloudApprovalResult(@Path("id") approvalId: Long): CloudApprovalResultResponse
+
+    // --- Sharing & Mobile Upload ---
 
     @POST("api/share/links")
     suspend fun createShareLink(@Body payload: ShareLinkCreateRequest): ShareLinkOut

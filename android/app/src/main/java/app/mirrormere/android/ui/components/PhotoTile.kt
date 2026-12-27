@@ -1,8 +1,9 @@
 package app.mirrormere.android.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -35,15 +36,21 @@ import app.mirrormere.android.ui.theme.MirrormereColors
 import coil3.compose.AsyncImage
 
 /**
- * Grid photo tile with crisp superimposed star-rating pill ONLY when rating > 0
- * (never renders blank/empty stars on unrated photos).
+ * Grid photo tile with:
+ * - Crisp superimposed golden star-rating pill ONLY when rating > 0 (never blank stars)
+ * - Long-press multi-select support with check ring
+ * - Video duration & pick/reject badges
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PhotoGridTile(
     asset: AssetSummary,
     baseUrl: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    selectionMode: Boolean = false,
+    selected: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val thumbUrl = ApiClientFactory.resolveMediaUrl(baseUrl, asset.gridUrl ?: asset.microUrl)
     val isRejected = asset.flag == "reject"
@@ -53,7 +60,17 @@ fun PhotoGridTile(
             .aspectRatio(1f)
             .clip(RoundedCornerShape(6.dp))
             .background(MirrormereColors.BgElevated)
-            .clickable(onClick = onClick)
+            .then(
+                if (selected) {
+                    Modifier.border(2.5.dp, MirrormereColors.Accent, RoundedCornerShape(6.dp))
+                } else {
+                    Modifier
+                }
+            )
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
             .alpha(if (isRejected) 0.45f else 1f),
     ) {
         if (thumbUrl != null) {
@@ -61,12 +78,35 @@ fun PhotoGridTile(
                 model = thumbUrl,
                 contentDescription = asset.filename,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(if (selected) 3.dp else 0.dp)
+                    .clip(RoundedCornerShape(if (selected) 4.dp else 6.dp)),
             )
         }
 
-        // Top-left video duration badge
-        if (asset.mediaType == "video") {
+        // Top-left selection checkbox (when in multi-select mode) or video badge
+        if (selectionMode) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(if (selected) MirrormereColors.Accent else Color.Black.copy(alpha = 0.6f))
+                    .border(1.5.dp, Color.White, CircleShape),
+            ) {
+                if (selected) {
+                    Icon(
+                        imageVector = Icons.Filled.Check,
+                        contentDescription = "Selected",
+                        tint = Color(0xFF11121A),
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+        } else if (asset.mediaType == "video") {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(3.dp),

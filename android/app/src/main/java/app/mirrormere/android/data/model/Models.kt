@@ -78,6 +78,18 @@ data class AssetListResponse(
 )
 
 @Serializable
+data class TimelineBucket(
+    val year: Int,
+    val month: Int,
+    val count: Int = 0,
+)
+
+@Serializable
+data class TimelineBucketsResponse(
+    val buckets: List<TimelineBucket> = emptyList(),
+)
+
+@Serializable
 data class SearchResponse(
     val items: List<AssetSummary> = emptyList(),
     @SerialName("next_cursor") val nextCursor: String? = null,
@@ -141,6 +153,7 @@ data class AssetDetail(
     @SerialName("grid_url") val gridUrl: String? = null,
     @SerialName("loupe_url") val loupeUrl: String? = null,
     @SerialName("original_url") val originalUrl: String? = null,
+    @SerialName("live_video_url") val liveVideoUrl: String? = null,
     @SerialName("byte_size") val byteSize: Long? = null,
     val metadata: AssetMetadata? = null,
     val location: AssetLocation? = null,
@@ -159,6 +172,8 @@ data class AssetPatchRequest(
 @Serializable
 data class DeleteAssetRequest(val permanent: Boolean = false)
 
+// --- People ---
+
 @Serializable
 data class PersonSummary(
     val id: Long,
@@ -173,6 +188,28 @@ data class PersonSummary(
 @Serializable
 data class PeopleOverviewResponse(
     val people: List<PersonSummary> = emptyList(),
+)
+
+// --- Map, GPS & Capture Date ---
+
+@Serializable
+data class MapClusterOut(
+    val id: String,
+    val lat: Double,
+    val lon: Double,
+    val count: Int = 1,
+    @SerialName("is_cluster") val isCluster: Boolean = false,
+    @SerialName("asset_id") val assetId: Long? = null,
+    @SerialName("cover_micro_url") val coverMicroUrl: String? = null,
+    val bbox: List<Double> = emptyList(),
+    @SerialName("place_label") val placeLabel: String? = null,
+)
+
+@Serializable
+data class MapClustersResponse(
+    val clusters: List<MapClusterOut> = emptyList(),
+    @SerialName("total_in_viewport") val totalInViewport: Int = 0,
+    @SerialName("total_geotagged") val totalGeotagged: Int = 0,
 )
 
 @Serializable
@@ -233,6 +270,41 @@ data class GeoIgnoreRequest(
 )
 
 @Serializable
+data class DateSuggestion(
+    @SerialName("captured_at") val capturedAt: String,
+    val label: String = "",
+    val source: String = "",
+    val count: Int = 0,
+)
+
+@Serializable
+data class DateSuggestionsRequest(
+    @SerialName("asset_ids") val assetIds: List<Long>,
+)
+
+@Serializable
+data class DateSuggestionsResponse(
+    val suggestions: List<DateSuggestion> = emptyList(),
+    @SerialName("folder_year") val folderYear: Int? = null,
+)
+
+@Serializable
+data class UpdateCaptureDateRequest(
+    @SerialName("asset_ids") val assetIds: List<Long>,
+    @SerialName("captured_at") val capturedAt: String,
+    @SerialName("write_exif") val writeExif: Boolean = true,
+    @SerialName("sync_file_mtime") val syncFileMtime: Boolean = true,
+    val background: Boolean = true,
+)
+
+@Serializable
+data class UpdateCaptureDateResponse(
+    @SerialName("updated_count") val updatedCount: Int = 0,
+    @SerialName("exif_queued_count") val exifQueuedCount: Int = 0,
+    @SerialName("captured_at") val capturedAt: String = "",
+)
+
+@Serializable
 data class UntaggedPreview(
     val id: Long,
     val filename: String = "",
@@ -259,6 +331,82 @@ data class UntaggedGroupsResponse(
     val groups: List<UntaggedGroup> = emptyList(),
 )
 
+// --- Folders, Collections, Trips & On This Day ---
+
+@Serializable
+data class FolderNode(
+    val path: String = "",
+    val name: String = "",
+    @SerialName("direct_count") val directCount: Int = 0,
+    @SerialName("total_count") val totalCount: Int = 0,
+    @SerialName("cover_asset_id") val coverAssetId: Long? = null,
+    val children: List<FolderNode> = emptyList(),
+)
+
+@Serializable
+data class LibraryFolderRoot(
+    @SerialName("library_id") val libraryId: Int,
+    @SerialName("library_name") val libraryName: String = "",
+    @SerialName("direct_count") val directCount: Int = 0,
+    @SerialName("total_count") val totalCount: Int = 0,
+    @SerialName("cover_asset_id") val coverAssetId: Long? = null,
+    val children: List<FolderNode> = emptyList(),
+)
+
+@Serializable
+data class FolderTreeResponse(
+    val libraries: List<LibraryFolderRoot> = emptyList(),
+)
+
+@Serializable
+data class FolderAssetsResponse(
+    val items: List<AssetSummary> = emptyList(),
+    val total: Int = 0,
+    @SerialName("has_more") val hasMore: Boolean = false,
+    @SerialName("next_offset") val nextOffset: Int? = null,
+)
+
+@Serializable
+data class CollectionOut(
+    val id: Long,
+    val name: String,
+    val description: String? = null,
+    val kind: String = "manual",
+    @SerialName("asset_count") val assetCount: Int = 0,
+    @SerialName("cover_urls") val coverUrls: List<String> = emptyList(),
+    @SerialName("trip_start_utc") val tripStartUtc: String? = null,
+    @SerialName("trip_end_utc") val tripEndUtc: String? = null,
+    @SerialName("trip_location_label") val tripLocationLabel: String? = null,
+)
+
+@Serializable
+data class CollectionListResponse(
+    val items: List<CollectionOut> = emptyList(),
+)
+
+@Serializable
+data class AddCollectionItemsRequest(
+    @SerialName("asset_ids") val assetIds: List<Long>,
+)
+
+@Serializable
+data class OnThisDayYearGroup(
+    val year: Int,
+    @SerialName("years_ago") val yearsAgo: Int = 0,
+    @SerialName("memory_key") val memoryKey: String = "",
+    val assets: List<AssetSummary> = emptyList(),
+    @SerialName("total_count") val totalCount: Int = 0,
+)
+
+@Serializable
+data class OnThisDayResponse(
+    val month: Int = 1,
+    val day: Int = 1,
+    val groups: List<OnThisDayYearGroup> = emptyList(),
+)
+
+// --- Inbox & Smart Folder Filing ---
+
 @Serializable
 data class InboxItem(
     val asset: AssetSummary,
@@ -281,6 +429,122 @@ data class InboxOverviewResponse(
     @SerialName("total_items") val totalItems: Int = 0,
     val groups: List<InboxEventGroup> = emptyList(),
 )
+
+@Serializable
+data class SuggestFoldersRequest(
+    @SerialName("asset_ids") val assetIds: List<Long>,
+)
+
+@Serializable
+data class FolderSuggestionOut(
+    @SerialName("asset_id") val assetId: Long,
+    @SerialName("suggested_folder") val suggestedFolder: String,
+    @SerialName("is_new_folder") val isNewFolder: Boolean = false,
+    val confidence: Double = 0.0,
+    val reason: String = "",
+)
+
+@Serializable
+data class SuggestFoldersResponse(
+    @SerialName("target_library_id") val targetLibraryId: Int,
+    val suggestions: List<FolderSuggestionOut> = emptyList(),
+)
+
+@Serializable
+data class FileItemRequest(
+    @SerialName("asset_id") val assetId: Long,
+    @SerialName("target_library_id") val targetLibraryId: Int,
+    @SerialName("target_folder") val targetFolder: String,
+)
+
+@Serializable
+data class FileAssetsRequest(
+    val items: List<FileItemRequest>,
+    @SerialName("normalize_filenames") val normalizeFilenames: Boolean = false,
+)
+
+@Serializable
+data class FileAssetsResponse(
+    @SerialName("moved_count") val movedCount: Int = 0,
+    @SerialName("failed_count") val failedCount: Int = 0,
+)
+
+// --- Ask Mirrormere & Cloud Nano Banana AI ---
+
+@Serializable
+data class AskHistoryMessage(
+    val role: String,
+    val content: String,
+)
+
+@Serializable
+data class AskRequest(
+    val question: String,
+    val history: List<AskHistoryMessage> = emptyList(),
+    val provider: String = "cloud",
+)
+
+@Serializable
+data class AskResponse(
+    val answer: String = "",
+    @SerialName("provider_used") val providerUsed: String = "",
+    @SerialName("cited_assets") val citedAssets: List<AssetSummary> = emptyList(),
+)
+
+@Serializable
+data class CloudEstimateRequest(
+    @SerialName("operation_type") val operationType: String,
+    @SerialName("asset_ids") val assetIds: List<Long>,
+    val instruction: String? = null,
+    @SerialName("instruction_prompt") val instructionPrompt: String? = null,
+    @SerialName("output_resolution") val outputResolution: String = "4K",
+)
+
+@Serializable
+data class CloudEstimateResponse(
+    @SerialName("operation_type") val operationType: String = "",
+    @SerialName("model_id") val modelId: String = "",
+    @SerialName("estimated_cost_usd") val estimatedCostUsd: Double = 0.0,
+    @SerialName("image_count") val imageCount: Int = 1,
+)
+
+@Serializable
+data class CloudApproveRequest(
+    @SerialName("operation_type") val operationType: String,
+    @SerialName("asset_ids") val assetIds: List<Long>,
+    val instruction: String? = null,
+    @SerialName("instruction_prompt") val instructionPrompt: String? = null,
+    @SerialName("output_resolution") val outputResolution: String = "4K",
+    @SerialName("user_confirmed") val userConfirmed: Boolean = true,
+    @SerialName("sync_execute") val syncExecute: Boolean = false,
+)
+
+@Serializable
+data class CloudApprovalOut(
+    @SerialName("approval_id") val approvalId: Long,
+    val status: String = "approved",
+    @SerialName("estimated_cost_usd") val estimatedCostUsd: Double = 0.0,
+    @SerialName("model_id") val modelId: String = "",
+    @SerialName("variant_id") val variantId: Long? = null,
+    @SerialName("variant_url") val variantUrl: String? = null,
+)
+
+@Serializable
+data class CloudImageResultPayload(
+    @SerialName("variant_id") val variantId: Long? = null,
+    @SerialName("variant_url") val variantUrl: String? = null,
+    val summary: String? = null,
+)
+
+@Serializable
+data class CloudApprovalResultResponse(
+    @SerialName("approval_id") val approvalId: Long,
+    val status: String = "pending",
+    val error: String? = null,
+    val result: CloudImageResultPayload? = null,
+)
+
+// --- Sharing & Mobile Upload ---
 
 @Serializable
 data class ShareLinkCreateRequest(

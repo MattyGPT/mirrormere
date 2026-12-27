@@ -2,16 +2,25 @@ package app.mirrormere.android.ui.screens
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.browser.customtabs.CustomTabsIntent
+import androidx.annotation.OptIn as AndroidOptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,9 +43,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LocationOn
@@ -50,6 +61,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
@@ -58,6 +70,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -79,21 +92,37 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
+import androidx.media3.common.MediaItem
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
 import app.mirrormere.android.data.api.ApiClientFactory
 import app.mirrormere.android.data.api.MirrormereApi
 import app.mirrormere.android.data.model.AssetDetail
 import app.mirrormere.android.data.model.AssetPatchRequest
 import app.mirrormere.android.data.model.AssetSummary
+import app.mirrormere.android.data.model.CloudApproveRequest
+import app.mirrormere.android.data.model.CloudEstimateRequest
+import app.mirrormere.android.data.model.CloudEstimateResponse
+import app.mirrormere.android.data.model.DateSuggestion
+import app.mirrormere.android.data.model.DateSuggestionsRequest
 import app.mirrormere.android.data.model.DeleteAssetRequest
 import app.mirrormere.android.data.model.GeoRecommendation
 import app.mirrormere.android.data.model.GeoRecommendationsRequest
 import app.mirrormere.android.data.model.GeoSearchResult
 import app.mirrormere.android.data.model.GeoTagRequest
 import app.mirrormere.android.data.model.ShareLinkCreateRequest
+import app.mirrormere.android.data.model.UpdateCaptureDateRequest
+import app.mirrormere.android.ui.components.BeforeAfterSlider
+import app.mirrormere.android.ui.components.InteractiveTileMap
 import app.mirrormere.android.ui.theme.MirrormereColors
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -122,13 +151,15 @@ fun LoupeScreen(
     var detail by remember { mutableStateOf<AssetDetail?>(null) }
     var currentRating by remember { mutableIntStateOf(currentSummary?.rating ?: 0) }
     var currentFlag by remember { mutableStateOf(currentSummary?.flag ?: "none") }
+    var chromeVisible by remember { mutableStateOf(true) }
     var showInfoSheet by remember { mutableStateOf(false) }
     var showGpsSheet by remember { mutableStateOf(false) }
+    var showDateSheet by remember { mutableStateOf(false) }
+    var showNanoSheet by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var busyAction by remember { mutableStateOf(false) }
 
-    // Support Android system Back button & edge-swipe gesture to exit Loupe cleanly
-    BackHandler(enabled = !showInfoSheet && !showGpsSheet && !confirmDelete) {
+    BackHandler(enabled = !showInfoSheet && !showGpsSheet && !showDateSheet && !showNanoSheet && !confirmDelete) {
         onClose()
     }
 
@@ -155,13 +186,15 @@ fun LoupeScreen(
         scope.launch {
             busyAction = true
             try {
+                val isVideo = asset.mediaType == "video"
                 val url = ApiClientFactory.resolveMediaUrl(
                     baseUrl,
-                    detail?.loupeUrl ?: asset.gridUrl ?: asset.microUrl,
+                    if (isVideo) (detail?.originalUrl ?: "/media/original/${asset.id}")
+                    else (detail?.loupeUrl ?: asset.gridUrl ?: asset.microUrl),
                 ) ?: return@launch
                 val shareFile = withContext(Dispatchers.IO) {
                     val dir = File(context.cacheDir, "shared").apply { mkdirs() }
-                    val out = File(dir, asset.filename.ifBlank { "photo_${asset.id}.jpg" })
+                    val out = File(dir, asset.filename.ifBlank { "media_${asset.id}.${if (isVideo) "mp4" else "jpg"}" })
                     val req = Request.Builder().url(url).build()
                     okHttpClient.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) error("Download failed (${resp.code})")
@@ -171,19 +204,59 @@ fun LoupeScreen(
                     }
                     out
                 }
-                val uri = FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    shareFile,
-                )
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", shareFile)
                 val intent = Intent(Intent.ACTION_SEND).apply {
-                    type = "image/*"
+                    type = if (isVideo) "video/*" else "image/*"
                     putExtra(Intent.EXTRA_STREAM, uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                context.startActivity(Intent.createChooser(intent, "Share photo"))
+                context.startActivity(Intent.createChooser(intent, "Share media"))
             } catch (e: Exception) {
                 showToast("Share failed: ${e.message}")
+            } finally {
+                busyAction = false
+            }
+        }
+    }
+
+    fun saveToPhoneGallery(asset: AssetSummary) {
+        scope.launch {
+            busyAction = true
+            showToast("Saving to phone gallery…")
+            try {
+                val isVideo = asset.mediaType == "video"
+                val url = ApiClientFactory.resolveMediaUrl(
+                    baseUrl,
+                    detail?.originalUrl ?: detail?.loupeUrl ?: asset.gridUrl,
+                ) ?: error("No media URL")
+                val filename = asset.filename.ifBlank { "mirrormere_${asset.id}.${if (isVideo) "mp4" else "jpg"}" }
+                withContext(Dispatchers.IO) {
+                    val collection = if (isVideo) {
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    } else {
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    }
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+                        put(MediaStore.MediaColumns.MIME_TYPE, if (isVideo) "video/mp4" else "image/jpeg")
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val dir = if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+                            put(MediaStore.MediaColumns.RELATIVE_PATH, "$dir/Mirrormere")
+                        }
+                    }
+                    val targetUri = context.contentResolver.insert(collection, values)
+                        ?: error("Unable to create gallery entry")
+                    val req = Request.Builder().url(url).build()
+                    okHttpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) error("Download failed (${resp.code})")
+                        context.contentResolver.openOutputStream(targetUri)?.use { out ->
+                            resp.body?.byteStream()?.copyTo(out)
+                        }
+                    }
+                }
+                showToast("Saved $filename to Pictures/Mirrormere")
+            } catch (e: Exception) {
+                showToast("Save failed: ${e.message}")
             } finally {
                 busyAction = false
             }
@@ -195,240 +268,300 @@ fun LoupeScreen(
             .fillMaxSize()
             .background(Color.Black),
     ) {
-        // Full-Screen Swipeable + Pinch-to-Zoom Photo Pager
+        // Full-Screen Swipeable Photo & Native ExoPlayer Video Pager
         HorizontalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
         ) { page ->
             val asset = assets[page]
-            var scale by remember(asset.id) { mutableFloatStateOf(1f) }
-            var offset by remember(asset.id) { mutableStateOf(Offset.Zero) }
+            val isCurrentPage = page == pagerState.currentPage
 
-            val loupePath = if (page == pagerState.currentPage) detail?.loupeUrl else null
-            val imageUrl = ApiClientFactory.resolveMediaUrl(
-                baseUrl,
-                loupePath ?: asset.gridUrl ?: asset.microUrl,
-            )
-
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(asset.id) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                if (scale > 1.1f) {
-                                    scale = 1f
-                                    offset = Offset.Zero
-                                } else {
-                                    scale = 2.5f
-                                }
-                            },
-                        )
-                    }
-                    .pointerInput(asset.id) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            val nextScale = (scale * zoom).coerceIn(1f, 5f)
-                            scale = nextScale
-                            offset = if (nextScale > 1.05f) offset + pan else Offset.Zero
-                        }
-                    },
-            ) {
-                if (imageUrl != null) {
+            if (asset.mediaType == "video") {
+                val videoUrl = ApiClientFactory.resolveMediaUrl(
+                    baseUrl,
+                    if (isCurrentPage) (detail?.originalUrl ?: "/media/original/${asset.id}") else null,
+                )
+                val posterUrl = ApiClientFactory.resolveMediaUrl(baseUrl, asset.gridUrl ?: asset.microUrl)
+                if (isCurrentPage && videoUrl != null) {
+                    NativeVideoPlayer(
+                        videoUrl = videoUrl,
+                        okHttpClient = okHttpClient,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else if (posterUrl != null) {
                     AsyncImage(
-                        model = imageUrl,
+                        model = posterUrl,
                         contentDescription = asset.filename,
                         contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer(
-                                scaleX = scale,
-                                scaleY = scale,
-                                translationX = offset.x,
-                                translationY = offset.y,
-                            ),
+                        modifier = Modifier.fillMaxSize(),
                     )
                 }
-            }
-        }
+            } else {
+                var scale by remember(asset.id) { mutableFloatStateOf(1f) }
+                var offset by remember(asset.id) { mutableStateOf(Offset.Zero) }
+                var dismissDragY by remember(asset.id) { mutableFloatStateOf(0f) }
 
-        // Top Overlay Bar (respects Android 15 edge-to-edge status bar inset)
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.72f))
-                .statusBarsPadding()
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                IconButton(onClick = onClose) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = currentSummary?.filename ?: "",
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    val subtitle = detail?.locationShort ?: currentSummary?.locationShort ?: currentSummary?.capturedAt?.take(10)
-                    if (!subtitle.isNullOrBlank()) {
-                        Text(
-                            text = subtitle,
-                            color = Color.White.copy(alpha = 0.72f),
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-            Row {
-                IconButton(onClick = { showInfoSheet = true }) {
-                    Icon(Icons.Filled.Info, contentDescription = "Photo details", tint = Color.White)
-                }
-                if (!readOnly) {
-                    IconButton(onClick = { showGpsSheet = true }) {
-                        Icon(Icons.Filled.LocationOn, contentDescription = "Set GPS", tint = MirrormereColors.Accent)
-                    }
-                }
-                IconButton(
-                    enabled = !busyAction && currentSummary != null,
-                    onClick = { currentSummary?.let { sharePhotoNatively(it) } },
-                ) {
-                    Icon(Icons.Filled.Share, contentDescription = "Share photo", tint = Color.White)
-                }
-            }
-        }
+                val loupePath = if (isCurrentPage) detail?.loupeUrl else null
+                val imageUrl = ApiClientFactory.resolveMediaUrl(
+                    baseUrl,
+                    loupePath ?: asset.gridUrl ?: asset.microUrl,
+                )
 
-        // Bottom Controls: Stars, Pick/Reject, Share Link, AI Studio, Trash (respects nav bar inset)
-        if (currentSummary != null) {
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.80f))
-                    .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    // 1..5 Interactive Stars
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        for (star in 1..5) {
-                            IconButton(
-                                enabled = !readOnly,
-                                onClick = {
-                                    val next = if (currentRating == star) 0 else star
-                                    currentRating = next
-                                    scope.launch {
-                                        try {
-                                            api.patchAsset(currentSummary.id, AssetPatchRequest(rating = next))
-                                            onMutated()
-                                        } catch (e: Exception) {
-                                            showToast("Rating failed: ${e.message}")
-                                        }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(asset.id) {
+                            detectTapGestures(
+                                onTap = { chromeVisible = !chromeVisible },
+                                onDoubleTap = {
+                                    if (scale > 1.1f) {
+                                        scale = 1f
+                                        offset = Offset.Zero
+                                    } else {
+                                        scale = 2.6f
                                     }
                                 },
-                                modifier = Modifier.size(34.dp),
-                            ) {
-                                Icon(
-                                    imageVector = if (star <= currentRating) Icons.Filled.Star else Icons.Outlined.StarBorder,
-                                    contentDescription = "$star stars",
-                                    tint = if (star <= currentRating) MirrormereColors.StarGold else Color.White.copy(alpha = 0.55f),
-                                    modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        .pointerInput(asset.id, scale) {
+                            if (scale <= 1.05f) {
+                                detectVerticalDragGestures(
+                                    onDragEnd = {
+                                        if (dismissDragY > 180f) {
+                                            onClose()
+                                        }
+                                        dismissDragY = 0f
+                                    },
+                                    onDragCancel = { dismissDragY = 0f },
+                                    onVerticalDrag = { _, dragAmount ->
+                                        dismissDragY = (dismissDragY + dragAmount).coerceAtLeast(0f)
+                                    },
                                 )
                             }
                         }
+                        .pointerInput(asset.id) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val nextScale = (scale * zoom).coerceIn(1f, 5f)
+                                scale = nextScale
+                                offset = if (nextScale > 1.05f) offset + pan else Offset.Zero
+                            }
+                        },
+                ) {
+                    if (imageUrl != null) {
+                        AsyncImage(
+                            model = imageUrl,
+                            contentDescription = asset.filename,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer(
+                                    scaleX = scale,
+                                    scaleY = scale,
+                                    translationX = offset.x,
+                                    translationY = offset.y + dismissDragY,
+                                    alpha = (1f - (dismissDragY / 600f)).coerceIn(0.4f, 1f),
+                                ),
+                        )
                     }
+                }
+            }
+        }
 
-                    // Pick / Reject / Link / AI Studio / Delete
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(
-                            enabled = !readOnly,
-                            onClick = {
-                                val next = if (currentFlag == "pick") "none" else "pick"
-                                currentFlag = next
-                                scope.launch {
-                                    try {
-                                        api.patchAsset(currentSummary.id, AssetPatchRequest(flag = next))
-                                        onMutated()
-                                    } catch (e: Exception) {
-                                        showToast("Flag failed: ${e.message}")
-                                    }
-                                }
-                            },
-                        ) {
-                            Icon(
-                                Icons.Filled.Check,
-                                contentDescription = "Pick",
-                                tint = if (currentFlag == "pick") MirrormereColors.Success else Color.White.copy(alpha = 0.75f),
+        // Top Overlay Bar (with edge-to-edge status bar inset + single-tap immersion)
+        AnimatedVisibility(
+            visible = chromeVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopCenter),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .statusBarsPadding()
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    IconButton(onClick = onClose) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = currentSummary?.filename ?: "",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val subtitle = detail?.locationShort ?: currentSummary?.locationShort ?: currentSummary?.capturedAt?.take(10)
+                        if (!subtitle.isNullOrBlank()) {
+                            Text(
+                                text = subtitle,
+                                color = Color.White.copy(alpha = 0.75f),
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        IconButton(
-                            enabled = !readOnly,
-                            onClick = {
-                                val next = if (currentFlag == "reject") "none" else "reject"
-                                currentFlag = next
-                                scope.launch {
-                                    try {
-                                        api.patchAsset(currentSummary.id, AssetPatchRequest(flag = next))
-                                        onMutated()
-                                    } catch (e: Exception) {
-                                        showToast("Flag failed: ${e.message}")
-                                    }
-                                }
-                            },
-                        ) {
-                            Icon(
-                                Icons.Filled.Close,
-                                contentDescription = "Reject",
-                                tint = if (currentFlag == "reject") MirrormereColors.Danger else Color.White.copy(alpha = 0.75f),
-                            )
+                    }
+                }
+                Row {
+                    IconButton(onClick = { showInfoSheet = true }) {
+                        Icon(Icons.Filled.Info, contentDescription = "Details", tint = Color.White)
+                    }
+                    if (!readOnly) {
+                        IconButton(onClick = { showDateSheet = true }) {
+                            Icon(Icons.Filled.CalendarToday, contentDescription = "Edit date", tint = Color.White, modifier = Modifier.size(19.dp))
                         }
-                        IconButton(
-                            enabled = !readOnly,
-                            onClick = {
-                                scope.launch {
-                                    try {
-                                        val link = api.createShareLink(
-                                            ShareLinkCreateRequest(
-                                                title = currentSummary.filename.ifBlank { "Shared Photo" },
-                                                assetIds = listOf(currentSummary.id),
+                        IconButton(onClick = { showGpsSheet = true }) {
+                            Icon(Icons.Filled.LocationOn, contentDescription = "Set GPS", tint = MirrormereColors.Accent)
+                        }
+                    }
+                    IconButton(
+                        enabled = !busyAction && currentSummary != null,
+                        onClick = { currentSummary?.let { saveToPhoneGallery(it) } },
+                    ) {
+                        Icon(Icons.Filled.Download, contentDescription = "Save to gallery", tint = Color.White)
+                    }
+                    IconButton(
+                        enabled = !busyAction && currentSummary != null,
+                        onClick = { currentSummary?.let { sharePhotoNatively(it) } },
+                    ) {
+                        Icon(Icons.Filled.Share, contentDescription = "Share", tint = Color.White)
+                    }
+                }
+            }
+        }
+
+        // Bottom Controls Bar (with edge-to-edge nav bar inset + single-tap immersion)
+        AnimatedVisibility(
+            visible = chromeVisible && currentSummary != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            if (currentSummary != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color.Black.copy(alpha = 0.80f))
+                        .navigationBarsPadding()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        // Interactive 1..5 Star Rating Bar
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            for (star in 1..5) {
+                                IconButton(
+                                    enabled = !readOnly,
+                                    onClick = {
+                                        val next = if (currentRating == star) 0 else star
+                                        currentRating = next
+                                        scope.launch {
+                                            try {
+                                                api.patchAsset(currentSummary.id, AssetPatchRequest(rating = next))
+                                                onMutated()
+                                            } catch (e: Exception) {
+                                                showToast("Rating failed: ${e.message}")
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (star <= currentRating) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                                        contentDescription = "$star stars",
+                                        tint = if (star <= currentRating) MirrormereColors.StarGold else Color.White.copy(alpha = 0.55f),
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        // Pick / Reject / Share Link / In-App Nano Banana AI / Trash
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                enabled = !readOnly,
+                                onClick = {
+                                    val next = if (currentFlag == "pick") "none" else "pick"
+                                    currentFlag = next
+                                    scope.launch {
+                                        try {
+                                            api.patchAsset(currentSummary.id, AssetPatchRequest(flag = next))
+                                            onMutated()
+                                        } catch (e: Exception) {
+                                            showToast("Flag failed: ${e.message}")
+                                        }
+                                    }
+                                },
+                            ) {
+                                Icon(
+                                    Icons.Filled.Check,
+                                    contentDescription = "Pick",
+                                    tint = if (currentFlag == "pick") MirrormereColors.Success else Color.White.copy(alpha = 0.78f),
+                                )
+                            }
+                            IconButton(
+                                enabled = !readOnly,
+                                onClick = {
+                                    val next = if (currentFlag == "reject") "none" else "reject"
+                                    currentFlag = next
+                                    scope.launch {
+                                        try {
+                                            api.patchAsset(currentSummary.id, AssetPatchRequest(flag = next))
+                                            onMutated()
+                                        } catch (e: Exception) {
+                                            showToast("Flag failed: ${e.message}")
+                                        }
+                                    }
+                                },
+                            ) {
+                                Icon(
+                                    Icons.Filled.Close,
+                                    contentDescription = "Reject",
+                                    tint = if (currentFlag == "reject") MirrormereColors.Danger else Color.White.copy(alpha = 0.78f),
+                                )
+                            }
+                            IconButton(
+                                enabled = !readOnly,
+                                onClick = {
+                                    scope.launch {
+                                        try {
+                                            val link = api.createShareLink(
+                                                ShareLinkCreateRequest(
+                                                    title = currentSummary.filename.ifBlank { "Shared Photo" },
+                                                    assetIds = listOf(currentSummary.id),
+                                                )
                                             )
-                                        )
-                                        val fullUrl = ApiClientFactory.resolveMediaUrl(baseUrl, link.shareUrl) ?: link.shareUrl
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(ClipData.newPlainText("Mirrormere Share Link", fullUrl))
-                                        showToast("Share link copied!")
-                                    } catch (e: Exception) {
-                                        showToast("Share link failed: ${e.message}")
+                                            val fullUrl = ApiClientFactory.resolveMediaUrl(baseUrl, link.shareUrl) ?: link.shareUrl
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("Mirrormere Share Link", fullUrl))
+                                            showToast("Share link copied!")
+                                        } catch (e: Exception) {
+                                            showToast("Share link failed: ${e.message}")
+                                        }
                                     }
+                                },
+                            ) {
+                                Icon(Icons.Filled.Link, contentDescription = "Copy Share Link", tint = Color.White.copy(alpha = 0.85f))
+                            }
+                            if (!readOnly && currentSummary.mediaType != "video") {
+                                IconButton(onClick = { showNanoSheet = true }) {
+                                    Icon(Icons.Filled.AutoAwesome, contentDescription = "Nano Banana AI Edit", tint = MirrormereColors.Warning)
                                 }
-                            },
-                        ) {
-                            Icon(Icons.Filled.Link, contentDescription = "Copy Share Link", tint = Color.White.copy(alpha = 0.85f))
-                        }
-                        IconButton(
-                            onClick = {
-                                // Open full Mirrormere Web Darkroom & Nano Banana AI Studio in Chrome Custom Tab
-                                val customTabs = CustomTabsIntent.Builder().build()
-                                customTabs.launchUrl(context, Uri.parse(baseUrl))
-                            },
-                        ) {
-                            Icon(Icons.Filled.AutoAwesome, contentDescription = "AI Studio & Edits", tint = MirrormereColors.Warning)
-                        }
-                        if (!readOnly) {
-                            IconButton(onClick = { confirmDelete = true }) {
-                                Icon(Icons.Filled.Delete, contentDescription = "Move to Trash", tint = MirrormereColors.Danger)
+                            }
+                            if (!readOnly) {
+                                IconButton(onClick = { confirmDelete = true }) {
+                                    Icon(Icons.Filled.Delete, contentDescription = "Move to Trash", tint = MirrormereColors.Danger)
+                                }
                             }
                         }
                     }
@@ -460,13 +593,11 @@ fun LoupeScreen(
                     },
                 ) { Text("Move to Trash", color = MirrormereColors.Danger) }
             },
-            dismissButton = {
-                TextButton(onClick = { confirmDelete = false }) { Text("Cancel") }
-            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
         )
     }
 
-    // Photo Details Bottom Sheet
+    // Details Sheet
     if (showInfoSheet && currentSummary != null) {
         ModalBottomSheet(
             onDismissRequest = { showInfoSheet = false },
@@ -481,6 +612,9 @@ fun LoupeScreen(
             ) {
                 Text(currentSummary.filename, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = MirrormereColors.Fg)
                 Text(currentSummary.relPath, fontSize = 11.sp, color = MirrormereColors.FgMuted)
+                currentSummary.capturedAt?.let {
+                    Text("Captured: $it", fontSize = 12.sp, color = MirrormereColors.FgMuted)
+                }
 
                 detail?.metadata?.let { m ->
                     val cam = listOfNotNull(m.cameraMake, m.cameraModel).joinToString(" ")
@@ -544,7 +678,7 @@ fun LoupeScreen(
         }
     }
 
-    // GPS Tagging Modal Bottom Sheet (Search Place + AI Recommendations + Background EXIF Write)
+    // Set GPS Sheet (with interactive Tap-to-Pin Map!)
     if (showGpsSheet && currentSummary != null) {
         ModalBottomSheet(
             onDismissRequest = { showGpsSheet = false },
@@ -553,37 +687,123 @@ fun LoupeScreen(
             GpsTagSheetContent(
                 assetIds = listOf(currentSummary.id),
                 api = api,
+                baseUrl = baseUrl,
+                initialLat = detail?.metadata?.gpsLat,
+                initialLon = detail?.metadata?.gpsLon,
                 onTagged = { path ->
-                    showToast("GPS saved -> $path (EXIF queued in background)")
+                    showToast("GPS saved -> $path (EXIF queued)")
                     showGpsSheet = false
                     onMutated()
                 },
             )
         }
     }
+
+    // Edit Capture Date Sheet
+    if (showDateSheet && currentSummary != null) {
+        ModalBottomSheet(
+            onDismissRequest = { showDateSheet = false },
+            containerColor = MirrormereColors.BgElevated,
+        ) {
+            EditDateSheetContent(
+                assetIds = listOf(currentSummary.id),
+                initialDate = currentSummary.capturedAt,
+                api = api,
+                onUpdated = { newDate ->
+                    showToast("Date updated -> $newDate (EXIF queued)")
+                    showDateSheet = false
+                    onMutated()
+                },
+            )
+        }
+    }
+
+    // In-App Nano Banana AI Edit + Before/After Split Slider Sheet
+    if (showNanoSheet && currentSummary != null) {
+        ModalBottomSheet(
+            onDismissRequest = { showNanoSheet = false },
+            containerColor = MirrormereColors.BgElevated,
+        ) {
+            NanoBananaEditSheet(
+                asset = currentSummary,
+                detail = detail,
+                api = api,
+                baseUrl = baseUrl,
+                onFinished = { onMutated() },
+            )
+        }
+    }
+}
+
+@AndroidOptIn(UnstableApi::class)
+@Composable
+private fun NativeVideoPlayer(
+    videoUrl: String,
+    okHttpClient: OkHttpClient,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val exoPlayer = remember(videoUrl) {
+        val dataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .build()
+            .apply {
+                setMediaItem(MediaItem.fromUri(Uri.parse(videoUrl)))
+                prepare()
+                playWhenReady = true
+            }
+    }
+
+    DisposableEffect(exoPlayer) {
+        onDispose { exoPlayer.release() }
+    }
+
+    AndroidView(
+        factory = { ctx ->
+            PlayerView(ctx).apply {
+                player = exoPlayer
+                useController = true
+                setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+            }
+        },
+        modifier = modifier,
+    )
 }
 
 @Composable
 fun GpsTagSheetContent(
     assetIds: List<Long>,
     api: MirrormereApi,
+    baseUrl: String,
+    initialLat: Double? = null,
+    initialLon: Double? = null,
     onTagged: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<GeoSearchResult>>(emptyList()) }
     var recommendations by remember { mutableStateOf<List<GeoRecommendation>>(emptyList()) }
+    var pinLatLon by remember {
+        mutableStateOf(if (initialLat != null && initialLon != null) initialLat to initialLon else null)
+    }
+    var pinLabel by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(assetIds) {
         try {
             recommendations = api.getGeoRecommendations(GeoRecommendationsRequest(assetIds)).recommendations
+            if (pinLatLon == null && recommendations.isNotEmpty()) {
+                val top = recommendations.first()
+                pinLatLon = top.lat to top.lon
+                pinLabel = top.placeName
+            }
         } catch (_: Exception) {
         }
     }
 
-    fun applyGps(lat: Double, lon: Double, label: String) {
+    fun applyGps(lat: Double, lon: Double, label: String?) {
         scope.launch {
             busy = true
             error = null
@@ -593,12 +813,12 @@ fun GpsTagSheetContent(
                         assetIds = assetIds,
                         lat = lat,
                         lon = lon,
-                        placeName = label,
+                        placeName = label?.takeIf { it.isNotBlank() },
                         writeExif = true,
                         background = true,
                     )
                 )
-                onTagged(res.displayPath.ifBlank { label })
+                onTagged(res.displayPath.ifBlank { label ?: "%.4f, %.4f".format(lat, lon) })
             } catch (e: Exception) {
                 error = e.message ?: "GPS tagging failed"
             } finally {
@@ -611,7 +831,7 @@ fun GpsTagSheetContent(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 8.dp)
+            .padding(horizontal = 18.dp, vertical = 8.dp)
             .verticalScroll(rememberScrollState()),
     ) {
         Text(
@@ -620,6 +840,56 @@ fun GpsTagSheetContent(
             fontWeight = FontWeight.Bold,
             color = MirrormereColors.Fg,
         )
+
+        // Interactive Tap-to-Pin Map
+        InteractiveTileMap(
+            baseUrl = baseUrl,
+            initialLat = pinLatLon?.first ?: 40.4406,
+            initialLon = pinLatLon?.second ?: -79.9959,
+            initialZoom = if (pinLatLon != null) 13.0 else 9.0,
+            pinLatLon = pinLatLon,
+            onTapCoordinate = { lat, lon ->
+                pinLatLon = lat to lon
+                pinLabel = ""
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(210.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .border(1.dp, MirrormereColors.Border, RoundedCornerShape(12.dp)),
+        )
+
+        if (pinLatLon != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = pinLabel.ifBlank { "Tapped Map Pin" },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MirrormereColors.Fg,
+                    )
+                    Text(
+                        text = "%.5f, %.5f".format(pinLatLon!!.first, pinLatLon!!.second),
+                        fontSize = 11.sp,
+                        color = MirrormereColors.Accent,
+                    )
+                }
+                Button(
+                    enabled = !busy,
+                    onClick = { applyGps(pinLatLon!!.first, pinLatLon!!.second, pinLabel) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MirrormereColors.Accent,
+                        contentColor = Color(0xFF11121A),
+                    ),
+                ) {
+                    Text("Save Pin", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                }
+            }
+        }
 
         if (error != null) {
             Text(error!!, color = MirrormereColors.Danger, fontSize = 12.sp)
@@ -698,7 +968,10 @@ fun GpsTagSheetContent(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .background(MirrormereColors.Bg)
-                        .clickable(enabled = !busy) { applyGps(item.lat, item.lon, item.name) }
+                        .clickable(enabled = !busy) {
+                            pinLatLon = item.lat to item.lon
+                            pinLabel = item.name
+                        }
                         .padding(12.dp),
                 ) {
                     Text(item.name, fontWeight = FontWeight.SemiBold, color = MirrormereColors.Fg, fontSize = 13.sp)
@@ -707,6 +980,283 @@ fun GpsTagSheetContent(
             }
         }
 
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+@Composable
+private fun EditDateSheetContent(
+    assetIds: List<Long>,
+    initialDate: String?,
+    api: MirrormereApi,
+    onUpdated: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var dateInput by remember {
+        mutableStateOf(initialDate?.take(16)?.replace("T", " ") ?: "2026-01-01 12:00")
+    }
+    var suggestions by remember { mutableStateOf<List<DateSuggestion>>(emptyList()) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(assetIds) {
+        try {
+            suggestions = api.getDateSuggestions(DateSuggestionsRequest(assetIds)).suggestions
+        } catch (_: Exception) {
+        }
+    }
+
+    fun saveDate(isoOrRaw: String) {
+        scope.launch {
+            busy = true
+            error = null
+            try {
+                val normalized = isoOrRaw.trim().replace(" ", "T").let {
+                    if (it.length == 10) "${it}T12:00:00Z"
+                    else if (it.length == 16) "${it}:00Z"
+                    else if (!it.endsWith("Z") && !it.contains("+")) "${it}Z"
+                    else it
+                }
+                val res = api.updateCaptureDate(
+                    UpdateCaptureDateRequest(
+                        assetIds = assetIds,
+                        capturedAt = normalized,
+                        writeExif = true,
+                        syncFileMtime = true,
+                        background = true,
+                    )
+                )
+                onUpdated(res.capturedAt.take(10))
+            } catch (e: Exception) {
+                error = e.message ?: "Failed to update date"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 8.dp)
+            .verticalScroll(rememberScrollState()),
+    ) {
+        Text("Edit Capture Date", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = MirrormereColors.Fg)
+        if (error != null) Text(error!!, color = MirrormereColors.Danger, fontSize = 12.sp)
+
+        if (suggestions.isNotEmpty()) {
+            Text("Smart Date Suggestions", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MirrormereColors.Accent)
+            suggestions.take(4).forEach { s ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MirrormereColors.Bg)
+                        .clickable(enabled = !busy) { saveDate(s.capturedAt) }
+                        .padding(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(s.capturedAt.take(10), fontWeight = FontWeight.SemiBold, color = MirrormereColors.Fg)
+                        Text(s.label, fontSize = 11.sp, color = MirrormereColors.FgMuted)
+                    }
+                    Text("Use", color = MirrormereColors.Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        OutlinedTextField(
+            value = dateInput,
+            onValueChange = { dateInput = it },
+            label = { Text("Date & Time (YYYY-MM-DD HH:MM)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Button(
+            enabled = !busy && dateInput.trim().length >= 10,
+            onClick = { saveDate(dateInput) },
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MirrormereColors.Accent,
+                contentColor = Color(0xFF11121A),
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Save Date & Queue EXIF Write", fontWeight = FontWeight.SemiBold)
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NanoBananaEditSheet(
+    asset: AssetSummary,
+    detail: AssetDetail?,
+    api: MirrormereApi,
+    baseUrl: String,
+    onFinished: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val presets = listOf(
+        "Enhance lighting, dynamic range, and natural color balance while preserving realistic skin tones.",
+        "Cleanly remove background distractions, clutter, and stray people while keeping the main subject untouched.",
+        "Restore sharpness, reduce noise, and gently warm golden-hour tones.",
+    )
+    var selectedPreset by remember { mutableIntStateOf(0) }
+    var customPrompt by remember { mutableStateOf(presets[0]) }
+    var estimate by remember { mutableStateOf<CloudEstimateResponse?>(null) }
+    var generating by remember { mutableStateOf(false) }
+    var statusText by remember { mutableStateOf<String?>(null) }
+    var variantUrl by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    val beforeUrl = ApiClientFactory.resolveMediaUrl(baseUrl, detail?.loupeUrl ?: asset.gridUrl ?: asset.microUrl)
+
+    LaunchedEffect(asset.id) {
+        try {
+            estimate = api.estimateCloud(
+                CloudEstimateRequest(
+                    operationType = "cloud_cleanup_nano",
+                    assetIds = listOf(asset.id),
+                    instruction = customPrompt,
+                    instructionPrompt = customPrompt,
+                    outputResolution = "4K",
+                )
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 8.dp)
+            .verticalScroll(rememberScrollState()),
+    ) {
+        Text("Nano Banana 3 AI Edit (4K)", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = MirrormereColors.Fg)
+
+        if (variantUrl != null && beforeUrl != null) {
+            BeforeAfterSlider(
+                beforeUrl = beforeUrl,
+                afterUrl = variantUrl!!,
+                modifier = Modifier.fillMaxWidth().height(320.dp),
+            )
+            Text(
+                text = "Saved as a non-destructive AI variant in your library! Drag the slider to compare.",
+                fontSize = 12.sp,
+                color = MirrormereColors.Success,
+            )
+        } else {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("Enhance", "Cleanup", "Restore").forEachIndexed { idx, label ->
+                    FilterChip(
+                        selected = selectedPreset == idx,
+                        onClick = {
+                            selectedPreset = idx
+                            customPrompt = presets[idx]
+                        },
+                        label = { Text(label, fontSize = 12.sp) },
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = customPrompt,
+                onValueChange = { customPrompt = it },
+                label = { Text("Edit instruction") },
+                minLines = 2,
+                maxLines = 4,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            estimate?.let { est ->
+                Text(
+                    text = "Model: ${est.modelId} · Est. cost: $%.4f (EXIF stripped before upload)".format(est.estimatedCostUsd),
+                    fontSize = 11.sp,
+                    color = MirrormereColors.FgMuted,
+                )
+            }
+
+            if (error != null) Text(error!!, color = MirrormereColors.Danger, fontSize = 12.sp)
+            if (statusText != null) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = MirrormereColors.Warning)
+                    Text(statusText!!, fontSize = 12.sp, color = MirrormereColors.Warning)
+                }
+            }
+
+            Button(
+                enabled = !generating && customPrompt.isNotBlank(),
+                onClick = {
+                    scope.launch {
+                        generating = true
+                        error = null
+                        statusText = "Submitting to Nano Banana 3…"
+                        try {
+                            val approved = api.approveCloud(
+                                CloudApproveRequest(
+                                    operationType = "cloud_cleanup_nano",
+                                    assetIds = listOf(asset.id),
+                                    instruction = customPrompt.trim(),
+                                    instructionPrompt = customPrompt.trim(),
+                                    outputResolution = "4K",
+                                    userConfirmed = true,
+                                    syncExecute = false,
+                                )
+                            )
+                            val directUrl = approved.variantUrl
+                            if (!directUrl.isNullOrBlank()) {
+                                variantUrl = ApiClientFactory.resolveMediaUrl(baseUrl, directUrl)
+                                statusText = null
+                                onFinished()
+                            } else {
+                                statusText = "Generating 4K AI edit…"
+                                var done = false
+                                for (attempt in 1..45) {
+                                    delay(2000)
+                                    val poll = api.getCloudApprovalResult(approved.approvalId)
+                                    if (poll.status == "succeeded") {
+                                        val vUrl = poll.result?.variantUrl
+                                        if (!vUrl.isNullOrBlank()) {
+                                            variantUrl = ApiClientFactory.resolveMediaUrl(baseUrl, vUrl)
+                                            onFinished()
+                                        }
+                                        statusText = null
+                                        done = true
+                                        break
+                                    } else if (poll.status == "failed") {
+                                        error = poll.error ?: "AI edit failed"
+                                        statusText = null
+                                        done = true
+                                        break
+                                    }
+                                }
+                                if (!done) {
+                                    statusText = "Still generating in background — check Loupe shortly."
+                                }
+                            }
+                        } catch (e: Exception) {
+                            error = e.message ?: "Failed to launch AI edit"
+                            statusText = null
+                        } finally {
+                            generating = false
+                        }
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MirrormereColors.Warning,
+                    contentColor = Color(0xFF11121A),
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Filled.AutoAwesome, null, Modifier.size(16.dp))
+                Spacer(Modifier.size(6.dp))
+                Text("Generate 4K AI Edit", fontWeight = FontWeight.SemiBold)
+            }
+        }
         Spacer(Modifier.height(24.dp))
     }
 }
