@@ -43,7 +43,6 @@ import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -54,7 +53,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -81,15 +79,12 @@ import app.mirrormere.android.data.model.AssetSummary
 import app.mirrormere.android.data.model.FileAssetsRequest
 import app.mirrormere.android.data.model.FileItemRequest
 import app.mirrormere.android.data.model.FolderSuggestionOut
-import app.mirrormere.android.data.model.GeoSearchResult
-import app.mirrormere.android.data.model.GeoTagRequest
 import app.mirrormere.android.data.model.InboxEventGroup
 import app.mirrormere.android.data.model.LibraryFolderRoot
 import app.mirrormere.android.data.model.SuggestFoldersRequest
 import app.mirrormere.android.data.model.TrashAssetsRequest
 import app.mirrormere.android.sync.MediaUploadHelper
 import app.mirrormere.android.ui.components.FolderPickerSheet
-import app.mirrormere.android.ui.components.InteractiveTileMap
 import app.mirrormere.android.ui.components.PhotoGridTile
 import app.mirrormere.android.ui.theme.MirrormereColors
 import kotlinx.coroutines.Dispatchers
@@ -824,116 +819,23 @@ fun InboxScreen(
         }
     }
 
-    // === BATCH GPS PICKER SHEET (Search + Tap-to-Pin Map) ===
+    // === BATCH GPS PICKER SHEET (Reuses unified GpsTagSheetContent with Search, Saved Places, AI Recs & Tap Map) ===
     if (showBatchGpsSheet) {
         val activeIds = selectedIds.toList()
-        var gpsQuery by remember { mutableStateOf("") }
-        var gpsResults by remember { mutableStateOf<List<GeoSearchResult>>(emptyList()) }
-        var pinLat by remember { mutableStateOf(40.4406) }
-        var pinLon by remember { mutableStateOf(-79.9959) }
-        var pinLabel by remember { mutableStateOf("") }
         ModalBottomSheet(
             onDismissRequest = { showBatchGpsSheet = false },
             containerColor = MirrormereColors.BgElevated,
         ) {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth().padding(16.dp).padding(bottom = 24.dp),
-            ) {
-                Text(
-                    text = "Set GPS for ${activeIds.size} Selected Photos",
-                    color = MirrormereColors.Fg,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = gpsQuery,
-                        onValueChange = { gpsQuery = it },
-                        singleLine = true,
-                        placeholder = { Text("Search city, address, landmark…", fontSize = 13.sp) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    Button(
-                        onClick = {
-                            scope.launch {
-                                try {
-                                    gpsResults = api.searchPlaces(gpsQuery.trim()).results
-                                } catch (_: Exception) {
-                                }
-                            }
-                        },
-                    ) {
-                        Icon(Icons.Filled.Search, null, Modifier.size(18.dp))
-                    }
-                }
-                if (gpsResults.isNotEmpty()) {
-                    LazyColumn(modifier = Modifier.height(120.dp)) {
-                        items(gpsResults) { place ->
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        pinLat = place.lat
-                                        pinLon = place.lon
-                                        pinLabel = place.name
-                                        gpsResults = emptyList()
-                                    }
-                                    .padding(vertical = 8.dp, horizontal = 4.dp),
-                            ) {
-                                Text(place.name, color = MirrormereColors.Fg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                Text(place.displayName, color = MirrormereColors.FgMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
-                }
-                InteractiveTileMap(
-                    baseUrl = baseUrl,
-                    initialLat = pinLat,
-                    initialLon = pinLon,
-                    initialZoom = 11.0,
-                    pinLatLon = pinLat to pinLon,
-                    onTapCoordinate = { lat, lon ->
-                        pinLat = lat
-                        pinLon = lon
-                        pinLabel = "%.4f, %.4f".format(lat, lon)
-                    },
-                    modifier = Modifier.fillMaxWidth().height(210.dp).clip(RoundedCornerShape(10.dp)),
-                )
-                Button(
-                    onClick = {
-                        scope.launch {
-                            try {
-                                val res = api.tagAssetsGeo(
-                                    GeoTagRequest(
-                                        assetIds = activeIds,
-                                        lat = pinLat,
-                                        lon = pinLon,
-                                        placeName = pinLabel.ifBlank { null },
-                                        writeExif = true,
-                                        background = true,
-                                    ),
-                                )
-                                Toast.makeText(context, "Tagged ${res.taggedCount} photos -> ${res.displayPath}", Toast.LENGTH_LONG).show()
-                                showBatchGpsSheet = false
-                                refreshInbox()
-                            } catch (e: Exception) {
-                                Toast.makeText(context, "GPS failed: ${e.message}", Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MirrormereColors.Accent,
-                        contentColor = Color(0xFF11121A),
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = if (pinLabel.isBlank()) "Apply Pin GPS to ${activeIds.size} Photos" else "Tag ${activeIds.size} -> $pinLabel",
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
+            GpsTagSheetContent(
+                assetIds = activeIds,
+                api = api,
+                baseUrl = baseUrl,
+                onTagged = { label ->
+                    Toast.makeText(context, "Tagged ${activeIds.size} photos -> $label", Toast.LENGTH_LONG).show()
+                    showBatchGpsSheet = false
+                    scope.launch { refreshInbox() }
+                },
+            )
         }
     }
 

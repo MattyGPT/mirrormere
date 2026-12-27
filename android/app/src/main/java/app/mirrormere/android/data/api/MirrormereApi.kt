@@ -40,6 +40,7 @@ import app.mirrormere.android.data.model.MobileCapabilities
 import app.mirrormere.android.data.model.MobileUploadResponse
 import app.mirrormere.android.data.model.OnThisDayResponse
 import app.mirrormere.android.data.model.PeopleOverviewResponse
+import app.mirrormere.android.data.model.SavedPlacesListResponse
 import app.mirrormere.android.data.model.SearchResponse
 import app.mirrormere.android.data.model.ShareLinkCreateRequest
 import app.mirrormere.android.data.model.ShareLinkOut
@@ -165,6 +166,9 @@ interface MirrormereApi {
 
     @GET("api/geo/search")
     suspend fun searchPlaces(@Query("q") query: String): GeoSearchResponse
+
+    @GET("api/geo/saved-places")
+    suspend fun getSavedPlaces(): SavedPlacesListResponse
 
     @POST("api/geo/recommendations")
     suspend fun getGeoRecommendations(

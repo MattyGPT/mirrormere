@@ -214,16 +214,37 @@ data class MapClustersResponse(
 
 @Serializable
 data class GeoSearchResult(
-    val name: String,
-    @SerialName("display_name") val displayName: String,
+    @SerialName("short_name") val shortName: String = "",
+    @SerialName("display_name") val displayName: String = "",
+    val subtitle: String = "",
     val lat: Double,
     val lon: Double,
-    val source: String = "nominatim",
-)
+    val source: String = "geonames",
+) {
+    val name: String get() = shortName.ifBlank { displayName }
+}
 
 @Serializable
 data class GeoSearchResponse(
-    val results: List<GeoSearchResult> = emptyList(),
+    val query: String = "",
+    @SerialName("online_used") val onlineUsed: Boolean = false,
+    val items: List<GeoSearchResult> = emptyList(),
+)
+
+@Serializable
+data class SavedPlaceOut(
+    val id: String = "",
+    val name: String = "",
+    val address: String? = null,
+    val lat: Double,
+    val lon: Double,
+    @SerialName("is_home") val isHome: Boolean = false,
+    @SerialName("display_path") val displayPath: String = "",
+)
+
+@Serializable
+data class SavedPlacesListResponse(
+    val items: List<SavedPlaceOut> = emptyList(),
 )
 
 @Serializable

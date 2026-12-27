@@ -5,9 +5,11 @@ import app.mirrormere.android.data.model.AskResponse
 import app.mirrormere.android.data.model.AssetListResponse
 import app.mirrormere.android.data.model.AssetPatchRequest
 import app.mirrormere.android.data.model.CloudApproveRequest
+import app.mirrormere.android.data.model.GeoSearchResponse
 import app.mirrormere.android.data.model.InboxOverviewResponse
 import app.mirrormere.android.data.model.MapClustersResponse
 import app.mirrormere.android.data.model.MobileCapabilities
+import app.mirrormere.android.data.model.SavedPlacesListResponse
 import app.mirrormere.android.data.model.SuggestFoldersResponse
 import app.mirrormere.android.data.model.TimelineBucketsResponse
 import app.mirrormere.android.data.model.TrashAssetsRequest
@@ -105,6 +107,18 @@ class ApiModelsTest {
         )
         assertEquals(1, inbox.mainLibraries[0].id)
         assertEquals("Pittsburgh", inbox.groups[0].locationLabel)
+
+        val geoSearch = ApiClientFactory.json.decodeFromString<GeoSearchResponse>(
+            """{"query":"Austin","online_used":true,"items":[{"display_name":"Austin, Travis County, Texas, USA","short_name":"Austin","subtitle":"Texas, United States","lat":30.2672,"lon":-97.7431,"source":"photon"}]}"""
+        )
+        assertEquals(1, geoSearch.items.size)
+        assertEquals("Austin", geoSearch.items[0].name)
+        assertEquals("Texas, United States", geoSearch.items[0].subtitle)
+
+        val saved = ApiClientFactory.json.decodeFromString<SavedPlacesListResponse>(
+            """{"items":[{"id":"home","name":"Home","lat":40.6,"lon":-80.0,"is_home":true}]}"""
+        )
+        assertTrue(saved.items[0].isHome)
     }
 
     @Test

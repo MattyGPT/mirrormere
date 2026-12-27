@@ -39,6 +39,8 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -48,6 +50,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LocationOn
@@ -89,6 +92,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -115,6 +119,7 @@ import app.mirrormere.android.data.model.GeoRecommendation
 import app.mirrormere.android.data.model.GeoRecommendationsRequest
 import app.mirrormere.android.data.model.GeoSearchResult
 import app.mirrormere.android.data.model.GeoTagRequest
+import app.mirrormere.android.data.model.SavedPlaceOut
 import app.mirrormere.android.data.model.ShareLinkCreateRequest
 import app.mirrormere.android.data.model.UpdateCaptureDateRequest
 import app.mirrormere.android.ui.components.BeforeAfterSlider
@@ -771,6 +776,7 @@ private fun NativeVideoPlayer(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GpsTagSheetContent(
     assetIds: List<Long>,
@@ -783,7 +789,9 @@ fun GpsTagSheetContent(
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<GeoSearchResult>>(emptyList()) }
+    var hasSearched by remember { mutableStateOf(false) }
     var recommendations by remember { mutableStateOf<List<GeoRecommendation>>(emptyList()) }
+    var savedPlaces by remember { mutableStateOf<List<SavedPlaceOut>>(emptyList()) }
     var pinLatLon by remember {
         mutableStateOf(if (initialLat != null && initialLon != null) initialLat to initialLon else null)
     }
@@ -792,6 +800,12 @@ fun GpsTagSheetContent(
     var error by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(assetIds) {
+        launch {
+            try {
+                savedPlaces = api.getSavedPlaces().items
+            } catch (_: Exception) {
+            }
+        }
         try {
             recommendations = api.getGeoRecommendations(GeoRecommendationsRequest(assetIds)).recommendations
             if (pinLatLon == null && recommendations.isNotEmpty()) {
@@ -800,6 +814,23 @@ fun GpsTagSheetContent(
                 pinLabel = top.placeName
             }
         } catch (_: Exception) {
+        }
+    }
+
+    fun runSearch() {
+        val trimmed = query.trim()
+        if (busy || trimmed.length < 2) return
+        scope.launch {
+            busy = true
+            error = null
+            hasSearched = true
+            try {
+                searchResults = api.searchPlaces(trimmed).items
+            } catch (e: Exception) {
+                error = ApiClientFactory.friendlyError(e)
+            } finally {
+                busy = false
+            }
         }
     }
 
@@ -820,7 +851,7 @@ fun GpsTagSheetContent(
                 )
                 onTagged(res.displayPath.ifBlank { label ?: "%.4f, %.4f".format(lat, lon) })
             } catch (e: Exception) {
-                error = e.message ?: "GPS tagging failed"
+                error = ApiClientFactory.friendlyError(e)
             } finally {
                 busy = false
             }
@@ -840,6 +871,119 @@ fun GpsTagSheetContent(
             fontWeight = FontWeight.Bold,
             color = MirrormereColors.Fg,
         )
+
+        // Saved Places quick chips (e.g., Home)
+        if (savedPlaces.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                savedPlaces.forEach { place ->
+                    AssistChip(
+                        onClick = { applyGps(place.lat, place.lon, place.name) },
+                        leadingIcon = {
+                            Icon(
+                                if (place.isHome) Icons.Filled.Home else Icons.Filled.LocationOn,
+                                null,
+                                tint = MirrormereColors.Accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = { Text(place.name, fontSize = 12.sp) },
+                    )
+                }
+            }
+        }
+
+        // Place / Business / Address Search right at top for instant visibility
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = {
+                    query = it
+                    if (it.isBlank()) {
+                        searchResults = emptyList()
+                        hasSearched = false
+                    }
+                },
+                label = { Text("Search address, city, or business") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { runSearch() }),
+                modifier = Modifier.weight(1f),
+            )
+            Button(
+                enabled = !busy && query.trim().length >= 2,
+                onClick = { runSearch() },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MirrormereColors.Accent,
+                    contentColor = Color(0xFF11121A),
+                ),
+            ) {
+                Icon(Icons.Filled.Search, contentDescription = "Search")
+            }
+        }
+
+        if (busy) {
+            CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = MirrormereColors.Accent)
+        }
+
+        if (error != null) {
+            Text(error!!, color = MirrormereColors.Danger, fontSize = 12.sp)
+        }
+
+        // Immediate Search Results right under the search bar
+        if (searchResults.isNotEmpty()) {
+            Text(
+                "Search Results (${searchResults.size})",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MirrormereColors.Accent,
+            )
+            searchResults.take(8).forEach { item ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MirrormereColors.Bg)
+                        .border(1.dp, MirrormereColors.Border, RoundedCornerShape(10.dp))
+                        .clickable(enabled = !busy) {
+                            pinLatLon = item.lat to item.lon
+                            pinLabel = item.name
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(item.name, fontWeight = FontWeight.SemiBold, color = MirrormereColors.Fg, fontSize = 13.sp)
+                        Text(
+                            item.subtitle.ifBlank { item.displayName },
+                            color = MirrormereColors.FgMuted,
+                            fontSize = 11.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(
+                        enabled = !busy,
+                        onClick = { applyGps(item.lat, item.lon, item.name) },
+                    ) {
+                        Text("Tag", color = MirrormereColors.Success, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    }
+                }
+            }
+        } else if (hasSearched && !busy && error == null) {
+            Text(
+                "No matching places found for \"${query.trim()}\". Try a broader city or street name, or tap the map below.",
+                color = MirrormereColors.FgMuted,
+                fontSize = 12.sp,
+            )
+        }
 
         // Interactive Tap-to-Pin Map
         InteractiveTileMap(
@@ -891,50 +1035,6 @@ fun GpsTagSheetContent(
             }
         }
 
-        if (error != null) {
-            Text(error!!, color = MirrormereColors.Danger, fontSize = 12.sp)
-        }
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                label = { Text("Search address, city, or landmark") },
-                singleLine = true,
-                modifier = Modifier.weight(1f),
-            )
-            Button(
-                enabled = !busy && query.trim().length >= 2,
-                onClick = {
-                    scope.launch {
-                        busy = true
-                        error = null
-                        try {
-                            searchResults = api.searchPlaces(query.trim()).results
-                        } catch (e: Exception) {
-                            error = e.message ?: "Search failed"
-                        } finally {
-                            busy = false
-                        }
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MirrormereColors.Accent,
-                    contentColor = Color(0xFF11121A),
-                ),
-            ) {
-                Icon(Icons.Filled.Search, contentDescription = "Search")
-            }
-        }
-
-        if (busy) {
-            CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = MirrormereColors.Accent)
-        }
-
         if (recommendations.isNotEmpty()) {
             Text("AI GPS Recommendations", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MirrormereColors.Accent)
             recommendations.take(4).forEach { rec ->
@@ -956,26 +1056,6 @@ fun GpsTagSheetContent(
                     if (rec.reason.isNotBlank()) {
                         Text(rec.reason, color = MirrormereColors.Success, fontSize = 11.sp)
                     }
-                }
-            }
-        }
-
-        if (searchResults.isNotEmpty()) {
-            Text("Search Results", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MirrormereColors.FgMuted)
-            searchResults.take(8).forEach { item ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(MirrormereColors.Bg)
-                        .clickable(enabled = !busy) {
-                            pinLatLon = item.lat to item.lon
-                            pinLabel = item.name
-                        }
-                        .padding(12.dp),
-                ) {
-                    Text(item.name, fontWeight = FontWeight.SemiBold, color = MirrormereColors.Fg, fontSize = 13.sp)
-                    Text(item.displayName, color = MirrormereColors.FgMuted, fontSize = 11.sp, maxLines = 2)
                 }
             }
         }
