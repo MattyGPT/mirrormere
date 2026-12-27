@@ -6,6 +6,8 @@
 #   - Automatic failover: OCI Read-Only Standby Replica (synced catalog.db + WebP proxies)
 # ==============================================================================
 
+name: mirrormere-edge
+
 services:
   mirrormere-standby:
     build:
@@ -60,7 +62,7 @@ services:
     restart: unless-stopped
     command: tunnel --no-autoupdate run
     environment:
-      TUNNEL_TOKEN: "${MIRRORMERE_TUNNEL_TOKEN:?Set MIRRORMERE_TUNNEL_TOKEN in deploy/oci/.env}"
+      TUNNEL_TOKEN: "${MIRRORMERE_TUNNEL_TOKEN:-}"
     read_only: true
     cap_drop:
       - ALL

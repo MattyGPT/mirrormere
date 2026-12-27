@@ -22,7 +22,7 @@ fi
 SSH_OPTS=(-i "${SSH_KEY}" -o StrictHostKeyChecking=accept-new)
 
 echo "==> Preparing remote directory ${REMOTE_HOST}:${REMOTE_DIR}..."
-ssh "${SSH_OPTS[@]}" "${REMOTE_HOST}" "sudo mkdir -p '${REMOTE_DIR}/src' '${REMOTE_DIR}/data' '${REMOTE_DIR}/cache' && sudo chown -R ubuntu:ubuntu '${REMOTE_DIR}/src' && sudo chown -R 10004:10004 '${REMOTE_DIR}/data' '${REMOTE_DIR}/cache'"
+ssh "${SSH_OPTS[@]}" "${REMOTE_HOST}" "sudo mkdir -p '${REMOTE_DIR}/src' '${REMOTE_DIR}/data' '${REMOTE_DIR}/cache' && sudo chown ubuntu:ubuntu '${REMOTE_DIR}' && sudo chown -R ubuntu:ubuntu '${REMOTE_DIR}/src' && sudo chown -R 10004:10004 '${REMOTE_DIR}/data' '${REMOTE_DIR}/cache'"
 
 echo "==> Syncing backend, built frontend/dist, migrations, and OCI deploy config..."
 rsync -az --delete -e "ssh ${SSH_OPTS[*]}" \

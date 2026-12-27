@@ -18,7 +18,10 @@ from typing import Any, Protocol
 import cv2
 import httpx
 import numpy as np
-import onnxruntime as ort
+try:
+    import onnxruntime as ort
+except ImportError:  # pragma: no cover - optional in lightweight read-only standby container
+    ort = None  # type: ignore[assignment]
 import pyvips
 from PIL import Image, ImageOps
 
