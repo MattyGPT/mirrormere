@@ -819,24 +819,20 @@ fun InboxScreen(
         }
     }
 
-    // === BATCH GPS PICKER SHEET (Reuses unified GpsTagSheetContent with Search, Saved Places, AI Recs & Tap Map) ===
+    // === BATCH GPS PICKER DIALOG (Full-screen so keyboard & map panning work smoothly) ===
     if (showBatchGpsSheet) {
         val activeIds = selectedIds.toList()
-        ModalBottomSheet(
-            onDismissRequest = { showBatchGpsSheet = false },
-            containerColor = MirrormereColors.BgElevated,
-        ) {
-            GpsTagSheetContent(
-                assetIds = activeIds,
-                api = api,
-                baseUrl = baseUrl,
-                onTagged = { label ->
-                    Toast.makeText(context, "Tagged ${activeIds.size} photos -> $label", Toast.LENGTH_LONG).show()
-                    showBatchGpsSheet = false
-                    scope.launch { refreshInbox() }
-                },
-            )
-        }
+        GpsTagDialog(
+            assetIds = activeIds,
+            api = api,
+            baseUrl = baseUrl,
+            onDismiss = { showBatchGpsSheet = false },
+            onTagged = { label ->
+                Toast.makeText(context, "Tagged ${activeIds.size} photos -> $label", Toast.LENGTH_LONG).show()
+                showBatchGpsSheet = false
+                scope.launch { refreshInbox() }
+            },
+        )
     }
 
     // === CONFIRM TRASH DIALOG ===

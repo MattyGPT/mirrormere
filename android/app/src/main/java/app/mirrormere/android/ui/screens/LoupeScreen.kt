@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -91,12 +92,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
@@ -683,25 +687,21 @@ fun LoupeScreen(
         }
     }
 
-    // Set GPS Sheet (with interactive Tap-to-Pin Map!)
+    // Set GPS Dialog (full-screen so keyboard & map panning never fight a bottom sheet!)
     if (showGpsSheet && currentSummary != null) {
-        ModalBottomSheet(
-            onDismissRequest = { showGpsSheet = false },
-            containerColor = MirrormereColors.BgElevated,
-        ) {
-            GpsTagSheetContent(
-                assetIds = listOf(currentSummary.id),
-                api = api,
-                baseUrl = baseUrl,
-                initialLat = detail?.metadata?.gpsLat,
-                initialLon = detail?.metadata?.gpsLon,
-                onTagged = { path ->
-                    showToast("GPS saved -> $path (EXIF queued)")
-                    showGpsSheet = false
-                    onMutated()
-                },
-            )
-        }
+        GpsTagDialog(
+            assetIds = listOf(currentSummary.id),
+            api = api,
+            baseUrl = baseUrl,
+            initialLat = detail?.metadata?.gpsLat,
+            initialLon = detail?.metadata?.gpsLon,
+            onDismiss = { showGpsSheet = false },
+            onTagged = { path ->
+                showToast("GPS saved -> $path (EXIF queued)")
+                showGpsSheet = false
+                onMutated()
+            },
+        )
     }
 
     // Edit Capture Date Sheet
@@ -776,6 +776,67 @@ private fun NativeVideoPlayer(
     )
 }
 
+@Composable
+fun GpsTagDialog(
+    assetIds: List<Long>,
+    api: MirrormereApi,
+    baseUrl: String,
+    initialLat: Double? = null,
+    initialLon: Double? = null,
+    onDismiss: () -> Unit,
+    onTagged: (String) -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MirrormereColors.Bg)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MirrormereColors.BgElevated)
+                    .padding(horizontal = 6.dp, vertical = 8.dp),
+            ) {
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Close", tint = MirrormereColors.Fg)
+                }
+                Text(
+                    text = "Set GPS Location (${assetIds.size} ${if (assetIds.size == 1) "photo" else "photos"})",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MirrormereColors.Fg,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Filled.Close, "Close", tint = MirrormereColors.FgMuted)
+                }
+            }
+            GpsTagSheetContent(
+                assetIds = assetIds,
+                api = api,
+                baseUrl = baseUrl,
+                initialLat = initialLat,
+                initialLon = initialLon,
+                showHeader = false,
+                onTagged = onTagged,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GpsTagSheetContent(
@@ -784,9 +845,12 @@ fun GpsTagSheetContent(
     baseUrl: String,
     initialLat: Double? = null,
     initialLon: Double? = null,
+    showHeader: Boolean = true,
     onTagged: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
+    val keyboardController = LocalSoftwareKeyboardController.current
     var query by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<GeoSearchResult>>(emptyList()) }
     var hasSearched by remember { mutableStateOf(false) }
@@ -820,6 +884,7 @@ fun GpsTagSheetContent(
     fun runSearch() {
         val trimmed = query.trim()
         if (busy || trimmed.length < 2) return
+        keyboardController?.hide()
         scope.launch {
             busy = true
             error = null
@@ -835,6 +900,7 @@ fun GpsTagSheetContent(
     }
 
     fun applyGps(lat: Double, lon: Double, label: String?) {
+        keyboardController?.hide()
         scope.launch {
             busy = true
             error = null
@@ -860,17 +926,19 @@ fun GpsTagSheetContent(
 
     Column(
         verticalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp, vertical = 8.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp)
             .verticalScroll(rememberScrollState()),
     ) {
-        Text(
-            text = "Set GPS Location (${assetIds.size} ${if (assetIds.size == 1) "photo" else "photos"})",
-            fontSize = 16.sp,
-            fontWeight = FontWeight.Bold,
-            color = MirrormereColors.Fg,
-        )
+        if (showHeader) {
+            Text(
+                text = "Set GPS Location (${assetIds.size} ${if (assetIds.size == 1) "photo" else "photos"})",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                color = MirrormereColors.Fg,
+            )
+        }
 
         // Saved Places quick chips (e.g., Home)
         if (savedPlaces.isNotEmpty()) {

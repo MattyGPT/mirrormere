@@ -648,23 +648,19 @@ fun TimelineScreen(
         )
     }
 
-    // Bulk GPS Tag Modal Sheet (with interactive Tap-to-Pin Map!)
+    // Bulk GPS Tag Dialog (full-screen so keyboard & map panning work smoothly)
     if (showBulkGpsSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showBulkGpsSheet = false },
-            containerColor = MirrormereColors.BgElevated,
-        ) {
-            GpsTagSheetContent(
-                assetIds = selectedIds.toList(),
-                api = api,
-                baseUrl = baseUrl,
-                onTagged = { label ->
-                    toast("GPS tagged ${selectedIds.size} photos -> $label (EXIF queued)")
-                    selectedIds = emptySet()
-                    showBulkGpsSheet = false
-                    scope.launch { loadPage(null) }
-                },
-            )
-        }
+        GpsTagDialog(
+            assetIds = selectedIds.toList(),
+            api = api,
+            baseUrl = baseUrl,
+            onDismiss = { showBulkGpsSheet = false },
+            onTagged = { label ->
+                toast("GPS tagged ${selectedIds.size} photos -> $label (EXIF queued)")
+                selectedIds = emptySet()
+                showBulkGpsSheet = false
+                scope.launch { loadPage(null) }
+            },
+        )
     }
 }

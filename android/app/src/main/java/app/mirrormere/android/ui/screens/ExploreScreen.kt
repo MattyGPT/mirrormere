@@ -713,20 +713,16 @@ fun ExploreScreen(
     }
 
     gpsSheetGroup?.let { group ->
-        ModalBottomSheet(
-            onDismissRequest = { gpsSheetGroup = null },
-            containerColor = MirrormereColors.BgElevated,
-        ) {
-            GpsTagSheetContent(
-                assetIds = group.assetIds,
-                api = api,
-                baseUrl = baseUrl,
-                onTagged = { label ->
-                    untaggedGroups = untaggedGroups.filterNot { it.groupKey == group.groupKey }
-                    gpsSheetGroup = null
-                    Toast.makeText(context, "Tagged ${group.photoCount} photos -> $label", Toast.LENGTH_SHORT).show()
-                },
-            )
-        }
+        GpsTagDialog(
+            assetIds = group.assetIds,
+            api = api,
+            baseUrl = baseUrl,
+            onDismiss = { gpsSheetGroup = null },
+            onTagged = { label ->
+                untaggedGroups = untaggedGroups.filterNot { it.groupKey == group.groupKey }
+                gpsSheetGroup = null
+                Toast.makeText(context, "Tagged ${group.photoCount} photos -> $label", Toast.LENGTH_SHORT).show()
+            },
+        )
     }
 }
