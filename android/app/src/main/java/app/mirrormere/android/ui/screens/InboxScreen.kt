@@ -74,6 +74,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.mirrormere.android.data.api.ApiClientFactory
 import app.mirrormere.android.data.api.MirrormereApi
 import app.mirrormere.android.data.model.AssetPatchRequest
 import app.mirrormere.android.data.model.AssetSummary
@@ -198,7 +199,7 @@ fun InboxScreen(
                 cachedFolderRoot = null
                 refreshInbox()
             } catch (e: Exception) {
-                Toast.makeText(context, "Filing failed: ${e.message}", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "Filing failed: ${ApiClientFactory.friendlyError(e)}", Toast.LENGTH_LONG).show()
             } finally {
                 busyAction = false
             }
@@ -220,7 +221,7 @@ fun InboxScreen(
                 selectedIds = selectedIds - assetIds.toSet()
                 refreshInbox()
             } catch (e: Exception) {
-                Toast.makeText(context, "Trash failed: ${e.message}", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "Trash failed: ${ApiClientFactory.friendlyError(e)}", Toast.LENGTH_LONG).show()
             } finally {
                 busyAction = false
             }
@@ -554,7 +555,7 @@ fun InboxScreen(
                                         Toast.LENGTH_SHORT,
                                     ).show()
                                 } catch (e: Exception) {
-                                    Toast.makeText(context, "Suggest failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Suggest failed: ${ApiClientFactory.friendlyError(e)}", Toast.LENGTH_LONG).show()
                                 } finally {
                                     suggesting = false
                                 }

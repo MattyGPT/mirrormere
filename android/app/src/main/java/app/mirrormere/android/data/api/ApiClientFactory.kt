@@ -7,23 +7,55 @@ import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okio.Path.Companion.toOkioPath
+import retrofit2.HttpException
 import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import java.io.File
 import java.util.concurrent.TimeUnit
 
 object ApiClientFactory {
+    @OptIn(ExperimentalSerializationApi::class)
     val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
         coerceInputValues = true
+        encodeDefaults = true
+        explicitNulls = false
+    }
+
+    /** Extract clean backend `detail` or friendly offline message from Retrofit exceptions. */
+    fun friendlyError(error: Throwable): String {
+        if (error is HttpException) {
+            val code = error.code()
+            if (code == 502 || code == 503 || code == 504) {
+                return "Home PC is asleep or unreachable (HTTP $code) — try again once awake"
+            }
+            val body = try {
+                error.response()?.errorBody()?.string()
+            } catch (_: Exception) {
+                null
+            }
+            if (!body.isNullOrBlank()) {
+                val detail = try {
+                    json.parseToJsonElement(body).jsonObject["detail"]?.jsonPrimitive?.content
+                } catch (_: Exception) {
+                    null
+                }
+                if (!detail.isNullOrBlank()) return detail
+            }
+            return "HTTP $code"
+        }
+        return error.message ?: "Request failed"
     }
 
     /** Lightweight in-memory cookie jar used during Password+TOTP sign-in -> token minting. */

@@ -3,12 +3,16 @@ package app.mirrormere.android
 import app.mirrormere.android.data.api.ApiClientFactory
 import app.mirrormere.android.data.model.AskResponse
 import app.mirrormere.android.data.model.AssetListResponse
+import app.mirrormere.android.data.model.AssetPatchRequest
+import app.mirrormere.android.data.model.CloudApproveRequest
 import app.mirrormere.android.data.model.InboxOverviewResponse
 import app.mirrormere.android.data.model.MapClustersResponse
 import app.mirrormere.android.data.model.MobileCapabilities
 import app.mirrormere.android.data.model.SuggestFoldersResponse
 import app.mirrormere.android.data.model.TimelineBucketsResponse
+import app.mirrormere.android.data.model.TrashAssetsRequest
 import app.mirrormere.android.data.model.UntaggedGroupsResponse
+import kotlinx.serialization.encodeToString
 import app.mirrormere.android.ui.components.latToTileY
 import app.mirrormere.android.ui.components.lonToTileX
 import app.mirrormere.android.ui.components.tileXToLon
@@ -112,5 +116,26 @@ class ApiModelsTest {
         val ty = latToTileY(lat, z)
         assertEquals(lon, tileXToLon(tx, z), 1e-6)
         assertEquals(lat, tileYToLat(ty, z), 1e-6)
+    }
+
+    @Test
+    fun encodesDefaultBooleanRequestFieldsAndOmitsNulls() {
+        val trashJson = ApiClientFactory.json.encodeToString(
+            TrashAssetsRequest(assetIds = listOf(10L, 20L), confirm = true),
+        )
+        assertTrue(trashJson.contains("\"confirm\":true"))
+
+        val approveJson = ApiClientFactory.json.encodeToString(
+            CloudApproveRequest(operationType = "distraction_cleanup", assetIds = listOf(42L)),
+        )
+        assertTrue(approveJson.contains("\"user_confirmed\":true"))
+        assertTrue(approveJson.contains("\"output_resolution\":\"4K\""))
+
+        val patchJson = ApiClientFactory.json.encodeToString(
+            AssetPatchRequest(rating = 5),
+        )
+        assertTrue(patchJson.contains("\"rating\":5"))
+        assertFalse(patchJson.contains("\"flag\""))
+        assertFalse(patchJson.contains("\"user_caption\""))
     }
 }
