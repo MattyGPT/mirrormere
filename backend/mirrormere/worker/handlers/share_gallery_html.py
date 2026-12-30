@@ -2,11 +2,14 @@
 
 Zero external CDN dependencies, zero tracking, zero layout shift:
 - 3 curated themes (Mirrormere Obsidian, Editorial Paper, Cinema Minimal) + live visitor toggle
-- Full-bleed editorial hero cover with OpenGraph / Twitter Card previews
-- True justified aspect-ratio grid (zero awkward 4:3 cropping) with dominant-color placeholders
-- 0ms-transition fullscreen lightbox with ±2 image pre-decoding, pinch/wheel/double-tap zoom & pan,
-  touch swipe navigation, HTML5 video playback, slideshow mode, filmstrip, EXIF drawer, and
-  optional Guest Favorites (hearts) + Download All (.zip)
+- Scrolling Hero Cover reel (smooth crossfade + Ken Burns + dots/pause controls)
+- In-Page Sharing Sheet (Copy Link, This Photo vs Album deep links, instant QR code,
+  Native OS Share / file share, SMS, WhatsApp, Email)
+- True Justified Aspect-Ratio Grid + Editorial Magazine Stream view toggle
+- 0ms-transition fullscreen lightbox with ±2 image pre-decoding, ambient color glow,
+  pinch/wheel/double-tap zoom & pan, touch swipe navigation, HTML5 video playback,
+  slideshow mode, filmstrip, EXIF drawer, `?` shortcut sheet, Guest Favorites + Download My Favorites (.zip)
+- Linked cleanly to the Mirrormere public homepage (/about)
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ from typing import Any
 
 from mirrormere.worker.handlers import gallery_exporter
 
-_MIRRORMERE_MARK_SVG = """<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l2.6 6.4L21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3z"/></svg>"""
+_MIRRORMERE_MARK_SVG = """<svg viewBox="0 0 128 128" width="18" height="18" fill="none" aria-hidden="true"><circle cx="64" cy="64" r="46" stroke="currentColor" stroke-width="9"/><circle cx="64" cy="64" r="26" stroke="currentColor" stroke-width="5" stroke-opacity="0.75"/><path d="M28 76 C44 66, 84 66, 100 76" stroke="currentColor" stroke-width="6" stroke-linecap="round"/><circle cx="50" cy="48" r="7" fill="currentColor"/></svg>"""
 
 _GALLERY_CSS = r"""
 :root,
@@ -24,8 +27,8 @@ html[data-theme="obsidian"] {
   color-scheme: dark;
   --bg: #0b0d14;
   --bg-elev: #131724;
-  --bg-glass: rgba(15, 19, 30, 0.76);
-  --bg-glass-strong: rgba(11, 13, 20, 0.92);
+  --bg-glass: rgba(15, 19, 30, 0.78);
+  --bg-glass-strong: rgba(11, 13, 20, 0.94);
   --fg: #eef2ff;
   --fg-muted: #93a0be;
   --border: rgba(255, 255, 255, 0.09);
@@ -42,8 +45,8 @@ html[data-theme="paper"] {
   color-scheme: light;
   --bg: #faf9f6;
   --bg-elev: #ffffff;
-  --bg-glass: rgba(250, 249, 246, 0.84);
-  --bg-glass-strong: rgba(255, 255, 255, 0.95);
+  --bg-glass: rgba(250, 249, 246, 0.86);
+  --bg-glass-strong: rgba(255, 255, 255, 0.96);
   --fg: #17171b;
   --fg-muted: #656775;
   --border: rgba(23, 23, 27, 0.1);
@@ -53,15 +56,15 @@ html[data-theme="paper"] {
   --accent-soft: rgba(36, 87, 214, 0.1);
   --ok: #1f7a44;
   --heart: #e11d48;
-  --shadow: 0 20px 50px rgba(17, 19, 28, 0.12);
+  --shadow: 0 20px 50px rgba(17, 19, 28, 0.14);
   --tile-radius: 4px;
 }
 html[data-theme="cinema"] {
   color-scheme: dark;
   --bg: #040406;
   --bg-elev: #0c0d12;
-  --bg-glass: rgba(8, 8, 12, 0.78);
-  --bg-glass-strong: rgba(4, 4, 6, 0.95);
+  --bg-glass: rgba(8, 8, 12, 0.8);
+  --bg-glass-strong: rgba(4, 4, 6, 0.96);
   --fg: #f4f5f8;
   --fg-muted: #8a8f9e;
   --border: rgba(255, 255, 255, 0.08);
@@ -119,18 +122,20 @@ button { font: inherit; color: inherit; }
 .brand-pill {
   display: inline-flex;
   align-items: center;
-  gap: 0.4rem;
-  padding: 0.35rem 0.65rem;
+  gap: 0.42rem;
+  padding: 0.35rem 0.72rem;
   border-radius: 999px;
   font-size: 0.78rem;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  background: rgba(11, 13, 20, 0.45);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(11, 13, 20, 0.48);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   color: #eef2ff;
   backdrop-filter: blur(12px);
+  transition: border-color 0.15s ease, transform 0.14s ease;
 }
+.brand-pill:hover { border-color: var(--accent); transform: translateY(-1px); }
 .topbar.scrolled .brand-pill {
   background: var(--bg-elev);
   border-color: var(--border);
@@ -147,7 +152,7 @@ button { font: inherit; color: inherit; }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 36vw;
+  max-width: 32vw;
 }
 .topbar.scrolled .topbar-title { opacity: 1; transform: translateY(0); }
 .topbar-actions {
@@ -162,7 +167,7 @@ button { font: inherit; color: inherit; }
   justify-content: center;
   gap: 0.4rem;
   height: 34px;
-  padding: 0 0.75rem;
+  padding: 0 0.78rem;
   border-radius: 999px;
   font-size: 0.8rem;
   font-weight: 500;
@@ -193,38 +198,50 @@ button { font: inherit; color: inherit; }
 .tb-btn.primary:hover { opacity: 0.92; }
 .tb-btn.icon-only { width: 34px; padding: 0; }
 
-/* Editorial Hero Cover */
+/* Scrolling Editorial Hero Cover */
 .hero {
   position: relative;
   width: 100%;
-  min-height: min(68vh, 660px);
-  max-height: 760px;
+  min-height: min(72vh, 690px);
+  max-height: 780px;
   display: flex;
   align-items: flex-end;
   overflow: hidden;
   background: #07090f;
 }
 .hero.compact { min-height: 220px; max-height: 280px; }
-.hero-bg {
+.hero-slides {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+.hero-slide {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
-  object-position: center 35%;
-  transform: scale(1.03);
+  object-position: center 34%;
+  opacity: 0;
+  transform: scale(1.02);
   filter: brightness(0.84) contrast(1.04);
-  transition: transform 1.4s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.6s ease;
+  transition: opacity 1.35s cubic-bezier(0.22, 1, 0.36, 1), transform 7.2s linear;
+  will-change: opacity, transform;
+}
+.hero-slide.active {
+  opacity: 1;
+  transform: scale(1.075);
 }
 .hero-scrim {
   position: absolute;
   inset: 0;
+  z-index: 1;
   background:
-    linear-gradient(180deg, rgba(8, 10, 16, 0.5) 0%, rgba(8, 10, 16, 0.12) 38%, rgba(8, 10, 16, 0.78) 82%, var(--bg) 100%);
+    linear-gradient(180deg, rgba(8, 10, 16, 0.52) 0%, rgba(8, 10, 16, 0.14) 38%, rgba(8, 10, 16, 0.8) 84%, var(--bg) 100%);
 }
 html[data-theme="paper"] .hero-scrim {
   background:
-    linear-gradient(180deg, rgba(15, 17, 24, 0.42) 0%, rgba(15, 17, 24, 0.12) 38%, rgba(15, 17, 24, 0.72) 86%, rgba(15, 17, 24, 0.88) 100%);
+    linear-gradient(180deg, rgba(15, 17, 24, 0.44) 0%, rgba(15, 17, 24, 0.12) 38%, rgba(15, 17, 24, 0.74) 86%, rgba(15, 17, 24, 0.9) 100%);
 }
 .hero-content {
   position: relative;
@@ -234,7 +251,13 @@ html[data-theme="paper"] .hero-scrim {
   margin: 0 auto;
   padding: 5.5rem clamp(1.25rem, 4vw, 3rem) clamp(2rem, 4vw, 3.25rem);
   color: #f4f6fc;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1.5rem;
 }
+.hero-copy { flex: 1 1 460px; min-width: 0; }
 .hero-kicker {
   display: flex;
   flex-wrap: wrap;
@@ -269,15 +292,15 @@ html[data-theme="paper"] .hero-scrim {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.65rem;
+  gap: 0.6rem;
 }
 .hero-cta {
   display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0.68rem 1.25rem;
+  gap: 0.48rem;
+  padding: 0.66rem 1.2rem;
   border-radius: 999px;
-  font-size: 0.88rem;
+  font-size: 0.86rem;
   font-weight: 600;
   cursor: pointer;
   border: 1px solid rgba(255, 255, 255, 0.22);
@@ -307,7 +330,55 @@ html[data-theme="paper"] .hero-scrim {
   color: #c5f09b;
 }
 
-/* Gallery Toolbar & Justified Photo Grid */
+/* Hero Reel Controls */
+.hero-reel-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.38rem 0.62rem;
+  border-radius: 999px;
+  background: rgba(11, 13, 20, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(12px);
+}
+.hero-reel-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.85);
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 0.82rem;
+}
+.hero-reel-btn:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
+.hero-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 2px;
+}
+.hero-dot-btn {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.35);
+  cursor: pointer;
+  transition: width 0.24s ease, background 0.2s ease;
+}
+.hero-dot-btn.active {
+  width: 20px;
+  background: var(--accent);
+}
+
+/* Gallery Toolbar & Layouts */
 .gallery-shell {
   max-width: 1520px;
   margin: 0 auto;
@@ -325,10 +396,16 @@ html[data-theme="paper"] .hero-scrim {
   font-size: 0.84rem;
   color: var(--fg-muted);
 }
+.toolbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
 .filter-pills {
   display: inline-flex;
   align-items: center;
-  gap: 0.35rem;
+  gap: 0.25rem;
   padding: 3px;
   border-radius: 999px;
   background: var(--bg-elev);
@@ -338,14 +415,14 @@ html[data-theme="paper"] .hero-scrim {
   border: 0;
   background: transparent;
   color: var(--fg-muted);
-  padding: 0.3rem 0.75rem;
+  padding: 0.3rem 0.72rem;
   border-radius: 999px;
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   font-weight: 500;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 0.35rem;
+  gap: 0.32rem;
   transition: background 0.16s ease, color 0.16s ease;
 }
 .filter-pill.active {
@@ -353,6 +430,24 @@ html[data-theme="paper"] .hero-scrim {
   color: var(--accent-fg);
   font-weight: 600;
 }
+.fav-dl-btn {
+  display: none;
+  align-items: center;
+  gap: 0.38rem;
+  padding: 0.38rem 0.82rem;
+  border-radius: 999px;
+  border: 1px solid var(--heart);
+  background: rgba(247, 118, 142, 0.14);
+  color: var(--heart);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.fav-dl-btn:hover { background: rgba(247, 118, 142, 0.24); }
+.fav-dl-btn.visible { display: inline-flex; }
+
+/* Justified Grid Mode */
 .justified-grid {
   display: flex;
   flex-wrap: wrap;
@@ -361,6 +456,7 @@ html[data-theme="paper"] .hero-scrim {
 }
 .photo-tile {
   position: relative;
+  margin: 0;
   overflow: hidden;
   border-radius: var(--tile-radius);
   background: var(--bg-elev);
@@ -368,7 +464,6 @@ html[data-theme="paper"] .hero-scrim {
   flex-shrink: 0;
   border: 1px solid var(--border);
   transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), border-color 0.2s ease;
-  /* Graceful pre-JS fallback before justified layout runs */
   height: 280px;
   flex-grow: 1;
 }
@@ -384,10 +479,49 @@ html[data-theme="paper"] .hero-scrim {
 }
 .photo-tile img.loaded { opacity: 1; }
 .photo-tile:hover img { transform: scale(1.022); }
+.stream-meta { display: none; }
+
+/* Editorial Magazine Stream Mode */
+.justified-grid.view-stream {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: clamp(1.5rem, 3.5vw, 2.75rem);
+  max-width: 960px;
+  margin: 0 auto;
+}
+.justified-grid.view-stream .photo-tile {
+  width: 100% !important;
+  height: auto !important;
+  aspect-ratio: auto !important;
+  border-radius: 10px;
+  background: var(--bg-elev);
+  overflow: hidden;
+}
+.justified-grid.view-stream .photo-tile img {
+  width: 100%;
+  height: auto;
+  max-height: 82vh;
+  object-fit: contain;
+  background: #07090f;
+}
+.justified-grid.view-stream .photo-tile:hover img { transform: none; }
+.justified-grid.view-stream .stream-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.72rem 1rem;
+  font-size: 0.82rem;
+  color: var(--fg-muted);
+  border-top: 1px solid var(--border);
+}
+
 .tile-overlay {
   position: absolute;
   inset: 0;
-  background: linear-gradient(180deg, rgba(8, 10, 16, 0.32) 0%, transparent 32%, transparent 64%, rgba(8, 10, 16, 0.72) 100%);
+  background: linear-gradient(180deg, rgba(8, 10, 16, 0.34) 0%, transparent 32%, transparent 64%, rgba(8, 10, 16, 0.72) 100%);
   opacity: 0;
   transition: opacity 0.18s ease;
   pointer-events: none;
@@ -396,6 +530,7 @@ html[data-theme="paper"] .hero-scrim {
   justify-content: space-between;
   padding: 0.55rem;
 }
+.justified-grid.view-stream .tile-overlay { bottom: 44px; background: linear-gradient(180deg, rgba(8, 10, 16, 0.34) 0%, transparent 35%); }
 .photo-tile:hover .tile-overlay,
 .photo-tile:focus-within .tile-overlay,
 .photo-tile.has-fav .tile-overlay { opacity: 1; }
@@ -473,7 +608,176 @@ html[data-theme="paper"] .hero-scrim {
   border-radius: 12px;
 }
 
-/* Guest Name Toast (non-intrusive prompt on first heart) */
+/* In-Page Sharing Sheet & Shortcuts Modal */
+.sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 980;
+  background: rgba(4, 6, 12, 0.72);
+  backdrop-filter: blur(8px);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+.sheet-backdrop.open { display: flex; }
+.sheet-card {
+  width: 100%;
+  max-width: 460px;
+  border-radius: 20px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--fg);
+  box-shadow: var(--shadow);
+  padding: 1.4rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1.05rem;
+  max-height: 92vh;
+  overflow-y: auto;
+}
+.sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+.sheet-head h2 {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+.sheet-close {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg-muted);
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.sheet-close:hover { color: var(--fg); border-color: var(--accent); }
+.sheet-scope {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.scope-btn {
+  border: 0;
+  background: transparent;
+  color: var(--fg-muted);
+  padding: 0.42rem 0.6rem;
+  border-radius: 8px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.scope-btn.active {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+.sheet-url-row {
+  display: flex;
+  gap: 0.45rem;
+}
+.sheet-url-input {
+  flex: 1;
+  min-width: 0;
+  height: 38px;
+  padding: 0 0.75rem;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--fg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.76rem;
+}
+.sheet-copy-btn {
+  height: 38px;
+  padding: 0 0.95rem;
+  border-radius: 10px;
+  border: 0;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.sheet-channels {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.55rem;
+}
+.channel-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  height: 40px;
+  padding: 0 0.75rem;
+  border-radius: 11px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+.channel-btn:hover { border-color: var(--accent); transform: translateY(-1px); }
+.channel-btn.native {
+  grid-column: 1 / -1;
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.qr-panel {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.9rem;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.qr-frame {
+  width: 104px;
+  height: 104px;
+  padding: 6px;
+  border-radius: 10px;
+  background: #ffffff;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.qr-frame img { width: 100%; height: 100%; display: block; }
+.qr-copy { font-size: 0.8rem; color: var(--fg-muted); line-height: 1.45; }
+.qr-copy strong { display: block; color: var(--fg); margin-bottom: 0.2rem; font-size: 0.86rem; }
+
+/* Shortcut table inside modal */
+.kbd-list { display: grid; grid-template-columns: auto 1fr; gap: 0.55rem 1rem; font-size: 0.84rem; align-items: center; }
+.kbd {
+  display: inline-flex;
+  padding: 0.18rem 0.5rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.74rem;
+  color: var(--fg);
+}
+
+/* Guest Name Toast */
 .name-toast {
   position: fixed;
   bottom: 1.25rem;
@@ -517,6 +821,7 @@ html[data-theme="paper"] .hero-scrim {
   user-select: none;
   -webkit-user-select: none;
   touch-action: none;
+  transition: background 0.45s ease;
 }
 .lightbox.open { display: flex; }
 .lb-progress {
@@ -552,14 +857,14 @@ html[data-theme="paper"] .hero-scrim {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 42vw;
+  max-width: 36vw;
   color: rgba(243, 245, 252, 0.95);
   font-weight: 500;
 }
 .lb-controls {
   display: flex;
   align-items: center;
-  gap: 0.4rem;
+  gap: 0.38rem;
 }
 .lb-btn {
   appearance: none;
@@ -568,7 +873,7 @@ html[data-theme="paper"] .hero-scrim {
   color: #f3f5fc;
   height: 36px;
   min-width: 36px;
-  padding: 0 0.7rem;
+  padding: 0 0.68rem;
   border-radius: 999px;
   display: inline-flex;
   align-items: center;
@@ -741,9 +1046,17 @@ html[data-theme="paper"] .hero-scrim {
   justify-content: space-between;
   align-items: center;
   gap: 0.75rem;
-  font-size: 0.78rem;
+  font-size: 0.8rem;
   color: var(--fg-muted);
 }
+.footer-brand-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--fg);
+  font-weight: 600;
+}
+.footer-brand-link:hover { color: var(--accent); }
 
 /* Password Lock Gate */
 .lock-wrap {
@@ -814,10 +1127,12 @@ html[data-theme="paper"] .hero-scrim {
   .lb-nav { display: none; }
   .lb-btn .lb-label { display: none; }
   .tb-btn .tb-label { display: none; }
-  .hero { min-height: 54vh; }
+  .hero { min-height: 58vh; }
+  .qr-panel { flex-direction: column; text-align: center; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+  .hero-slide.active { transform: none; }
 }
 """
 
@@ -833,16 +1148,44 @@ def _format_duration_label(seconds: float | None) -> str:
     return f"{mins}:{secs:02d}"
 
 
+def _select_hero_slide_indices(js_items: list[dict[str, Any]], cover_index: int, max_slides: int = 6) -> list[int]:
+    """Select up to max_slides diverse hero photo indices starting with cover_index."""
+    if not js_items:
+        return []
+    first = cover_index if 0 <= cover_index < len(js_items) else 0
+    selected = [first]
+    candidates = [
+        i
+        for i, it in enumerate(js_items)
+        if i != first and str(it.get("media_type") or "photo") != "video"
+    ]
+    landscapes = [i for i in candidates if float(js_items[i].get("aspect") or 1.5) >= 1.05]
+    pool = landscapes if len(landscapes) >= 2 else candidates
+    if pool:
+        need = max_slides - 1
+        if len(pool) <= need:
+            selected.extend(pool)
+        else:
+            step = len(pool) / float(need)
+            for k in range(need):
+                pick = pool[min(len(pool) - 1, int(round(k * step)))]
+                if pick not in selected:
+                    selected.append(pick)
+    return selected[:max_slides]
+
+
 def render_password_prompt_html(
     *,
     title: str,
     unlock_action: str,
     error_message: str | None = None,
     theme: str = "obsidian",
+    home_url: str = "/about",
 ) -> str:
     """Render a zero-dependency Mirrormere-styled password prompt page for protected shared links."""
     safe_title = html.escape(title)
     safe_action = html.escape(unlock_action, quote=True)
+    safe_home = html.escape(home_url, quote=True)
     safe_theme = theme if theme in ("obsidian", "paper", "cinema") else "obsidian"
     err_html = f'<div class="lock-err">{html.escape(error_message)}</div>' if error_message else ""
     return f"""<!DOCTYPE html>
@@ -857,7 +1200,7 @@ def render_password_prompt_html(
 <body>
   <main class="lock-wrap">
     <form class="lock-card" method="post" action="{safe_action}">
-      <div class="lock-brand">{_MIRRORMERE_MARK_SVG}<span>Mirrormere</span></div>
+      <a href="{safe_home}" class="lock-brand">{_MIRRORMERE_MARK_SVG}<span>Mirrormere</span></a>
       <h1>{safe_title}</h1>
       <p>This shared album is password-protected. Enter the password to view photos.</p>
       {err_html}
@@ -895,16 +1238,13 @@ def render_editorial_album_html(
     og_url: str | None = None,
     og_image_url: str | None = None,
     cover_index: int = 0,
+    qr_base_url: str | None = None,
+    home_url: str = "/about",
 ) -> str:
-    """Render a self-contained Mirrormere editorial photo & video gallery page.
-
-    Each item accepts: ``id``, ``src`` (default/lightbox), ``src_640``, ``src_1280``,
-    ``src_2560``, ``video_src``, ``download_src``, ``filename``, ``caption``, ``date``,
-    ``width``, ``height``, ``aspect_ratio``, ``media_type``, ``duration_sec``,
-    ``dominant_color``, ``exif``.
-    """
+    """Render a self-contained Mirrormere editorial photo & video gallery page."""
     safe_title = html.escape(title)
     safe_theme = theme if theme in ("obsidian", "paper", "cinema") else "obsidian"
+    safe_home = html.escape(home_url, quote=True)
     desc_text = (description or subtitle or "").strip()
     photo_count = sum(1 for it in items if str(it.get("media_type") or "photo") != "video")
     video_count = len(items) - photo_count
@@ -996,6 +1336,10 @@ def render_editorial_album_html(
             if allow_favorites
             else ""
         )
+        share_tile_btn = (
+            f'<button class="tile-action tile-share" type="button" data-share-idx="{idx}" '
+            f'aria-label="Share {html.escape(fname, quote=True)}" title="Share this photo">&#8599;</button>'
+        )
         dl_btn = (
             f'<a class="tile-action" href="{html.escape(dl_src, quote=True)}" '
             f'download="{html.escape(fname, quote=True)}" title="Download" '
@@ -1012,6 +1356,14 @@ def render_editorial_album_html(
         cap_html = (
             f'<span class="tile-caption">{html.escape(caption)}</span>' if caption else "<span></span>"
         )
+        stream_exif_bits: list[str] = []
+        if date_str:
+            stream_exif_bits.append(date_str)
+        if isinstance(exif, dict):
+            for k in ("camera", "focal", "aperture"):
+                if exif.get(k):
+                    stream_exif_bits.append(str(exif[k]))
+        stream_right = " · ".join(stream_exif_bits)
         srcset_attr = (
             f'srcset="{html.escape(src_640, quote=True)} 640w, {html.escape(src_1280, quote=True)} 1280w" '
             f'sizes="(max-width: 680px) 92vw, 33vw"'
@@ -1023,31 +1375,51 @@ def render_editorial_album_html(
   <img src="{html.escape(src_640, quote=True)}" {srcset_attr} alt="{html.escape(caption or fname, quote=True)}" loading="lazy" decoding="async" onload="this.classList.add('loaded')">
   {video_pill}
   <figcaption class="tile-overlay">
-    <div class="tile-top">{heart_btn}{dl_btn}</div>
+    <div class="tile-top">{heart_btn}{share_tile_btn}{dl_btn}</div>
     <div class="tile-bottom">{cap_html}</div>
   </figcaption>
+  <div class="stream-meta">
+    <span>{html.escape(caption or fname)}</span>
+    <span>{html.escape(stream_right)}</span>
+  </div>
 </figure>"""
         )
 
-    hero_img_html = ""
-    hero_class = "hero"
-    if js_items:
-        c_idx = cover_index if 0 <= cover_index < len(js_items) else 0
-        hero_item = js_items[c_idx]
-        hero_src = str(hero_item["src_2560"] or hero_item["src_1280"] or hero_item["src"])
-        hero_srcset = (
-            f'{html.escape(str(hero_item["src_1280"]), quote=True)} 1280w, '
-            f'{html.escape(hero_src, quote=True)} 2560w'
-            if hero_item["src_1280"] != hero_src
+    hero_indices = _select_hero_slide_indices(js_items, cover_index, max_slides=6)
+    hero_slides_html: list[str] = []
+    hero_dots_html: list[str] = []
+    for s_idx, item_idx in enumerate(hero_indices):
+        h_item = js_items[item_idx]
+        h_src = str(h_item["src_2560"] or h_item["src_1280"] or h_item["src"])
+        h_srcset = (
+            f'{html.escape(str(h_item["src_1280"]), quote=True)} 1280w, '
+            f'{html.escape(h_src, quote=True)} 2560w'
+            if h_item["src_1280"] != h_src
             else ""
         )
-        srcset_part = f'srcset="{hero_srcset}" sizes="100vw"' if hero_srcset else ""
-        hero_img_html = (
-            f'<img class="hero-bg" src="{html.escape(hero_src, quote=True)}" {srcset_part} '
-            f'alt="" fetchpriority="high" decoding="async">'
+        srcset_part = f'srcset="{h_srcset}" sizes="100vw"' if h_srcset else ""
+        active_cls = " active" if s_idx == 0 else ""
+        load_attr = 'fetchpriority="high"' if s_idx == 0 else 'loading="lazy"'
+        hero_slides_html.append(
+            f'<img class="hero-slide{active_cls}" src="{html.escape(h_src, quote=True)}" '
+            f'{srcset_part} alt="" {load_attr} decoding="async" data-hero-slide="{s_idx}">'
         )
-    else:
-        hero_class = "hero compact"
+        hero_dots_html.append(
+            f'<button class="hero-dot-btn{active_cls}" type="button" data-hero-dot="{s_idx}" '
+            f'aria-label="Hero slide {s_idx + 1}"></button>'
+        )
+
+    hero_class = "hero" if hero_slides_html else "hero compact"
+    hero_reel_controls_html = (
+        f"""<div class="hero-reel-ctrl" aria-label="Hero slideshow controls">
+        <button id="hero-prev" class="hero-reel-btn" type="button" aria-label="Previous cover photo">&#8249;</button>
+        <div class="hero-dots">{"".join(hero_dots_html)}</div>
+        <button id="hero-next" class="hero-reel-btn" type="button" aria-label="Next cover photo">&#8250;</button>
+        <button id="hero-pause" class="hero-reel-btn" type="button" aria-label="Pause hero slideshow" title="Pause / Resume cover reel">&#10074;&#10074;</button>
+      </div>"""
+        if len(hero_slides_html) > 1
+        else ""
+    )
 
     kicker_parts = [f"<span>{html.escape(count_label)}</span>"]
     if date_range:
@@ -1082,6 +1454,12 @@ def render_editorial_album_html(
         if allow_favorites
         else ""
     )
+    fav_dl_html = (
+        '<a id="btn-download-favs" class="fav-dl-btn" href="#">'
+        '<span>&#8595;</span><span id="btn-download-favs-label">Download Favorites (.zip)</span></a>'
+        if (allow_favorites and allow_download and download_all_url)
+        else ""
+    )
     lb_fav_html = (
         '<button id="lb-fav" class="lb-btn" type="button" title="Favorite (H)">'
         '<span id="lb-fav-ico">&#9825;</span><span id="lb-fav-cnt" class="lb-label"></span></button>'
@@ -1098,10 +1476,14 @@ def render_editorial_album_html(
     safe_json = gallery_exporter._safe_json_for_script(js_items)
     safe_cfg = gallery_exporter._safe_json_for_script(
         {
+            "title": title,
             "allow_download": bool(allow_download),
             "allow_favorites": bool(allow_favorites),
             "favorites_url": favorites_url,
+            "download_all_url": download_all_url,
             "beacon_url": beacon_url,
+            "share_url": og_url,
+            "qr_base_url": qr_base_url,
             "default_theme": safe_theme,
         }
     )
@@ -1112,16 +1494,20 @@ def render_editorial_album_html(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>{safe_title} — Mirrormere</title>
+  <link rel="icon" type="image/svg+xml" href="/site/logo.svg">
   {"".join(og_tags)}
   <style>{_GALLERY_CSS}</style>
 </head>
 <body>
   <nav id="topbar" class="topbar" aria-label="Album navigation">
     <div class="topbar-brand">
-      <a href="#top" class="brand-pill">{_MIRRORMERE_MARK_SVG}<span>Mirrormere</span></a>
+      <a href="{safe_home}" class="brand-pill" title="About Mirrormere">{_MIRRORMERE_MARK_SVG}<span>Mirrormere</span></a>
       <span class="topbar-title">{safe_title}</span>
     </div>
     <div class="topbar-actions">
+      <button id="btn-share-top" class="tb-btn" type="button" title="Share Album">
+        <span>&#8599;</span><span class="tb-label">Share</span>
+      </button>
       <button id="btn-slideshow-top" class="tb-btn" type="button" title="Start Slideshow">
         <span>&#9654;</span><span class="tb-label">Slideshow</span>
       </button>
@@ -1131,24 +1517,35 @@ def render_editorial_album_html(
   </nav>
 
   <header id="top" class="{hero_class}">
-    {hero_img_html}
+    <div class="hero-slides">{"".join(hero_slides_html)}</div>
     <div class="hero-scrim"></div>
     <div class="hero-content">
-      <div class="hero-kicker">{"".join(kicker_parts)}</div>
-      <h1>{safe_title}</h1>
-      {desc_html}
-      <div class="hero-bar">
-        <a href="#gallery" class="hero-cta primary">Browse Gallery &darr;</a>
-        <button id="btn-slideshow-hero" class="hero-cta" type="button">&#9654; Play Slideshow</button>
-        {dl_all_hero_html}
+      <div class="hero-copy">
+        <div class="hero-kicker">{"".join(kicker_parts)}</div>
+        <h1>{safe_title}</h1>
+        {desc_html}
+        <div class="hero-bar">
+          <a href="#gallery" class="hero-cta primary">Browse Gallery &darr;</a>
+          <button id="btn-slideshow-hero" class="hero-cta" type="button">&#9654; Slideshow</button>
+          <button id="btn-share-hero" class="hero-cta" type="button">&#8599; Share</button>
+          {dl_all_hero_html}
+        </div>
       </div>
+      {hero_reel_controls_html}
     </div>
   </header>
 
   <main id="gallery" class="gallery-shell">
     <div class="gallery-toolbar">
       <div id="gallery-summary">{html.escape(count_label)}</div>
-      {fav_filter_html}
+      <div class="toolbar-right">
+        {fav_dl_html}
+        {fav_filter_html}
+        <div class="filter-pills" role="tablist" aria-label="Gallery layout">
+          <button id="layout-grid" class="filter-pill active" type="button" role="tab" aria-selected="true">Grid</button>
+          <button id="layout-stream" class="filter-pill" type="button" role="tab" aria-selected="false">Editorial</button>
+        </div>
+      </div>
     </div>
     <div id="justified-grid" class="justified-grid">
       {"".join(tiles_html)}
@@ -1159,9 +1556,68 @@ def render_editorial_album_html(
   </main>
 
   <footer class="gallery-footer">
-    <span>Curated with Mirrormere &middot; Original-quality private gallery</span>
-    <span>Tip: Use &larr;/&rarr; keys, Space for slideshow, Z to zoom</span>
+    <a href="{safe_home}" class="footer-brand-link">
+      {_MIRRORMERE_MARK_SVG}
+      <span>Powered by Mirrormere &mdash; Learn more &rarr;</span>
+    </a>
+    <div style="display:flex;align-items:center;gap:0.85rem;flex-wrap:wrap;">
+      <span>Original-quality private gallery</span>
+      <button id="btn-shortcuts-footer" class="filter-pill" type="button" style="border:1px solid var(--border);">? Shortcuts</button>
+    </div>
   </footer>
+
+  <!-- In-Page Sharing Sheet Modal -->
+  <div id="share-sheet" class="sheet-backdrop" role="dialog" aria-modal="true" aria-label="Share album or photo">
+    <div class="sheet-card">
+      <div class="sheet-head">
+        <h2 id="sheet-title">Share Album</h2>
+        <button id="sheet-close" class="sheet-close" type="button" aria-label="Close share sheet">&times;</button>
+      </div>
+      <div id="sheet-scope" class="sheet-scope" style="display:none;">
+        <button id="scope-photo" class="scope-btn active" type="button">This Photo</button>
+        <button id="scope-album" class="scope-btn" type="button">Whole Album</button>
+      </div>
+      <div class="sheet-url-row">
+        <input id="sheet-url-input" class="sheet-url-input" type="text" readonly aria-label="Share URL">
+        <button id="sheet-copy-btn" class="sheet-copy-btn" type="button">Copy Link</button>
+      </div>
+      <div class="sheet-channels">
+        <button id="sheet-native-btn" class="channel-btn native" type="button" style="display:none;">&#8599; Share via Device (Messages / AirDrop / Apps)</button>
+        <a id="sheet-sms" class="channel-btn" href="#">&#128172; Messages / SMS</a>
+        <a id="sheet-wa" class="channel-btn" href="#" target="_blank" rel="noopener noreferrer">&#128241; WhatsApp</a>
+        <a id="sheet-mail" class="channel-btn" href="#">&#9993; Email</a>
+        <button id="sheet-copy-alt" class="channel-btn" type="button">&#128279; Copy Deep Link</button>
+      </div>
+      <div id="sheet-qr-panel" class="qr-panel" style="display:none;">
+        <div class="qr-frame"><img id="sheet-qr-img" src="" alt="QR code for this album"></div>
+        <div class="qr-copy">
+          <strong>Scan to open on phone</strong>
+          Point any phone camera at this QR code to open this gallery instantly &mdash; no app or login required.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Keyboard Shortcuts Modal -->
+  <div id="kbd-sheet" class="sheet-backdrop" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+    <div class="sheet-card" style="max-width:400px;">
+      <div class="sheet-head">
+        <h2>Keyboard &amp; Gestures</h2>
+        <button id="kbd-close" class="sheet-close" type="button" aria-label="Close shortcuts">&times;</button>
+      </div>
+      <div class="kbd-list">
+        <span class="kbd">&larr; / &rarr;</span><span>Previous / Next photo (or j / k, swipe)</span>
+        <span class="kbd">Space</span><span>Play / Pause slideshow</span>
+        <span class="kbd">Z</span><span>Zoom in / out (or double-click, scroll wheel)</span>
+        <span class="kbd">H</span><span>Favorite / un-favorite photo</span>
+        <span class="kbd">I</span><span>Toggle photo &amp; camera info drawer</span>
+        <span class="kbd">S</span><span>Open Sharing Sheet</span>
+        <span class="kbd">D</span><span>Download current photo</span>
+        <span class="kbd">F</span><span>Fullscreen</span>
+        <span class="kbd">Esc</span><span>Close lightbox or dialog</span>
+      </div>
+    </div>
+  </div>
 
   <div id="name-toast" class="name-toast" role="status" aria-live="polite">
     <span>Saved pick! Sign your name (optional):</span>
@@ -1179,6 +1635,7 @@ def render_editorial_album_html(
       </div>
       <div class="lb-controls">
         {lb_fav_html}
+        <button id="lb-share" class="lb-btn" type="button" title="Share Photo (S)"><span>&#8599;</span><span class="lb-label">Share</span></button>
         <button id="lb-zoom" class="lb-btn" type="button" title="Toggle Zoom (Z)"><span>&#128269;</span><span class="lb-label">Zoom</span></button>
         <button id="lb-play" class="lb-btn" type="button" title="Slideshow (Space)"><span id="lb-play-ico">&#9654;</span><span class="lb-label">Play</span></button>
         <button id="lb-info-btn" class="lb-btn" type="button" title="Photo Info (I)"><span>i</span><span class="lb-label">Info</span></button>
@@ -1229,20 +1686,16 @@ def render_editorial_album_html(
     const lbPlayBtn = document.getElementById("lb-play");
     const emptyFavs = document.getElementById("empty-favs");
 
-    // 1. Non-blocking view beacon for OCI read-only edge hits
     if (CFG.beacon_url && navigator.sendBeacon) {{
       try {{ navigator.sendBeacon(CFG.beacon_url); }} catch (_) {{}}
     }}
 
-    // 2. Sticky topbar glass reveal
     const updateTopbar = () => {{
       topbar.classList.toggle("scrolled", window.scrollY > 56);
     }};
     window.addEventListener("scroll", updateTopbar, {{ passive: true }});
     updateTopbar();
 
-    // 3. Theme switcher (Obsidian <-> Paper <-> Cinema)
-    const themes = ["obsidian", "paper", "cinema"];
     const themeBtn = document.getElementById("btn-theme-toggle");
     if (themeBtn) {{
       themeBtn.addEventListener("click", () => {{
@@ -1252,9 +1705,59 @@ def render_editorial_album_html(
       }});
     }}
 
-    // 4. True Justified Aspect-Ratio Layout Engine (zero cropping, zero CLS)
+    // Scrolling Hero Cover Reel
+    const heroSlides = Array.from(document.querySelectorAll(".hero-slide"));
+    const heroDots = Array.from(document.querySelectorAll(".hero-dot-btn"));
+    const heroPauseBtn = document.getElementById("hero-pause");
+    const heroPrevBtn = document.getElementById("hero-prev");
+    const heroNextBtn = document.getElementById("hero-next");
+    let heroIdx = 0;
+    let heroPaused = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let heroTimer = null;
+
+    function setHeroSlide(idx) {{
+      if (heroSlides.length <= 1) return;
+      heroIdx = (idx + heroSlides.length) % heroSlides.length;
+      heroSlides.forEach((s, i) => s.classList.toggle("active", i === heroIdx));
+      heroDots.forEach((d, i) => d.classList.toggle("active", i === heroIdx));
+    }}
+    function restartHeroReel() {{
+      if (heroTimer) {{ clearInterval(heroTimer); heroTimer = null; }}
+      if (heroSlides.length <= 1 || heroPaused) return;
+      heroTimer = setInterval(() => {{
+        if (!document.hidden && !lb.classList.contains("open")) {{
+          setHeroSlide(heroIdx + 1);
+        }}
+      }}, 6500);
+    }}
+    if (heroSlides.length > 1) {{
+      heroDots.forEach((dot) => {{
+        dot.addEventListener("click", () => {{
+          setHeroSlide(Number(dot.dataset.heroDot || 0));
+          restartHeroReel();
+        }});
+      }});
+      if (heroPrevBtn) heroPrevBtn.addEventListener("click", () => {{ setHeroSlide(heroIdx - 1); restartHeroReel(); }});
+      if (heroNextBtn) heroNextBtn.addEventListener("click", () => {{ setHeroSlide(heroIdx + 1); restartHeroReel(); }});
+      if (heroPauseBtn) {{
+        const syncHeroPauseUi = () => {{
+          heroPauseBtn.innerHTML = heroPaused ? "&#9654;" : "&#10074;&#10074;";
+          heroPauseBtn.setAttribute("aria-label", heroPaused ? "Resume hero slideshow" : "Pause hero slideshow");
+        }};
+        syncHeroPauseUi();
+        heroPauseBtn.addEventListener("click", () => {{
+          heroPaused = !heroPaused;
+          syncHeroPauseUi();
+          restartHeroReel();
+        }});
+      }}
+      restartHeroReel();
+    }}
+
+    // Justified Grid + Editorial Stream Switcher
     const allTiles = Array.from(grid.querySelectorAll(".photo-tile"));
     let activeFilter = "all";
+    let layoutMode = "grid";
     let favMine = new Set();
     let favCounts = {{}};
     let visitorName = localStorage.getItem("mm_share_visitor_name") || "";
@@ -1266,11 +1769,6 @@ def render_editorial_album_html(
     }}
 
     function layoutJustified() {{
-      const width = grid.clientWidth;
-      if (width < 60) return;
-      const gap = width < 640 ? 6 : 8;
-      const targetH = width < 560 ? 195 : width < 960 ? 255 : width < 1400 ? 305 : 335;
-
       const vis = visibleTiles();
       const visSet = new Set(vis);
       allTiles.forEach((el) => {{
@@ -1279,6 +1777,15 @@ def render_editorial_album_html(
       if (emptyFavs) {{
         emptyFavs.style.display = (activeFilter === "favs" && vis.length === 0) ? "block" : "none";
       }}
+      if (layoutMode === "stream") {{
+        grid.classList.add("view-stream");
+        return;
+      }}
+      grid.classList.remove("view-stream");
+      const width = grid.clientWidth;
+      if (width < 60) return;
+      const gap = width < 640 ? 6 : 8;
+      const targetH = width < 560 ? 195 : width < 960 ? 255 : width < 1400 ? 305 : 335;
 
       let row = [];
       let rowAspect = 0;
@@ -1288,16 +1795,12 @@ def render_editorial_album_html(
         const gaps = gap * (itemsRow.length - 1);
         const avail = Math.max(100, width - gaps);
         let h = avail / aspectSum;
-        if (isLast && h > targetH * 1.25) {{
-          h = targetH;
-        }}
+        if (isLast && h > targetH * 1.25) h = targetH;
         h = Math.max(130, Math.min(h, targetH * 1.65));
         let used = 0;
         itemsRow.forEach((entry, i) => {{
           let w = Math.floor(h * entry.aspect);
-          if (!isLast && i === itemsRow.length - 1) {{
-            w = Math.max(60, Math.floor(avail - used));
-          }}
+          if (!isLast && i === itemsRow.length - 1) w = Math.max(60, Math.floor(avail - used));
           used += w;
           entry.el.style.width = w + "px";
           entry.el.style.height = Math.round(h) + "px";
@@ -1326,15 +1829,39 @@ def render_editorial_album_html(
     }}
     layoutJustified();
 
-    // 5. Guest Favorites (Hearts)
+    const layoutGridBtn = document.getElementById("layout-grid");
+    const layoutStreamBtn = document.getElementById("layout-stream");
+    if (layoutGridBtn && layoutStreamBtn) {{
+      layoutGridBtn.addEventListener("click", () => {{
+        layoutMode = "grid";
+        layoutGridBtn.classList.add("active");
+        layoutStreamBtn.classList.remove("active");
+        layoutJustified();
+      }});
+      layoutStreamBtn.addEventListener("click", () => {{
+        layoutMode = "stream";
+        layoutStreamBtn.classList.add("active");
+        layoutGridBtn.classList.remove("active");
+        layoutJustified();
+      }});
+    }}
+
+    // Guest Favorites + Download My Favorites (.zip)
+    const favDlBtn = document.getElementById("btn-download-favs");
+    const favDlLabel = document.getElementById("btn-download-favs-label");
+
     function renderFavBadges() {{
       const favCountEl = document.getElementById("filter-fav-count");
       let totalPickedAssets = 0;
+      const favIds = [];
       allTiles.forEach((tile) => {{
         const aid = Number(tile.dataset.assetId);
         const mine = favMine.has(aid);
         const cnt = favCounts[aid] || 0;
-        if (mine || cnt > 0) totalPickedAssets += 1;
+        if (mine || cnt > 0) {{
+          totalPickedAssets += 1;
+          favIds.push(aid);
+        }}
         tile.classList.toggle("has-fav", mine || cnt > 0);
         const btn = tile.querySelector(".tile-fav");
         if (btn) {{
@@ -1346,6 +1873,18 @@ def render_editorial_album_html(
         }}
       }});
       if (favCountEl) favCountEl.textContent = String(totalPickedAssets);
+      if (favDlBtn && CFG.download_all_url) {{
+        const dlIds = favMine.size > 0 ? Array.from(favMine) : favIds;
+        if (dlIds.length > 0) {{
+          favDlBtn.href = CFG.download_all_url + "?assets=" + dlIds.join(",");
+          if (favDlLabel) {{
+            favDlLabel.textContent = "Download " + dlIds.length + (dlIds.length === 1 ? " Favorite (.zip)" : " Favorites (.zip)");
+          }}
+          favDlBtn.classList.add("visible");
+        }} else {{
+          favDlBtn.classList.remove("visible");
+        }}
+      }}
       if (lb.classList.contains("open") && ITEMS[currentIndex]) {{
         updateLbFavButton(ITEMS[currentIndex].id);
       }}
@@ -1425,7 +1964,6 @@ def render_editorial_album_html(
         visitorName = val;
         try {{ localStorage.setItem("mm_share_visitor_name", val); }} catch (_) {{}}
         if (lastHeartedId !== null && CFG.favorites_url) {{
-          // Update visitor name server-side via lightweight name sync
           fetch(CFG.favorites_url, {{
             method: "PATCH",
             headers: {{ "Content-Type": "application/json" }},
@@ -1455,7 +1993,141 @@ def render_editorial_album_html(
       }});
     }}
 
-    // 6. Pro Fullscreen Lightbox with 0ms Preloading, Zoom/Pan, Touch Swipe, Video, Slideshow & EXIF
+    // In-Page Sharing Sheet
+    const shareSheet = document.getElementById("share-sheet");
+    const sheetTitle = document.getElementById("sheet-title");
+    const sheetScope = document.getElementById("sheet-scope");
+    const scopePhotoBtn = document.getElementById("scope-photo");
+    const scopeAlbumBtn = document.getElementById("scope-album");
+    const sheetUrlInput = document.getElementById("sheet-url-input");
+    const sheetCopyBtn = document.getElementById("sheet-copy-btn");
+    const sheetCopyAlt = document.getElementById("sheet-copy-alt");
+    const sheetNativeBtn = document.getElementById("sheet-native-btn");
+    const sheetSms = document.getElementById("sheet-sms");
+    const sheetWa = document.getElementById("sheet-wa");
+    const sheetMail = document.getElementById("sheet-mail");
+    const sheetQrPanel = document.getElementById("sheet-qr-panel");
+    const sheetQrImg = document.getElementById("sheet-qr-img");
+
+    let shareTargetItem = null;
+    let shareScopeMode = "album";
+
+    function canonicalAlbumUrl() {{
+      if (CFG.share_url && /^https?:\\/\\//i.test(CFG.share_url)) return CFG.share_url;
+      return window.location.origin + window.location.pathname;
+    }}
+
+    function currentShareTargetUrl() {{
+      const base = canonicalAlbumUrl();
+      if (shareScopeMode === "photo" && shareTargetItem) {{
+        return base + "#photo=" + shareTargetItem.id;
+      }}
+      return base;
+    }}
+
+    function refreshShareSheetUi() {{
+      const url = currentShareTargetUrl();
+      const label = shareScopeMode === "photo" && shareTargetItem
+        ? (shareTargetItem.caption || CFG.title)
+        : CFG.title;
+      const msg = label + " — " + url;
+      sheetTitle.textContent = shareScopeMode === "photo" ? "Share Photo" : "Share Album";
+      sheetUrlInput.value = url;
+      sheetCopyBtn.textContent = "Copy Link";
+      sheetSms.href = "sms:?&body=" + encodeURIComponent(msg);
+      sheetWa.href = "https://wa.me/?text=" + encodeURIComponent(msg);
+      sheetMail.href = "mailto:?subject=" + encodeURIComponent(label) + "&body=" + encodeURIComponent("Take a look at these photos: " + url);
+      if (sheetNativeBtn) {{
+        sheetNativeBtn.style.display = typeof navigator.share === "function" ? "inline-flex" : "none";
+      }}
+      if (CFG.qr_base_url && sheetQrPanel && sheetQrImg) {{
+        const qrUrl = shareScopeMode === "photo" && shareTargetItem
+          ? CFG.qr_base_url + "?photo=" + encodeURIComponent(String(shareTargetItem.id))
+          : CFG.qr_base_url;
+        sheetQrImg.src = qrUrl;
+        sheetQrPanel.style.display = "flex";
+      }}
+      if (scopePhotoBtn && scopeAlbumBtn) {{
+        scopePhotoBtn.classList.toggle("active", shareScopeMode === "photo");
+        scopeAlbumBtn.classList.toggle("active", shareScopeMode === "album");
+      }}
+    }}
+
+    function openShareSheet(item) {{
+      shareTargetItem = item || null;
+      shareScopeMode = item ? "photo" : "album";
+      if (sheetScope) sheetScope.style.display = item ? "grid" : "none";
+      refreshShareSheetUi();
+      shareSheet.classList.add("open");
+    }}
+    function closeShareSheet() {{
+      shareSheet.classList.remove("open");
+    }}
+    async function copyShareUrl(btnEl) {{
+      const url = currentShareTargetUrl();
+      try {{
+        await navigator.clipboard.writeText(url);
+      }} catch (_) {{
+        sheetUrlInput.select();
+        document.execCommand("copy");
+      }}
+      const orig = btnEl.textContent;
+      btnEl.textContent = "Copied!";
+      setTimeout(() => {{ btnEl.textContent = orig; }}, 1800);
+    }}
+
+    if (scopePhotoBtn) scopePhotoBtn.addEventListener("click", () => {{ shareScopeMode = "photo"; refreshShareSheetUi(); }});
+    if (scopeAlbumBtn) scopeAlbumBtn.addEventListener("click", () => {{ shareScopeMode = "album"; refreshShareSheetUi(); }});
+    if (sheetCopyBtn) sheetCopyBtn.addEventListener("click", () => copyShareUrl(sheetCopyBtn));
+    if (sheetCopyAlt) sheetCopyAlt.addEventListener("click", () => copyShareUrl(sheetCopyAlt));
+    document.getElementById("sheet-close").addEventListener("click", closeShareSheet);
+    shareSheet.addEventListener("click", (ev) => {{ if (ev.target === shareSheet) closeShareSheet(); }});
+
+    if (sheetNativeBtn) {{
+      sheetNativeBtn.addEventListener("click", async () => {{
+        const url = currentShareTargetUrl();
+        const titleTxt = shareScopeMode === "photo" && shareTargetItem
+          ? (shareTargetItem.caption || CFG.title)
+          : CFG.title;
+        try {{
+          if (
+            shareScopeMode === "photo" &&
+            shareTargetItem &&
+            shareTargetItem.media_type !== "video" &&
+            shareTargetItem.download_src &&
+            typeof navigator.canShare === "function"
+          ) {{
+            try {{
+              const resp = await fetch(shareTargetItem.src_1280 || shareTargetItem.download_src);
+              const blob = await resp.blob();
+              const file = new File([blob], shareTargetItem.filename || "photo.jpg", {{ type: blob.type || "image/jpeg" }});
+              if (navigator.canShare({{ files: [file] }})) {{
+                await navigator.share({{ title: titleTxt, text: url, files: [file] }});
+                closeShareSheet();
+                return;
+              }}
+            }} catch (_) {{}}
+          }}
+          await navigator.share({{ title: titleTxt, text: titleTxt, url }});
+          closeShareSheet();
+        }} catch (_) {{}}
+      }});
+    }}
+
+    const btnShareTop = document.getElementById("btn-share-top");
+    const btnShareHero = document.getElementById("btn-share-hero");
+    if (btnShareTop) btnShareTop.addEventListener("click", () => openShareSheet(null));
+    if (btnShareHero) btnShareHero.addEventListener("click", () => openShareSheet(null));
+
+    const kbdSheet = document.getElementById("kbd-sheet");
+    const openKbd = () => kbdSheet && kbdSheet.classList.add("open");
+    const closeKbd = () => kbdSheet && kbdSheet.classList.remove("open");
+    const kbdFooterBtn = document.getElementById("btn-shortcuts-footer");
+    if (kbdFooterBtn) kbdFooterBtn.addEventListener("click", openKbd);
+    document.getElementById("kbd-close").addEventListener("click", closeKbd);
+    kbdSheet.addEventListener("click", (ev) => {{ if (ev.target === kbdSheet) closeKbd(); }});
+
+    // Pro Fullscreen Lightbox
     let currentIndex = 0;
     let zoom = 1;
     let panX = 0;
@@ -1466,7 +2138,6 @@ def render_editorial_album_html(
     const SLIDE_MS = 4500;
     const preloaded = new Map();
 
-    // Build filmstrip once
     ITEMS.forEach((item, idx) => {{
       const btn = document.createElement("button");
       btn.type = "button";
@@ -1511,6 +2182,10 @@ def render_editorial_album_html(
       applyTransform();
     }}
 
+    function escapeHtml(s) {{
+      return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }}
+
     function renderInfoDrawer(item) {{
       const parts = [];
       if (item.caption) {{
@@ -1533,15 +2208,15 @@ def render_editorial_album_html(
       lbInfoInner.innerHTML = parts.join("");
     }}
 
-    function escapeHtml(s) {{
-      return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-    }}
-
-    function showIndex(idx) {{
+    function showIndex(idx, syncHash = true) {{
       if (!ITEMS.length) return;
       currentIndex = (idx + ITEMS.length) % ITEMS.length;
       const item = ITEMS[currentIndex];
       resetZoom();
+
+      if (item.dominant && /^#[0-9a-f]{{6}}$/i.test(item.dominant)) {{
+        lb.style.background = `radial-gradient(circle at 50% 45%, ${{item.dominant}}33 0%, rgba(5, 6, 10, 0.97) 68%)`;
+      }}
 
       lbIndex.textContent = (currentIndex + 1) + " / " + ITEMS.length;
       lbCap.textContent = item.caption || item.date || "";
@@ -1588,8 +2263,10 @@ def render_editorial_album_html(
 
       lb.classList.add("open");
       document.body.style.overflow = "hidden";
+      if (syncHash && history.replaceState) {{
+        history.replaceState(null, "", "#photo=" + item.id);
+      }}
 
-      // Pre-decode ±2 adjacent photos for 0ms transitions
       preloadIndex(currentIndex + 1);
       preloadIndex(currentIndex - 1);
       preloadIndex(currentIndex + 2);
@@ -1627,9 +2304,11 @@ def render_editorial_album_html(
       lbVideo.pause();
       lb.classList.remove("open");
       document.body.style.overflow = "";
+      if (location.hash.startsWith("#photo=") && history.replaceState) {{
+        history.replaceState(null, "", location.pathname + location.search);
+      }}
     }}
 
-    // Tile clicks & heart buttons
     allTiles.forEach((tile) => {{
       tile.addEventListener("click", () => showIndex(Number(tile.dataset.idx || 0)));
       const favBtn = tile.querySelector(".tile-fav");
@@ -1639,11 +2318,20 @@ def render_editorial_album_html(
           toggleFavorite(Number(favBtn.dataset.favId));
         }});
       }}
+      const shBtn = tile.querySelector(".tile-share");
+      if (shBtn) {{
+        shBtn.addEventListener("click", (ev) => {{
+          ev.stopPropagation();
+          const idx = Number(shBtn.dataset.shareIdx || 0);
+          openShareSheet(ITEMS[idx] || null);
+        }});
+      }}
     }});
 
     document.getElementById("lb-close").addEventListener("click", closeLb);
     document.getElementById("lb-prev").addEventListener("click", () => {{ stopSlideshow(); showIndex(currentIndex - 1); }});
     document.getElementById("lb-next").addEventListener("click", () => {{ stopSlideshow(); showIndex(currentIndex + 1); }});
+    document.getElementById("lb-share").addEventListener("click", () => openShareSheet(ITEMS[currentIndex] || null));
     document.getElementById("lb-zoom").addEventListener("click", () => {{
       if (zoom > 1) resetZoom(); else {{ zoom = 2.25; panX = 0; panY = 0; applyTransform(); }}
     }});
@@ -1665,7 +2353,6 @@ def render_editorial_album_html(
     if (ssTop) ssTop.addEventListener("click", () => startSlideshow(0));
     if (ssHero) ssHero.addEventListener("click", () => startSlideshow(0));
 
-    // Double-click zoom & mouse wheel zoom + drag pan
     lbStage.addEventListener("dblclick", (ev) => {{
       if (ITEMS[currentIndex]?.media_type === "video") return;
       if (zoom > 1) {{ resetZoom(); return; }}
@@ -1718,12 +2405,27 @@ def render_editorial_album_html(
       }}
     }});
 
-    // Keyboard shortcuts
     document.addEventListener("keydown", (ev) => {{
-      if (!lb.classList.contains("open")) return;
       if (ev.target && (ev.target.tagName === "INPUT" || ev.target.tagName === "TEXTAREA")) return;
-      if (ev.key === "Escape") closeLb();
-      else if (ev.key === "ArrowLeft" || ev.key === "k") {{ stopSlideshow(); showIndex(currentIndex - 1); }}
+      if (ev.key === "Escape") {{
+        if (shareSheet.classList.contains("open")) {{ closeShareSheet(); return; }}
+        if (kbdSheet.classList.contains("open")) {{ closeKbd(); return; }}
+        if (lb.classList.contains("open")) closeLb();
+        return;
+      }}
+      if (ev.key === "?") {{
+        ev.preventDefault();
+        if (kbdSheet.classList.contains("open")) closeKbd(); else openKbd();
+        return;
+      }}
+      if (ev.key === "s" || ev.key === "S") {{
+        if (!shareSheet.classList.contains("open")) {{
+          openShareSheet(lb.classList.contains("open") ? (ITEMS[currentIndex] || null) : null);
+        }}
+        return;
+      }}
+      if (!lb.classList.contains("open")) return;
+      if (ev.key === "ArrowLeft" || ev.key === "k") {{ stopSlideshow(); showIndex(currentIndex - 1); }}
       else if (ev.key === "ArrowRight" || ev.key === "j") {{ stopSlideshow(); showIndex(currentIndex + 1); }}
       else if (ev.key === " ") {{ ev.preventDefault(); if (slideshowTimer) stopSlideshow(); else startSlideshow(currentIndex); }}
       else if (ev.key === "i" || ev.key === "I") {{ lbInfoBtn.click(); }}
@@ -1735,6 +2437,16 @@ def render_editorial_album_html(
         else document.exitFullscreen?.().catch(() => {{}});
       }}
     }});
+
+    function checkPhotoHash() {{
+      const m = /^#photo=(\\d+)$/.exec(location.hash || "");
+      if (!m) return;
+      const targetId = Number(m[1]);
+      const foundIdx = ITEMS.findIndex((it) => Number(it.id) === targetId);
+      if (foundIdx >= 0) showIndex(foundIdx, false);
+    }}
+    window.addEventListener("hashchange", checkPhotoHash);
+    checkPhotoHash();
   }})();
   </script>
 </body>

@@ -1373,6 +1373,8 @@ def public_shared_album_page(
         og_url=og_url,
         og_image_url=og_image_url,
         cover_index=cover_index,
+        qr_base_url=f"/s/{token}/qr.svg",
+        home_url="/about",
     )
     resp = HTMLResponse(
         content=album_html,
@@ -1495,13 +1497,42 @@ async def public_shared_album_og_image(
     )
 
 
+@public_router.get("/{token}/qr.svg")
+def public_shared_album_qr_svg(
+    request: Request,
+    token: str,
+    photo: int | None = Query(default=None),
+) -> Response:
+    """Generate a crisp inline-ready SVG QR code for the shared album (or a specific #photo=ID)."""
+    import segno
+
+    _link, _bundle_dir, _from_edge = _resolve_active_public_link(request, token)
+    origin = _resolve_public_origin(request)
+    target_url = f"{origin}/s/{token}"
+    if photo is not None and photo > 0:
+        target_url = f"{target_url}#photo={int(photo)}"
+
+    qr = segno.make(target_url, error="m")
+    buf = io.BytesIO()
+    qr.save(buf, kind="svg", xmldecl=False, border=2, dark="#0b0d14", light="#ffffff")
+    return Response(
+        content=buf.getvalue(),
+        media_type="image/svg+xml",
+        headers={
+            "Cache-Control": "public, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @public_router.get("/{token}/download.zip")
 async def public_shared_album_download_zip(
     request: Request,
     token: str,
+    assets: str | None = Query(default=None),
     p: str | None = Query(default=None),
 ) -> Response:
-    """Download the entire shared album as a ZIP archive (using pre-rendered bundle files on OCI)."""
+    """Download the entire shared album (or a selected ?assets=1,2,3 subset, e.g. Favorites) as ZIP."""
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
     link, bundle_dir, _from_edge = _resolve_active_public_link(request, token)
@@ -1512,7 +1543,18 @@ async def public_shared_album_download_zip(
     if not bool(link.get("allow_download", True)):
         raise HTTPException(status_code=403, detail="Downloads are disabled for this shared album")
 
+    selected_filter: set[int] | None = None
+    if assets and assets.strip():
+        parsed_ids: set[int] = set()
+        for part in assets.split(","):
+            part = part.strip()
+            if part.isdigit():
+                parsed_ids.add(int(part))
+        if parsed_ids:
+            selected_filter = parsed_ids
+
     safe_album = sanitize_filename_stem(str(link.get("title") or "mirrormere_album"))
+    zip_suffix = "_favorites" if selected_filter is not None else ""
     bundle_manifest = link.get("_bundle_manifest")
 
     def _build_zip_bytes() -> bytes:
@@ -1525,6 +1567,9 @@ async def public_shared_album_download_zip(
                 and isinstance(bundle_manifest.get("items"), list)
             ):
                 for item in bundle_manifest["items"]:
+                    item_id = int(item.get("id", -1))
+                    if selected_filter is not None and item_id not in selected_filter:
+                        continue
                     dl_rel = str(item.get("dl_rel") or "")
                     if not dl_rel:
                         continue
@@ -1538,11 +1583,14 @@ async def public_shared_album_download_zip(
                     zf.write(fpath, arcname=fname)
             else:
                 with db.read_conn() as rconn:
-                    assets = sharing_q.list_shared_link_assets(rconn, int(link["id"]))
-                for asset in assets:
+                    db_assets = sharing_q.list_shared_link_assets(rconn, int(link["id"]))
+                for asset in db_assets:
+                    aid = int(asset["id"])
+                    if selected_filter is not None and aid not in selected_filter:
+                        continue
                     img_bytes, _mime, suggested = render_share_image(
                         db,
-                        int(asset["id"]),
+                        aid,
                         strip_metadata=bool(link["strip_metadata"]),
                         bake_edits=bool(link["bake_edits"]),
                         size_preset=link["size_preset"],
@@ -1563,7 +1611,7 @@ async def public_shared_album_download_zip(
         content=zip_bytes,
         media_type="application/zip",
         headers={
-            "Content-Disposition": f'attachment; filename="{safe_album}.zip"',
+            "Content-Disposition": f'attachment; filename="{safe_album}{zip_suffix}.zip"',
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
         },

@@ -32,6 +32,11 @@ rsync -az --delete -e "ssh ${SSH_OPTS[*]}" \
   --include '/frontend/dist/***' \
   --include '/db/' \
   --include '/db/***' \
+  --include '/docs/' \
+  --include '/docs/screenshots/' \
+  --include '/docs/screenshots/***' \
+  --include '/share/' \
+  --include '/share/mirrormere.svg' \
   --include '/deploy/' \
   --include '/deploy/oci/' \
   --include '/deploy/oci/Dockerfile.standby' \
@@ -53,6 +58,7 @@ if [[ ! -f "${REMOTE_DIR}/.env" ]]; then
   chmod 600 "${REMOTE_DIR}/.env"
 fi
 docker compose -f deploy/oci/compose.yml --env-file "${REMOTE_DIR}/.env" ${PROFILE_FLAG} up -d --build
+docker compose -f deploy/oci/compose.yml --env-file "${REMOTE_DIR}/.env" restart mirrormere-edge
 docker compose -f deploy/oci/compose.yml --env-file "${REMOTE_DIR}/.env" ps
 EOF
 

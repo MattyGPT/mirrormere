@@ -44,6 +44,8 @@ RUN pip install --no-cache-dir \
 COPY --chown=10004:10004 backend/mirrormere ./mirrormere
 COPY --chown=10004:10004 frontend/dist ./mirrormere/static
 COPY --chown=10004:10004 db ./db
+COPY --chown=10004:10004 docs/screenshots ./docs/screenshots
+COPY --chown=10004:10004 share/mirrormere.svg ./share/mirrormere.svg
 
 RUN mkdir -p /data /cache /config /shares && chown -R 10004:10004 /data /cache /config /shares
 

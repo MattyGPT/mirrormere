@@ -338,6 +338,20 @@ export function AuthGate({ status, onAuthenticated }: AuthGateProps) {
             </form>
           )}
         </div>
+        <div className="flex items-center justify-center gap-3 text-[11px] text-[var(--mm-fg-muted)]">
+          <a href="/about" className="hover:text-[var(--mm-accent)] transition-colors">
+            About Mirrormere
+          </a>
+          <span aria-hidden="true">·</span>
+          <a
+            href="https://github.com/MattyGPT/mirrormere"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hover:text-[var(--mm-accent)] transition-colors"
+          >
+            GitHub
+          </a>
+        </div>
       </div>
     </div>
   );

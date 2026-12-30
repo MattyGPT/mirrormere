@@ -577,6 +577,8 @@ def render_album_html(
     og_url: str | None = None,
     og_image_url: str | None = None,
     cover_index: int = 0,
+    qr_base_url: str | None = None,
+    home_url: str = "/about",
 ) -> str:
     """Render a self-contained Mirrormere editorial photo & video album HTML page with pro lightbox."""
     from mirrormere.worker.handlers.share_gallery_html import render_editorial_album_html
@@ -597,6 +599,8 @@ def render_album_html(
         og_url=og_url,
         og_image_url=og_image_url,
         cover_index=cover_index,
+        qr_base_url=qr_base_url,
+        home_url=home_url,
     )
 
 

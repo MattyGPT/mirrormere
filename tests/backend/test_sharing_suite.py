@@ -1092,6 +1092,28 @@ def test_oci_edge_editorial_gallery_slug_og_zip_favorites_video_and_readonly_sta
             assert "og:image" not in oci_client.get(f"/s/{pw_tok}").text
 
             # 6. Revoking on primary IMMEDIATELY purges media & returns 410 Gone on OCI standby!
+            # First verify QR SVG, scrolling hero, share sheet, /about link, and subset ZIP on OCI
+            assert "hero-reel-ctrl" in oci_page.text
+            assert 'id="share-sheet"' in oci_page.text
+            assert 'id="layout-stream"' in oci_page.text
+            assert 'href="/about"' in oci_page.text
+
+            qr_resp = oci_client.get("/s/demich-visit-nov-14/qr.svg")
+            assert qr_resp.status_code == 200
+            assert "image/svg+xml" in qr_resp.headers["content-type"]
+            assert "<svg" in qr_resp.text
+
+            qr_photo_resp = oci_client.get(f"/s/demich-visit-nov-14/qr.svg?photo={a_portrait}")
+            assert qr_photo_resp.status_code == 200
+            assert "<svg" in qr_photo_resp.text
+
+            # Subset Favorites ZIP (?assets=...) strictly includes only requested shared assets
+            fav_zip = oci_client.get(f"/s/demich-visit-nov-14/download.zip?assets={a_portrait},999999")
+            assert fav_zip.status_code == 200
+            assert "_favorites.zip" in fav_zip.headers["content-disposition"]
+            with zipfile.ZipFile(io.BytesIO(fav_zip.content)) as zf:
+                assert set(zf.namelist()) == {"portrait.jpg"}
+
             rev = client.delete(f"/api/share/links/{link['id']}")
             assert rev.status_code == 200
             assert oci_client.get("/s/demich-visit-nov-14").status_code == 410
@@ -1100,3 +1122,81 @@ def test_oci_edge_editorial_gallery_slug_og_zip_favorites_video_and_readonly_sta
     finally:
         db.close()
         standby_db.close()
+
+
+def test_public_homepage_screenshots_and_remote_root_behavior(tmp_path: Path) -> None:
+    """Verify /about, /home, /site/* assets, and remote root (unauthenticated -> homepage, authenticated -> SPA)."""
+    cfg = BootstrapConfig(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    cfg.ensure_directories()
+    db = Database(cfg.catalog_db_path)
+    db.migrate(backups_dir=cfg.backups_dir)
+
+    fake_static = tmp_path / "static"
+    fake_static.mkdir(parents=True, exist_ok=True)
+    (fake_static / "index.html").write_text("<html><body>MIRRORMERE_SPA_ROOT</body></html>", encoding="utf-8")
+
+    app = create_app(
+        config=cfg,
+        db=db,
+        extra_allowed_hosts=("mirrormere.app",),
+        allow_test_hosts=True,
+        static_dir=fake_static,
+        enable_theme_watcher=False,
+        allow_hyprctl=False,
+        pipeline_sse_interval_sec=0,
+        use_keyring=False,
+    )
+
+    try:
+        with TestClient(app) as client:
+            # 1. /about and /home always render the public Mirrormere homepage without auth
+            for path in ("/about", "/home"):
+                res = client.get(path, headers={"Host": "mirrormere.app"})
+                assert res.status_code == 200
+                assert "https://github.com/MattyGPT/mirrormere" in res.text
+                assert "/site/screenshots/01-timeline-grid.png" in res.text
+                assert 'href="/app"' in res.text
+
+            # 2. Public showcase screenshots & logo serve cleanly; invalid paths return 404
+            ss = client.get("/site/screenshots/01-timeline-grid.png", headers={"Host": "mirrormere.app"})
+            assert ss.status_code == 200
+            assert ss.headers["content-type"] == "image/png"
+            assert client.get("/site/screenshots/not-real.png", headers={"Host": "mirrormere.app"}).status_code == 404
+
+            logo = client.get("/site/logo.svg", headers={"Host": "mirrormere.app"})
+            assert logo.status_code == 200
+            assert "image/svg+xml" in logo.headers["content-type"]
+            assert "<svg" in logo.text
+
+            # 3. Localhost / serves SPA directly
+            local_root = client.get("/", headers={"Host": "127.0.0.1:8742"})
+            assert local_root.status_code == 200
+            assert "MIRRORMERE_SPA_ROOT" in local_root.text
+
+            # 4. Unauthenticated remote / serves public homepage; /app serves SPA for sign-in
+            remote_root_anon = client.get("/", headers={"Host": "mirrormere.app"})
+            assert remote_root_anon.status_code == 200
+            assert "https://github.com/MattyGPT/mirrormere" in remote_root_anon.text
+
+            remote_app = client.get("/app", headers={"Host": "mirrormere.app"})
+            assert remote_app.status_code == 200
+            assert "MIRRORMERE_SPA_ROOT" in remote_app.text
+
+            # 5. Once authenticated on mirrormere.app, / serves the SPA directly!
+            st = client.get("/api/auth/status", headers={"Host": "mirrormere.app"}).json()
+            setup = client.post(
+                "/api/auth/setup",
+                headers={"Host": "mirrormere.app", "X-Mirrormere-CSRF": st["csrf_token"]},
+                json={"username": "matt", "display_name": "Matt", "password": "super-secret-password-123"},
+            )
+            assert setup.status_code == 200
+
+            remote_root_authed = client.get("/", headers={"Host": "mirrormere.app"})
+            assert remote_root_authed.status_code == 200
+            assert "MIRRORMERE_SPA_ROOT" in remote_root_authed.text
+    finally:
+        db.close()

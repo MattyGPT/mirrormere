@@ -10,10 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from mirrormere import APP_NAME, __version__
+from mirrormere import auth as auth_core
 from mirrormere.api.events import EventHub
 from mirrormere.api.events import router as events_router
 from mirrormere.api.routes import (
@@ -36,13 +37,16 @@ from mirrormere.api.routes import (
     ops,
     people_faces,
     pipeline,
+    public_site,
     search,
     settings,
     sharing,
 )
 from mirrormere.api.routes import auth as auth_routes
 from mirrormere.api.security import (
+    TEST_HOSTNAMES,
     LocalhostSecurityMiddleware,
+    _parse_host_header,
     generate_csrf_token,
     is_loopback_host,
 )
@@ -255,8 +259,9 @@ def create_app(
     app.include_router(settings.router)
     app.include_router(sharing.router)
     app.include_router(sharing.public_router)
+    app.include_router(public_site.router)
 
-    # Mount static SPA bundle with index.html fallback (never shadowing /api/*, /media/*, or /s/*)
+    # Mount static SPA bundle with index.html fallback (never shadowing /api/*, /media/*, /s/*, or /site/*)
     resolved_static = resolve_static_dir(static_dir)
     if resolved_static is not None:
         assets_dir = resolved_static / "assets"
@@ -267,7 +272,7 @@ def create_app(
         static_root_resolved = resolved_static.resolve()
 
         @app.get("/{full_path:path}", include_in_schema=False)
-        def serve_spa(full_path: str) -> FileResponse:
+        def serve_spa(request: Request, full_path: str) -> Response:
             normalized = full_path.lstrip("/")
             if (
                 normalized == "api"
@@ -276,8 +281,33 @@ def create_app(
                 or normalized.startswith("media/")
                 or normalized == "s"
                 or normalized.startswith("s/")
+                or normalized == "site"
+                or normalized.startswith("site/")
             ):
                 raise HTTPException(status_code=404, detail="Not found")
+
+            # On public remote hosts (e.g. https://mirrormere.app/), unauthenticated visitors at "/"
+            # land on the public Mirrormere homepage (with a Sign In CTA to /app); authenticated
+            # owners (valid mm_session cookie) and localhost users go straight into the SPA.
+            if normalized == "":
+                parsed = _parse_host_header(request.headers.get("host", ""))
+                host_name = parsed[0] if parsed is not None else "127.0.0.1"
+                is_remote_req = (
+                    request.headers.get("x-mirrormere-edge", "").strip() == "1"
+                    or (not is_loopback_host(host_name) and host_name not in TEST_HOSTNAMES)
+                )
+                if is_remote_req:
+                    sess_cookie = request.cookies.get(auth_core.SESSION_COOKIE_NAME)
+                    has_session = bool(
+                        sess_cookie
+                        and auth_core.verify_session_token(
+                            database,
+                            sess_cookie,
+                            require_mfa_verified=True,
+                        )
+                    )
+                    if not has_session:
+                        return public_site.render_homepage_response(request)
 
             if normalized:
                 candidate = (static_root_resolved / normalized).resolve()
