@@ -303,9 +303,17 @@ export interface DateSuggestionsResponse {
   folder_year: number | null;
 }
 
+export type DateShiftUnit = 'years' | 'months' | 'days' | 'hours' | 'minutes';
+export type DatePrecision = 'year' | 'month' | 'day' | 'time';
+
 export interface UpdateCaptureDateRequest {
   asset_ids: number[];
-  captured_at: string;
+  captured_at?: string;
+  mode?: 'set' | 'shift';
+  shift_amount?: number;
+  shift_unit?: DateShiftUnit;
+  preserve_time?: boolean;
+  precision?: DatePrecision;
   write_exif?: boolean;
   raw_mode?: RawExifMode;
   sync_file_mtime?: boolean;

@@ -6,7 +6,6 @@ import base64
 import contextlib
 import hashlib
 import hmac
-import html
 import io
 import logging
 import os
@@ -546,42 +545,19 @@ def render_password_prompt_html(
     title: str,
     unlock_action: str,
     error_message: str | None = None,
+    theme: str = "obsidian",
 ) -> str:
-    """Render a zero-dependency dark-mode password prompt page for protected shared links."""
-    safe_title = html.escape(title)
-    safe_action = html.escape(unlock_action, quote=True)
-    err_html = f'<div class="lock-err">{html.escape(error_message)}</div>' if error_message else ""
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{safe_title} — Protected Album</title>
-  <style>{_ALBUM_CSS}</style>
-</head>
-<body>
-  <main class="lock-wrap">
-    <form class="lock-card" method="post" action="{safe_action}">
-      <h1>{safe_title}</h1>
-      <p>This shared album is password-protected. Enter the password to view photos.</p>
-      {err_html}
-      <input
-        class="lock-input"
-        type="password"
-        name="password"
-        placeholder="Album password"
-        autocomplete="current-password"
-        required
-        autofocus
-      >
-      <button class="btn btn-primary" type="submit" style="width:100%;padding:0.65rem 1rem;">
-        Unlock Album
-      </button>
-    </form>
-  </main>
-</body>
-</html>
-"""
+    """Render a zero-dependency Mirrormere-styled password prompt page for protected shared links."""
+    from mirrormere.worker.handlers.share_gallery_html import (
+        render_password_prompt_html as _render_prompt,
+    )
+
+    return _render_prompt(
+        title=title,
+        unlock_action=unlock_action,
+        error_message=error_message,
+        theme=theme,
+    )
 
 
 def render_album_html(
@@ -591,133 +567,37 @@ def render_album_html(
     allow_download: bool = True,
     strip_metadata: bool = True,
     subtitle: str | None = None,
+    description: str | None = None,
+    date_range: str | None = None,
+    theme: str = "obsidian",
+    allow_favorites: bool = False,
+    favorites_url: str | None = None,
+    download_all_url: str | None = None,
+    beacon_url: str | None = None,
+    og_url: str | None = None,
+    og_image_url: str | None = None,
+    cover_index: int = 0,
 ) -> str:
-    """Render a self-contained zero-CDN dark-mode photo album HTML page with lightbox viewer.
+    """Render a self-contained Mirrormere editorial photo & video album HTML page with pro lightbox."""
+    from mirrormere.worker.handlers.share_gallery_html import render_editorial_album_html
 
-    Each item in ``items`` expects: ``src``, ``download_src``, ``filename``, ``caption``, ``date``.
-    """
-    safe_title = html.escape(title)
-    count_label = f"{len(items)} photo" if len(items) == 1 else f"{len(items)} photos"
-    privacy_pill = '<span class="pill privacy">GPS &amp; Camera Info Stripped</span>' if strip_metadata else ""
-    subtitle_html = f'<span class="pill">{html.escape(subtitle)}</span>' if subtitle else ""
-
-    cards_html: list[str] = []
-    js_items: list[dict[str, str]] = []
-    for idx, item in enumerate(items):
-        src = str(item["src"])
-        dl_src = str(item.get("download_src") or src)
-        fname = str(item.get("filename") or f"photo_{idx + 1}.jpg")
-        caption = str(item.get("caption") or item.get("date") or fname)
-        js_items.append(
-            {
-                "src": src,
-                "download_src": dl_src,
-                "filename": fname,
-                "caption": caption,
-            }
-        )
-        dl_btn = (
-            f'<a class="btn" href="{html.escape(dl_src, quote=True)}" '
-            f'download="{html.escape(fname, quote=True)}">Download</a>'
-            if allow_download
-            else ""
-        )
-        cards_html.append(
-            f"""
-    <article class="photo-card">
-      <button class="photo-thumb-btn" type="button" data-idx="{idx}" aria-label="View {html.escape(fname, quote=True)}">
-        <img src="{html.escape(src, quote=True)}" alt="{html.escape(caption, quote=True)}" loading="lazy">
-      </button>
-      <div class="photo-footer">
-        <span class="photo-caption" title="{html.escape(caption, quote=True)}">{html.escape(caption)}</span>
-        {dl_btn}
-      </div>
-    </article>"""
-        )
-
-    safe_json = gallery_exporter._safe_json_for_script(js_items)
-    lb_download_html = (
-        '<a id="lb-dl" class="btn btn-primary" href="#" download>Download</a>'
-        if allow_download
-        else ""
+    return render_editorial_album_html(
+        title=title,
+        items=items,
+        allow_download=allow_download,
+        strip_metadata=strip_metadata,
+        subtitle=subtitle,
+        description=description,
+        date_range=date_range,
+        theme=theme,
+        allow_favorites=allow_favorites,
+        favorites_url=favorites_url,
+        download_all_url=download_all_url,
+        beacon_url=beacon_url,
+        og_url=og_url,
+        og_image_url=og_image_url,
+        cover_index=cover_index,
     )
-
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{safe_title} — Mirrormere Shared Album</title>
-  <style>{_ALBUM_CSS}</style>
-</head>
-<body>
-  <header class="album-header">
-    <div>
-      <h1>{safe_title}</h1>
-      <div class="album-meta">
-        <span>{count_label}</span>
-        {privacy_pill}
-        {subtitle_html}
-      </div>
-    </div>
-  </header>
-  <main class="gallery-grid">
-    {"".join(cards_html)}
-  </main>
-  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Photo lightbox">
-    <div class="lb-bar">
-      <span id="lb-caption" style="color:var(--fg-muted);font-size:0.9rem;"></span>
-      <div style="display:flex;gap:0.5rem;align-items:center;">
-        {lb_download_html}
-        <button id="lb-close" class="btn" type="button">Close (Esc)</button>
-      </div>
-    </div>
-    <div class="lb-stage">
-      <button id="lb-prev" class="lb-nav prev" type="button" aria-label="Previous photo">&#8249;</button>
-      <img id="lb-img" src="" alt="">
-      <button id="lb-next" class="lb-nav next" type="button" aria-label="Next photo">&#8250;</button>
-    </div>
-  </div>
-  <script>
-    const ITEMS = {safe_json};
-    let currentIndex = 0;
-    const lb = document.getElementById("lightbox");
-    const lbImg = document.getElementById("lb-img");
-    const lbCap = document.getElementById("lb-caption");
-    const lbDl = document.getElementById("lb-dl");
-
-    function showIndex(idx) {{
-      if (!ITEMS.length) return;
-      currentIndex = (idx + ITEMS.length) % ITEMS.length;
-      const item = ITEMS[currentIndex];
-      lbImg.src = item.src;
-      lbImg.alt = item.caption || item.filename;
-      lbCap.textContent = (currentIndex + 1) + " / " + ITEMS.length + " · " + (item.caption || item.filename);
-      if (lbDl) {{
-        lbDl.href = item.download_src;
-        lbDl.setAttribute("download", item.filename);
-      }}
-      lb.classList.add("open");
-    }}
-    function closeLb() {{
-      lb.classList.remove("open");
-    }}
-    document.querySelectorAll(".photo-thumb-btn").forEach((btn) => {{
-      btn.addEventListener("click", () => showIndex(Number(btn.dataset.idx || 0)));
-    }});
-    document.getElementById("lb-close").addEventListener("click", closeLb);
-    document.getElementById("lb-prev").addEventListener("click", () => showIndex(currentIndex - 1));
-    document.getElementById("lb-next").addEventListener("click", () => showIndex(currentIndex + 1));
-    document.addEventListener("keydown", (ev) => {{
-      if (!lb.classList.contains("open")) return;
-      if (ev.key === "Escape") closeLb();
-      else if (ev.key === "ArrowLeft") showIndex(currentIndex - 1);
-      else if (ev.key === "ArrowRight") showIndex(currentIndex + 1);
-    }});
-  </script>
-</body>
-</html>
-"""
 
 
 # ============================================================================

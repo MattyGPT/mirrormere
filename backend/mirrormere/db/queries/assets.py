@@ -132,6 +132,15 @@ def row_to_summary(row: sqlite3.Row) -> AssetSummary:
     video_sprite_meta = _parse_json_dict(raw_sprite_meta)
     raw_matched_ts = row["matched_timestamp_sec"] if "matched_timestamp_sec" in keys else None
     matched_timestamp_sec = float(raw_matched_ts) if raw_matched_ts is not None else None
+    raw_precision = row["date_precision"] if "date_precision" in keys and row["date_precision"] else "time"
+    raw_origin = (
+        row["date_origin"]
+        if "date_origin" in keys and row["date_origin"]
+        else (row["date_source"] if "date_source" in keys else None)
+    )
+    raw_conflict = row["date_conflict_year"] if "date_conflict_year" in keys else None
+    raw_quality = row["quality_issue"] if "quality_issue" in keys else None
+    raw_dismissed = bool(row["cleanup_dismissed"]) if "cleanup_dismissed" in keys else False
     return AssetSummary(
         id=asset_id,
         library_id=int(row["library_id"]),
@@ -170,6 +179,11 @@ def row_to_summary(row: sqlite3.Row) -> AssetSummary:
         video_sprite_url=video_sprite_url,
         video_sprite_meta=video_sprite_meta,
         matched_timestamp_sec=matched_timestamp_sec,
+        date_precision=raw_precision,
+        date_source=str(raw_origin) if raw_origin is not None else None,
+        date_conflict_year=int(raw_conflict) if raw_conflict is not None else None,
+        quality_issue=raw_quality,
+        cleanup_dismissed=raw_dismissed,
     )
 
 
@@ -377,6 +391,11 @@ def list_assets(
             a.file_size,
             a.aesthetic_score,
             a.is_clutter_candidate,
+            a.date_precision,
+            a.date_origin,
+            a.date_conflict_year,
+            a.quality_issue,
+            a.cleanup_dismissed,
             a.video_sprite_rel_path,
             a.video_sprite_meta_json,
             l.city_name,
@@ -496,6 +515,11 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
             a.file_size,
             a.aesthetic_score,
             a.is_clutter_candidate,
+            a.date_precision,
+            a.date_origin,
+            a.date_conflict_year,
+            a.quality_issue,
+            a.cleanup_dismissed,
             a.video_sprite_rel_path,
             a.video_sprite_meta_json,
             a.user_caption,
@@ -1133,6 +1157,9 @@ def get_asset_deletion_context(
             a.filename,
             a.status,
             a.burst_group_id,
+            a.file_size,
+            a.mtime_ns,
+            a.inode,
             l.root_path AS library_root_path,
             l.role AS library_role
         FROM assets a

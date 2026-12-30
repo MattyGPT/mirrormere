@@ -30,7 +30,8 @@ from mirrormere.worker.handlers.scanner import (
     format_utc_iso,
     mtime_ns_to_utc,
     newest_first_priority,
-    parse_timestamp_from_filename,
+    parse_date_with_precision_from_filename,
+    parse_date_with_precision_from_folder,
 )
 
 logger = logging.getLogger(__name__)
@@ -536,20 +537,42 @@ def _lookup_tag(raw: dict[str, Any], *keys: str) -> Any:
     return None
 
 
+_PRECISION_ORDER: dict[str, int] = {"year": 0, "month": 1, "day": 2, "time": 3}
+
+
+def _dates_disagree(
+    dt_a: datetime,
+    prec_a: str,
+    dt_b: datetime,
+    prec_b: str,
+) -> bool:
+    """Compare two capture dates at the coarser of their precisions (year, month, or day)."""
+    level = min(_PRECISION_ORDER.get(prec_a, 3), _PRECISION_ORDER.get(prec_b, 3))
+    if level == 0:
+        return dt_a.year != dt_b.year
+    if level == 1:
+        return (dt_a.year, dt_a.month) != (dt_b.year, dt_b.month)
+    return (dt_a.year, dt_a.month, dt_a.day) != (dt_b.year, dt_b.month, dt_b.day)
+
+
 def parse_normalized_metadata(
     raw: dict[str, Any],
     *,
     filename: str,
     mtime_ns: int,
+    dir_path: str = "",
 ) -> dict[str, Any]:
     """Normalize raw exiftool/fallback tags into asset + asset_metadata columns."""
     # Timestamp precedence:
-    # 1. SubSecDateTimeOriginal / DateTimeOriginal -> exif_original
-    # 2. ExifIFD:CreateDate / CreateDate -> exif_create
-    # 3. XMP:DateCreated / XMP:CreateDate -> xmp
-    # 4. QuickTime:CreationDate / QuickTime:MediaCreateDate / QuickTime:CreateDate -> quicktime
-    # 5. Filename regex YYYYMMDD[-_]HHMMSS -> filename
-    # 6. File mtime_ns -> mtime
+    # 1. Archival scan guard: leading-year filename ("1995 Holiday 3") overriding conflicting scanner EXIF
+    #    when enclosing folder is absent or matches the scan year (records date_conflict_year for review).
+    # 2. SubSecDateTimeOriginal / DateTimeOriginal -> exif_original
+    # 3. ExifIFD:CreateDate / CreateDate -> exif_create
+    # 4. XMP:DateCreated / XMP:CreateDate -> xmp
+    # 5. QuickTime:CreationDate / QuickTime:MediaCreateDate / QuickTime:CreateDate -> quicktime
+    # 6. Filename date/timestamp -> filename
+    # 7. Enclosing folder date/year -> folder
+    # 8. File mtime_ns -> mtime
     offset_raw = _lookup_tag(
         raw,
         "ExifIFD:OffsetTimeOriginal",
@@ -563,9 +586,9 @@ def parse_normalized_metadata(
         "ExifIFD:SubSecTime",
     )
 
-    captured_dt: datetime | None = None
+    camera_dt: datetime | None = None
     tz_offset_min: int | None = None
-    date_source = "mtime"
+    camera_source: str | None = None
     date_time_original_raw = _to_str(
         _lookup_tag(raw, "Composite:SubSecDateTimeOriginal", "ExifIFD:DateTimeOriginal")
     )
@@ -593,14 +616,14 @@ def parse_normalized_metadata(
                 continue
             parsed = _parse_exif_datetime(val, offset_raw=offset_raw, subsec_raw=subsec_raw)
             if parsed is not None:
-                captured_dt, tz_offset_min = parsed
-                date_source = source_name
+                camera_dt, tz_offset_min = parsed
+                camera_source = source_name
                 break
-        if captured_dt is not None:
+        if camera_dt is not None:
             break
 
     # Suffix fallback for DateTimeOriginal / CreateDate if group name differed
-    if captured_dt is None:
+    if camera_dt is None:
         for source_name, bare_key in (
             ("exif_original", "DateTimeOriginal"),
             ("exif_create", "CreateDate"),
@@ -609,18 +632,61 @@ def parse_normalized_metadata(
             val = _lookup_tag(raw, bare_key)
             parsed = _parse_exif_datetime(val, offset_raw=offset_raw, subsec_raw=subsec_raw)
             if parsed is not None:
-                captured_dt, tz_offset_min = parsed
-                date_source = source_name
+                camera_dt, tz_offset_min = parsed
+                camera_source = source_name
                 break
 
-    if captured_dt is None:
-        fn_dt = parse_timestamp_from_filename(filename)
-        if fn_dt is not None:
-            captured_dt = fn_dt
-            date_source = "filename"
-        else:
-            captured_dt = mtime_ns_to_utc(mtime_ns)
-            date_source = "mtime"
+    fn_parsed = parse_date_with_precision_from_filename(filename)
+    folder_parsed = parse_date_with_precision_from_folder(dir_path)
+
+    # Archival scan heuristic: year-prefixed filename ("1995 Holiday 3") beats a conflicting scanner EXIF
+    # year when the folder either has no date or agrees with the filename year.
+    is_archival_scan = (
+        fn_parsed is not None
+        and fn_parsed[1] == "year"
+        and camera_dt is not None
+        and fn_parsed[0].year != camera_dt.year
+        and (folder_parsed is None or folder_parsed[0].year == fn_parsed[0].year)
+    )
+
+    if is_archival_scan and fn_parsed is not None:
+        captured_dt, date_precision = fn_parsed
+        date_source = "filename"
+        date_origin = "filename"
+        tz_offset_min = None
+    elif camera_dt is not None and camera_source is not None:
+        captured_dt = camera_dt
+        date_precision = "time"
+        date_source = camera_source
+        date_origin = "camera"
+    elif fn_parsed is not None:
+        captured_dt, date_precision = fn_parsed
+        date_source = "filename"
+        date_origin = "filename"
+    elif folder_parsed is not None:
+        captured_dt, date_precision = folder_parsed
+        # asset_metadata.date_source CHECK constraint allows 'filename' / 'mtime'; assets.date_origin tracks 'folder'
+        date_source = "filename"
+        date_origin = "folder"
+    else:
+        captured_dt = mtime_ns_to_utc(mtime_ns)
+        date_precision = "day"
+        date_source = "mtime"
+        date_origin = "mtime"
+
+    # Detect reviewable conflicts between camera EXIF, filename date, and folder date
+    date_conflict_year: int | None = None
+    other_sources: list[tuple[datetime, str]] = []
+    if folder_parsed is not None:
+        other_sources.append(folder_parsed)
+    if fn_parsed is not None:
+        other_sources.append(fn_parsed)
+    if camera_dt is not None:
+        other_sources.append((camera_dt, "time"))
+    for other_dt, other_prec in other_sources:
+        if _dates_disagree(captured_dt, date_precision, other_dt, other_prec):
+            date_conflict_year = other_dt.year
+            break
 
     # Dimensions & Orientation
     orientation = _to_int(_lookup_tag(raw, "IFD0:Orientation", "Orientation")) or 1
@@ -732,6 +798,9 @@ def parse_normalized_metadata(
         "captured_month": captured_dt.month,
         "captured_day": captured_dt.day,
         "date_source": date_source,
+        "date_precision": date_precision,
+        "date_origin": date_origin,
+        "date_conflict_year": date_conflict_year,
         "date_time_original_raw": date_time_original_raw,
         "offset_time_original": _to_str(offset_raw),
         "subsec_time": _to_str(subsec_raw),
@@ -818,7 +887,7 @@ def extract_metadata(
         row = rconn.execute(
             """
             SELECT
-                a.id, a.library_id, a.rel_path, a.filename, a.media_type,
+                a.id, a.library_id, a.rel_path, a.dir_path, a.filename, a.media_type,
                 a.mtime_ns, a.primary_asset_id, l.root_path
             FROM assets a
             JOIN libraries l ON l.id = a.library_id
@@ -851,6 +920,7 @@ def extract_metadata(
         raw_tags,
         filename=str(row["filename"]),
         mtime_ns=int(row["mtime_ns"]),
+        dir_path=str(row["dir_path"] or ""),
     )
     raw_exif_json = json.dumps(raw_tags, default=str, separators=(",", ":"))
 
@@ -978,6 +1048,9 @@ def extract_metadata(
                 captured_year          = ?,
                 captured_month         = ?,
                 captured_day           = ?,
+                date_precision         = ?,
+                date_origin            = ?,
+                date_conflict_year     = ?,
                 has_gps                = ?,
                 updated_at             = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             WHERE id = ?
@@ -993,6 +1066,9 @@ def extract_metadata(
                 norm["captured_year"],
                 norm["captured_month"],
                 norm["captured_day"],
+                norm["date_precision"],
+                norm["date_origin"],
+                norm["date_conflict_year"],
                 norm["has_gps"],
                 asset_id,
             ),

@@ -164,6 +164,11 @@ class AssetSummary(BaseModel):
     video_sprite_url: str | None = None
     video_sprite_meta: dict[str, Any] | None = None
     matched_timestamp_sec: float | None = None
+    date_precision: Literal["year", "month", "day", "time"] = "time"
+    date_source: str | None = None
+    date_conflict_year: int | None = None
+    quality_issue: Literal["too_dark", "too_bright", "blurry", "low_contrast"] | None = None
+    cleanup_dismissed: bool = False
 
 
 class AssetListResponse(BaseModel):
@@ -474,6 +479,8 @@ class DeleteAssetRequest(BaseModel):
     confirm: bool = False
     mode: DeleteAssetMode = "trash"
     include_paired_files: bool = True
+    survivor_asset_ids: list[int] = Field(default_factory=list)
+    verify_unchanged: bool = False
 
 
 class DeleteAssetResponse(BaseModel):
@@ -1526,8 +1533,61 @@ class DarkroomBriefingResponse(BaseModel):
     on_this_day_count: int = 0
     on_this_day_preview: list[AssetSummary] = Field(default_factory=list)
     pending_duplicate_groups: int = 0
+    cleanup_candidate_count: int = 0
     unnamed_clusters: int = 0
     total_assets: int = 0
+
+
+class AutoDevelopRequest(BaseModel):
+    locked_sliders: list[str] = Field(default_factory=list)
+    current_recipe: ParametricRecipe | None = None
+    include_film_look: bool = True
+
+
+class AutoDevelopResponse(BaseModel):
+    asset_id: int
+    recipe: ParametricRecipe
+    reason: str = ""
+    ranked_lut_ids: list[str] = Field(default_factory=list)
+    metrics: dict[str, float] = Field(default_factory=dict)
+
+
+CleanupCategory = Literal["quality", "clutter", "date_conflicts", "dismissed"]
+
+
+class CleanupSummaryResponse(BaseModel):
+    total_candidates: int = 0
+    duplicate_groups: int = 0
+    duplicate_redundant_assets: int = 0
+    quality_count: int = 0
+    clutter_count: int = 0
+    date_conflict_count: int = 0
+    dismissed_count: int = 0
+
+
+class CleanupItemOut(BaseModel):
+    asset: AssetSummary
+    category: CleanupCategory
+    reason: str
+
+
+class CleanupItemsResponse(BaseModel):
+    category: CleanupCategory
+    items: list[CleanupItemOut] = Field(default_factory=list)
+    total_count: int = 0
+
+
+class CleanupKeepRequest(BaseModel):
+    asset_ids: list[int] = Field(..., min_length=1, max_length=1000)
+
+
+class CleanupReviewAgainRequest(BaseModel):
+    asset_ids: list[int] | None = None
+
+
+class CleanupMutationResponse(BaseModel):
+    updated_count: int = 0
+    dismissed_count: int = 0
 
 
 class TasteProfileResponse(BaseModel):

@@ -416,6 +416,7 @@ def _plan_burst_groups(
         SELECT
             a.id, a.library_id, a.captured_at_utc, a.phash_64, a.dhash_64,
             a.sharpness_score, a.rating, a.burst_group_id,
+            a.date_precision, a.date_origin,
             m.camera_model,
             CASE
                 WHEN m.raw_exif_json IS NOT NULL
@@ -475,12 +476,16 @@ def _plan_burst_groups(
                 assigned_ids.add(int(f["id"]))
 
     # 2. Temporal + camera + visual continuity burst grouping
+    # Exclude estimated / clockless timestamps (mtime, folder-year, or date-only scans)
+    # so copied EXIF-less files never collapse into false bursts.
     # For rapid shots (<= 3.0s apart, same camera & library), allow slight scene changes
     # (e.g. a passerby stepping out of frame): accept when min(phash_dist, dhash_dist) <= 16
     # OR both phash_dist <= 18 and dhash_dist <= 18.
     by_lib_camera: dict[tuple[int, str], list[dict[str, Any]]] = {}
     for f in frames:
         if int(f["id"]) in assigned_ids:
+            continue
+        if str(f.get("date_precision") or "time") != "time" or str(f.get("date_origin") or "camera") in ("mtime", "folder"):
             continue
         cam = str(f["camera_model"] or "").strip().lower()
         by_lib_camera.setdefault((int(f["library_id"]), cam), []).append(f)

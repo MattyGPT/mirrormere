@@ -55,6 +55,13 @@ class BootstrapConfig:
         return self.data_dir / "backups"
 
     @property
+    def shares_dir(self) -> Path:
+        env_dir = os.environ.get("MIRRORMERE_SHARES_DIR", "").strip()
+        if env_dir:
+            return Path(env_dir).expanduser()
+        return self.data_dir / "shares"
+
+    @property
     def proxies_dir(self) -> Path:
         return self.cache_dir / "proxies"
 

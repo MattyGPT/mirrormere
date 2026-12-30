@@ -252,19 +252,28 @@ def compute_adaptive_lane_targets(
     thermal_paused_lanes: AbstractSet[str] = frozenset(),
     thermal_state: str = "normal",
     vlm_local_active: bool = False,
+    viewer_active: bool = False,
     cpu_count: int | None = None,
 ) -> dict[str, int]:
     """Compute effective per-lane concurrency targets redistributing idle CPU headroom.
 
     - Never boosts on battery, in `quiet` performance profile, in `warm`/`throttled`
       thermal states, when `vlm_local` is actively running (no-double-heat coordination),
+      when an interactive Loupe viewer is active (`viewer_active`),
       or for manually overridden / non-running lanes.
-    - Never drops a lane below its configured baseline concurrency.
+    - When `viewer_active` is True, politely caps heavy background CPU analysis lanes
+      (`face_cpu`, `visual_embed_cpu`, `ocr_cpu`, `audio_cpu`) to 1 slot unless manually overridden.
+    - Never drops a lane below its configured baseline concurrency otherwise.
     - Never boosts a lane above its active + queued work demand or CPU-scaled cap.
     """
     targets: dict[str, int] = {
         lane: max(1, int(baseline_concurrencies.get(lane, 1))) for lane in lanes
     }
+    if viewer_active:
+        for lane in ("face_cpu", "visual_embed_cpu", "ocr_cpu", "audio_cpu"):
+            if lane in targets and lane not in manual_overrides:
+                targets[lane] = 1
+        return targets
     if (
         not on_ac_power
         or performance_profile.strip().lower() == "quiet"
@@ -1121,6 +1130,16 @@ class WorkerSupervisor:
                 return dict(self._effective_lane_concurrencies)
 
         activity = self._read_cpu_lane_activity()
+        viewer_active = False
+        try:
+            with self.db.read_conn() as rconn:
+                row = rconn.execute(
+                    "SELECT value_json FROM app_settings WHERE key = 'viewer_active_until_ms'"
+                ).fetchone()
+                if row is not None and row["value_json"]:
+                    viewer_active = int(row["value_json"]) > current_time_ms()
+        except Exception:
+            viewer_active = False
         publish_payload: dict[str, tuple[int, int]] | None = None
         on_ac_snapshot = True
         changed_lanes: dict[str, tuple[int, int]] = {}
@@ -1147,6 +1166,7 @@ class WorkerSupervisor:
                 thermal_paused_lanes=self._thermal_paused_lanes,
                 thermal_state=thermal_state_snapshot,
                 vlm_local_active=vlm_local_active,
+                viewer_active=viewer_active,
                 cpu_count=self._effective_cpu_count(),
             )
 

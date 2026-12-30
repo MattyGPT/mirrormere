@@ -3,9 +3,12 @@ import {
   ArrowLeft,
   Check,
   Clock,
+  Cloud,
+  CloudUpload,
   Copy,
   ExternalLink,
   Eye,
+  Heart,
   Image as ImageIcon,
   Link2,
   Lock,
@@ -15,11 +18,14 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  getShareLinkFavorites,
   listShareLinks,
   resolveShareUrl,
   revokeShareLink,
   shareProxyThumbUrl,
+  syncShareLinkEdge,
   type ShareLink,
+  type ShareLinkFavoriteItem,
 } from '../api/sharing';
 
 export interface SharedLinksViewProps {
@@ -85,6 +91,10 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [confirmingRevokeId, setConfirmingRevokeId] = useState<number | null>(null);
   const [revokingId, setRevokingId] = useState<number | null>(null);
+  const [syncingId, setSyncingId] = useState<number | null>(null);
+  const [expandedFavsId, setExpandedFavsId] = useState<number | null>(null);
+  const [favsByLink, setFavsByLink] = useState<Record<number, ShareLinkFavoriteItem[]>>({});
+  const [favsLoadingId, setFavsLoadingId] = useState<number | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const loadLinks = useCallback(async (signal?: AbortSignal) => {
@@ -147,6 +157,39 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
       setError(`Could not revoke share link: ${String(err)}`);
     } finally {
       setRevokingId(null);
+    }
+  };
+
+  const handleSyncEdge = async (link: ShareLink) => {
+    setSyncingId(link.id);
+    setError(null);
+    setStatusMessage(null);
+    try {
+      const updated = await syncShareLinkEdge(link.id);
+      setLinks((prev) => prev.map((item) => (item.id === link.id ? updated : item)));
+      setStatusMessage(`Synced "${link.title}" directly to OCI Edge.`);
+    } catch (err) {
+      setError(`Could not sync "${link.title}" to OCI Edge: ${String(err)}`);
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const handleToggleFavoritesDrawer = async (link: ShareLink) => {
+    if (expandedFavsId === link.id) {
+      setExpandedFavsId(null);
+      return;
+    }
+    setExpandedFavsId(link.id);
+    setFavsLoadingId(link.id);
+    setError(null);
+    try {
+      const res = await getShareLinkFavorites(link.id);
+      setFavsByLink((prev) => ({ ...prev, [link.id]: res.items ?? [] }));
+    } catch (err) {
+      setError(`Could not load guest favorites: ${String(err)}`);
+    } finally {
+      setFavsLoadingId(null);
     }
   };
 
@@ -288,18 +331,23 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
               const isRevoked = link.status === 'revoked';
               const isConfirming = confirmingRevokeId === link.id;
               const isRevoking = revokingId === link.id;
+              const isSyncing = syncingId === link.id;
               const isCopied = copiedId === link.id;
+              const favCount = link.favorite_count ?? 0;
+              const isFavsExpanded = expandedFavsId === link.id;
+              const favItems = favsByLink[link.id] ?? [];
 
               return (
                 <article
                   key={link.id}
                   data-testid={`shared-link-card-${link.id}`}
-                  className={`p-3.5 border mm-radius bg-[var(--mm-bg-elevated)]/75 flex flex-col md:flex-row md:items-center gap-4 transition-colors ${
+                  className={`p-3.5 border mm-radius bg-[var(--mm-bg-elevated)]/75 flex flex-col gap-3 transition-colors ${
                     isRevoked
                       ? 'border-[var(--mm-border)] opacity-75'
                       : 'border-[var(--mm-border)] hover:border-[var(--mm-accent)]/50'
                   }`}
                 >
+                  <div className="flex flex-col md:flex-row md:items-center gap-4">
                   {/* Cover Thumbnail */}
                   <div className="w-16 h-16 rounded overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg)] shrink-0 flex items-center justify-center">
                     {link.cover_asset_id !== null ? (
@@ -332,6 +380,20 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
                       >
                         {link.status}
                       </span>
+                      {link.edge_status === 'synced' && (
+                        <span
+                          data-testid={`shared-link-edge-${link.id}`}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded-full border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)]"
+                        >
+                          <Cloud className="w-3 h-3" />
+                          <span>OCI Edge</span>
+                        </span>
+                      )}
+                      {link.slug && (
+                        <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+                          /s/{link.slug}
+                        </span>
+                      )}
                     </div>
 
                     {/* Counts row */}
@@ -345,10 +407,28 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
                           {link.view_count} {link.view_count === 1 ? 'view' : 'views'}
                         </span>
                       </span>
+                      {favCount > 0 && (
+                        <button
+                          type="button"
+                          data-testid={`shared-link-favs-btn-${link.id}`}
+                          onClick={() => void handleToggleFavoritesDrawer(link)}
+                          className="inline-flex items-center gap-1 text-[var(--mm-danger)] hover:underline font-medium"
+                        >
+                          <Heart className="w-3.5 h-3.5 fill-current" />
+                          <span>
+                            {favCount} {favCount === 1 ? 'favorite' : 'favorites'}
+                          </span>
+                        </button>
+                      )}
                       <span>Created {formatShortDate(link.created_at)}</span>
                       <span className="px-1.5 py-0.2 rounded bg-[var(--mm-bg)] border border-[var(--mm-border)] text-[10px]">
                         {formatPresetLabel(link.size_preset)}
                       </span>
+                      {link.theme && link.theme !== 'obsidian' && (
+                        <span className="px-1.5 py-0.2 rounded bg-[var(--mm-bg)] border border-[var(--mm-border)] text-[10px] capitalize">
+                          {link.theme}
+                        </span>
+                      )}
                     </div>
 
                     {/* Privacy Badges */}
@@ -401,6 +481,20 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
                         </>
                       )}
                     </button>
+
+                    {isActive && (
+                      <button
+                        type="button"
+                        data-testid={`shared-link-sync-${link.id}`}
+                        disabled={isSyncing}
+                        onClick={() => void handleSyncEdge(link)}
+                        title="Rebuild pre-rendered WebP bundle and push directly to OCI Edge"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] disabled:opacity-50 mm-radius font-medium"
+                      >
+                        <CloudUpload className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                        <span>{isSyncing ? 'Syncing…' : 'Sync OCI'}</span>
+                      </button>
+                    )}
 
                     {isActive ? (
                       <a
@@ -461,6 +555,48 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
                       </div>
                     )}
                   </div>
+                  </div>
+
+                  {/* Expandable Guest Favorites Drawer */}
+                  {isFavsExpanded && (
+                    <div
+                      data-testid={`shared-link-favs-drawer-${link.id}`}
+                      className="pt-3 border-t border-[var(--mm-border)] space-y-2"
+                    >
+                      <div className="text-[11px] font-semibold text-[var(--mm-fg-muted)] uppercase tracking-wider">
+                        Guest Favorite Picks
+                      </div>
+                      {favsLoadingId === link.id ? (
+                        <div className="text-xs text-[var(--mm-fg-muted)]">Loading picks…</div>
+                      ) : favItems.length === 0 ? (
+                        <div className="text-xs text-[var(--mm-fg-muted)]">No favorites yet.</div>
+                      ) : (
+                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
+                          {favItems.map((fi) => (
+                            <div
+                              key={fi.asset_id}
+                              className="flex items-center gap-2 p-1.5 rounded border border-[var(--mm-border)] bg-[var(--mm-bg)]/70"
+                            >
+                              <img
+                                src={shareProxyThumbUrl(fi.asset_id)}
+                                alt={fi.filename}
+                                loading="lazy"
+                                className="w-10 h-10 object-cover rounded shrink-0"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="text-[11px] font-medium text-[var(--mm-fg)] truncate">
+                                  {fi.filename}
+                                </div>
+                                <div className="text-[10px] text-[var(--mm-danger)] truncate">
+                                  ♥ {fi.count} · {fi.visitors.join(', ')}
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </article>
               );
             })}

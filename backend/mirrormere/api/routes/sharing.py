@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import io
 import json
+import logging
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -17,14 +19,28 @@ from typing import Any, Literal
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 from pydantic import BaseModel, Field
 
+from mirrormere.api.routes.media import STREAM_CHUNK_BYTES, _parse_single_range
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import sharing as sharing_q
 from mirrormere.secrets import delete_secret, get_secret, set_secret
 from mirrormere.worker.handlers.edit_renderer import sanitize_filename_stem
+from mirrormere.worker.handlers.share_edge import (
+    build_share_bundle,
+    get_oci_edge_config,
+    load_edge_manifest,
+    mark_bundle_revoked_locally,
+    sync_share_bundle_to_oci,
+)
 from mirrormere.worker.handlers.share_renderer import (
     ShareOutputFormat,
     ShareSizePreset,
@@ -37,8 +53,11 @@ from mirrormere.worker.handlers.share_renderer import (
     render_share_image,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/share", tags=["sharing"])
 public_router = APIRouter(prefix="/s", tags=["public-share"])
+_VISITOR_COOKIE_NAME = "mm_share_visitor"
 
 
 # ============================================================================
@@ -89,6 +108,9 @@ class RevealPathResponse(BaseModel):
     path: str
 
 
+ShareGalleryTheme = Literal["obsidian", "paper", "cinema"]
+
+
 class ShareLinkCreateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     asset_ids: list[int] = Field(min_length=1)
@@ -96,14 +118,23 @@ class ShareLinkCreateRequest(BaseModel):
     bake_edits: bool = True
     size_preset: ShareSizePreset = "2k"
     allow_download: bool = True
+    allow_favorites: bool = True
     password: str | None = None
     expires_in_hours: int | None = Field(default=None, ge=1, le=24 * 365 * 5)
+    slug: str | None = Field(default=None, max_length=72)
+    description: str | None = Field(default=None, max_length=600)
+    theme: ShareGalleryTheme = "obsidian"
+    cover_asset_id: int | None = None
+    publish_to_edge: bool = True
 
 
 class ShareLinkOut(BaseModel):
     id: int
     token: str
+    slug: str | None = None
     title: str
+    description: str | None = None
+    theme: str = "obsidian"
     provider: str
     status: Literal["active", "revoked", "expired"]
     share_url: str
@@ -113,15 +144,52 @@ class ShareLinkOut(BaseModel):
     bake_edits: bool
     size_preset: str
     allow_download: bool
+    allow_favorites: bool = True
     has_password: bool
     expires_at: str | None = None
     view_count: int
+    favorite_count: int = 0
+    edge_status: str = "local"
+    edge_synced_at: str | None = None
+    edge_error: str | None = None
+    bundle_version: str | None = None
     created_at: str
     revoked_at: str | None = None
 
 
 class ShareLinkListResponse(BaseModel):
     links: list[ShareLinkOut] = Field(default_factory=list)
+
+
+class ShareEdgeStatusResponse(BaseModel):
+    public_origin: str
+    oci_configured: bool
+    oci_host: str | None = None
+    oci_shares_dir: str
+
+
+class ShareLinkFavoriteItemOut(BaseModel):
+    asset_id: int
+    filename: str
+    stem: str
+    captured_at_utc: str
+    count: int
+    visitors: list[str] = Field(default_factory=list)
+
+
+class ShareLinkFavoritesResponse(BaseModel):
+    link_id: int
+    total_favorites: int
+    items: list[ShareLinkFavoriteItemOut] = Field(default_factory=list)
+
+
+class PublicFavoriteToggleRequest(BaseModel):
+    asset_id: int
+    visitor_name: str | None = Field(default=None, max_length=80)
+
+
+class PublicFavoriteNameRequest(BaseModel):
+    visitor_name: str = Field(min_length=1, max_length=80)
 
 
 class ShareDestinationCreateRequest(BaseModel):
@@ -189,18 +257,36 @@ def _cookie_name_for_token(token: str) -> str:
     return f"mm_share_{token[:12]}"
 
 
+def _resolve_public_origin(request: Request) -> str:
+    db: Database | None = getattr(request.app.state, "db", None)
+    edge_cfg = get_oci_edge_config(db)
+    if edge_cfg.public_origin:
+        return edge_cfg.public_origin.rstrip("/")
+    return str(request.base_url).rstrip("/")
+
+
+def _public_identifier(link: dict[str, Any]) -> str:
+    slug = link.get("slug")
+    if isinstance(slug, str) and slug.strip():
+        return slug.strip()
+    return str(link["token"])
+
+
 def _build_share_url(request: Request, link: dict[str, Any]) -> str:
     if link.get("external_url"):
         return str(link["external_url"])
-    base = str(request.base_url).rstrip("/")
-    return f"{base}/s/{link['token']}"
+    base = _resolve_public_origin(request)
+    return f"{base}/s/{_public_identifier(link)}"
 
 
 def _to_share_link_out(request: Request, link: dict[str, Any]) -> ShareLinkOut:
     return ShareLinkOut(
         id=int(link["id"]),
         token=str(link["token"]),
+        slug=link.get("slug"),
         title=str(link["title"]),
+        description=link.get("description"),
+        theme=str(link.get("theme") or "obsidian"),
         provider=str(link["provider"]),
         status=link["status"],
         share_url=_build_share_url(request, link),
@@ -210,9 +296,15 @@ def _to_share_link_out(request: Request, link: dict[str, Any]) -> ShareLinkOut:
         bake_edits=bool(link["bake_edits"]),
         size_preset=str(link["size_preset"]),
         allow_download=bool(link["allow_download"]),
+        allow_favorites=bool(link.get("allow_favorites", True)),
         has_password=bool(link["has_password"]),
         expires_at=link["expires_at"],
         view_count=int(link["view_count"]),
+        favorite_count=int(link.get("favorite_count", 0)),
+        edge_status=str(link.get("edge_status") or "local"),
+        edge_synced_at=link.get("edge_synced_at"),
+        edge_error=link.get("edge_error"),
+        bundle_version=link.get("bundle_version"),
         created_at=str(link["created_at"]),
         revoked_at=link["revoked_at"],
     )
@@ -325,18 +417,144 @@ def _validate_reveal_path(raw_path: str, config: BootstrapConfig) -> Path:
     return resolved
 
 
-def _resolve_active_public_link(db: Database, token: str) -> dict[str, Any]:
-    with db.read_conn() as rconn:
-        link = sharing_q.get_shared_link_by_token(rconn, token)
-    if link is None:
+def _resolve_active_public_link(
+    request: Request,
+    token_or_slug: str,
+) -> tuple[dict[str, Any], Path | None, bool]:
+    """Resolve an active shared link from DB and/or on-disk OCI edge bundle.
+
+    Returns ``(link_or_manifest, bundle_dir_or_None, from_edge_manifest)``.
+    In read-only standby mode (OCI), on-disk ``manifest.json`` takes precedence so newly
+    pushed albums work immediately even before ``catalog.db`` is next synced.
+    """
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    read_only = bool(getattr(request.app.state, "read_only_mode", False))
+
+    edge_loaded = load_edge_manifest(config.shares_dir, token_or_slug)
+    edge_manifest = edge_loaded[0] if edge_loaded is not None else None
+    edge_dir = edge_loaded[1] if edge_loaded is not None else None
+
+    db_link: dict[str, Any] | None = None
+    with contextlib.suppress(Exception), db.read_conn() as rconn:
+        db_link = sharing_q.get_shared_link_by_token(rconn, token_or_slug)
+
+    if read_only and edge_manifest is not None:
+        link = edge_manifest
+        from_edge = True
+    elif db_link is not None:
+        link = db_link
+        from_edge = False
+    elif edge_manifest is not None:
+        link = edge_manifest
+        from_edge = True
+    else:
         raise HTTPException(status_code=404, detail="Shared album link not found")
+
     if link["status"] == "revoked":
         raise HTTPException(status_code=410, detail="This shared album link has been revoked")
     if link["status"] == "expired":
-        with db.write_tx() as wconn:
-            sharing_q.mark_shared_link_expired(wconn, int(link["id"]))
+        if not read_only and db_link is not None:
+            with contextlib.suppress(Exception), db.write_tx() as wconn:
+                sharing_q.mark_shared_link_expired(wconn, int(db_link["id"]))
         raise HTTPException(status_code=410, detail="This shared album link has expired")
-    return link
+
+    # Ensure bundle_dir matches the resolved token
+    if edge_dir is None:
+        tok_loaded = load_edge_manifest(config.shares_dir, str(link["token"]))
+        if tok_loaded is not None:
+            edge_dir = tok_loaded[1]
+            if edge_manifest is None:
+                edge_manifest = tok_loaded[0]
+
+    # Attach bundle_items onto link dict for zero-DB rendering when available
+    if edge_manifest is not None and isinstance(edge_manifest.get("items"), list):
+        link = {**link, "_bundle_manifest": edge_manifest}
+
+    return link, edge_dir, from_edge
+
+
+def _stream_file_range(
+    path: Path,
+    *,
+    media_type: str,
+    range_header: str | None,
+    extra_headers: dict[str, str],
+) -> Response:
+    """Serve a static file with strict O_RDONLY HTTP Range support (for instant video seeking)."""
+    file_size = path.stat().st_size
+    if not range_header:
+        return FileResponse(
+            path=path,
+            media_type=media_type,
+            headers={"Accept-Ranges": "bytes", **extra_headers},
+        )
+
+    parsed = _parse_single_range(range_header, file_size)
+    if parsed is None:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{file_size}", **extra_headers},
+        )
+    start, end = parsed
+    length = end - start + 1
+
+    def _iter_slice():
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.lseek(fd, start, os.SEEK_SET)
+            remaining = length
+            while remaining > 0:
+                chunk = os.read(fd, min(STREAM_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+        finally:
+            os.close(fd)
+
+    return StreamingResponse(
+        _iter_slice(),
+        status_code=206,
+        media_type=media_type,
+        headers={
+            "Accept-Ranges": "bytes",
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Content-Length": str(length),
+            **extra_headers,
+        },
+    )
+
+
+async def _push_bundle_if_configured(
+    request: Request,
+    *,
+    db: Database,
+    config: BootstrapConfig,
+    token: str,
+) -> tuple[bool, str, bool]:
+    """Push share bundle to OCI Edge via custom test hook or rsync.
+
+    Returns ``(attempted, message, ok)``.
+    """
+    hook = getattr(request.app.state, "oci_edge_publisher", None)
+    if hook is not None:
+        res = await asyncio.to_thread(hook, config, token)
+        if isinstance(res, tuple) and len(res) == 2:
+            return True, str(res[1]), bool(res[0])
+        return True, "Synced via edge publisher hook", bool(res)
+
+    edge_cfg = get_oci_edge_config(db)
+    if not edge_cfg.is_push_configured:
+        return False, "OCI Edge push not configured", False
+
+    ok, msg = await asyncio.to_thread(
+        sync_share_bundle_to_oci,
+        config,
+        token=token,
+        edge_cfg=edge_cfg,
+    )
+    return True, msg, ok
 
 
 def _is_link_unlocked(
@@ -542,13 +760,27 @@ async def share_reveal_endpoint(
 # ============================================================================
 
 
+@router.get("/edge-status", response_model=ShareEdgeStatusResponse)
+def get_share_edge_status_endpoint(request: Request) -> ShareEdgeStatusResponse:
+    """Report resolved public origin and OCI Edge publishing availability."""
+    db: Database = request.app.state.db
+    edge_cfg = get_oci_edge_config(db)
+    return ShareEdgeStatusResponse(
+        public_origin=_resolve_public_origin(request),
+        oci_configured=edge_cfg.is_push_configured,
+        oci_host=edge_cfg.oci_host,
+        oci_shares_dir=edge_cfg.oci_shares_dir,
+    )
+
+
 @router.post("/links", response_model=ShareLinkOut)
-def create_share_link_endpoint(
+async def create_share_link_endpoint(
     request: Request,
     body: ShareLinkCreateRequest,
 ) -> ShareLinkOut:
-    """Create a live share link backed by a cryptographically random token and optional password."""
+    """Create a polished share gallery link, pre-render tiered WebP/OG/download assets, and push to OCI Edge."""
     db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
     password_hash = (
         sharing_q.hash_share_password(body.password.strip())
         if body.password and body.password.strip()
@@ -563,16 +795,72 @@ def create_share_link_endpoint(
                 title=body.title,
                 asset_ids=body.asset_ids,
                 provider="tailscale_lan",
+                slug=body.slug,
+                description=body.description,
+                theme=body.theme,
+                cover_asset_id=body.cover_asset_id,
                 strip_metadata=body.strip_metadata,
                 bake_edits=body.bake_edits,
                 size_preset=body.size_preset,
                 allow_download=body.allow_download,
+                allow_favorites=body.allow_favorites,
                 password_hash=password_hash,
                 expires_at=expires_at,
             )
     except ValueError as exc:
         _raise_for_error(exc)
         raise  # pragma: no cover
+
+    link_id = int(created["id"])
+    token = str(created["token"])
+
+    # Pre-render immutable tiered WebP / JPEG / MP4 / OG cover bundle
+    try:
+        manifest = await asyncio.to_thread(build_share_bundle, db, config, link_id)
+        edge_status = "bundled"
+        edge_synced_at: str | None = None
+        edge_error: str | None = None
+        provider_out: str | None = None
+
+        if body.publish_to_edge:
+            attempted, msg, ok = await _push_bundle_if_configured(
+                request,
+                db=db,
+                config=config,
+                token=token,
+            )
+            if attempted:
+                if ok:
+                    edge_status = "synced"
+                    edge_synced_at = sharing_q.utc_now_iso()
+                    provider_out = "oci_edge"
+                else:
+                    edge_status = "error"
+                    edge_error = msg
+
+        with db.write_tx() as wconn:
+            updated = sharing_q.update_shared_link_edge_state(
+                wconn,
+                link_id,
+                edge_status=edge_status,
+                edge_synced_at=edge_synced_at,
+                edge_error=edge_error,
+                bundle_version=str(manifest.get("bundle_version") or created.get("bundle_version")),
+                provider=provider_out,
+            )
+            if updated is not None:
+                created = updated
+    except Exception as exc:
+        logger.warning("Share bundle build failed for link %s: %s", link_id, exc)
+        with contextlib.suppress(Exception), db.write_tx() as wconn:
+            updated = sharing_q.update_shared_link_edge_state(
+                wconn,
+                link_id,
+                edge_status="error",
+                edge_error=str(exc)[:240],
+            )
+            if updated is not None:
+                created = updated
 
     return _to_share_link_out(request, created)
 
@@ -589,17 +877,99 @@ def list_share_links_endpoint(
     return ShareLinkListResponse(links=[_to_share_link_out(request, item) for item in links])
 
 
-@router.delete("/links/{link_id}", response_model=ShareLinkOut)
-def revoke_share_link_endpoint(
+@router.post("/links/{link_id}/sync-edge", response_model=ShareLinkOut)
+async def sync_share_link_edge_endpoint(
     request: Request,
     link_id: int,
 ) -> ShareLinkOut:
-    """Immediately revoke a shared link so public access is invalidated."""
+    """Rebuild pre-rendered bundle and push directly to OCI Edge."""
     db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    with db.read_conn() as rconn:
+        existing = sharing_q.get_shared_link_by_id(rconn, link_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"Share link {link_id} not found")
+    if existing["status"] != "active":
+        raise HTTPException(status_code=400, detail="Only active share links can be synced to OCI Edge")
+
+    try:
+        manifest = await asyncio.to_thread(build_share_bundle, db, config, link_id)
+    except Exception as exc:
+        _raise_for_error(exc)
+        raise  # pragma: no cover
+
+    attempted, msg, ok = await _push_bundle_if_configured(
+        request,
+        db=db,
+        config=config,
+        token=str(existing["token"]),
+    )
+    if not attempted:
+        raise HTTPException(
+            status_code=400,
+            detail="OCI Edge push is not configured (set MIRRORMERE_OCI_HOST or configure oci_share_host).",
+        )
+
+    with db.write_tx() as wconn:
+        updated = sharing_q.update_shared_link_edge_state(
+            wconn,
+            link_id,
+            edge_status="synced" if ok else "error",
+            edge_synced_at=sharing_q.utc_now_iso() if ok else None,
+            edge_error=None if ok else msg,
+            bundle_version=str(manifest.get("bundle_version") or existing.get("bundle_version")),
+            provider="oci_edge" if ok else None,
+        )
+    assert updated is not None
+    if not ok:
+        raise HTTPException(status_code=502, detail=msg)
+    return _to_share_link_out(request, updated)
+
+
+@router.get("/links/{link_id}/favorites", response_model=ShareLinkFavoritesResponse)
+def get_share_link_favorites_endpoint(
+    request: Request,
+    link_id: int,
+) -> ShareLinkFavoritesResponse:
+    """Return grouped guest favorites (hearts + visitor names) for a shared album."""
+    db: Database = request.app.state.db
+    with db.read_conn() as rconn:
+        existing = sharing_q.get_shared_link_by_id(rconn, link_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Share link {link_id} not found")
+        items = sharing_q.list_shared_link_favorites_for_owner(rconn, link_id)
+    total = sum(int(it["count"]) for it in items)
+    return ShareLinkFavoritesResponse(
+        link_id=link_id,
+        total_favorites=total,
+        items=[ShareLinkFavoriteItemOut(**it) for it in items],
+    )
+
+
+@router.delete("/links/{link_id}", response_model=ShareLinkOut)
+async def revoke_share_link_endpoint(
+    request: Request,
+    link_id: int,
+) -> ShareLinkOut:
+    """Immediately revoke a shared link, purge local bundle media, and invalidate OCI Edge."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
     with db.write_tx() as wconn:
         revoked = sharing_q.revoke_shared_link(wconn, link_id)
     if revoked is None:
         raise HTTPException(status_code=404, detail=f"Share link {link_id} not found")
+
+    token = str(revoked["token"])
+    bundle_dir = await asyncio.to_thread(
+        mark_bundle_revoked_locally,
+        config,
+        token=token,
+        slug=revoked.get("slug"),
+    )
+    if bundle_dir is not None:
+        with contextlib.suppress(Exception):
+            await _push_bundle_if_configured(request, db=db, config=config, token=token)
+
     return _to_share_link_out(request, revoked)
 
 
@@ -839,23 +1209,54 @@ async def publish_share_endpoint(
 # ============================================================================
 
 
+def _is_https_request(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    return (request.headers.get("x-forwarded-proto") or "").strip().lower() == "https"
+
+
+def _asset_belongs_to_link(
+    db: Database,
+    link: dict[str, Any],
+    asset_id: int,
+) -> dict[str, Any] | None:
+    """Verify asset_id belongs to the link (via edge manifest or DB) and return its item dict if available."""
+    bundle_manifest = link.get("_bundle_manifest")
+    if isinstance(bundle_manifest, dict):
+        for item in bundle_manifest.get("items", []):
+            if int(item.get("id", -1)) == int(asset_id):
+                return item
+        return None
+    if link.get("id") is not None:
+        with db.read_conn() as rconn:
+            if sharing_q.is_asset_in_shared_link(rconn, int(link["id"]), int(asset_id)):
+                return {"id": int(asset_id)}
+    return None
+
+
 @public_router.get("/{token}", response_class=HTMLResponse)
 def public_shared_album_page(
     request: Request,
     token: str,
     p: str | None = Query(default=None),
 ) -> HTMLResponse:
-    """Render public dark-mode shared album HTML (or sleek password prompt if locked)."""
+    """Render Mirrormere editorial shared album HTML (or password prompt if locked).
+
+    Works identically on Homelab (read/write) and OCI Edge Standby (read-only + pre-rendered bundles).
+    """
     db: Database = request.app.state.db
-    link = _resolve_active_public_link(db, token)
+    read_only = bool(getattr(request.app.state, "read_only_mode", False))
+    link, bundle_dir, _from_edge = _resolve_active_public_link(request, token)
     unlocked, via_query_pw = _is_link_unlocked(request, link, query_password=p)
+    theme = str(link.get("theme") or "obsidian")
 
     if not unlocked:
         error_msg = "Incorrect password. Please try again." if p is not None else None
         prompt_html = render_password_prompt_html(
             title=str(link["title"]),
-            unlock_action=f"/s/{link['token']}/unlock",
+            unlock_action=f"/s/{token}/unlock",
             error_message=error_msg,
+            theme=theme,
         )
         return HTMLResponse(
             content=prompt_html,
@@ -863,33 +1264,115 @@ def public_shared_album_page(
             headers={"Cache-Control": "no-store"},
         )
 
-    with db.write_tx() as wconn:
-        sharing_q.increment_shared_link_views(wconn, int(link["id"]))
-        assets = sharing_q.list_shared_link_assets(wconn, int(link["id"]))
+    bundle_manifest = link.get("_bundle_manifest")
+    has_pw = bool(link.get("has_password"))
+    bundle_ver = str(link.get("bundle_version") or "")
+    v_suffix = f"&v={bundle_ver}" if (bundle_ver and not has_pw) else ""
+
+    if not read_only and link.get("id") is not None:
+        with contextlib.suppress(Exception), db.write_tx() as wconn:
+            sharing_q.increment_shared_link_views(wconn, int(link["id"]))
 
     items: list[dict[str, Any]] = []
-    for asset in assets:
-        aid = int(asset["id"])
-        stem = sanitize_filename_stem(str(asset.get("stem") or f"photo_{aid}"))
-        fname = f"{stem}.jpg"
-        date_str = str(asset.get("captured_at_utc") or "")[:10]
-        caption = str(asset.get("user_caption") or date_str or fname)
-        media_base = f"/s/{link['token']}/media/{aid}"
-        items.append(
-            {
-                "src": media_base,
-                "download_src": f"{media_base}?download=1",
-                "filename": fname,
-                "caption": caption,
-                "date": date_str,
-            }
-        )
+    date_range: str | None = None
+    cover_asset_id = link.get("cover_asset_id")
+
+    if isinstance(bundle_manifest, dict) and isinstance(bundle_manifest.get("items"), list):
+        date_range = bundle_manifest.get("date_range")
+        if cover_asset_id is None:
+            cover_asset_id = bundle_manifest.get("cover_asset_id")
+        for bitem in bundle_manifest["items"]:
+            aid = int(bitem["id"])
+            media_base = f"/s/{token}/media/{aid}"
+            is_video = str(bitem.get("media_type") or "photo") == "video" and bool(bitem.get("video_rel"))
+            items.append(
+                {
+                    "id": aid,
+                    "src": media_base,
+                    "src_640": f"{media_base}?tier=640{v_suffix}",
+                    "src_1280": f"{media_base}?tier=1280{v_suffix}",
+                    "src_2560": f"{media_base}?tier=2560{v_suffix}",
+                    "video_src": f"{media_base}?tier=video{v_suffix}" if is_video else None,
+                    "download_src": f"{media_base}?download=1",
+                    "filename": str(bitem.get("filename") or f"photo_{aid}.jpg"),
+                    "caption": str(bitem.get("caption") or ""),
+                    "date": str(bitem.get("captured_at") or "")[:10],
+                    "width": int(bitem.get("width") or 1600),
+                    "height": int(bitem.get("height") or 1067),
+                    "aspect_ratio": float(bitem.get("aspect_ratio") or 1.5),
+                    "media_type": "video" if is_video else "photo",
+                    "duration_sec": bitem.get("duration_sec"),
+                    "dominant_color": str(bitem.get("dominant_color") or "#1c2030"),
+                    "exif": bitem.get("exif"),
+                }
+            )
+    else:
+        with db.read_conn() as rconn:
+            assets = sharing_q.list_shared_link_assets(rconn, int(link["id"]))
+        for asset in assets:
+            aid = int(asset["id"])
+            stem = sanitize_filename_stem(str(asset.get("stem") or f"photo_{aid}"))
+            fname = f"{stem}.jpg"
+            date_str = str(asset.get("captured_at_utc") or "")[:10]
+            caption = str(asset.get("user_caption") or "").strip()
+            media_base = f"/s/{token}/media/{aid}"
+            w = int(asset.get("width") or 1600)
+            h = int(asset.get("height") or 1067)
+            aspect = float(asset.get("aspect_ratio") or (w / h if h > 0 else 1.5))
+            items.append(
+                {
+                    "id": aid,
+                    "src": media_base,
+                    "src_640": media_base,
+                    "src_1280": media_base,
+                    "src_2560": media_base,
+                    "video_src": None,
+                    "download_src": f"{media_base}?download=1",
+                    "filename": fname,
+                    "caption": caption,
+                    "date": date_str,
+                    "width": w,
+                    "height": h,
+                    "aspect_ratio": aspect,
+                    "media_type": "photo",
+                    "duration_sec": None,
+                    "dominant_color": "#1c2030",
+                    "exif": None,
+                }
+            )
+
+    cover_index = 0
+    if cover_asset_id is not None:
+        for idx, it in enumerate(items):
+            if int(it["id"]) == int(cover_asset_id):
+                cover_index = idx
+                break
+
+    origin = _resolve_public_origin(request)
+    og_url = f"{origin}/s/{token}"
+    og_image_url: str | None = None
+    if not has_pw and bundle_dir is not None and (bundle_dir / "og_cover.jpg").is_file():
+        og_q = f"?v={bundle_ver}" if bundle_ver else ""
+        og_image_url = f"{origin}/s/{token}/og.jpg{og_q}"
+
+    allow_dl = bool(link.get("allow_download", True))
+    allow_favs = bool(link.get("allow_favorites", True))
 
     album_html = render_album_html(
         title=str(link["title"]),
         items=items,
-        allow_download=bool(link["allow_download"]),
-        strip_metadata=bool(link["strip_metadata"]),
+        allow_download=allow_dl,
+        strip_metadata=bool(link.get("strip_metadata", True)),
+        description=link.get("description"),
+        date_range=date_range,
+        theme=theme,
+        allow_favorites=allow_favs,
+        favorites_url=f"/s/{token}/favorites" if allow_favs else None,
+        download_all_url=f"/s/{token}/download.zip" if allow_dl else None,
+        beacon_url=f"/s/{token}/beacon" if read_only else None,
+        og_url=og_url,
+        og_image_url=og_image_url,
+        cover_index=cover_index,
     )
     resp = HTMLResponse(
         content=album_html,
@@ -903,10 +1386,10 @@ def public_shared_album_page(
                 str(link["token"]),
                 str(link["password_hash"]),
             ),
-            path=f"/s/{link['token']}",
+            path=f"/s/{token}",
             httponly=True,
             samesite="lax",
-            secure=(request.url.scheme == "https"),
+            secure=_is_https_request(request),
         )
     return resp
 
@@ -917,8 +1400,8 @@ async def public_shared_album_unlock(
     token: str,
 ) -> Response:
     """Verify shared album password with constant-time compare and set scoped HttpOnly cookie."""
-    db: Database = request.app.state.db
-    link = _resolve_active_public_link(db, token)
+    link, _bundle_dir, _from_edge = _resolve_active_public_link(request, token)
+    theme = str(link.get("theme") or "obsidian")
 
     raw_body = await request.body()
     content_type = (request.headers.get("content-type") or "").lower()
@@ -953,8 +1436,9 @@ async def public_shared_album_unlock(
             )
         prompt_html = render_password_prompt_html(
             title=str(link["title"]),
-            unlock_action=f"/s/{link['token']}/unlock",
+            unlock_action=f"/s/{token}/unlock",
             error_message="Incorrect password. Please try again.",
+            theme=theme,
         )
         return HTMLResponse(
             content=prompt_html,
@@ -970,7 +1454,7 @@ async def public_shared_album_unlock(
             headers={"Cache-Control": "no-store"},
         )
     else:
-        resp = RedirectResponse(url=f"/s/{link['token']}", status_code=303)
+        resp = RedirectResponse(url=f"/s/{token}", status_code=303)
 
     if password_hash:
         resp.set_cookie(
@@ -979,12 +1463,235 @@ async def public_shared_album_unlock(
                 str(link["token"]),
                 str(password_hash),
             ),
-            path=f"/s/{link['token']}",
+            path=f"/s/{token}",
             httponly=True,
             samesite="lax",
-            secure=(request.url.scheme == "https"),
+            secure=_is_https_request(request),
         )
     return resp
+
+
+@public_router.get("/{token}/og.jpg")
+async def public_shared_album_og_image(
+    request: Request,
+    token: str,
+) -> Response:
+    """Serve the 1200x630 OpenGraph cover JPEG (strictly blocked for password-protected albums)."""
+    link, bundle_dir, _from_edge = _resolve_active_public_link(request, token)
+    if link.get("has_password"):
+        raise HTTPException(status_code=403, detail="OpenGraph preview disabled for protected albums")
+    if bundle_dir is None:
+        raise HTTPException(status_code=404, detail="OpenGraph cover not available")
+    og_path = (bundle_dir / "og_cover.jpg").resolve()
+    if not og_path.is_relative_to(bundle_dir) or not og_path.is_file():
+        raise HTTPException(status_code=404, detail="OpenGraph cover not found")
+    return FileResponse(
+        path=og_path,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@public_router.get("/{token}/download.zip")
+async def public_shared_album_download_zip(
+    request: Request,
+    token: str,
+    p: str | None = Query(default=None),
+) -> Response:
+    """Download the entire shared album as a ZIP archive (using pre-rendered bundle files on OCI)."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    link, bundle_dir, _from_edge = _resolve_active_public_link(request, token)
+
+    unlocked, _ = _is_link_unlocked(request, link, query_password=p)
+    if not unlocked:
+        raise HTTPException(status_code=401, detail="Password required to download this album")
+    if not bool(link.get("allow_download", True)):
+        raise HTTPException(status_code=403, detail="Downloads are disabled for this shared album")
+
+    safe_album = sanitize_filename_stem(str(link.get("title") or "mirrormere_album"))
+    bundle_manifest = link.get("_bundle_manifest")
+
+    def _build_zip_bytes() -> bytes:
+        buf = io.BytesIO()
+        used_names: set[str] = set()
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_STORED) as zf:
+            if (
+                bundle_dir is not None
+                and isinstance(bundle_manifest, dict)
+                and isinstance(bundle_manifest.get("items"), list)
+            ):
+                for item in bundle_manifest["items"]:
+                    dl_rel = str(item.get("dl_rel") or "")
+                    if not dl_rel:
+                        continue
+                    fpath = (bundle_dir / dl_rel).resolve()
+                    if not fpath.is_relative_to(bundle_dir) or not fpath.is_file():
+                        continue
+                    fname = _unique_export_filename(
+                        str(item.get("filename") or fpath.name),
+                        used_names,
+                    )
+                    zf.write(fpath, arcname=fname)
+            else:
+                with db.read_conn() as rconn:
+                    assets = sharing_q.list_shared_link_assets(rconn, int(link["id"]))
+                for asset in assets:
+                    img_bytes, _mime, suggested = render_share_image(
+                        db,
+                        int(asset["id"]),
+                        strip_metadata=bool(link["strip_metadata"]),
+                        bake_edits=bool(link["bake_edits"]),
+                        size_preset=link["size_preset"],
+                        output_format="jpeg",
+                        config=config,
+                    )
+                    fname = _unique_export_filename(suggested, used_names)
+                    zf.writestr(fname, img_bytes)
+        return buf.getvalue()
+
+    try:
+        zip_bytes = await asyncio.to_thread(_build_zip_bytes)
+    except Exception as exc:
+        _raise_for_error(exc)
+        raise  # pragma: no cover
+
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_album}.zip"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@public_router.post("/{token}/beacon", status_code=204)
+def public_shared_album_view_beacon(
+    request: Request,
+    token: str,
+) -> Response:
+    """Non-blocking view count beacon fired by OCI standby pages toward homelab."""
+    db: Database = request.app.state.db
+    read_only = bool(getattr(request.app.state, "read_only_mode", False))
+    if not read_only:
+        with contextlib.suppress(Exception), db.write_tx() as wconn:
+            link = sharing_q.get_shared_link_by_token(wconn, token)
+            if link is not None and link["status"] == "active":
+                sharing_q.increment_shared_link_views(wconn, int(link["id"]))
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@public_router.get("/{token}/favorites")
+def public_shared_album_get_favorites(
+    request: Request,
+    token: str,
+    p: str | None = Query(default=None),
+) -> JSONResponse:
+    """Fetch aggregate favorite counts and this visitor's hearted assets."""
+    db: Database = request.app.state.db
+    link, _bundle_dir, _from_edge = _resolve_active_public_link(request, token)
+    unlocked, _ = _is_link_unlocked(request, link, query_password=p)
+    if not unlocked:
+        raise HTTPException(status_code=401, detail="Password required to view this album")
+    if not bool(link.get("allow_favorites", True)):
+        raise HTTPException(status_code=403, detail="Guest favorites are disabled for this album")
+
+    visitor_key = request.cookies.get(_VISITOR_COOKIE_NAME)
+    summary: dict[str, Any] = {"counts": {}, "mine": [], "visitor_name": None, "total_favorites": 0}
+    if link.get("id") is not None:
+        with contextlib.suppress(Exception), db.read_conn() as rconn:
+            summary = sharing_q.get_visitor_favorites_summary(
+                rconn,
+                link_id=int(link["id"]),
+                visitor_key=visitor_key,
+            )
+    return JSONResponse(content=summary, headers={"Cache-Control": "no-store"})
+
+
+@public_router.post("/{token}/favorites")
+def public_shared_album_toggle_favorite(
+    request: Request,
+    token: str,
+    body: PublicFavoriteToggleRequest,
+    p: str | None = Query(default=None),
+) -> JSONResponse:
+    """Toggle a guest favorite heart on an asset inside a shared album."""
+    db: Database = request.app.state.db
+    read_only = bool(getattr(request.app.state, "read_only_mode", False))
+    link, _bundle_dir, _from_edge = _resolve_active_public_link(request, token)
+    unlocked, _ = _is_link_unlocked(request, link, query_password=p)
+    if not unlocked:
+        raise HTTPException(status_code=401, detail="Password required to favorite photos")
+    if not bool(link.get("allow_favorites", True)):
+        raise HTTPException(status_code=403, detail="Guest favorites are disabled for this album")
+    if _asset_belongs_to_link(db, link, body.asset_id) is None:
+        raise HTTPException(status_code=404, detail="Asset not found in shared album")
+    if read_only or link.get("id") is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Favorites require home server connection and are temporarily paused in standby mode.",
+        )
+
+    visitor_key = request.cookies.get(_VISITOR_COOKIE_NAME)
+    created_cookie = False
+    if not visitor_key or len(visitor_key.strip()) < 8:
+        visitor_key = secrets.token_urlsafe(18)
+        created_cookie = True
+
+    with db.write_tx() as wconn:
+        res = sharing_q.toggle_shared_link_favorite(
+            wconn,
+            link_id=int(link["id"]),
+            asset_id=int(body.asset_id),
+            visitor_key=visitor_key,
+            visitor_name=body.visitor_name,
+        )
+
+    resp = JSONResponse(content=res, headers={"Cache-Control": "no-store"})
+    if created_cookie:
+        resp.set_cookie(
+            key=_VISITOR_COOKIE_NAME,
+            value=visitor_key,
+            path="/s",
+            max_age=60 * 60 * 24 * 365,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+        )
+    return resp
+
+
+@public_router.patch("/{token}/favorites")
+def public_shared_album_set_visitor_name(
+    request: Request,
+    token: str,
+    body: PublicFavoriteNameRequest,
+    p: str | None = Query(default=None),
+) -> JSONResponse:
+    """Attach an optional display name to a guest's hearted picks."""
+    db: Database = request.app.state.db
+    read_only = bool(getattr(request.app.state, "read_only_mode", False))
+    link, _bundle_dir, _from_edge = _resolve_active_public_link(request, token)
+    unlocked, _ = _is_link_unlocked(request, link, query_password=p)
+    if not unlocked:
+        raise HTTPException(status_code=401, detail="Password required")
+    visitor_key = request.cookies.get(_VISITOR_COOKIE_NAME)
+    if visitor_key and not read_only and link.get("id") is not None:
+        with db.write_tx() as wconn:
+            wconn.execute(
+                """
+                UPDATE shared_link_favorites
+                SET visitor_name = ?
+                WHERE link_id = ? AND visitor_key = ?
+                """,
+                (body.visitor_name.strip()[:80], int(link["id"]), visitor_key.strip()),
+            )
+    return JSONResponse(content={"ok": True}, headers={"Cache-Control": "no-store"})
 
 
 @public_router.get("/{token}/media/{asset_id}")
@@ -992,26 +1699,99 @@ async def public_shared_album_media(
     request: Request,
     token: str,
     asset_id: int,
+    tier: Literal["640", "1280", "2560", "video"] | None = Query(default=None),
+    v: str | None = Query(default=None),
     download: bool = Query(default=False),
     p: str | None = Query(default=None),
 ) -> Response:
-    """Serve a privacy-rendered photo strictly if asset_id belongs to the active shared link."""
+    """Serve edge-cached WebP tiers, Range-streamed MP4 videos, or download JPEGs strictly for assets in the link."""
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
-    link = _resolve_active_public_link(db, token)
+    read_only = bool(getattr(request.app.state, "read_only_mode", False))
+    link, bundle_dir, _from_edge = _resolve_active_public_link(request, token)
 
     unlocked, _ = _is_link_unlocked(request, link, query_password=p)
     if not unlocked:
         raise HTTPException(status_code=401, detail="Password required to view this album")
 
-    with db.read_conn() as rconn:
-        belongs = sharing_q.is_asset_in_shared_link(rconn, int(link["id"]), int(asset_id))
-    if not belongs:
+    item_meta = _asset_belongs_to_link(db, link, int(asset_id))
+    if item_meta is None:
         raise HTTPException(status_code=404, detail="Asset not found in shared album")
 
-    if download and not bool(link["allow_download"]):
+    if download and not bool(link.get("allow_download", True)):
         raise HTTPException(status_code=403, detail="Downloads are disabled for this shared album")
 
+    has_pw = bool(link.get("has_password"))
+    bundle_ver = str(link.get("bundle_version") or "")
+    if has_pw:
+        cache_control = "no-store"
+    elif not download and v and bundle_ver and v == bundle_ver:
+        cache_control = "public, max-age=31536000, immutable"
+    else:
+        cache_control = "public, max-age=3600"
+
+    base_headers = {
+        "Cache-Control": cache_control,
+        "X-Content-Type-Options": "nosniff",
+    }
+
+    # 1. Fast Path: Serve directly from pre-rendered immutable edge bundle (zero CPU, 24/7 on OCI!)
+    if bundle_dir is not None:
+        if tier == "video":
+            video_rel = str(item_meta.get("video_rel") or f"v/{int(asset_id)}.mp4")
+            video_path = (bundle_dir / video_rel).resolve()
+            if video_path.is_relative_to(bundle_dir) and video_path.is_file():
+                return _stream_file_range(
+                    video_path,
+                    media_type="video/mp4",
+                    range_header=request.headers.get("range"),
+                    extra_headers=base_headers,
+                )
+
+        if tier in ("640", "1280", "2560") and not download:
+            webp_path = (bundle_dir / "m" / f"{int(asset_id)}_{tier}.webp").resolve()
+            if webp_path.is_relative_to(bundle_dir) and webp_path.is_file():
+                return FileResponse(
+                    path=webp_path,
+                    media_type="image/webp",
+                    headers=base_headers,
+                )
+
+        dl_rel = str(item_meta.get("dl_rel") or f"d/{int(asset_id)}.jpg")
+        dl_mime = str(item_meta.get("dl_mime") or "image/jpeg")
+        dl_fname = str(item_meta.get("filename") or f"photo_{int(asset_id)}.jpg")
+        dl_path = (bundle_dir / dl_rel).resolve()
+        if dl_path.is_relative_to(bundle_dir) and dl_path.is_file():
+            disp = f'attachment; filename="{dl_fname}"' if download else f'inline; filename="{dl_fname}"'
+            return FileResponse(
+                path=dl_path,
+                media_type=dl_mime,
+                headers={**base_headers, "Content-Disposition": disp},
+            )
+
+    # 2. OCI Read-Only Standby Fallback for legacy unbundled links: serve synced WebP proxy
+    if read_only:
+        proxies_root = config.proxies_dir.expanduser().resolve()
+        with contextlib.suppress(Exception), db.read_conn() as rconn:
+            rows = rconn.execute(
+                "SELECT tier, rel_path FROM asset_proxies WHERE asset_id = ?",
+                (int(asset_id),),
+            ).fetchall()
+            by_tier = {str(r["tier"]): str(r["rel_path"]) for r in rows}
+            order = ("grid_640", "loupe_2560", "micro_320") if tier == "640" else ("loupe_2560", "grid_640", "micro_320")
+            for p_tier in order:
+                rel = by_tier.get(p_tier)
+                if rel:
+                    cand = (proxies_root / rel).resolve()
+                    if cand.is_relative_to(proxies_root) and cand.is_file():
+                        return FileResponse(
+                            path=cand,
+                            media_type="image/webp",
+                            headers=base_headers,
+                        )
+        raise HTTPException(status_code=404, detail="Pre-rendered share media not synced to edge yet")
+
+    # 3. Legacy on-the-fly fallback when running with originals locally
     try:
         img_bytes, mime_type, filename = await asyncio.to_thread(
             render_share_image,
@@ -1028,12 +1808,9 @@ async def public_shared_album_media(
         raise  # pragma: no cover
 
     headers: dict[str, str] = {
-        "Cache-Control": "no-store" if link["has_password"] else "private, max-age=300",
-        "X-Content-Type-Options": "nosniff",
+        **base_headers,
+        "Content-Disposition": (
+            f'attachment; filename="{filename}"' if download else f'inline; filename="{filename}"'
+        ),
     }
-    if download:
-        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
-    else:
-        headers["Content-Disposition"] = f'inline; filename="{filename}"'
-
     return Response(content=img_bytes, media_type=mime_type, headers=headers)

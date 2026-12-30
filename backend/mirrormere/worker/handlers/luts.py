@@ -20,7 +20,7 @@ from mirrormere.models import LutInfoOut
 
 logger = logging.getLogger(__name__)
 
-_BUILTIN_LUT_SIZE = 17
+_BUILTIN_LUT_SIZE = 32
 _MAX_CUBE_SIZE = 65
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9]+")
 _SAFE_LUT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}$")
@@ -38,11 +38,89 @@ class ParsedCubeLut:
     title: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _OkLabFilmProfile:
+    """OKLab D65 procedural film profile with 9-knot Hermite tone curve, hue sectors & skin guard."""
+
+    knots: tuple[float, float, float, float, float, float, float, float, float]
+    shade: tuple[float, float] = (0.0, 0.0)  # thousandths of OKLab (a, b)
+    sun: tuple[float, float] = (0.0, 0.0)
+    foliage: tuple[float, float] = (0.0, 1.0)  # (hue degrees, chroma gain)
+    sky: tuple[float, float] = (0.0, 1.0)
+    warm: tuple[float, float] = (0.0, 1.0)
+    sky_depth: float = 0.0
+    mono: bool = False
+
+
+_BUILTIN_PROFILES: dict[str, _OkLabFilmProfile] = {
+    "film_portra_subtle": _OkLabFilmProfile(
+        knots=(0.068, 0.145, 0.248, 0.378, 0.522, 0.662, 0.790, 0.896, 0.992),
+        shade=(4.0, -6.0),
+        sun=(7.0, 18.0),
+        foliage=(-7.0, 0.90),
+        sky=(-6.0, 0.92),
+        warm=(3.0, 1.04),
+    ),
+    "film_classic_chrome": _OkLabFilmProfile(
+        knots=(0.042, 0.102, 0.201, 0.339, 0.498, 0.660, 0.801, 0.904, 0.997),
+        shade=(-3.0, -8.0),
+        sun=(4.0, 6.0),
+        foliage=(6.0, 1.04),
+        sky=(4.0, 1.20),
+        warm=(-4.0, 1.19),
+        sky_depth=0.041,
+    ),
+    "film_trix_bw": _OkLabFilmProfile(
+        knots=(0.072, 0.118, 0.196, 0.325, 0.492, 0.672, 0.820, 0.922, 0.996),
+        mono=True,
+    ),
+    "film_cinestill_night": _OkLabFilmProfile(
+        knots=(0.075, 0.117, 0.219, 0.349, 0.493, 0.638, 0.769, 0.879, 0.983),
+        shade=(-22.0, -18.0),
+        sun=(13.0, 19.0),
+        foliage=(15.0, 0.70),
+        sky=(-17.0, 0.92),
+        warm=(3.0, 1.07),
+    ),
+    "film_studio_natural": _OkLabFilmProfile(
+        knots=(0.025, 0.121, 0.245, 0.385, 0.526, 0.658, 0.780, 0.893, 0.998),
+        shade=(-1.0, -3.0),
+        sun=(2.0, 3.0),
+        foliage=(3.0, 0.94),
+        sky=(-2.0, 1.02),
+    ),
+    "film_gold_400": _OkLabFilmProfile(
+        knots=(0.115, 0.157, 0.239, 0.369, 0.518, 0.666, 0.796, 0.897, 0.991),
+        shade=(6.0, -10.0),
+        sun=(10.0, 25.0),
+        foliage=(-11.0, 0.86),
+        sky=(-10.0, 0.86),
+        warm=(4.0, 1.09),
+    ),
+    "film_nord_100": _OkLabFilmProfile(
+        knots=(0.102, 0.153, 0.254, 0.383, 0.522, 0.654, 0.776, 0.886, 0.993),
+        shade=(-13.0, -15.0),
+        sun=(-4.0, -6.0),
+        foliage=(14.0, 0.68),
+        sky=(-9.0, 0.94),
+        warm=(-3.0, 0.86),
+    ),
+    "film_fade_200": _OkLabFilmProfile(
+        knots=(0.198, 0.224, 0.294, 0.408, 0.541, 0.664, 0.771, 0.866, 0.967),
+        shade=(11.0, -9.0),
+        sun=(7.0, 15.0),
+        foliage=(-7.0, 0.67),
+        sky=(-4.0, 0.72),
+        warm=(0.0, 0.84),
+    ),
+}
+
+
 _BUILTIN_META: tuple[LutInfoOut, ...] = (
     LutInfoOut(
         id="film_portra_subtle",
         name="Warm Portra",
-        description="Restrained golden highlights, natural skin warmth, and gently lifted matte blacks.",
+        description="OKLab golden highlights, skin-protected warmth, and gently lifted matte blacks.",
         category="color_negative",
         is_builtin=True,
         preview_swatches=["#D8A47F", "#E8C59E", "#7B8C7A", "#3A2F2B"],
@@ -50,26 +128,58 @@ _BUILTIN_META: tuple[LutInfoOut, ...] = (
     LutInfoOut(
         id="film_classic_chrome",
         name="Classic Chrome",
-        description="Documentary muted midtones, cool slate skies, and controlled editorial shadow depth.",
+        description="Rich slide-film contrast, deepened cerulean skies, and crisp editorial separation.",
         category="documentary",
         is_builtin=True,
-        preview_swatches=["#5C7C8A", "#A67B5B", "#6D7A63", "#23282D"],
+        preview_swatches=["#4B738F", "#B67D56", "#6D8362", "#1E242B"],
     ),
     LutInfoOut(
         id="film_trix_bw",
         name="Crisp Tri-X B&W",
-        description="Classic panchromatic monochrome with rich silver-gelatin contrast and smooth highlight roll-off.",
+        description="Yellow-filter panchromatic OKLab monochrome with glowing skin and dramatic skies.",
         category="monochrome",
         is_builtin=True,
         preview_swatches=["#18181A", "#525256", "#A4A4A8", "#ECECE8"],
     ),
     LutInfoOut(
         id="film_cinestill_night",
-        name="Night Tungsten",
-        description="Cool tungsten-balanced shadows with warm amber highlights for evening and street photography.",
+        name="Cine 800 Night",
+        description="Cool teal shadows with warm tungsten highlights and skin-safe evening separation.",
         category="tungsten",
         is_builtin=True,
         preview_swatches=["#1E3A4C", "#365B6D", "#D97A4A", "#F2C185"],
+    ),
+    LutInfoOut(
+        id="film_studio_natural",
+        name="Studio Natural",
+        description="Clean OKLab neutral tone polish with subtle contrast and true-to-life skin tones.",
+        category="natural",
+        is_builtin=True,
+        preview_swatches=["#D8B296", "#88A8C4", "#7C9272", "#282A30"],
+    ),
+    LutInfoOut(
+        id="film_gold_400",
+        name="Gold 400",
+        description="Sun-drenched consumer negative with warm amber highlights and mellowed greens.",
+        category="color_negative",
+        is_builtin=True,
+        preview_swatches=["#E4AD72", "#F2CE96", "#848F68", "#3B312B"],
+    ),
+    LutInfoOut(
+        id="film_nord_100",
+        name="Nord 100",
+        description="Crisp cool Scandinavian clarity with restrained emerald foliage and clean shadows.",
+        category="cool",
+        is_builtin=True,
+        preview_swatches=["#7998AA", "#C7D2D9", "#5C756A", "#232D36"],
+    ),
+    LutInfoOut(
+        id="film_fade_200",
+        name="Fade 200",
+        description="Lifted matte shadow floor and gentle vintage pastel color restraint.",
+        category="vintage",
+        is_builtin=True,
+        preview_swatches=["#D4B59E", "#A6B0B8", "#8B9382", "#474143"],
     ),
 )
 
@@ -85,10 +195,141 @@ def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
     return t * t * (3.0 - 2.0 * t)
 
 
-def _s_curve(x: np.ndarray, amount: float) -> np.ndarray:
-    """Apply a gentle symmetric S-curve contrast around 0.5."""
-    s = x * x * (3.0 - 2.0 * x)
-    return np.clip(x * (1.0 - amount) + s * amount, 0.0, 1.0)
+def _srgb_to_linear(x: np.ndarray) -> np.ndarray:
+    return np.where(x <= 0.04045, x / 12.92, np.power(np.maximum(x + 0.055, 0.0) / 1.055, 2.4))
+
+
+def _linear_to_srgb(x: np.ndarray) -> np.ndarray:
+    c = np.clip(x, 0.0, 1.0)
+    return np.where(c <= 0.0031308, 12.92 * c, 1.055 * np.power(c, 1.0 / 2.4) - 0.055)
+
+
+def _hermite_curve_9(x_in: np.ndarray, knots: tuple[float, ...]) -> np.ndarray:
+    """Evaluate a C1 Hermite spline over 9 evenly spaced knots in [0, 1]."""
+    k = np.asarray(knots, dtype=np.float64)
+    x = np.clip(x_in, 0.0, 1.0) * 8.0
+    idx = np.minimum(np.floor(x).astype(np.int32), 7)
+    f = x - idx
+    v0 = k[idx]
+    v1 = k[idx + 1]
+    prev_k = k[np.maximum(idx - 1, 0)]
+    next_k = k[np.minimum(idx + 2, 8)]
+    start = np.where(idx == 0, v1 - v0, (v1 - prev_k) * 0.5)
+    end = np.where(idx == 7, v1 - v0, (next_k - v0) * 0.5)
+    return v0 + (v1 - v0) * f * f * (3.0 - 2.0 * f) + f * (1.0 - f) * (start * (1.0 - f) - end * f)
+
+
+def _oklab_sector(angle_deg: np.ndarray, center: float, radius: float) -> np.ndarray:
+    d = np.abs(angle_deg - center)
+    dist = np.minimum(d, 360.0 - d)
+    return 1.0 - _smoothstep(radius * 0.18, radius, dist)
+
+
+def _oklab_to_srgb_gamut_projected(
+    light: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+) -> np.ndarray:
+    """Convert OKLab (L, a, b) to sRGB with constant-lightness hue-preserving gamut projection."""
+
+    def _convert(scale: np.ndarray | float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        l_c = light + scale * (0.3963377774 * a + 0.2158037573 * b)
+        m_c = light - scale * (0.1055613458 * a + 0.0638541728 * b)
+        s_c = light - scale * (0.0894841775 * a + 1.291485548 * b)
+        l3 = l_c * l_c * l_c
+        m3 = m_c * m_c * m_c
+        s3 = s_c * s_c * s_c
+        red = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+        green = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+        blue = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.707614701 * s3
+        return red, green, blue
+
+    def _in_gamut(r: np.ndarray, g: np.ndarray, bl: np.ndarray) -> np.ndarray:
+        mn = np.minimum(np.minimum(r, g), bl)
+        mx = np.maximum(np.maximum(r, g), bl)
+        return (mn >= -1e-6) & (mx <= 1.0 + 1e-6)
+
+    red, green, blue = _convert(1.0)
+    oob = ~_in_gamut(red, green, blue)
+    if np.any(oob):
+        lo = np.zeros_like(light)
+        hi = np.ones_like(light)
+        # 9 iterations of binary search -> < 0.002 chroma error along exact OKLab hue
+        for _ in range(9):
+            mid = (lo + hi) * 0.5
+            mr, mg, mb = _convert(mid)
+            inside = _in_gamut(mr, mg, mb)
+            lo = np.where(inside, mid, lo)
+            hi = np.where(inside, hi, mid)
+        pr, pg, pb = _convert(lo)
+        red = np.where(oob, pr, red)
+        green = np.where(oob, pg, green)
+        blue = np.where(oob, pb, blue)
+
+    return np.stack([_linear_to_srgb(red), _linear_to_srgb(green), _linear_to_srgb(blue)], axis=-1)
+
+
+def _oklab_grade_grid(grid: np.ndarray, profile: _OkLabFilmProfile) -> np.ndarray:
+    """Grade an sRGB [0, 1] grid in OKLab D65 with skin-tone guard and gamut projection."""
+    lin = _srgb_to_linear(grid.astype(np.float64, copy=False))
+    r = lin[..., 0]
+    g = lin[..., 1]
+    b = lin[..., 2]
+
+    l_c = np.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    m_c = np.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    s_c = np.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+
+    light = 0.2104542553 * l_c + 0.793617785 * m_c - 0.0040720468 * s_c
+    a_ok = 1.9779984951 * l_c - 2.428592205 * m_c + 0.4505937099 * s_c
+    b_ok = 0.0259040371 * l_c + 0.7827717662 * m_c - 0.808675766 * s_c
+
+    if profile.mono:
+        # Yellow-lens monochrome response: brightens skin/oranges and deepens blue skies.
+        v = _hermite_curve_9(light + 0.18 * b_ok + 0.045 * a_ok, profile.knots)
+        gray = _linear_to_srgb(v * v * v)
+        return np.stack([gray, gray, gray], axis=-1)
+
+    chroma = np.hypot(a_ok, b_ok)
+    angle = np.degrees(np.arctan2(b_ok, a_ok))
+
+    # Analytical skin-tone protection mask across wide luminance range (no face detection required).
+    skin = (
+        _oklab_sector(angle, 50.0, 41.0)
+        * _smoothstep(0.018, 0.055, chroma)
+        * (1.0 - _smoothstep(0.14, 0.22, chroma))
+        * _smoothstep(0.15, 0.34, light)
+        * (1.0 - _smoothstep(0.86, 0.99, light))
+    )
+    green = _oklab_sector(angle, 135.0, 63.0)
+    blue = _oklab_sector(angle, -115.0, 75.0)
+    orange = _oklab_sector(angle, 41.0, 63.0)
+    guard = 1.0 - 0.84 * skin
+
+    rotation = np.radians(
+        (green * profile.foliage[0] + blue * profile.sky[0] + orange * profile.warm[0]) * guard
+    )
+    gain = (
+        green * (profile.foliage[1] - 1.0)
+        + blue * (profile.sky[1] - 1.0)
+        + orange * (profile.warm[1] - 1.0)
+    )
+    saturation = 1.0 + gain * guard * (1.0 - 0.7 * _smoothstep(0.16, 0.29, chroma))
+    cos_r = np.cos(rotation) * saturation
+    sin_r = np.sin(rotation) * saturation
+
+    target_l = _hermite_curve_9(light, profile.knots) - blue * _smoothstep(0.025, 0.14, chroma) * profile.sky_depth
+    weight = (
+        _smoothstep(0.05, 0.29, light)
+        * (1.0 - _smoothstep(0.77, 1.0, light))
+        * (1.0 - 0.55 * _smoothstep(0.08, 0.23, chroma))
+        * guard
+        * 0.001
+    )
+    hi = _smoothstep(0.28, 0.72, light)
+    aa = a_ok * cos_r - b_ok * sin_r + weight * (profile.shade[0] + (profile.sun[0] - profile.shade[0]) * hi)
+    bb = b_ok * cos_r + a_ok * sin_r + weight * (profile.shade[1] + (profile.sun[1] - profile.shade[1]) * hi)
+    return _oklab_to_srgb_gamut_projected(target_l, aa, bb)
 
 
 def _make_identity_grid(size: int = _BUILTIN_LUT_SIZE) -> np.ndarray:
@@ -98,75 +339,12 @@ def _make_identity_grid(size: int = _BUILTIN_LUT_SIZE) -> np.ndarray:
 
 
 def _build_builtin_lut(lut_id: str) -> ParsedCubeLut:
-    grid = _make_identity_grid(_BUILTIN_LUT_SIZE)
-    r = grid[..., 0]
-    g = grid[..., 1]
-    b = grid[..., 2]
-    luma = 0.299 * r + 0.587 * g + 0.114 * b
-
-    if lut_id == "film_portra_subtle":
-        # Gently lifted matte toe + soft shoulder roll-off + warm peach highlights
-        out_r = _s_curve(r, 0.16) * 0.965 + 0.024
-        out_g = _s_curve(g, 0.14) * 0.960 + 0.020
-        out_b = _s_curve(b, 0.12) * 0.935 + 0.026
-        hi_mask = _smoothstep(0.45, 1.0, luma)
-        out_r = out_r + hi_mask * 0.025
-        out_g = out_g + hi_mask * 0.012
-        out_b = out_b - hi_mask * 0.018
-        # Subtle saturation restraint (-6%)
-        out_luma = 0.299 * out_r + 0.587 * out_g + 0.114 * out_b
-        out_r = out_luma + (out_r - out_luma) * 0.94
-        out_g = out_luma + (out_g - out_luma) * 0.94
-        out_b = out_luma + (out_b - out_luma) * 0.94
-        table = np.stack([out_r, out_g, out_b], axis=-1)
-
-    elif lut_id == "film_classic_chrome":
-        # Deeper shadow toe, desaturated documentary midtones, cool cyan-slate skies
-        out_r = _s_curve(r, 0.28) * 0.96 + 0.010
-        out_g = _s_curve(g, 0.26) * 0.97 + 0.012
-        out_b = _s_curve(b, 0.24) * 0.98 + 0.016
-        out_luma = 0.299 * out_r + 0.587 * out_g + 0.114 * out_b
-        # Muted chroma (-24%)
-        out_r = out_luma + (out_r - out_luma) * 0.76
-        out_g = out_luma + (out_g - out_luma) * 0.78
-        out_b = out_luma + (out_b - out_luma) * 0.80
-        # Slight cyan shift in blues/highlights
-        blue_dom = np.clip(b - np.maximum(r, g), 0.0, 1.0)
-        out_g = out_g + blue_dom * 0.045
-        out_r = out_r - blue_dom * 0.030
-        table = np.stack([out_r, out_g, out_b], axis=-1)
-
-    elif lut_id == "film_trix_bw":
-        # Panchromatic monochrome with mild orange-filter skin separation & crisp S-curve
-        mono = np.clip(0.34 * r + 0.56 * g + 0.10 * b, 0.0, 1.0)
-        mono = _s_curve(mono, 0.42)
-        # Subtle silver-gelatin toe & warm paper white
-        mono = mono * 0.965 + 0.015
-        out_r = mono * 1.005
-        out_g = mono * 1.000
-        out_b = mono * 0.990
-        table = np.stack([out_r, out_g, out_b], axis=-1)
-
-    elif lut_id == "film_cinestill_night":
-        # Tungsten cool shadows + warm amber/crimson highlight bloom
-        out_r = _s_curve(r, 0.24)
-        out_g = _s_curve(g, 0.22)
-        out_b = _s_curve(b, 0.20)
-        sh_mask = 1.0 - _smoothstep(0.0, 0.55, luma)
-        hi_mask = _smoothstep(0.55, 1.0, luma)
-        # Cool teal shadows
-        out_r = out_r - sh_mask * 0.045 + hi_mask * 0.055
-        out_g = out_g + sh_mask * 0.010 + hi_mask * 0.015
-        out_b = out_b + sh_mask * 0.065 - hi_mask * 0.040
-        # Slight lifted cinema black floor
-        out_r = out_r * 0.95 + 0.018
-        out_g = out_g * 0.95 + 0.022
-        out_b = out_b * 0.95 + 0.032
-        table = np.stack([out_r, out_g, out_b], axis=-1)
-
-    else:
+    profile = _BUILTIN_PROFILES.get(lut_id)
+    if profile is None:
         raise ValueError(f"Unknown built-in LUT: {lut_id!r}")
 
+    grid = _make_identity_grid(_BUILTIN_LUT_SIZE)
+    table = _oklab_grade_grid(grid, profile)
     clipped = np.clip(table, 0.0, 1.0).astype(np.float32, copy=False)
     flat = np.ascontiguousarray(clipped.reshape(-1, 3), dtype=np.float32)
     return ParsedCubeLut(

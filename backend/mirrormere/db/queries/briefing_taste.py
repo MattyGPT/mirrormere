@@ -9,8 +9,35 @@ from typing import Any
 import numpy as np
 
 from mirrormere.db.queries.assets import row_to_summary
+from mirrormere.db.queries.cleanup import get_cleanup_summary
 from mirrormere.db.queries.collections import get_on_this_day
 from mirrormere.models import AssetSummary, DarkroomBriefingResponse, ParametricRecipe
+
+
+def _select_moment_diverse(
+    items: list[AssetSummary],
+    limit: int,
+    bin_seconds: int = 300,
+) -> list[AssetSummary]:
+    """Prefer distinct 5-minute moments before filling spare slots from the same time window."""
+    if len(items) <= limit:
+        return items
+    seen_bins: set[int] = set()
+    first: list[AssetSummary] = []
+    rest: list[AssetSummary] = []
+    for item in items:
+        try:
+            ts = datetime.fromisoformat(item.captured_at.replace("Z", "+00:00")).timestamp()
+            bucket = int(ts // bin_seconds)
+        except ValueError:
+            first.append(item)
+            continue
+        if bucket not in seen_bins:
+            seen_bins.add(bucket)
+            first.append(item)
+        else:
+            rest.append(item)
+    return (first + rest)[:limit]
 
 _BRIEFING_ASSET_SELECT = """
     a.id,
@@ -156,9 +183,12 @@ def get_darkroom_briefing(
         ORDER BY bg.ended_at_utc DESC, bg.id DESC
         LIMIT ?
         """,
-        (clamped_burst,),
+        (min(clamped_burst * 4, 120),),
     ).fetchall()
-    recent_burst_keepers: list[AssetSummary] = [row_to_summary(r) for r in burst_rows]
+    recent_burst_keepers: list[AssetSummary] = _select_moment_diverse(
+        [row_to_summary(r) for r in burst_rows],
+        limit=clamped_burst,
+    )
 
     rescue_rows = conn.execute(
         f"""
@@ -216,6 +246,7 @@ def get_darkroom_briefing(
         round_idx += 1
 
     pending_duplicate_groups = _count_pending_duplicate_groups(conn)
+    cleanup_summary = get_cleanup_summary(conn)
 
     unnamed_clusters = int(
         conn.execute(
@@ -239,6 +270,7 @@ def get_darkroom_briefing(
         on_this_day_count=on_this_day_count,
         on_this_day_preview=on_this_day_preview,
         pending_duplicate_groups=pending_duplicate_groups,
+        cleanup_candidate_count=cleanup_summary.total_candidates,
         unnamed_clusters=unnamed_clusters,
         total_assets=total_assets,
     )

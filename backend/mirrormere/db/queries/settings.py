@@ -8,7 +8,12 @@ from datetime import UTC, datetime
 from mirrormere.models import SettingsExportPayload
 
 RESERVED_KEYS = frozenset(
-    {"settings_version", "worker_effective_concurrency", "worker_thermal_status"}
+    {
+        "settings_version",
+        "worker_effective_concurrency",
+        "worker_thermal_status",
+        "viewer_active_until_ms",
+    }
 )
 _SECRET_SUBSTRINGS = ("secret", "token", "password", "api_key", "apikey", "credential", "private_key")
 

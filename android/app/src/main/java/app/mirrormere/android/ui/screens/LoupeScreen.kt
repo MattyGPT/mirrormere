@@ -1183,6 +1183,31 @@ private fun EditDateSheetContent(
         }
     }
 
+    fun shiftDate(amount: Int, unit: String) {
+        scope.launch {
+            busy = true
+            error = null
+            try {
+                val res = api.updateCaptureDate(
+                    UpdateCaptureDateRequest(
+                        assetIds = assetIds,
+                        mode = "shift",
+                        shiftAmount = amount,
+                        shiftUnit = unit,
+                        writeExif = true,
+                        syncFileMtime = true,
+                        background = true,
+                    )
+                )
+                onUpdated(res.capturedAt.take(10))
+            } catch (e: Exception) {
+                error = e.message ?: "Failed to shift date"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
     Column(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier
@@ -1232,6 +1257,37 @@ private fun EditDateSheetContent(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text("Save Date & Queue EXIF Write", fontWeight = FontWeight.SemiBold)
+        }
+
+        Text(
+            "Quick Shift (Timezone / Clock Fix)",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MirrormereColors.FgMuted,
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            listOf(
+                Triple("-1h", -1, "hours"),
+                Triple("+1h", 1, "hours"),
+                Triple("-1d", -1, "days"),
+                Triple("+1d", 1, "days"),
+            ).forEach { (label, amount, unit) ->
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MirrormereColors.Bg)
+                        .border(1.dp, MirrormereColors.Border, RoundedCornerShape(8.dp))
+                        .clickable(enabled = !busy) { shiftDate(amount, unit) }
+                        .padding(vertical = 8.dp),
+                ) {
+                    Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MirrormereColors.Accent)
+                }
+            }
         }
         Spacer(Modifier.height(24.dp))
     }

@@ -3,6 +3,7 @@ package app.mirrormere.android.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -20,6 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -50,6 +52,7 @@ fun BeforeAfterSlider(
     modifier: Modifier = Modifier,
 ) {
     var splitFraction by remember { mutableFloatStateOf(0.5f) }
+    var holdingOriginal by remember { mutableStateOf(false) }
     val density = LocalDensity.current
 
     BoxWithConstraints(
@@ -59,7 +62,8 @@ fun BeforeAfterSlider(
             .clipToBounds(),
     ) {
         val widthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
-        val dividerX = (widthPx * splitFraction).roundToInt()
+        val effectiveSplit = if (holdingOriginal) 1f else splitFraction
+        val dividerX = (widthPx * effectiveSplit).roundToInt()
 
         // Full "After" (AI Result) image underneath
         AsyncImage(
@@ -90,7 +94,7 @@ fun BeforeAfterSlider(
 
         // Labels
         Text(
-            text = "Before",
+            text = if (holdingOriginal) "Original (Hold)" else "Before",
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
             color = Color.White,
@@ -101,53 +105,67 @@ fun BeforeAfterSlider(
                 .background(Color.Black.copy(alpha = 0.7f))
                 .padding(horizontal = 8.dp, vertical = 3.dp),
         )
-        Text(
-            text = "After (AI)",
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = Color(0xFF11121A),
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(8.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(MirrormereColors.Accent)
-                .padding(horizontal = 8.dp, vertical = 3.dp),
-        )
+        if (!holdingOriginal) {
+            Text(
+                text = "After (AI)",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xFF11121A),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(MirrormereColors.Accent)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+        }
 
-        // Draggable vertical divider + thumb
+        // Draggable vertical divider + thumb + press-and-hold Original peek
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onPress = {
+                            holdingOriginal = true
+                            tryAwaitRelease()
+                            holdingOriginal = false
+                        },
+                    )
+                }
                 .pointerInput(widthPx) {
                     detectHorizontalDragGestures { change, dragAmount ->
                         change.consume()
+                        holdingOriginal = false
                         splitFraction = (splitFraction + dragAmount / widthPx).coerceIn(0.05f, 0.95f)
                     }
                 },
         ) {
-            Box(
-                modifier = Modifier
-                    .offset { IntOffset(dividerX - 1, 0) }
-                    .fillMaxHeight()
-                    .width(2.dp)
-                    .background(Color.White),
-            )
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .offset { IntOffset(dividerX - with(density) { 18.dp.toPx().roundToInt() }, 0) }
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(MirrormereColors.Accent)
-                    .border(2.dp, Color.White, CircleShape),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.CompareArrows,
-                    contentDescription = "Drag to compare",
-                    tint = Color(0xFF11121A),
-                    modifier = Modifier.size(20.dp),
+            if (!holdingOriginal) {
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(dividerX - 1, 0) }
+                        .fillMaxHeight()
+                        .width(2.dp)
+                        .background(Color.White),
                 )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .offset { IntOffset(dividerX - with(density) { 18.dp.toPx().roundToInt() }, 0) }
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(MirrormereColors.Accent)
+                        .border(2.dp, Color.White, CircleShape),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.CompareArrows,
+                        contentDescription = "Drag to compare",
+                        tint = Color(0xFF11121A),
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
         }
     }

@@ -33,13 +33,19 @@ for subdir in reference variants; do
   fi
 done
 
-echo "==> [3/3] Incrementally syncing pre-rendered WebP proxies, faces, and video sprites (zero originals!)..."
+echo "==> [3/3] Incrementally syncing pre-rendered WebP proxies, faces, video sprites, and share bundles (zero originals!)..."
 for csub in proxies faces video_sprites map_tiles; do
   if [[ -d "${CACHE_DIR}/${csub}" ]]; then
     rsync -az -e "ssh ${SSH_OPTS[*]}" \
       "${CACHE_DIR}/${csub}/" "${REMOTE_HOST}:${REMOTE_DIR}/cache/${csub}/"
   fi
 done
+
+if [[ -d "${DATA_DIR}/shares" ]]; then
+  ssh "${SSH_OPTS[@]}" "${REMOTE_HOST}" "mkdir -p '${REMOTE_DIR}/shares'"
+  rsync -az --delete --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r -e "ssh ${SSH_OPTS[*]}" \
+    "${DATA_DIR}/shares/" "${REMOTE_HOST}:${REMOTE_DIR}/shares/"
+fi
 
 ssh "${SSH_OPTS[@]}" "${REMOTE_HOST}" "sudo chown -R 10004:10004 '${REMOTE_DIR}/data' '${REMOTE_DIR}/cache' && docker restart mirrormere-standby >/dev/null 2>&1 || true"
 echo "==> Standby replica sync complete!"

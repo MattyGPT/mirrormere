@@ -45,7 +45,7 @@ COPY --chown=10004:10004 backend/mirrormere ./mirrormere
 COPY --chown=10004:10004 frontend/dist ./mirrormere/static
 COPY --chown=10004:10004 db ./db
 
-RUN mkdir -p /data /cache /config && chown -R 10004:10004 /data /cache /config
+RUN mkdir -p /data /cache /config /shares && chown -R 10004:10004 /data /cache /config /shares
 
 USER 10004:10004
 
@@ -53,6 +53,7 @@ ENV PYTHONPATH=/app \
     MIRRORMERE_DATA_DIR=/data \
     MIRRORMERE_CACHE_DIR=/cache \
     MIRRORMERE_CONFIG_DIR=/config \
+    MIRRORMERE_SHARES_DIR=/shares \
     MIRRORMERE_READ_ONLY=1 \
     MIRRORMERE_DISABLE_KEYRING=1
 

@@ -34,6 +34,12 @@ import type {
   CollectionUpdateRequest,
   ConfirmAllGlobalSuggestionsResponse,
   ConfirmAllSuggestionsResponse,
+  AutoDevelopRequest,
+  AutoDevelopResponse,
+  CleanupCategory,
+  CleanupItemsResponse,
+  CleanupMutationResponse,
+  CleanupSummaryResponse,
   DarkroomBriefingResponse,
   DeadLetterBulkActionResponse,
   DeadLetterListResponse,
@@ -1345,6 +1351,55 @@ export const apiClient = {
         method: 'POST',
         body: JSON.stringify(payload),
       },
+    );
+  },
+
+  async autoDevelopAsset(
+    assetId: number,
+    payload: AutoDevelopRequest = {},
+  ): Promise<AutoDevelopResponse> {
+    return request<AutoDevelopResponse>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/auto-develop`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  async getCleanupSummary(): Promise<CleanupSummaryResponse> {
+    return request<CleanupSummaryResponse>('/api/cleanup/summary');
+  },
+
+  async getCleanupItems(params: {
+    category: CleanupCategory;
+    limit?: number;
+    offset?: number;
+  }): Promise<CleanupItemsResponse> {
+    const qs = new URLSearchParams({ category: params.category });
+    if (params.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params.offset !== undefined) qs.set('offset', String(params.offset));
+    return request<CleanupItemsResponse>(`/api/cleanup/items?${qs.toString()}`);
+  },
+
+  async keepCleanupItems(assetIds: number[]): Promise<CleanupMutationResponse> {
+    return request<CleanupMutationResponse>('/api/cleanup/keep', {
+      method: 'POST',
+      body: JSON.stringify({ asset_ids: assetIds }),
+    });
+  },
+
+  async reviewCleanupAgain(assetIds?: number[]): Promise<CleanupMutationResponse> {
+    return request<CleanupMutationResponse>('/api/cleanup/review-again', {
+      method: 'POST',
+      body: JSON.stringify(assetIds ? { asset_ids: assetIds } : {}),
+    });
+  },
+
+  async reportViewerActivity(active: boolean, ttlSeconds = 30): Promise<void> {
+    await request<{ ok: boolean }>(
+      `/api/pipeline/viewer-activity?active=${active ? 'true' : 'false'}&ttl_seconds=${ttlSeconds}`,
+      { method: 'POST' },
     );
   },
 

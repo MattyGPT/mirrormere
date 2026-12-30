@@ -5,8 +5,10 @@ export type ShareSizePreset = 'original' | '4k' | '2k' | 'compact';
 export type ShareOutputFormat = 'jpeg' | 'png' | 'webp';
 export type ShareExportMode = 'zip_download' | 'folder' | 'google_photos_handoff';
 export type ShareLinkStatus = 'active' | 'revoked' | 'expired';
+export type ShareGalleryTheme = 'obsidian' | 'paper' | 'cinema';
+export type ShareEdgeSyncStatus = 'local' | 'bundled' | 'synced' | 'error';
 export type SharePublishProvider = 'encrypted_gallery' | 'self_hosted_static' | 's3_r2';
-export type ShareDestinationProvider = SharePublishProvider | 'tailscale_lan';
+export type ShareDestinationProvider = SharePublishProvider | 'tailscale_lan' | 'oci_edge';
 
 export interface ShareClipboardRequest {
   asset_id: number;
@@ -60,14 +62,23 @@ export interface CreateShareLinkRequest {
   bake_edits: boolean;
   size_preset: ShareSizePreset;
   allow_download: boolean;
+  allow_favorites?: boolean;
   password?: string | null;
   expires_in_hours?: number | null;
+  slug?: string | null;
+  description?: string | null;
+  theme?: ShareGalleryTheme;
+  cover_asset_id?: number | null;
+  publish_to_edge?: boolean;
 }
 
 export interface ShareLink {
   id: number;
   token: string;
+  slug?: string | null;
   title: string;
+  description?: string | null;
+  theme?: ShareGalleryTheme | string;
   provider: string;
   status: ShareLinkStatus;
   share_url: string;
@@ -77,11 +88,39 @@ export interface ShareLink {
   bake_edits: boolean;
   size_preset: ShareSizePreset | string;
   allow_download: boolean;
+  allow_favorites?: boolean;
   has_password: boolean;
   expires_at: string | null;
   view_count: number;
+  favorite_count?: number;
+  edge_status?: ShareEdgeSyncStatus | string;
+  edge_synced_at?: string | null;
+  edge_error?: string | null;
+  bundle_version?: string | null;
   created_at: string;
   revoked_at: string | null;
+}
+
+export interface ShareEdgeStatus {
+  public_origin: string;
+  oci_configured: boolean;
+  oci_host: string | null;
+  oci_shares_dir: string;
+}
+
+export interface ShareLinkFavoriteItem {
+  asset_id: number;
+  filename: string;
+  stem: string;
+  captured_at_utc: string;
+  count: number;
+  visitors: string[];
+}
+
+export interface ShareLinkFavoritesResponse {
+  link_id: number;
+  total_favorites: number;
+  items: ShareLinkFavoriteItem[];
 }
 
 export interface ShareLinksResponse {
@@ -373,6 +412,35 @@ export async function revokeShareLink(linkId: number): Promise<ShareLink> {
   });
 }
 
+export async function getShareEdgeStatus(signal?: AbortSignal): Promise<ShareEdgeStatus> {
+  return shareJsonRequest<ShareEdgeStatus>('/api/share/edge-status', {
+    method: 'GET',
+    signal,
+  });
+}
+
+export async function syncShareLinkEdge(linkId: number): Promise<ShareLink> {
+  return shareJsonRequest<ShareLink>(
+    `/api/share/links/${encodeURIComponent(String(linkId))}/sync-edge`,
+    {
+      method: 'POST',
+    },
+  );
+}
+
+export async function getShareLinkFavorites(
+  linkId: number,
+  signal?: AbortSignal,
+): Promise<ShareLinkFavoritesResponse> {
+  return shareJsonRequest<ShareLinkFavoritesResponse>(
+    `/api/share/links/${encodeURIComponent(String(linkId))}/favorites`,
+    {
+      method: 'GET',
+      signal,
+    },
+  );
+}
+
 export async function listShareDestinations(
   signal?: AbortSignal,
 ): Promise<ShareDestinationsResponse> {
@@ -415,6 +483,9 @@ export const sharingApi = {
   createShareLink,
   listShareLinks,
   revokeShareLink,
+  getShareEdgeStatus,
+  syncShareLinkEdge,
+  getShareLinkFavorites,
   listShareDestinations,
   createShareDestination,
   deleteShareDestination,

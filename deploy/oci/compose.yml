@@ -25,12 +25,14 @@ services:
     pids_limit: 128
     environment:
       - MIRRORMERE_READ_ONLY=1
+      - MIRRORMERE_SHARES_DIR=/shares
       - MIRRORMERE_PUBLIC_HOSTS=${MIRRORMERE_PUBLIC_HOSTS:-mirrormere.app,www.mirrormere.app}
       - MIRRORMERE_RP_ID=${MIRRORMERE_RP_ID:-mirrormere.app}
       - MIRRORMERE_PUBLIC_ORIGIN=${MIRRORMERE_PUBLIC_ORIGIN:-https://mirrormere.app}
     volumes:
       - /opt/mirrormere-edge/data:/data
       - /opt/mirrormere-edge/cache:/cache:ro
+      - /opt/mirrormere-edge/shares:/shares:ro
     networks:
       - mirrormere_internal
 

@@ -374,3 +374,26 @@ async def clear_expired_cloud_jobs_endpoint(request: Request) -> dict[str, Any]:
     status = await _build_pipeline_status(request)
     _publish_pipeline_status(request.app, status)
     return {"ok": True, **reaped}
+
+
+@router.post("/viewer-activity")
+def report_viewer_activity_endpoint(
+    request: Request,
+    active: Annotated[bool, Query()] = True,
+    ttl_seconds: Annotated[int, Query(ge=5, le=120)] = 30,
+) -> dict[str, Any]:
+    """Signal whether an interactive Loupe viewer is open so background CPU lanes throttle politely."""
+    db: Database = request.app.state.db
+    until_ms = jobs_q.current_time_ms() + int(ttl_seconds) * 1000 if active else 0
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value_json, updated_at)
+            VALUES ('viewer_active_until_ms', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at
+            """,
+            (str(until_ms),),
+        )
+    return {"ok": True, "active": active, "viewer_active_until_ms": until_ms}

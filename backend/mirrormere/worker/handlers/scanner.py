@@ -117,6 +117,22 @@ _MIME_OVERRIDES: dict[str, str] = {
 _FILENAME_TS_RE = re.compile(
     r"(?<!\d)(19\d{2}|20\d{2})[-_]?(\d{2})[-_]?(\d{2})[-_ T](\d{2})[:._-]?(\d{2})[:._-]?(\d{2})(?!\d)"
 )
+_DATE_ONLY_RE = re.compile(
+    r"(?<!\d)((?:18|19|20)\d{2})[-._](\d{2})[-._](\d{2})(?!\d)"
+)
+_COMPACT_DATE_RE = re.compile(
+    r"(?<!\d)((?:19|20)\d{2})(\d{2})(\d{2})(?!\d)"
+)
+# Distinguish archival scans like "1995 Holiday 3" from "IMG_1995" and bare serial numbers.
+_LEADING_YEAR_SCAN_RE = re.compile(
+    r"^\s*((?:18|19|20)\d{2})(?=$|[ ._-]+[^\d ._-])"
+)
+_FOLDER_MONTH_RE = re.compile(
+    r"^((?:18|19|20)\d{2})[-._ ](\d{2})(?!\d)"
+)
+_STANDALONE_YEAR_RE = re.compile(
+    r"(?<![A-Za-z0-9])((?:18|19|20)\d{2})(?![A-Za-z0-9])"
+)
 
 _QUICK_HASH_CHUNK_BYTES = 65_536
 _SYNC_SHA256_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB; larger videos defer full sha256 to hash_compute
@@ -167,16 +183,89 @@ def newest_first_priority(captured_at_utc: str, *, offset: int = 0) -> int:
     return max(1, (50_000_000 - epoch_minutes) + offset)
 
 
-def parse_timestamp_from_filename(filename: str) -> datetime | None:
-    """Extract a UTC datetime from common camera filename patterns (e.g. YYYYMMDD_HHMMSS)."""
-    match = _FILENAME_TS_RE.search(filename)
-    if not match:
+def _make_precise_utc(
+    year: int,
+    month: int | None = None,
+    day: int | None = None,
+    *,
+    hour: int | None = None,
+    minute: int | None = None,
+    second: int | None = None,
+) -> tuple[datetime, str] | None:
+    if not (1800 <= year <= 2099):
         return None
+    m = month if month is not None else 7
+    d = day if day is not None else (1 if month is None else 15)
+    hh = hour if hour is not None else 12
+    mm = minute if minute is not None else 0
+    ss = second if second is not None else 0
     try:
-        year, month, day, hour, minute, second = (int(g) for g in match.groups())
-        return datetime(year, month, day, hour, minute, second, tzinfo=UTC)
+        dt = datetime(year, m, d, hh, mm, ss, tzinfo=UTC)
     except ValueError:
         return None
+    if month is None:
+        precision = "year"
+    elif day is None:
+        precision = "month"
+    elif hour is None:
+        precision = "day"
+    else:
+        precision = "time"
+    return dt, precision
+
+
+def parse_date_with_precision_from_filename(filename: str) -> tuple[datetime, str] | None:
+    """Extract (utc_datetime, precision) from camera timestamps, YYYY-MM-DD dates, or archival scan years."""
+    stem = Path(filename).stem
+    match = _FILENAME_TS_RE.search(stem)
+    if match:
+        y, mo, d, hh, mm, ss = (int(g) for g in match.groups())
+        return _make_precise_utc(y, mo, d, hour=hh, minute=mm, second=ss)
+
+    date_m = _DATE_ONLY_RE.search(stem) or _COMPACT_DATE_RE.search(stem)
+    if date_m:
+        y, mo, d = (int(g) for g in date_m.groups())
+        res = _make_precise_utc(y, mo, d)
+        if res is not None:
+            return res
+
+    year_m = _LEADING_YEAR_SCAN_RE.match(stem)
+    if year_m:
+        return _make_precise_utc(int(year_m.group(1)))
+
+    return None
+
+
+def parse_date_with_precision_from_folder(dir_path: str) -> tuple[datetime, str] | None:
+    """Extract (utc_datetime, precision) from enclosing folder names (deepest-first), skipping multi-year ranges."""
+    if not dir_path:
+        return None
+    parts = [p.strip() for p in str(dir_path).replace("\\", "/").split("/") if p.strip() and p.strip() != "."]
+    for name in reversed(parts):
+        years = _STANDALONE_YEAR_RE.findall(name)
+        if len(years) > 1:
+            return None
+        date_m = _DATE_ONLY_RE.search(name)
+        if date_m:
+            res = _make_precise_utc(int(date_m.group(1)), int(date_m.group(2)), int(date_m.group(3)))
+            if res is not None:
+                return res
+        month_m = _FOLDER_MONTH_RE.match(name)
+        if month_m:
+            res = _make_precise_utc(int(month_m.group(1)), int(month_m.group(2)))
+            if res is not None:
+                return res
+        if len(years) == 1:
+            res = _make_precise_utc(int(years[0]))
+            if res is not None:
+                return res
+    return None
+
+
+def parse_timestamp_from_filename(filename: str) -> datetime | None:
+    """Extract a UTC datetime from common camera filename patterns (e.g. YYYYMMDD_HHMMSS)."""
+    parsed = parse_date_with_precision_from_filename(filename)
+    return parsed[0] if parsed is not None else None
 
 
 def mtime_ns_to_utc(mtime_ns: int) -> datetime:

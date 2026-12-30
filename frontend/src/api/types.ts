@@ -79,6 +79,11 @@ export interface AssetSummary {
   video_sprite_url?: string | null;
   video_sprite_meta?: VideoSpriteMeta | null;
   matched_timestamp_sec?: number | null;
+  date_precision?: 'year' | 'month' | 'day' | 'time';
+  date_source?: string | null;
+  date_conflict_year?: number | null;
+  quality_issue?: 'too_dark' | 'too_bright' | 'blurry' | 'low_contrast' | null;
+  cleanup_dismissed?: boolean;
 }
 
 export interface AssetListResponse {
@@ -1544,8 +1549,52 @@ export interface DarkroomBriefingResponse {
   on_this_day_count: number;
   on_this_day_preview: AssetSummary[];
   pending_duplicate_groups: number;
+  cleanup_candidate_count?: number;
   unnamed_clusters: number;
   total_assets: number;
+}
+
+export interface AutoDevelopRequest {
+  locked_sliders?: string[];
+  current_recipe?: ParametricRecipe;
+  include_film_look?: boolean;
+}
+
+export interface AutoDevelopResponse {
+  asset_id: number;
+  recipe: ParametricRecipe;
+  reason: string;
+  ranked_lut_ids: string[];
+  metrics: Record<string, number>;
+}
+
+export type CleanupCategory = 'quality' | 'clutter' | 'date_conflicts' | 'dismissed';
+
+export interface CleanupSummaryResponse {
+  total_candidates: number;
+  duplicate_groups: number;
+  duplicate_redundant_assets: number;
+  quality_count: number;
+  clutter_count: number;
+  date_conflict_count: number;
+  dismissed_count: number;
+}
+
+export interface CleanupItemOut {
+  asset: AssetSummary;
+  category: CleanupCategory;
+  reason: string;
+}
+
+export interface CleanupItemsResponse {
+  category: CleanupCategory;
+  items: CleanupItemOut[];
+  total_count: number;
+}
+
+export interface CleanupMutationResponse {
+  updated_count: number;
+  dismissed_count: number;
 }
 
 export interface TasteProfileResponse {

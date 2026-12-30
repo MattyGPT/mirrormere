@@ -312,7 +312,11 @@ data class DateSuggestionsResponse(
 @Serializable
 data class UpdateCaptureDateRequest(
     @SerialName("asset_ids") val assetIds: List<Long>,
-    @SerialName("captured_at") val capturedAt: String,
+    @SerialName("captured_at") val capturedAt: String? = null,
+    val mode: String = "set",
+    @SerialName("shift_amount") val shiftAmount: Int = 0,
+    @SerialName("shift_unit") val shiftUnit: String = "hours",
+    @SerialName("preserve_time") val preserveTime: Boolean = false,
     @SerialName("write_exif") val writeExif: Boolean = true,
     @SerialName("sync_file_mtime") val syncFileMtime: Boolean = true,
     val background: Boolean = true,

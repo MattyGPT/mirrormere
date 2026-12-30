@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Calendar,
   Check,
   CheckCheck,
   Cloud,
@@ -8,6 +9,7 @@ import {
   ExternalLink,
   EyeOff,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Slash,
   Sparkles,
@@ -22,6 +24,9 @@ import type {
   AssetFlag,
   AssetSummary,
   AssetVariantOut,
+  CleanupCategory,
+  CleanupItemOut,
+  CleanupSummaryResponse,
   DuplicateFilterType,
   DuplicateGroupMemberOut,
   DuplicateGroupOut,
@@ -34,6 +39,7 @@ import {
   type CloudApprovalLaunch,
   CloudApprovalModal,
 } from '../components/CloudApprovalModal';
+import { EditDateModal } from '../components/EditDateModal';
 import { FacesZoomStrip } from '../components/FacesZoomStrip';
 import { formatCloudModelName } from '../utils/labels';
 
@@ -109,11 +115,23 @@ function defaultSelectedIdsForGroup(group: DuplicateGroupOut): number[] {
   return picked;
 }
 
+type DuplicatesOrCleanupTab = DuplicateFilterType | CleanupCategory;
+
+function isCleanupTab(tab: DuplicatesOrCleanupTab): tab is CleanupCategory {
+  return (
+    tab === 'quality' ||
+    tab === 'clutter' ||
+    tab === 'date_conflicts' ||
+    tab === 'dismissed'
+  );
+}
+
 export function DuplicatesView({
   onOpenLoupeWithAssets,
   onOpenCloudApproval,
 }: DuplicatesViewProps = {}) {
-  const [filterType, setFilterType] = useState<DuplicateFilterType>('all');
+  const [activeTab, setActiveTab] = useState<DuplicatesOrCleanupTab>('all');
+  const filterType: DuplicateFilterType = isCleanupTab(activeTab) ? 'all' : activeTab;
   const [groups, setGroups] = useState<DuplicateGroupOut[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [hasMoreGroups, setHasMoreGroups] = useState(false);
@@ -125,6 +143,14 @@ export function DuplicatesView({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [undoState, setUndoState] = useState<DuplicateUndoState | null>(null);
   const [undoing, setUndoing] = useState(false);
+
+  // Unified Clean Up hub state
+  const [cleanupSummary, setCleanupSummary] = useState<CleanupSummaryResponse | null>(null);
+  const [cleanupItems, setCleanupItems] = useState<CleanupItemOut[]>([]);
+  const [cleanupTotal, setCleanupTotal] = useState(0);
+  const [cleanupLoading, setCleanupLoading] = useState(false);
+  const [cleanupBusyId, setCleanupBusyId] = useState<number | null>(null);
+  const [dateFixAssets, setDateFixAssets] = useState<AssetSummary[]>([]);
 
   // Batch "Auto-Keep Recommended (Exact Copies)" state
   const [confirmAutoKeepExact, setConfirmAutoKeepExact] = useState(false);
@@ -234,9 +260,84 @@ export function DuplicatesView({
     }
   }, [filterType, hasMoreGroups, initializeGroupControls, loading]);
 
+  const fetchCleanupSummary = useCallback(async () => {
+    if (typeof apiClient.getCleanupSummary !== 'function') return;
+    try {
+      const summary = await apiClient.getCleanupSummary();
+      setCleanupSummary(summary);
+    } catch {
+      // Non-fatal in minimal mock environments
+    }
+  }, []);
+
+  const fetchCleanupItems = useCallback(async (category: CleanupCategory) => {
+    if (typeof apiClient.getCleanupItems !== 'function') return;
+    setCleanupLoading(true);
+    setErrorMessage(null);
+    try {
+      const res = await apiClient.getCleanupItems({ category, limit: 60, offset: 0 });
+      setCleanupItems(res.items ?? []);
+      setCleanupTotal(res.total_count ?? res.items?.length ?? 0);
+    } catch (err) {
+      setCleanupItems([]);
+      setCleanupTotal(0);
+      setErrorMessage(`Could not load Clean Up items: ${String(err)}`);
+    } finally {
+      setCleanupLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    void fetchGroups(filterType);
-  }, [filterType, fetchGroups]);
+    void fetchCleanupSummary();
+  }, [fetchCleanupSummary]);
+
+  useEffect(() => {
+    if (isCleanupTab(activeTab)) {
+      void fetchCleanupItems(activeTab);
+    } else {
+      void fetchGroups(activeTab);
+    }
+  }, [activeTab, fetchGroups, fetchCleanupItems]);
+
+  const handleCleanupKeep = async (item: CleanupItemOut) => {
+    if (cleanupBusyId !== null) return;
+    setCleanupBusyId(item.asset.id);
+    setErrorMessage(null);
+    try {
+      await apiClient.keepCleanupItems([item.asset.id]);
+      setCleanupItems((prev) => prev.filter((x) => x.asset.id !== item.asset.id));
+      setCleanupTotal((c) => Math.max(0, c - 1));
+      setStatusMessage(
+        `Kept ${item.asset.filename} — hidden from Clean Up without marking it as a favorite.`,
+      );
+      void fetchCleanupSummary();
+    } catch (err) {
+      setErrorMessage(`Could not keep photo: ${String(err)}`);
+    } finally {
+      setCleanupBusyId(null);
+    }
+  };
+
+  const handleCleanupReviewAgain = async (assetIds?: number[]) => {
+    setErrorMessage(null);
+    try {
+      const res = await apiClient.reviewCleanupAgain(assetIds);
+      if (assetIds && assetIds.length > 0) {
+        const restored = new Set(assetIds);
+        setCleanupItems((prev) => prev.filter((x) => !restored.has(x.asset.id)));
+        setCleanupTotal((c) => Math.max(0, c - assetIds.length));
+      } else {
+        setCleanupItems([]);
+        setCleanupTotal(0);
+      }
+      setStatusMessage(
+        `Restored ${res.updated_count} ${res.updated_count === 1 ? 'photo' : 'photos'} back into Clean Up review.`,
+      );
+      void fetchCleanupSummary();
+    } catch (err) {
+      setErrorMessage(`Could not restore items: ${String(err)}`);
+    }
+  };
 
   useEffect(() => {
     if (loading || loadingMore || !hasMoreGroups) return;
@@ -620,10 +721,14 @@ export function DuplicatesView({
     });
   };
 
-  const tabs: Array<{ id: DuplicateFilterType; label: string }> = [
+  const tabs: Array<{ id: DuplicatesOrCleanupTab; label: string; count?: number }> = [
     { id: 'all', label: 'All' },
     { id: 'exact', label: 'Exact Copies' },
     { id: 'near', label: 'Near Duplicates' },
+    { id: 'quality', label: 'Quality', count: cleanupSummary?.quality_count },
+    { id: 'clutter', label: 'Clutter', count: cleanupSummary?.clutter_count },
+    { id: 'date_conflicts', label: 'Check Dates', count: cleanupSummary?.date_conflict_count },
+    { id: 'dismissed', label: 'Kept', count: cleanupSummary?.dismissed_count },
   ];
 
   const exactGroups = groups.filter((g) => g.group_type === 'exact');
@@ -646,32 +751,61 @@ export function DuplicatesView({
             <Copy className="w-4 h-4 text-[var(--mm-accent)]" />
             <h1 className="text-sm font-semibold">Similar &amp; Duplicate Photos</h1>
             <span className="font-mono-tabular text-xs text-[var(--mm-fg-muted)]">
-              {totalCount.toLocaleString()} {totalCount === 1 ? 'group' : 'groups'}
+              {isCleanupTab(activeTab)
+                ? `${cleanupTotal.toLocaleString()} ${cleanupTotal === 1 ? 'item' : 'items'}`
+                : `${totalCount.toLocaleString()} ${totalCount === 1 ? 'group' : 'groups'}`}
             </span>
+            {cleanupSummary && cleanupSummary.total_candidates > 0 && (
+              <span
+                data-testid="cleanup-total-badge"
+                className="px-2 py-0.5 text-[10px] font-mono-tabular rounded-full border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)]"
+                title="Distinct candidates across duplicates, quality issues, clutter, and date conflicts"
+              >
+                {cleanupSummary.total_candidates.toLocaleString()} Clean Up
+              </span>
+            )}
           </div>
 
-          <div className="flex items-center gap-1" role="tablist" aria-label="Duplicate filter">
+          <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="Duplicate filter">
             {tabs.map((tab) => (
               <button
                 key={tab.id}
                 type="button"
                 role="tab"
-                aria-selected={filterType === tab.id}
-                onClick={() => setFilterType(tab.id)}
-                className={`px-2.5 py-1 text-[11px] font-medium mm-radius border ${
-                  filterType === tab.id
+                data-testid={`cleanup-tab-${tab.id}`}
+                aria-selected={activeTab === tab.id}
+                onClick={() => setActiveTab(tab.id)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium mm-radius border ${
+                  activeTab === tab.id
                     ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
                     : 'border-transparent text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
                 }`}
               >
-                {tab.label}
+                <span>{tab.label}</span>
+                {typeof tab.count === 'number' && tab.count > 0 && (
+                  <span className="px-1 py-0 text-[9px] font-mono-tabular rounded bg-[var(--mm-bg)] border border-[var(--mm-border)]">
+                    {tab.count}
+                  </span>
+                )}
               </button>
             ))}
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {!loading && exactGroups.length > 0 && (
+          {activeTab === 'dismissed' && cleanupItems.length > 0 && (
+            <button
+              type="button"
+              data-testid="cleanup-review-all-again-btn"
+              onClick={() => void handleCleanupReviewAgain()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[var(--mm-accent)]/55 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Review All Again</span>
+            </button>
+          )}
+
+          {!isCleanupTab(activeTab) && !loading && exactGroups.length > 0 && (
             <button
               type="button"
               data-testid="auto-keep-exact-btn"
@@ -801,9 +935,125 @@ export function DuplicatesView({
         </div>
       )}
 
-      {/* Group Feed */}
+      {/* Group Feed / Clean Up Triage Feed */}
       <div ref={feedScrollRef} className="flex-1 overflow-y-auto p-4 space-y-5">
-        {loading ? (
+        {isCleanupTab(activeTab) ? (
+          cleanupLoading ? (
+            <div className="text-xs font-mono-tabular text-[var(--mm-fg-muted)] py-10 text-center">
+              Loading Clean Up candidates…
+            </div>
+          ) : cleanupItems.length === 0 ? (
+            <div
+              data-testid="cleanup-empty-state"
+              className="max-w-md mx-auto mt-12 p-6 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60 mm-radius text-center space-y-2"
+            >
+              <p className="text-sm font-medium">All clear in this Clean Up category</p>
+              <p className="text-xs text-[var(--mm-fg-muted)]">
+                {activeTab === 'dismissed'
+                  ? 'Photos you hide with Keep appear here so you can review them again anytime.'
+                  : 'No actionable candidates found right now.'}
+              </p>
+            </div>
+          ) : (
+            <div
+              data-testid="cleanup-items-grid"
+              className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5"
+            >
+              {cleanupItems.map((item, idx) => {
+                const a = item.asset;
+                const busy = cleanupBusyId === a.id;
+                return (
+                  <article
+                    key={`${item.category}-${a.id}`}
+                    data-testid={`cleanup-card-${a.id}`}
+                    className="flex flex-col border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/75 mm-radius overflow-hidden"
+                  >
+                    <div className="relative aspect-[4/3] bg-black/50 overflow-hidden">
+                      {a.grid_url || a.micro_url ? (
+                        <img
+                          src={a.grid_url || a.micro_url || ''}
+                          alt={a.filename}
+                          onClick={() =>
+                            onOpenLoupeWithAssets?.(
+                              cleanupItems.map((ci) => ci.asset),
+                              idx,
+                            )
+                          }
+                          className={`w-full h-full object-cover ${
+                            onOpenLoupeWithAssets ? 'cursor-pointer' : ''
+                          }`}
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center text-[11px] text-[var(--mm-fg-muted)]">
+                          No preview
+                        </div>
+                      )}
+                      <span className="absolute top-2 left-2 px-2 py-0.5 text-[10px] font-semibold rounded bg-black/80 text-[var(--mm-warning)] border border-[var(--mm-warning)]/40">
+                        {item.reason}
+                      </span>
+                    </div>
+
+                    <div className="p-2.5 flex-1 flex flex-col justify-between gap-2 text-xs">
+                      <div className="space-y-1">
+                        <div className="font-medium truncate" title={a.filename}>
+                          {a.filename}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                          {a.captured_at && <span>{a.captured_at.slice(0, 10)}</span>}
+                          {a.width && a.height && (
+                            <span>
+                              {a.width}×{a.height}
+                            </span>
+                          )}
+                          <span>{formatBytes(a.byte_size ?? a.file_size)}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 pt-1 border-t border-[var(--mm-border)]/60">
+                        {activeTab === 'dismissed' ? (
+                          <button
+                            type="button"
+                            data-testid={`cleanup-restore-${a.id}`}
+                            onClick={() => void handleCleanupReviewAgain([a.id])}
+                            className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] font-medium border border-[var(--mm-accent)]/55 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Review Again</span>
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              data-testid={`cleanup-keep-${a.id}`}
+                              onClick={() => void handleCleanupKeep(item)}
+                              title="Hide from Clean Up suggestions without marking as a favorite"
+                              className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] font-medium border border-[var(--mm-success)]/55 bg-[var(--mm-success)]/12 text-[var(--mm-success)] hover:bg-[var(--mm-success)]/22 disabled:opacity-45 mm-radius"
+                            >
+                              <Check className="w-3 h-3" />
+                              <span>Keep</span>
+                            </button>
+                            {activeTab === 'date_conflicts' && (
+                              <button
+                                type="button"
+                                data-testid={`cleanup-fix-date-${a.id}`}
+                                onClick={() => setDateFixAssets([a])}
+                                className="inline-flex items-center justify-center gap-1 py-1.5 px-2.5 text-[11px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/25 mm-radius"
+                              >
+                                <Calendar className="w-3 h-3" />
+                                <span>Fix Date</span>
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )
+        ) : loading ? (
           <div className="text-xs font-mono-tabular text-[var(--mm-fg-muted)] py-10 text-center">
             Loading similar photo groups…
           </div>
@@ -1236,6 +1486,20 @@ export function DuplicatesView({
           </div>
         )}
       </div>
+
+      {/* Date Fix Modal for Check Dates cleanup items */}
+      <EditDateModal
+        open={dateFixAssets.length > 0}
+        assets={dateFixAssets}
+        onClose={() => setDateFixAssets([])}
+        onUpdated={() => {
+          const fixedIds = new Set(dateFixAssets.map((a) => a.id));
+          setCleanupItems((prev) => prev.filter((item) => !fixedIds.has(item.asset.id)));
+          setCleanupTotal((c) => Math.max(0, c - fixedIds.size));
+          setStatusMessage('Updated capture date and cleared date conflict.');
+          void fetchCleanupSummary();
+        }}
+      />
 
       {/* Standalone Cloud Approval Modal Fallback */}
       {!onOpenCloudApproval && (

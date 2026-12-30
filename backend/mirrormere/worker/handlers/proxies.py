@@ -122,6 +122,50 @@ def compute_sharpness_score_from_bytes(image_bytes: bytes) -> float:
     return round(float(np.var(lap)), 4)
 
 
+def compute_pixel_quality_from_bytes(
+    image_bytes: bytes,
+    *,
+    sharpness_score: float | None = None,
+) -> dict[str, Any]:
+    """Compute fast 160x160 grayscale luma/clipping/contrast stats and deterministic quality flag."""
+    with Image.open(io.BytesIO(image_bytes)) as pil_img:
+        gray = pil_img.convert("L").resize((160, 160), Image.Resampling.BILINEAR)
+        arr = np.asarray(gray, dtype=np.uint8)
+
+    if arr.size == 0:
+        return {
+            "luma_mean": None,
+            "luma_contrast": None,
+            "luma_clipped": None,
+            "quality_issue": None,
+        }
+
+    mean = float(np.mean(arr))
+    contrast = float(np.std(arr))
+    clipped = float(np.mean((arr < 5) | (arr > 250)))
+    blacks_frac = float(np.mean(arr < 19))
+    whites_frac = float(np.mean(arr > 240))
+    luma_range = int(arr.max()) - int(arr.min())
+
+    # Deterministic review hints (matches LVLY thresholds; Laplacian var < 8.0 ~= RMS < 2.8)
+    quality_issue: str | None = None
+    if blacks_frac > 0.90 or mean < 23.0:
+        quality_issue = "too_dark"
+    elif whites_frac > 0.90 or mean > 237.0:
+        quality_issue = "too_bright"
+    elif sharpness_score is not None and sharpness_score < 8.0:
+        quality_issue = "blurry"
+    elif luma_range < 33:
+        quality_issue = "low_contrast"
+
+    return {
+        "luma_mean": round(mean / 255.0, 4),
+        "luma_contrast": round(contrast / 255.0, 4),
+        "luma_clipped": round(clipped, 4),
+        "quality_issue": quality_issue,
+    }
+
+
 def compute_perceptual_hashes_from_bytes(image_bytes: bytes) -> tuple[int, int]:
     """Compute signed 64-bit (dhash_64, phash_64) in memory from encoded proxy bytes."""
     with Image.open(io.BytesIO(image_bytes)) as pil_img:
@@ -888,6 +932,16 @@ def ensure_proxy(
             except Exception as exc:
                 logger.warning("Failed to compute sharpness score for asset %d: %s", asset_id, exc)
 
+        pixel_quality: dict[str, Any] | None = None
+        if computed_sharpness and str(asset["media_type"]) == "photo":
+            try:
+                pixel_quality = compute_pixel_quality_from_bytes(
+                    webp_bytes,
+                    sharpness_score=sharpness_score,
+                )
+            except Exception as exc:
+                logger.debug("Failed to compute pixel quality for asset %d: %s", asset_id, exc)
+
         try:
             with db.write_tx() as wconn:
                 wconn.execute(
@@ -917,17 +971,43 @@ def ensure_proxy(
                 if (computed_hashes and dhash_64 is not None and phash_64 is not None) or (
                     computed_sharpness and sharpness_score is not None
                 ):
-                    wconn.execute(
-                        """
-                        UPDATE assets
-                        SET dhash_64 = COALESCE(dhash_64, ?),
-                            phash_64 = COALESCE(phash_64, ?),
-                            sharpness_score = COALESCE(sharpness_score, ?),
-                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                        WHERE id = ?
-                        """,
-                        (dhash_64, phash_64, sharpness_score, asset_id),
-                    )
+                    if pixel_quality is not None:
+                        wconn.execute(
+                            """
+                            UPDATE assets
+                            SET dhash_64 = COALESCE(dhash_64, ?),
+                                phash_64 = COALESCE(phash_64, ?),
+                                sharpness_score = COALESCE(sharpness_score, ?),
+                                luma_mean = COALESCE(luma_mean, ?),
+                                luma_contrast = COALESCE(luma_contrast, ?),
+                                luma_clipped = COALESCE(luma_clipped, ?),
+                                quality_issue = COALESCE(quality_issue, ?),
+                                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                            WHERE id = ?
+                            """,
+                            (
+                                dhash_64,
+                                phash_64,
+                                sharpness_score,
+                                pixel_quality["luma_mean"],
+                                pixel_quality["luma_contrast"],
+                                pixel_quality["luma_clipped"],
+                                pixel_quality["quality_issue"],
+                                asset_id,
+                            ),
+                        )
+                    else:
+                        wconn.execute(
+                            """
+                            UPDATE assets
+                            SET dhash_64 = COALESCE(dhash_64, ?),
+                                phash_64 = COALESCE(phash_64, ?),
+                                sharpness_score = COALESCE(sharpness_score, ?),
+                                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                            WHERE id = ?
+                            """,
+                            (dhash_64, phash_64, sharpness_score, asset_id),
+                        )
         except sqlite3.OperationalError as exc:
             if is_sqlite_lock_error(exc):
                 # File is already atomically written to disk; serve it immediately rather than 500ing

@@ -88,6 +88,7 @@ import type {
 } from '../components/CloudApprovalModal';
 import { FacesZoomStrip } from '../components/FacesZoomStrip';
 import { LeafletMapCanvas } from '../components/LeafletMapCanvas';
+import { LuminanceHistogram } from '../components/LuminanceHistogram';
 import { SaveVersionModal } from '../components/SaveVersionModal';
 import { SimilarPhotosModal } from '../components/SimilarPhotosModal';
 import { XmpExportModal } from '../components/XmpExportModal';
@@ -236,17 +237,32 @@ function buildParametricPreviewStyle(
     if (lutKey.includes('tri') || lutKey.includes('bw') || lutKey.includes('b&w') || lutKey.includes('mono')) {
       grayscale = strength;
       contrast *= 1 + 0.18 * strength;
+    } else if (lutKey.includes('gold')) {
+      sepia = Math.min(0.45, sepia + 0.22 * strength);
+      saturate *= 1 + 0.10 * strength;
+      brightness *= 1 + 0.05 * strength;
     } else if (lutKey.includes('portra') || lutKey.includes('warm')) {
-      sepia = Math.min(0.45, sepia + 0.18 * strength);
-      saturate *= 1 + 0.12 * strength;
+      sepia = Math.min(0.45, sepia + 0.16 * strength);
+      saturate *= 1 + 0.08 * strength;
       brightness *= 1 + 0.04 * strength;
+    } else if (lutKey.includes('nord')) {
+      hueDeg -= 6 * strength;
+      saturate *= Math.max(0.4, 1 - 0.12 * strength);
+      contrast *= 1 + 0.08 * strength;
+    } else if (lutKey.includes('fade')) {
+      contrast *= Math.max(0.65, 1 - 0.14 * strength);
+      saturate *= Math.max(0.4, 1 - 0.18 * strength);
+      brightness *= 1 + 0.06 * strength;
+    } else if (lutKey.includes('studio')) {
+      contrast *= 1 + 0.06 * strength;
+      brightness *= 1 + 0.02 * strength;
     } else if (lutKey.includes('chrome') || lutKey.includes('classic')) {
-      saturate *= Math.max(0.2, 1 - 0.14 * strength);
-      contrast *= 1 + 0.14 * strength;
-    } else if (lutKey.includes('tungsten') || lutKey.includes('night')) {
+      saturate *= Math.max(0.2, 1 - 0.10 * strength);
+      contrast *= 1 + 0.16 * strength;
+    } else if (lutKey.includes('tungsten') || lutKey.includes('night') || lutKey.includes('cine')) {
       hueDeg -= 12 * strength;
       contrast *= 1 + 0.12 * strength;
-      saturate *= 1 + 0.08 * strength;
+      saturate *= 1 + 0.06 * strength;
     } else {
       contrast *= 1 + 0.08 * strength;
       saturate *= 1 + 0.08 * strength;
@@ -522,12 +538,18 @@ export function LoupeView({
   const [videoError, setVideoError] = useState<string | null>(null);
   const [activeTranscriptSec, setActiveTranscriptSec] = useState<number | null>(null);
 
-  // Sprint 2C: Personal Taste ("Apply My Style") + Per-Slider Locks + Touch Swipe
+  // Sprint 2C: Personal Taste ("Apply My Style") + Local Auto-Develop + Hold-to-Compare
   const [tasteProfile, setTasteProfile] = useState<TasteProfileResponse | null>(null);
   const [lockedSliders, setLockedSliders] = useState<string[]>([]);
   const [applyingStyle, setApplyingStyle] = useState(false);
   const [tasteExplanation, setTasteExplanation] = useState<string | null>(null);
   const [tasteConfidence, setTasteConfidence] = useState<number | null>(null);
+  const [autoDeveloping, setAutoDeveloping] = useState(false);
+  const [autoDevelopReason, setAutoDevelopReason] = useState<string | null>(null);
+  const [recommendedLutIds, setRecommendedLutIds] = useState<string[]>([]);
+  const [holdCompareOriginal, setHoldCompareOriginal] = useState(false);
+  const holdTimerRef = useRef<number | null>(null);
+  const holdOriginRef = useRef<{ x: number; y: number } | null>(null);
   const [tasteError, setTasteError] = useState<string | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -1335,10 +1357,39 @@ export function LoupeView({
     });
   };
 
+  // Signal worker to throttle heavy background CPU analysis while Loupe is open
+  useEffect(() => {
+    if (typeof apiClient.reportViewerActivity !== 'function') return;
+    apiClient.reportViewerActivity(true, 30).catch(() => {});
+    const id = window.setInterval(() => {
+      apiClient.reportViewerActivity(true, 30).catch(() => {});
+    }, 20_000);
+    return () => {
+      window.clearInterval(id);
+      apiClient.reportViewerActivity(false, 5).catch(() => {});
+    };
+  }, []);
+
+  // Reset local advisor hints when stepping to another asset
+  useEffect(() => {
+    setAutoDevelopReason(null);
+    setRecommendedLutIds([]);
+    setHoldCompareOriginal(false);
+  }, [summary.id]);
+
   const handleMediaPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (zoomLevel <= 1) return;
     const target = e.target as HTMLElement | null;
     if (target && target.closest('button, input, textarea, form')) return;
+    if (zoomLevel <= 1) {
+      if (showEditPanel && !isViewingRenderedExport) {
+        holdOriginRef.current = { x: e.clientX, y: e.clientY };
+        if (holdTimerRef.current !== null) window.clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = window.setTimeout(() => {
+          setHoldCompareOriginal(true);
+        }, 190);
+      }
+      return;
+    }
     e.preventDefault();
     panStartRef.current = {
       x: e.clientX,
@@ -1351,6 +1402,18 @@ export function LoupeView({
   };
 
   const handleMediaPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (holdOriginRef.current) {
+      const hdx = Math.abs(e.clientX - holdOriginRef.current.x);
+      const hdy = Math.abs(e.clientY - holdOriginRef.current.y);
+      if (hdx > 9 || hdy > 9) {
+        holdOriginRef.current = null;
+        if (holdTimerRef.current !== null) {
+          window.clearTimeout(holdTimerRef.current);
+          holdTimerRef.current = null;
+        }
+        setHoldCompareOriginal(false);
+      }
+    }
     const start = panStartRef.current;
     if (!start) return;
     const dx = e.clientX - start.x;
@@ -1362,6 +1425,12 @@ export function LoupeView({
   };
 
   const handleMediaPointerEnd = () => {
+    holdOriginRef.current = null;
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    setHoldCompareOriginal(false);
     panStartRef.current = null;
     setIsPanning(false);
   };
@@ -1556,6 +1625,40 @@ export function LoupeView({
       setTasteError(`Could not apply your style: ${String(err)}`);
     } finally {
       setApplyingStyle(false);
+    }
+  };
+
+  const handleAutoDevelopLocal = async () => {
+    if (autoDeveloping) return;
+    setAutoDeveloping(true);
+    setTasteError(null);
+    try {
+      const res = await apiClient.autoDevelopAsset(summary.id, {
+        locked_sliders: lockedSliders,
+        current_recipe: recipeDraft,
+        include_film_look: true,
+      });
+      setRecipeDraft((prev) => {
+        const merged: ParametricRecipe = {
+          ...DEFAULT_PARAMETRIC_RECIPE,
+          ...prev,
+          ...res.recipe,
+        };
+        for (const key of lockedSliders) {
+          if (key in prev) {
+            (merged as unknown as Record<string, unknown>)[key] = (
+              prev as unknown as Record<string, unknown>
+            )[key];
+          }
+        }
+        return merged;
+      });
+      setAutoDevelopReason(res.reason || 'Balanced natural');
+      setRecommendedLutIds(res.ranked_lut_ids ?? []);
+    } catch (err) {
+      setTasteError(`Could not auto-enhance locally: ${String(err)}`);
+    } finally {
+      setAutoDeveloping(false);
     }
   };
 
@@ -1852,8 +1955,9 @@ export function LoupeView({
   const isViewingRenderedExport = Boolean(
     variantSelected && activeVariant?.variant_type === 'rendered_export',
   );
+  const effectiveCompareOriginal = isParametricCompareOriginal || holdCompareOriginal;
   const stageImageStyle =
-    isViewingRenderedExport || isParametricCompareOriginal ? undefined : previewStyle;
+    isViewingRenderedExport || effectiveCompareOriginal ? undefined : previewStyle;
   const displayCandidates = useMemo(() => {
     if (!variantSelected || !activeVariant?.variant_url) {
       return imageCandidates;
@@ -3055,6 +3159,9 @@ export function LoupeView({
               </div>
             )}
 
+            {/* Live 64-bin Luminance Histogram */}
+            <LuminanceHistogram imageUrl={displayImageUrl} recipe={recipeDraft} />
+
             {/* Primary Save New Version + Stack Save / Revert Actions */}
             <div className="space-y-2">
               <button
@@ -3230,8 +3337,19 @@ export function LoupeView({
                   <div className="text-[11px] font-medium truncate">None</div>
                 </button>
 
-                {luts.map((lut) => {
+                {(recommendedLutIds.length > 0
+                  ? [...luts].sort((a, b) => {
+                      const ia = recommendedLutIds.indexOf(a.id);
+                      const ib = recommendedLutIds.indexOf(b.id);
+                      if (ia === -1 && ib === -1) return 0;
+                      if (ia === -1) return 1;
+                      if (ib === -1) return -1;
+                      return ia - ib;
+                    })
+                  : luts
+                ).map((lut) => {
                   const active = recipeDraft.lut_id === lut.id;
+                  const isTopRecommended = recommendedLutIds[0] === lut.id;
                   const swatches =
                     lut.preview_swatches && lut.preview_swatches.length > 0
                       ? lut.preview_swatches
@@ -3265,8 +3383,15 @@ export function LoupeView({
                           />
                         ))}
                       </div>
-                      <div className="text-[11px] font-medium truncate text-[var(--mm-fg)]">
-                        {lut.name}
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[11px] font-medium truncate text-[var(--mm-fg)]">
+                          {lut.name}
+                        </span>
+                        {isTopRecommended && (
+                          <span className="px-1 py-0.2 text-[9px] font-semibold uppercase rounded bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] shrink-0">
+                            Fit
+                          </span>
+                        )}
                       </div>
                     </button>
                   );
@@ -3583,16 +3708,27 @@ export function LoupeView({
                   'Learns your personal editing style locally from your saved edits.'}
               </p>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="auto-develop-local-btn"
+                  disabled={autoDeveloping || applyingStyle}
+                  onClick={() => void handleAutoDevelopLocal()}
+                  title="Zero-LLM closed-loop local exposure, white balance & film look advisor (hold photo to peek Original)"
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-bg)] text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/15 disabled:opacity-50 mm-radius"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>{autoDeveloping ? 'Analyzing…' : 'Auto Enhance'}</span>
+                </button>
                 <button
                   type="button"
                   data-testid="apply-my-style-btn"
-                  disabled={applyingStyle}
+                  disabled={applyingStyle || autoDeveloping}
                   onClick={() => void handleApplyMyStyle()}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
                 >
                   <Wand2 className="w-3.5 h-3.5" />
-                  <span>{applyingStyle ? 'Applying Style…' : 'Apply My Style'}</span>
+                  <span>{applyingStyle ? 'Applying…' : 'Apply My Style'}</span>
                 </button>
                 {lockedSliders.length > 0 && (
                   <span
@@ -3604,6 +3740,18 @@ export function LoupeView({
                   </span>
                 )}
               </div>
+
+              {autoDevelopReason && (
+                <div
+                  data-testid="auto-develop-reason"
+                  className="px-2 py-1.5 border border-[var(--mm-accent)]/40 bg-[var(--mm-bg)]/80 text-[11px] text-[var(--mm-fg)] rounded flex items-center justify-between gap-2"
+                >
+                  <span className="text-[var(--mm-accent)] font-medium">
+                    Auto Enhance: {autoDevelopReason}
+                  </span>
+                  <span className="text-[10px] text-[var(--mm-fg-muted)]">Hold photo for Original</span>
+                </div>
+              )}
 
               {tasteExplanation && (
                 <div

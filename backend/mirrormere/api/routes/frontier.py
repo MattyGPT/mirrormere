@@ -14,6 +14,8 @@ from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import briefing_taste as briefing_q
 from mirrormere.models import (
+    AutoDevelopRequest,
+    AutoDevelopResponse,
     DarkroomBriefingResponse,
     FaceDetectionOut,
     StaticGalleryExportRequest,
@@ -109,6 +111,41 @@ async def predict_asset_taste_endpoint(
             asset_id,
             locked_sliders=req.locked_sliders,
             current_recipe=req.current_recipe,
+        )
+    except (ValueError, KeyError) as exc:
+        _raise_for_value_error(exc)
+        raise  # pragma: no cover
+
+
+@router.post("/api/assets/{asset_id}/auto-develop", response_model=AutoDevelopResponse)
+async def auto_develop_asset_endpoint(
+    request: Request,
+    asset_id: int,
+    body: AutoDevelopRequest | None = None,
+) -> AutoDevelopResponse:
+    """Compute a zero-LLM, closed-loop verified Auto-Develop recipe & ranked film looks."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    _require_asset(db, asset_id)
+
+    req = body if body is not None else AutoDevelopRequest()
+    try:
+        from mirrormere.worker.handlers.auto_advisor import suggest_local_auto_develop
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Local Auto-Develop advisor is unavailable",
+        ) from exc
+
+    try:
+        return await asyncio.to_thread(
+            suggest_local_auto_develop,
+            db,
+            config,
+            asset_id,
+            locked_sliders=req.locked_sliders,
+            current_recipe=req.current_recipe,
+            include_film_look=req.include_film_look,
         )
     except (ValueError, KeyError) as exc:
         _raise_for_value_error(exc)

@@ -293,7 +293,9 @@ def _build_tone_color_params(recipe: ParametricRecipe) -> _ToneColorParams:
     span = np.float32(max(0.15, float(white_pt - black_pt)))
 
     has_contrast = abs(recipe.contrast) > 1e-3
-    c_factor = np.float32(max(0.2, min(2.2, 1.0 + float(recipe.contrast) / 100.0)))
+    # Midtone cubic contrast coefficient: positive contrast stays smooth without clipping endpoints.
+    c_raw = max(-1.0, min(1.0, float(recipe.contrast) / 100.0))
+    c_factor = np.float32(c_raw * (0.48 if c_raw > 0.0 else 0.88))
 
     has_vibrance = abs(recipe.vibrance) > 1e-3
     v_amt = np.float32(float(recipe.vibrance) / 100.0)
@@ -429,9 +431,20 @@ def _apply_tone_color_strip(
     work = np.empty((sh, w, 3), dtype=np.float32)
     np.multiply(src_u8, np.float32(1.0 / 255.0), out=work, casting="unsafe")
 
-    # 1. Exposure (EV stops)
+    # 1. Exposure (EV stops) with smooth highlight shoulder rolloff above 0.62 when lifting EV
     if params.has_exposure:
         work *= params.exp_gain
+        if float(params.exp_gain) > 1.0:
+            knee = np.float32(0.62)
+            headroom = np.float32(0.38)
+            gain_minus_knee = np.float32(max(float(params.exp_gain) - 0.62, 1e-5))
+            gain_minus_one = np.float32(float(params.exp_gain) - 1.0)
+            above = work > knee
+            if np.any(above):
+                excess = np.maximum(work - knee, zero)
+                u = excess / gain_minus_knee
+                rolled = knee + excess / (one + (gain_minus_one * u) / headroom)
+                work = np.where(above, rolled, work)
         np.clip(work, zero, one, out=work)
 
     # 2. White Balance (temperature_k / temp_shift) & Tint
@@ -445,15 +458,15 @@ def _apply_tone_color_strip(
     tmp1: np.ndarray | None = None
     tmp2: np.ndarray | None = None
 
-    # 3. Highlights & Shadows recovery/lift
+    # 3. Highlights & Shadows recovery/lift (BT.709 sRGB luminance)
     if params.has_highlights or params.has_shadows:
         luma = np.empty((sh, w), dtype=np.float32)
         tmp1 = np.empty((sh, w), dtype=np.float32)
         tmp2 = np.empty((sh, w), dtype=np.float32)
-        np.multiply(work[..., 0], np.float32(0.299), out=luma)
-        np.multiply(work[..., 1], np.float32(0.587), out=tmp1)
+        np.multiply(work[..., 0], np.float32(0.2126), out=luma)
+        np.multiply(work[..., 1], np.float32(0.7152), out=tmp1)
         luma += tmp1
-        np.multiply(work[..., 2], np.float32(0.114), out=tmp1)
+        np.multiply(work[..., 2], np.float32(0.0722), out=tmp1)
         luma += tmp1
 
         if params.has_highlights:
@@ -497,15 +510,16 @@ def _apply_tone_color_strip(
         work /= params.span
         np.clip(work, zero, one, out=work)
 
-    # 5. Contrast
+    # 5. Midtone-anchored Contrast: x + c * 4 * x * (1 - x) * (x - 0.5)
+    # Varies midtone slope without crushing blacks (0) or clipping highlights (1).
     if params.has_contrast:
         half = np.float32(0.5)
-        work -= half
-        work *= params.c_factor
-        work += half
+        four_c = np.float32(4.0 * float(params.c_factor))
+        delta_c = work * (one - work) * (work - half) * four_c
+        work += delta_c
         np.clip(work, zero, one, out=work)
 
-    # 6. Vibrance & Saturation
+    # 6. Vibrance & Saturation (BT.709 luminance + unit-gamut saturation clamping)
     if params.has_vibrance:
         if luma is None:
             luma = np.empty((sh, w), dtype=np.float32)
@@ -516,17 +530,28 @@ def _apply_tone_color_strip(
         np.maximum(tmp1, work[..., 2], out=tmp1)
         np.minimum(work[..., 0], work[..., 1], out=tmp2)
         np.minimum(tmp2, work[..., 2], out=tmp2)
+        c_max = tmp1.copy()
+        c_min = tmp2.copy()
         tmp1 -= tmp2  # sat = c_max - c_min
         np.clip(tmp1, zero, one, out=tmp1)
         np.subtract(one, tmp1, out=tmp1)
         tmp1 *= params.v_amt
         tmp1 += one  # boost in tmp1
 
-        np.multiply(work[..., 0], np.float32(0.299), out=luma)
-        np.multiply(work[..., 1], np.float32(0.587), out=tmp2)
+        np.multiply(work[..., 0], np.float32(0.2126), out=luma)
+        np.multiply(work[..., 1], np.float32(0.7152), out=tmp2)
         luma += tmp2
-        np.multiply(work[..., 2], np.float32(0.114), out=tmp2)
+        np.multiply(work[..., 2], np.float32(0.0722), out=tmp2)
         luma += tmp2
+
+        # Gamut-safe clamp on vibrance boost so channels stay inside [0, 1] without hue twist
+        if float(params.v_amt) > 0.0:
+            hi_diff = c_max - luma
+            lo_diff = luma - c_min
+            hi_cap = np.where(hi_diff > np.float32(1e-5), (one - luma) / np.maximum(hi_diff, np.float32(1e-5)), tmp1)
+            lo_cap = np.where(lo_diff > np.float32(1e-5), luma / np.maximum(lo_diff, np.float32(1e-5)), tmp1)
+            np.minimum(tmp1, np.minimum(hi_cap, lo_cap), out=tmp1)
+            np.maximum(tmp1, one, out=tmp1)
 
         luma3 = luma[..., None]
         work -= luma3
@@ -539,16 +564,31 @@ def _apply_tone_color_strip(
             luma = np.empty((sh, w), dtype=np.float32)
             tmp1 = np.empty((sh, w), dtype=np.float32)
         assert tmp1 is not None
-        np.multiply(work[..., 0], np.float32(0.299), out=luma)
-        np.multiply(work[..., 1], np.float32(0.587), out=tmp1)
+        np.multiply(work[..., 0], np.float32(0.2126), out=luma)
+        np.multiply(work[..., 1], np.float32(0.7152), out=tmp1)
         luma += tmp1
-        np.multiply(work[..., 2], np.float32(0.114), out=tmp1)
+        np.multiply(work[..., 2], np.float32(0.0722), out=tmp1)
         luma += tmp1
 
         luma3 = luma[..., None]
-        work -= luma3
-        work *= params.s_factor
-        work += luma3
+        if float(params.s_factor) > 1.0:
+            # Clamp per-pixel saturation gain as a unit to keep saturated colors in gamut without hue shift
+            c_max = np.maximum(np.maximum(work[..., 0], work[..., 1]), work[..., 2])
+            c_min = np.minimum(np.minimum(work[..., 0], work[..., 1]), work[..., 2])
+            sat_map = np.full((sh, w), params.s_factor, dtype=np.float32)
+            hi_diff = c_max - luma
+            lo_diff = luma - c_min
+            hi_cap = np.where(hi_diff > np.float32(1e-5), (one - luma) / np.maximum(hi_diff, np.float32(1e-5)), sat_map)
+            lo_cap = np.where(lo_diff > np.float32(1e-5), luma / np.maximum(lo_diff, np.float32(1e-5)), sat_map)
+            np.minimum(sat_map, np.minimum(hi_cap, lo_cap), out=sat_map)
+            np.maximum(sat_map, one, out=sat_map)
+            work -= luma3
+            work *= sat_map[..., None]
+            work += luma3
+        else:
+            work -= luma3
+            work *= params.s_factor
+            work += luma3
         np.clip(work, zero, one, out=work)
 
     work *= np.float32(255.0)
@@ -1026,6 +1066,57 @@ def _invalidate_cached_proxies_on_disk(
                 path.unlink()
 
 
+_AUX_HDR_DEPTH_MARKERS: tuple[tuple[bytes, str], ...] = (
+    (b"hdrgm:", "HDR gain map"),
+    (b"http://ns.adobe.com/hdr-gain-map/", "HDR gain map"),
+    (b"GainMap", "HDR gain map"),
+    (b"ISOGainMap", "ISO HDR gain map"),
+    (b"GDepth:", "embedded depth map"),
+    (b"http://ns.google.com/photos/1.0/depthmap/", "embedded depth map"),
+    (b"PortraitEffectsMatte", "portrait matte data"),
+    (b"MPF\x00", "multi-picture auxiliary image (HDR gain map / depth)"),
+)
+
+
+def inspect_in_place_replace_safety(orig_path: Path) -> str | None:
+    """Return a human-readable block reason if replacing `orig_path` in-place would strip auxiliary data.
+
+    Protects multi-frame/animated rasters, >8-bit bit depth, alpha channels on non-PNG formats,
+    and embedded HDR gain maps / depth maps / portrait mattes (Android Ultra HDR, Apple Gain Map).
+    """
+    ext_lower = orig_path.suffix.lower()
+    try:
+        open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(orig_path, open_flags)
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                head = fh.read(128 * 1024)
+                fh.seek(0)
+                with Image.open(fh) as im:
+                    n_frames = int(getattr(im, "n_frames", 1) or 1)
+                    if n_frames > 1:
+                        return "multi-frame or animated image"
+                    if im.mode in ("I;16", "I;16B", "I;16L", "I", "F", "RGB;16", "RGBA;16"):
+                        return "high bit-depth (>8-bit) pixel data"
+                    if "A" in im.getbands() and ext_lower != ".png":
+                        return "transparency / alpha channel"
+                    icc = im.info.get("icc_profile") or b""
+                    if isinstance(icc, (bytes, bytearray)) and any(
+                        tok in icc for tok in (b"2100", b"PQ", b"HLG")
+                    ):
+                        return "HDR color transfer profile"
+        finally:
+            os.close(fd)
+    except Exception as exc:
+        logger.debug("Auxiliary safety inspection skipped for %s: %s", orig_path.name, exc)
+        return None
+
+    for marker, reason in _AUX_HDR_DEPTH_MARKERS:
+        if marker in head:
+            return reason
+    return None
+
+
 def render_and_save_version(
     db: Database,
     config: BootstrapConfig,
@@ -1088,6 +1179,13 @@ def render_and_save_version(
         if not os.access(orig_path.parent, os.W_OK) or not os.access(orig_path, os.W_OK):
             raise PermissionError(
                 f"Original file or folder is read-only ({orig_path}); choose 'Create new file next to original' or 'Save inside Mirrormere'."
+            )
+        aux_block_reason = inspect_in_place_replace_safety(orig_path)
+        if aux_block_reason is not None:
+            raise ValueError(
+                f"Cannot replace original file '{orig_path.name}' in-place because it contains "
+                f"{aux_block_reason} that 8-bit sRGB export would discard. "
+                "Use 'Create new file next to original' instead."
             )
         # Always match output format strictly to the original file extension
         effective_format = _REPLACEABLE_EXT_FORMAT[orig_ext_lower]

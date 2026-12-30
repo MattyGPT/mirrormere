@@ -194,6 +194,9 @@ export function DarkroomBriefingPanel({
                     {briefing.pending_duplicate_groups > 0
                       ? `${briefing.pending_duplicate_groups} group${briefing.pending_duplicate_groups === 1 ? '' : 's'} ready for quick review`
                       : 'No pending duplicate groups'}
+                    {typeof briefing.cleanup_candidate_count === 'number' &&
+                      briefing.cleanup_candidate_count > 0 &&
+                      ` · ${briefing.cleanup_candidate_count} Clean Up`}
                   </p>
                 </button>
 

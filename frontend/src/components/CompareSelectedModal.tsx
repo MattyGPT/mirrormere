@@ -9,6 +9,8 @@ import {
   ExternalLink,
   Flag,
   Maximize2,
+  Minus,
+  Plus,
   Sparkles,
   Star,
   Trash2,
@@ -66,6 +68,13 @@ function gridClassForCount(count: number): string {
   return 'grid-cols-2 lg:grid-cols-3';
 }
 
+function formatByteLabel(bytes: number | null | undefined, exact: boolean): string | null {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) return null;
+  if (exact || bytes < 1000) return `${bytes.toLocaleString()} bytes`;
+  if (bytes < 1_000_000) return `${(bytes / 1000).toFixed(1)} KB`;
+  return `${(bytes / 1_000_000).toFixed(2)} MB`;
+}
+
 export function CompareSelectedModal({
   isOpen,
   assets,
@@ -80,6 +89,19 @@ export function CompareSelectedModal({
   onSynthesizeBestTake,
 }: CompareSelectedModalProps) {
   const [zoomMode, setZoomMode] = useState<ZoomMode>('fit');
+  const [zoomScale, setZoomScale] = useState<number>(1);
+  const [zoomCenter, setZoomCenter] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
+  const [anchorBestMode, setAnchorBestMode] = useState<boolean>(false);
+  const [alternateIndex, setAlternateIndex] = useState<number>(0);
+  const [exactBytes, setExactBytes] = useState<boolean>(false);
+  const [isDraggingPan, setIsDraggingPan] = useState<boolean>(false);
+  const dragPanRef = useRef<{
+    startX: number;
+    startY: number;
+    originCenter: { x: number; y: number };
+    width: number;
+    height: number;
+  } | null>(null);
   const [fallbackImgIds, setFallbackImgIds] = useState<Set<number>>(() => new Set());
   const [localFlags, setLocalFlags] = useState<Record<number, AssetFlag>>({});
   const [localTrashedIds, setLocalTrashedIds] = useState<Set<number>>(() => new Set());
@@ -96,6 +118,13 @@ export function CompareSelectedModal({
   useEffect(() => {
     if (!isOpen) return;
     setZoomMode('fit');
+    setZoomScale(1);
+    setZoomCenter({ x: 0.5, y: 0.5 });
+    setAnchorBestMode(false);
+    setAlternateIndex(0);
+    setExactBytes(false);
+    setIsDraggingPan(false);
+    dragPanRef.current = null;
     setFallbackImgIds(new Set());
     setLocalFlags({});
     setLocalTrashedIds(new Set());
@@ -104,19 +133,19 @@ export function CompareSelectedModal({
     setActionError(null);
   }, [isOpen, assetIdsKey]);
 
-  // Close on Escape
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, onClose]);
+  const applyNormalizedZoom = useCallback((nextScale: number, nextCenter?: { x: number; y: number }) => {
+    const clamped = Math.max(1, Math.min(8, Number(nextScale.toFixed(2))));
+    setZoomScale(clamped);
+    setZoomMode(clamped > 1.01 ? '100%' : 'fit');
+    if (clamped <= 1.01) {
+      setZoomCenter({ x: 0.5, y: 0.5 });
+    } else if (nextCenter) {
+      setZoomCenter({
+        x: Math.max(0, Math.min(1, nextCenter.x)),
+        y: Math.max(0, Math.min(1, nextCenter.y)),
+      });
+    }
+  }, []);
 
   // Center scroll position when switching into 100% zoom so detail inspection starts cleanly
   useEffect(() => {
@@ -163,6 +192,50 @@ export function CompareSelectedModal({
     if (scores.length > 1 && max === min) return null;
     return max;
   }, [assets]);
+
+  const anchoredBestAsset = useMemo(() => {
+    if (assets.length === 0) return null;
+    if (sharpestScore !== null) {
+      const sharpest = assets.find((a) => a.sharpness_score === sharpestScore);
+      if (sharpest) return sharpest;
+    }
+    return assets[0] ?? null;
+  }, [assets, sharpestScore]);
+
+  const alternateAssets = useMemo(() => {
+    if (!anchoredBestAsset) return [];
+    return assets.filter((a) => a.id !== anchoredBestAsset.id);
+  }, [assets, anchoredBestAsset]);
+
+  const visibleAssets = useMemo(() => {
+    if (!anchorBestMode || !anchoredBestAsset || alternateAssets.length === 0) {
+      return assets;
+    }
+    const safeIdx = Math.max(0, Math.min(alternateIndex, alternateAssets.length - 1));
+    return [anchoredBestAsset, alternateAssets[safeIdx]!];
+  }, [anchorBestMode, anchoredBestAsset, alternateAssets, alternateIndex, assets]);
+
+  // Close on Escape; step alternates with ArrowLeft/ArrowRight in Anchor Best mode
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      } else if (anchorBestMode && alternateAssets.length > 1) {
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          setAlternateIndex((i) => (i + 1) % alternateAssets.length);
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          setAlternateIndex((i) => (i - 1 + alternateAssets.length) % alternateAssets.length);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose, anchorBestMode, alternateAssets.length]);
 
   const allAssetIds = useMemo(() => assets.map((a) => a.id), [assets]);
 
@@ -254,6 +327,54 @@ export function CompareSelectedModal({
     }
   };
 
+  const handlePanePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (zoomScale <= 1.01) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    e.preventDefault();
+    dragPanRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      originCenter: zoomCenter,
+      width: Math.max(1, rect.width),
+      height: Math.max(1, rect.height),
+    };
+    setIsDraggingPan(true);
+  };
+
+  const handlePanePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragPanRef.current;
+    if (!drag) return;
+    const dx = (e.clientX - drag.startX) / (drag.width * zoomScale);
+    const dy = (e.clientY - drag.startY) / (drag.height * zoomScale);
+    setZoomCenter({
+      x: Math.max(0, Math.min(1, drag.originCenter.x - dx)),
+      y: Math.max(0, Math.min(1, drag.originCenter.y - dy)),
+    });
+  };
+
+  const handlePanePointerEnd = () => {
+    dragPanRef.current = null;
+    setIsDraggingPan(false);
+  };
+
+  const handlePaneWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY === 0) return;
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.25 : 0.8;
+    applyNormalizedZoom(zoomScale * factor <= 1.04 ? 1 : zoomScale * factor);
+  };
+
+  const handlePaneDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (zoomScale > 1.01) {
+      applyNormalizedZoom(1);
+    } else {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+      const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
+      applyNormalizedZoom(2.5, { x: relX, y: relY });
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-xs p-3 sm:p-5"
@@ -292,7 +413,26 @@ export function CompareSelectedModal({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Synchronized Fit / 100% Zoom Toggle */}
+            {/* Anchor Best vs Multi-Grid Toggle */}
+            {assets.length >= 3 && (
+              <button
+                type="button"
+                data-testid="compare-anchor-best-btn"
+                aria-pressed={anchorBestMode}
+                onClick={() => setAnchorBestMode((v) => !v)}
+                title="Pin the sharpest shot on the left and step through alternates on the right"
+                className={`inline-flex items-center gap-1 h-7 px-2.5 text-[11px] font-medium border mm-radius transition-colors ${
+                  anchorBestMode
+                    ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
+                    : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                }`}
+              >
+                <Award className="w-3 h-3" />
+                <span>Anchor Best</span>
+              </button>
+            )}
+
+            {/* Synchronized Normalized Fit / 100%+ Zoom Control (1x–8x) */}
             <div
               role="group"
               aria-label="Synchronized preview zoom"
@@ -303,7 +443,7 @@ export function CompareSelectedModal({
                 type="button"
                 data-testid="compare-zoom-fit-btn"
                 aria-pressed={zoomMode === 'fit'}
-                onClick={() => setZoomMode('fit')}
+                onClick={() => applyNormalizedZoom(1)}
                 className={`inline-flex items-center gap-1 px-2.5 h-full text-[11px] font-medium transition-colors ${
                   zoomMode === 'fit'
                     ? 'bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
@@ -318,7 +458,7 @@ export function CompareSelectedModal({
                 type="button"
                 data-testid="compare-zoom-100-btn"
                 aria-pressed={zoomMode === '100%'}
-                onClick={() => setZoomMode('100%')}
+                onClick={() => applyNormalizedZoom(zoomScale > 1.01 ? zoomScale : 2.2)}
                 className={`inline-flex items-center gap-1 px-2.5 h-full text-[11px] font-medium transition-colors ${
                   zoomMode === '100%'
                     ? 'bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
@@ -326,7 +466,26 @@ export function CompareSelectedModal({
                 }`}
               >
                 <ZoomIn className="w-3 h-3" />
-                <span>100% Zoom</span>
+                <span>{zoomScale > 1.01 ? `${zoomScale.toFixed(1)}×` : '100% Zoom'}</span>
+              </button>
+              <span className="w-px h-4 bg-[var(--mm-border)]" aria-hidden="true" />
+              <button
+                type="button"
+                aria-label="Zoom out comparison"
+                disabled={zoomScale <= 1.01}
+                onClick={() => applyNormalizedZoom(zoomScale / 1.4 <= 1.05 ? 1 : zoomScale / 1.4)}
+                className="px-1.5 h-full text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] disabled:opacity-35"
+              >
+                <Minus className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                aria-label="Zoom in comparison"
+                disabled={zoomScale >= 8}
+                onClick={() => applyNormalizedZoom(zoomScale * 1.4)}
+                className="px-1.5 h-full text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] disabled:opacity-35"
+              >
+                <Plus className="w-3 h-3" />
               </button>
             </div>
 
@@ -407,13 +566,14 @@ export function CompareSelectedModal({
         )}
 
         {/* Side-by-Side Comparison Grid */}
-        <div className="flex-1 overflow-y-auto p-4">
+        <div className="flex-1 overflow-y-auto p-4 space-y-3">
           <div
             data-testid="compare-grid"
             data-zoom-mode={zoomMode}
-            className={`grid gap-3.5 ${gridClassForCount(assets.length)}`}
+            data-zoom-scale={zoomScale}
+            className={`grid gap-3.5 ${gridClassForCount(visibleAssets.length)}`}
           >
-            {assets.map((asset) => {
+            {visibleAssets.map((asset) => {
               const isSharpest =
                 sharpestScore !== null &&
                 typeof asset.sharpness_score === 'number' &&
@@ -422,9 +582,14 @@ export function CompareSelectedModal({
               const isTrashed = mode === 'inbox' && isAssetTrashed(asset.id);
               const isRejected = effectiveFlag === 'reject';
               const captureTime = formatCaptureTime(asset.captured_at);
+              const byteLabel = formatByteLabel(asset.byte_size ?? asset.file_size, exactBytes);
               const imgSrc = fallbackImgIds.has(asset.id)
                 ? fallbackUrl(asset)
                 : highResUrl(asset);
+              const normalizedTransform =
+                zoomScale > 1.01
+                  ? `scale(${zoomScale}) translate(${((0.5 - zoomCenter.x) * 100).toFixed(2)}%, ${((0.5 - zoomCenter.y) * 100).toFixed(2)}%)`
+                  : undefined;
 
               const cardBorderClass = isTrashed || isRejected
                 ? 'border-[var(--mm-danger)]/70 ring-1 ring-[var(--mm-danger)]/35'
@@ -451,19 +616,33 @@ export function CompareSelectedModal({
                         }
                       }}
                       onScroll={() => handleSyncedScroll(asset.id)}
+                      onWheel={handlePaneWheel}
+                      onDoubleClick={handlePaneDoubleClick}
+                      onPointerDown={handlePanePointerDown}
+                      onPointerMove={handlePanePointerMove}
+                      onPointerUp={handlePanePointerEnd}
+                      onPointerCancel={handlePanePointerEnd}
                       data-testid={`compare-viewport-${asset.id}`}
                       data-zoom-mode={zoomMode}
-                      className={`w-full aspect-[4/3] ${
+                      className={`w-full aspect-[4/3] overflow-hidden flex items-center justify-center ${
                         zoomMode === '100%'
-                          ? 'overflow-auto cursor-grab'
-                          : 'overflow-hidden flex items-center justify-center'
+                          ? isDraggingPan
+                            ? 'cursor-grabbing'
+                            : 'cursor-grab'
+                          : 'cursor-zoom-in'
                       }`}
                     >
                       <img
                         src={imgSrc}
                         alt={asset.filename}
+                        draggable={false}
                         data-testid={`compare-img-${asset.id}`}
                         data-zoom-mode={zoomMode}
+                        style={{
+                          transform: normalizedTransform,
+                          transformOrigin: 'center center',
+                          transition: isDraggingPan ? 'none' : 'transform 120ms ease-out',
+                        }}
                         onError={() => {
                           setFallbackImgIds((prev) => {
                             if (prev.has(asset.id)) return prev;
@@ -472,11 +651,9 @@ export function CompareSelectedModal({
                             return next;
                           });
                         }}
-                        className={`select-none transition-opacity ${
-                          zoomMode === '100%'
-                            ? 'max-w-none w-[220%] h-auto block'
-                            : 'w-full h-full object-contain'
-                        } ${isTrashed || isRejected ? 'opacity-45 grayscale' : 'opacity-100'}`}
+                        className={`select-none w-full h-full object-contain transition-opacity ${
+                          isTrashed || isRejected ? 'opacity-45 grayscale' : 'opacity-100'
+                        }`}
                       />
                     </div>
 
@@ -581,6 +758,17 @@ export function CompareSelectedModal({
                             {asset.width}×{asset.height}
                           </span>
                         )}
+                        {byteLabel && (
+                          <button
+                            type="button"
+                            data-testid={`compare-filesize-${asset.id}`}
+                            onClick={() => setExactBytes((v) => !v)}
+                            title="Click to toggle exact byte count"
+                            className="px-1.5 py-0.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] rounded transition-colors cursor-pointer"
+                          >
+                            {byteLabel}
+                          </button>
+                        )}
                         {captureTime && (
                           <span
                             data-testid={`compare-time-${asset.id}`}
@@ -679,6 +867,40 @@ export function CompareSelectedModal({
               );
             })}
           </div>
+
+          {/* Alternate Filmstrip when in Anchor Best 2-pane mode */}
+          {anchorBestMode && alternateAssets.length > 1 && (
+            <div
+              data-testid="compare-anchor-filmstrip"
+              className="flex items-center justify-center gap-2 pt-1 overflow-x-auto"
+            >
+              <span className="text-[10px] uppercase tracking-wider text-[var(--mm-fg-muted)] mr-1">
+                Alternates ({alternateIndex + 1}/{alternateAssets.length}):
+              </span>
+              {alternateAssets.map((alt, idx) => {
+                const isActive = idx === alternateIndex;
+                return (
+                  <button
+                    key={alt.id}
+                    type="button"
+                    onClick={() => setAlternateIndex(idx)}
+                    className={`w-14 h-10 overflow-hidden mm-radius border transition-all shrink-0 ${
+                      isActive
+                        ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)]/60'
+                        : 'border-[var(--mm-border)] opacity-70 hover:opacity-100'
+                    }`}
+                    title={alt.filename}
+                  >
+                    <img
+                      src={fallbackUrl(alt)}
+                      alt={alt.filename}
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
     </div>

@@ -17,6 +17,9 @@ vi.mock('../../api/sharing', async () => {
     createShareLink: vi.fn(),
     listShareLinks: vi.fn(),
     revokeShareLink: vi.fn(),
+    getShareEdgeStatus: vi.fn(),
+    syncShareLinkEdge: vi.fn(),
+    getShareLinkFavorites: vi.fn(),
     listShareDestinations: vi.fn(),
     createShareDestination: vi.fn(),
     deleteShareDestination: vi.fn(),
@@ -31,6 +34,9 @@ const mockedReveal = vi.mocked(sharingApiModule.revealInFileManager);
 const mockedCreateLink = vi.mocked(sharingApiModule.createShareLink);
 const mockedListLinks = vi.mocked(sharingApiModule.listShareLinks);
 const mockedRevokeLink = vi.mocked(sharingApiModule.revokeShareLink);
+const mockedEdgeStatus = vi.mocked(sharingApiModule.getShareEdgeStatus);
+const mockedSyncEdge = vi.mocked(sharingApiModule.syncShareLinkEdge);
+const mockedLinkFavorites = vi.mocked(sharingApiModule.getShareLinkFavorites);
 const mockedListDestinations = vi.mocked(sharingApiModule.listShareDestinations);
 const mockedCreateDestination = vi.mocked(sharingApiModule.createShareDestination);
 const mockedDeleteDestination = vi.mocked(sharingApiModule.deleteShareDestination);
@@ -135,6 +141,32 @@ describe('ShareModal & SharedLinksView (Sharing Suite)', () => {
       ...SAMPLE_ACTIVE_LINK,
       status: 'revoked',
       revoked_at: '2026-12-23T18:00:00Z',
+    });
+    mockedEdgeStatus.mockResolvedValue({
+      public_origin: 'https://mirrormere.app',
+      oci_configured: true,
+      oci_host: 'ubuntu@100.68.150.123',
+      oci_shares_dir: '/opt/mirrormere-edge/shares',
+    });
+    mockedSyncEdge.mockResolvedValue({
+      ...SAMPLE_ACTIVE_LINK,
+      favorite_count: 2,
+      edge_status: 'synced',
+      provider: 'oci_edge',
+    });
+    mockedLinkFavorites.mockResolvedValue({
+      link_id: 11,
+      total_favorites: 2,
+      items: [
+        {
+          asset_id: 401,
+          filename: 'IMG_401.jpg',
+          stem: 'IMG_401',
+          captured_at_utc: '2026-11-14T16:00:00Z',
+          count: 2,
+          visitors: ['Mom', 'Dad'],
+        },
+      ],
     });
     mockedListDestinations.mockResolvedValue({
       destinations: [SAMPLE_DEST],
@@ -571,5 +603,98 @@ describe('ShareModal & SharedLinksView (Sharing Suite)', () => {
     // Back button works
     fireEvent.click(screen.getByTestId('shared-links-back-btn'));
     expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it('creates an OCI Edge Public Share Gallery with theme, custom slug, description, and cover photo', async () => {
+    mockedCreateLink.mockResolvedValueOnce({
+      ...SAMPLE_ACTIVE_LINK,
+      slug: 'demich-visit-nov-14',
+      theme: 'paper',
+      edge_status: 'synced',
+      share_url: 'https://mirrormere.app/s/demich-visit-nov-14',
+    });
+
+    render(
+      <ShareModal
+        isOpen={true}
+        assetIds={[401, 402]}
+        defaultTitle="Demich Visit - Nov 14"
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('share-tab-link'));
+    expect(await screen.findByTestId('share-oci-edge-pill')).toHaveTextContent('OCI Edge');
+
+    // Select Editorial Paper theme, custom slug, album note, and second thumbnail as cover
+    fireEvent.click(screen.getByTestId('link-theme-paper'));
+    fireEvent.change(screen.getByTestId('link-slug-input'), {
+      target: { value: 'demich-visit-nov-14' },
+    });
+    fireEvent.change(screen.getByTestId('link-description-input'), {
+      target: { value: 'Heart your favorites!' },
+    });
+    const strip = screen.getByTestId('share-thumbnail-strip');
+    const coverButtons = within(strip).getAllByRole('button');
+    fireEvent.click(coverButtons[1]!);
+
+    fireEvent.click(screen.getByTestId('create-share-link-btn'));
+
+    await waitFor(() => {
+      expect(mockedCreateLink).toHaveBeenCalledWith({
+        title: 'Demich Visit - Nov 14',
+        asset_ids: [401, 402],
+        strip_metadata: true,
+        bake_edits: true,
+        size_preset: '2k',
+        allow_download: true,
+        password: null,
+        expires_in_hours: 168,
+        slug: 'demich-visit-nov-14',
+        description: 'Heart your favorites!',
+        theme: 'paper',
+        cover_asset_id: 402,
+      });
+    });
+
+    expect(await screen.findByTestId('created-link-edge-badge')).toHaveTextContent(
+      'Synced to OCI Edge',
+    );
+    expect(screen.getByTestId('created-link-url-input')).toHaveValue(
+      'https://mirrormere.app/s/demich-visit-nov-14',
+    );
+  });
+
+  it('syncs a shared link to OCI Edge and expands Guest Favorite Picks in SharedLinksView', async () => {
+    mockedListLinks.mockResolvedValueOnce({
+      links: [
+        {
+          ...SAMPLE_ACTIVE_LINK,
+          slug: 'kyoto-highlights',
+          favorite_count: 2,
+          edge_status: 'bundled',
+        },
+      ],
+    });
+
+    render(<SharedLinksView />);
+
+    await screen.findByTestId('shared-link-card-11');
+
+    // Sync to OCI Edge
+    fireEvent.click(screen.getByTestId('shared-link-sync-11'));
+    await waitFor(() => {
+      expect(mockedSyncEdge).toHaveBeenCalledWith(11);
+    });
+    expect(await screen.findByTestId('shared-link-edge-11')).toHaveTextContent('OCI Edge');
+
+    // Expand guest favorites drawer
+    fireEvent.click(screen.getByTestId('shared-link-favs-btn-11'));
+    await waitFor(() => {
+      expect(mockedLinkFavorites).toHaveBeenCalledWith(11);
+    });
+    const drawer = await screen.findByTestId('shared-link-favs-drawer-11');
+    expect(drawer).toHaveTextContent('IMG_401.jpg');
+    expect(drawer).toHaveTextContent('Mom, Dad');
   });
 });

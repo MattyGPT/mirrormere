@@ -1,9 +1,19 @@
-# Mirrormere Hybrid Edge Proxy — routes to Home PC over Tailscale when awake,
-# and automatically fails over to OCI Read-Only Standby Replica when home is asleep.
+# Mirrormere Hybrid Edge Proxy:
+#   - Private app/API/uploads: routes to Homelab/Home PC over Tailscale (primary),
+#     with automatic failover to OCI Read-Only Standby Replica.
+#   - Public Share Galleries (/s/*): served DIRECTLY from OCI local pre-rendered bundles
+#     (zero Tailscale hop, Cloudflare CDN edge caching), falling back to Homelab if unpushed.
+#     Interactive guest favorites & view beacons route to Homelab primary.
 
 upstream mirrormere_hybrid {
     server ${HOME_TAILSCALE_IP}:8742 max_fails=2 fail_timeout=15s;
     server mirrormere-standby:8742 backup;
+    keepalive 16;
+}
+
+upstream mirrormere_share_edge {
+    server mirrormere-standby:8742 max_fails=2 fail_timeout=10s;
+    server ${HOME_TAILSCALE_IP}:8742 backup;
     keepalive 16;
 }
 
@@ -50,7 +60,38 @@ server {
         proxy_read_timeout 300s;
     }
 
-    # All API, Media, Public Share (/s/*), and SPA requests
+    # Public Share interactive mutations (guest favorites & view beacons -> Homelab SQLite)
+    location ~ ^/s/[^/]+/(favorites|beacon)$ {
+        proxy_pass http://mirrormere_hybrid;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Mirrormere-Edge "1";
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 30s;
+        proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;
+    }
+
+    # Public Share Galleries (/s/*) — served DIRECTLY from OCI local /shares bundles
+    # Revoked/expired return 410 Gone immediately; unpushed links (404) fail over to Homelab.
+    location /s/ {
+        proxy_pass http://mirrormere_share_edge;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Mirrormere-Edge "1";
+        proxy_buffering off;
+        proxy_connect_timeout 2s;
+        proxy_send_timeout 120s;
+        proxy_read_timeout 120s;
+        proxy_next_upstream error timeout invalid_header http_404 http_502 http_503 http_504;
+    }
+
+    # All API, Media, and SPA requests
     location / {
         proxy_pass http://mirrormere_hybrid;
         proxy_http_version 1.1;

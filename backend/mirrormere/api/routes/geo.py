@@ -255,7 +255,12 @@ class DateSuggestionsResponse(BaseModel):
 
 class UpdateCaptureDateRequest(BaseModel):
     asset_ids: list[int] = Field(min_length=1, max_length=500)
-    captured_at: str = Field(min_length=10, max_length=64)
+    captured_at: str | None = Field(default=None, min_length=4, max_length=64)
+    mode: Literal["set", "shift"] = "set"
+    shift_amount: int = 0
+    shift_unit: Literal["years", "months", "days", "hours", "minutes"] = "hours"
+    preserve_time: bool = False
+    precision: Literal["year", "month", "day", "time"] = "time"
     write_exif: bool = True
     raw_mode: Literal["sidecar_xmp", "in_place"] = "sidecar_xmp"
     sync_file_mtime: bool = True
@@ -716,6 +721,11 @@ async def geo_update_date_endpoint(
             db,
             asset_ids=payload.asset_ids,
             captured_at=payload.captured_at,
+            mode=payload.mode,
+            shift_amount=payload.shift_amount,
+            shift_unit=payload.shift_unit,
+            preserve_time=payload.preserve_time,
+            precision=payload.precision,
             write_exif=payload.write_exif,
             raw_mode=payload.raw_mode,
             sync_file_mtime=payload.sync_file_mtime,

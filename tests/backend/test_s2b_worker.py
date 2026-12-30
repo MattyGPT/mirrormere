@@ -615,6 +615,10 @@ def test_builtin_luts_cube_parser_save_and_trilinear_speed(tmp_path: Path) -> No
         "film_classic_chrome",
         "film_trix_bw",
         "film_cinestill_night",
+        "film_studio_natural",
+        "film_gold_400",
+        "film_nord_100",
+        "film_fade_200",
     ]
 
     # Synthetic 512x512 RGB test image

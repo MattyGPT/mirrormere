@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   ClipboardCopy,
+  Cloud,
   CloudUpload,
   Copy,
   Download,
@@ -11,15 +12,18 @@ import {
   FolderOpen,
   Globe,
   HardDrive,
+  Heart,
   Image as ImageIcon,
   Link2,
   Lock,
+  Palette,
   Plus,
   Server,
   Share2,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Star,
   Trash2,
   X,
 } from 'lucide-react';
@@ -31,14 +35,18 @@ import {
   deleteShareDestination,
   downloadShareZip,
   exportShareFolder,
+  getShareEdgeStatus,
   listShareDestinations,
   publishShare,
   resolveShareUrl,
   revealInFileManager,
   shareProxyThumbUrl,
+  type CreateShareLinkRequest,
   type ShareClipboardResponse,
   type ShareDestination,
+  type ShareEdgeStatus,
   type ShareExportFolderResponse,
+  type ShareGalleryTheme,
   type ShareLink,
   type ShareOutputFormat,
   type SharePublishResponse,
@@ -71,6 +79,36 @@ const EXPIRY_OPTIONS: Array<{ value: string; label: string; hours: number | null
   { value: '168', label: '7 days', hours: 168 },
   { value: '720', label: '30 days', hours: 720 },
   { value: 'never', label: 'Never', hours: null },
+];
+
+const GALLERY_THEMES: Array<{
+  id: ShareGalleryTheme;
+  label: string;
+  hint: string;
+  swatchBg: string;
+  swatchAccent: string;
+}> = [
+  {
+    id: 'obsidian',
+    label: 'Obsidian',
+    hint: 'Mirrormere darkroom glass',
+    swatchBg: '#0b0d14',
+    swatchAccent: '#7aa2f7',
+  },
+  {
+    id: 'paper',
+    label: 'Editorial Paper',
+    hint: 'Warm museum-white gallery',
+    swatchBg: '#faf9f6',
+    swatchAccent: '#2457d6',
+  },
+  {
+    id: 'cinema',
+    label: 'Cinema',
+    hint: 'Pure OLED minimal black',
+    swatchBg: '#040406',
+    swatchAccent: '#e5e7eb',
+  },
 ];
 
 const CHANNEL_TABS: Array<{ id: ChannelTab; label: string; icon: typeof Share2 }> = [
@@ -150,6 +188,12 @@ export function ShareModal({
   const [linkPassword, setLinkPassword] = useState('');
   const [linkExpiry, setLinkExpiry] = useState('168');
   const [allowDownload, setAllowDownload] = useState(true);
+  const [allowFavorites, setAllowFavorites] = useState(true);
+  const [linkTheme, setLinkTheme] = useState<ShareGalleryTheme>('obsidian');
+  const [linkSlug, setLinkSlug] = useState('');
+  const [linkDescription, setLinkDescription] = useState('');
+  const [coverAssetId, setCoverAssetId] = useState<number | null>(null);
+  const [edgeStatus, setEdgeStatus] = useState<ShareEdgeStatus | null>(null);
   const [linkBusy, setLinkBusy] = useState(false);
   const [createdLink, setCreatedLink] = useState<ShareLink | null>(null);
   const [copiedLinkUrl, setCopiedLinkUrl] = useState(false);
@@ -211,6 +255,11 @@ export function ShareModal({
     setLinkPassword('');
     setLinkExpiry('168');
     setAllowDownload(true);
+    setAllowFavorites(true);
+    setLinkTheme('obsidian');
+    setLinkSlug('');
+    setLinkDescription('');
+    setCoverAssetId(null);
     setGphotosResult(null);
     setEncryptedPassword('');
     setEncryptedResult(null);
@@ -258,6 +307,22 @@ export function ShareModal({
     if (!isOpen || activeTab !== 'hosted') return;
     void loadDestinations();
   }, [isOpen, activeTab, loadDestinations]);
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'link') return;
+    const controller = new AbortController();
+    Promise.resolve()
+      .then(() => getShareEdgeStatus(controller.signal))
+      .then((res) => {
+        if (res && typeof res.public_origin === 'string') {
+          setEdgeStatus(res);
+        }
+      })
+      .catch(() => {
+        // Non-fatal in offline / unit test environments
+      });
+    return () => controller.abort();
+  }, [isOpen, activeTab]);
 
   if (!isOpen) return null;
 
@@ -391,7 +456,7 @@ export function ShareModal({
     setCopiedLinkUrl(false);
     try {
       const selectedExpiry = EXPIRY_OPTIONS.find((opt) => opt.value === linkExpiry);
-      const res = await createShareLink({
+      const payload: CreateShareLinkRequest = {
         title: resolvedTitle,
         asset_ids: assetIds,
         strip_metadata: stripMetadata,
@@ -400,7 +465,23 @@ export function ShareModal({
         allow_download: allowDownload,
         password: linkPassword.trim() ? linkPassword : null,
         expires_in_hours: selectedExpiry?.hours ?? null,
-      });
+      };
+      if (linkSlug.trim()) {
+        payload.slug = linkSlug.trim();
+      }
+      if (linkDescription.trim()) {
+        payload.description = linkDescription.trim();
+      }
+      if (linkTheme !== 'obsidian') {
+        payload.theme = linkTheme;
+      }
+      if (coverAssetId !== null) {
+        payload.cover_asset_id = coverAssetId;
+      }
+      if (!allowFavorites) {
+        payload.allow_favorites = false;
+      }
+      const res = await createShareLink(payload);
       setCreatedLink(res);
     } catch (err) {
       setError(`Could not create share link: ${String(err)}`);
@@ -625,15 +706,47 @@ export function ShareModal({
                 data-testid="share-thumbnail-strip"
                 className="flex items-center gap-1.5 shrink-0"
               >
-                {previewIds.map((id) => (
-                  <img
-                    key={id}
-                    src={shareProxyThumbUrl(id)}
-                    alt={`Selected photo ${id}`}
-                    loading="lazy"
-                    className="w-10 h-10 object-cover rounded border border-[var(--mm-border)] bg-[var(--mm-bg)]"
-                  />
-                ))}
+                {previewIds.map((id) => {
+                  const isCover = activeTab === 'link' && coverAssetId === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => {
+                        if (activeTab === 'link') {
+                          setCoverAssetId((prev) => (prev === id ? null : id));
+                        }
+                      }}
+                      title={
+                        activeTab === 'link'
+                          ? isCover
+                            ? 'Hero cover photo (click to reset to Auto-Best)'
+                            : 'Click to set as Hero cover photo'
+                          : undefined
+                      }
+                      className={`relative w-10 h-10 rounded overflow-hidden border bg-[var(--mm-bg)] shrink-0 ${
+                        isCover
+                          ? 'border-[var(--mm-accent)] ring-1 ring-[var(--mm-accent)]'
+                          : 'border-[var(--mm-border)]'
+                      } ${activeTab === 'link' ? 'cursor-pointer hover:border-[var(--mm-accent)]' : 'cursor-default'}`}
+                    >
+                      <img
+                        src={shareProxyThumbUrl(id)}
+                        alt={`Selected photo ${id}`}
+                        loading="lazy"
+                        className="w-full h-full object-cover"
+                      />
+                      {isCover && (
+                        <span
+                          aria-label="Cover photo"
+                          className="absolute bottom-0 inset-x-0 bg-[var(--mm-accent)] text-[#0b0e14] text-[8px] font-bold uppercase text-center leading-tight"
+                        >
+                          Cover
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
                 {overflowCount > 0 && (
                   <span
                     data-testid="share-overflow-pill"
@@ -978,20 +1091,37 @@ export function ShareModal({
               </div>
             )}
 
-            {/* TAB 2: SHARE LINK (LAN / TAILSCALE) */}
+            {/* TAB 2: PUBLIC SHARE GALLERY (OCI EDGE / MIRRORMERE.APP) */}
             {activeTab === 'link' && (
               <form
                 data-testid="share-panel-link"
                 onSubmit={(e) => void handleCreateShareLink(e)}
-                className="space-y-4"
+                className="space-y-3.5"
               >
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div>
-                    <h3 className="font-semibold text-[var(--mm-fg)]">
-                      Live Share Link (LAN / Tailscale)
-                    </h3>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="font-semibold text-[var(--mm-fg)]">
+                        Public Share Gallery
+                      </h3>
+                      {edgeStatus?.oci_configured ? (
+                        <span
+                          data-testid="share-oci-edge-pill"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border border-[var(--mm-success)]/45 bg-[var(--mm-success)]/12 text-[var(--mm-success)]"
+                        >
+                          <Cloud className="w-3 h-3" />
+                          <span>OCI Edge · 24/7 CDN</span>
+                        </span>
+                      ) : edgeStatus?.public_origin ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono-tabular border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)]">
+                          <Globe className="w-3 h-3 text-[var(--mm-accent)]" />
+                          <span>{edgeStatus.public_origin.replace(/^https?:\/\//, '')}</span>
+                        </span>
+                      ) : null}
+                    </div>
                     <p className="text-[11px] text-[var(--mm-fg-muted)]">
-                      Serves a private dark-mode album straight from Mirrormere. Revoke anytime.
+                      Editorial justified gallery with instant WebP streaming, 0ms lightbox, OpenGraph
+                      cards &amp; ZIP downloads. Click any thumbnail above to pick the Hero cover.
                     </p>
                   </div>
                   {onOpenSharedLinks && (
@@ -1004,6 +1134,103 @@ export function ShareModal({
                       Manage all links
                     </button>
                   )}
+                </div>
+
+                {/* Editorial Theme Picker */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                    <span className="inline-flex items-center gap-1">
+                      <Palette className="w-3 h-3" />
+                      <span>Gallery Theme</span>
+                    </span>
+                    {coverAssetId !== null && (
+                      <span className="inline-flex items-center gap-1 text-[var(--mm-accent)] normal-case font-medium">
+                        <Star className="w-3 h-3" />
+                        <span>Custom hero cover selected</span>
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    role="radiogroup"
+                    aria-label="Gallery Theme"
+                    className="grid grid-cols-3 gap-2"
+                  >
+                    {GALLERY_THEMES.map((t) => {
+                      const selected = linkTheme === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          data-testid={`link-theme-${t.id}`}
+                          onClick={() => setLinkTheme(t.id)}
+                          className={`flex items-center gap-2.5 p-2 border mm-radius text-left transition-colors ${
+                            selected
+                              ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/12'
+                              : 'border-[var(--mm-border)] bg-[var(--mm-bg)]/50 hover:border-[var(--mm-accent)]/50'
+                          }`}
+                        >
+                          <span
+                            className="w-5 h-5 rounded-full border border-white/20 shrink-0 flex items-center justify-center"
+                            style={{ backgroundColor: t.swatchBg }}
+                          >
+                            <span
+                              className="w-2 h-2 rounded-full"
+                              style={{ backgroundColor: t.swatchAccent }}
+                            />
+                          </span>
+                          <span className="min-w-0">
+                            <span className="block font-medium text-[var(--mm-fg)] leading-tight truncate">
+                              {t.label}
+                            </span>
+                            <span className="block text-[10px] text-[var(--mm-fg-muted)] truncate">
+                              {t.hint}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Custom URL Slug & Personal Note */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="space-y-1">
+                    <span className="text-[10px] uppercase tracking-wider text-[var(--mm-fg-muted)] block">
+                      Custom URL Slug (Optional)
+                    </span>
+                    <div className="flex items-center h-8 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus-within:border-[var(--mm-accent)] mm-radius overflow-hidden">
+                      <span className="px-2 text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] border-r border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60 h-full inline-flex items-center shrink-0">
+                        /s/
+                      </span>
+                      <input
+                        type="text"
+                        aria-label="Custom URL Slug"
+                        data-testid="link-slug-input"
+                        spellCheck={false}
+                        value={linkSlug}
+                        onChange={(e) => setLinkSlug(e.target.value)}
+                        placeholder="blank = private random token"
+                        className="flex-1 min-w-0 h-full px-2 bg-transparent font-mono-tabular text-[11px] focus:outline-none text-[var(--mm-fg)]"
+                      />
+                    </div>
+                  </label>
+
+                  <label className="space-y-1">
+                    <span className="text-[10px] uppercase tracking-wider text-[var(--mm-fg-muted)] block">
+                      Album Note / Subtitle (Optional)
+                    </span>
+                    <input
+                      type="text"
+                      aria-label="Album Description"
+                      data-testid="link-description-input"
+                      value={linkDescription}
+                      onChange={(e) => setLinkDescription(e.target.value)}
+                      placeholder="Tap the heart on favorites you'd like printed!"
+                      className="w-full h-8 px-2.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+                    />
+                  </label>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1043,21 +1270,36 @@ export function ShareModal({
                   </label>
                 </div>
 
-                <div className="flex items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/50 mm-radius">
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      aria-label="Allow Downloads"
-                      data-testid="link-allow-download-checkbox"
-                      checked={allowDownload}
-                      onChange={(e) => setAllowDownload(e.target.checked)}
-                      className="accent-[var(--mm-accent)]"
-                    />
-                    <span className="font-medium text-[var(--mm-fg)]">Allow Downloads</span>
-                    <span className="text-[11px] text-[var(--mm-fg-muted)]">
-                      Let visitors download rendered copies
-                    </span>
-                  </label>
+                <div className="flex flex-wrap items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/50 mm-radius">
+                  <div className="flex flex-wrap items-center gap-4">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        aria-label="Allow Downloads"
+                        data-testid="link-allow-download-checkbox"
+                        checked={allowDownload}
+                        onChange={(e) => setAllowDownload(e.target.checked)}
+                        className="accent-[var(--mm-accent)]"
+                      />
+                      <span className="font-medium text-[var(--mm-fg)]">Allow Downloads</span>
+                      <span className="text-[11px] text-[var(--mm-fg-muted)]">
+                        (single + .zip)
+                      </span>
+                    </label>
+
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        aria-label="Allow Guest Favorites"
+                        data-testid="link-allow-favorites-checkbox"
+                        checked={allowFavorites}
+                        onChange={(e) => setAllowFavorites(e.target.checked)}
+                        className="accent-[var(--mm-accent)]"
+                      />
+                      <Heart className="w-3.5 h-3.5 text-[var(--mm-danger)]" />
+                      <span className="font-medium text-[var(--mm-fg)]">Guest Favorites</span>
+                    </label>
+                  </div>
 
                   <button
                     type="submit"
@@ -1066,7 +1308,7 @@ export function ShareModal({
                     className="inline-flex items-center gap-1.5 px-4 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-40 mm-radius shrink-0"
                   >
                     <Link2 className="w-3.5 h-3.5" />
-                    <span>{linkBusy ? 'Creating…' : 'Create Share Link'}</span>
+                    <span>{linkBusy ? 'Rendering & Publishing…' : 'Create Share Link'}</span>
                   </button>
                 </div>
 
@@ -1076,9 +1318,25 @@ export function ShareModal({
                     className="p-3.5 border border-[var(--mm-success)]/50 bg-[var(--mm-success)]/10 mm-radius space-y-2.5"
                   >
                     <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <div className="flex items-center gap-1.5 font-semibold text-[var(--mm-success)]">
-                        <CheckCircle2 className="w-4 h-4 shrink-0" />
-                        <span>Share Link Ready</span>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="flex items-center gap-1.5 font-semibold text-[var(--mm-success)]">
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                          <span>Share Link Ready</span>
+                        </span>
+                        {createdLink.edge_status === 'synced' && (
+                          <span
+                            data-testid="created-link-edge-badge"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]"
+                          >
+                            <Cloud className="w-3 h-3" />
+                            <span>Synced to OCI Edge</span>
+                          </span>
+                        )}
+                        {createdLink.edge_status === 'bundled' && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)]">
+                            <span>Pre-rendered WebP Ready</span>
+                          </span>
+                        )}
                       </div>
                       {onOpenSharedLinks && (
                         <button

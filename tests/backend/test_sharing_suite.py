@@ -893,3 +893,210 @@ def test_create_app_wiring_remote_auth_public_share_and_resilio_guard(tmp_path: 
                 assert b"SecretCameraMake" not in media_resp.content
     finally:
         db.close()
+
+
+def test_oci_edge_editorial_gallery_slug_og_zip_favorites_video_and_readonly_standby(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """End-to-end test for OCI Edge direct share galleries, vanity slugs, WebP tiers,
+    OpenGraph cards, ZIP download, guest favorites, video Range streaming, and
+    read-only OCI standby serving with zero originals and instant revocation."""
+    import shutil as _shutil
+
+    monkeypatch.setenv("MIRRORMERE_PUBLIC_ORIGIN", "https://mirrormere.app")
+
+    app, cfg, db = _make_test_env(tmp_path / "primary")
+    standby_app, standby_cfg, standby_db = _make_test_env(tmp_path / "oci_standby")
+    standby_app.state.read_only_mode = True
+    pushed_tokens: list[str] = []
+
+    def _mock_oci_push(src_cfg: BootstrapConfig, token: str) -> tuple[bool, str]:
+        pushed_tokens.append(token)
+        src_shares = src_cfg.shares_dir
+        dst_shares = standby_cfg.shares_dir
+        dst_shares.mkdir(parents=True, exist_ok=True)
+        src_bundle = src_shares / token
+        dst_bundle = dst_shares / token
+        if dst_bundle.exists():
+            _shutil.rmtree(dst_bundle)
+        if src_bundle.is_dir():
+            _shutil.copytree(src_bundle, dst_bundle)
+        slugs_src = src_shares / "_slugs.json"
+        if slugs_src.is_file():
+            _shutil.copy2(slugs_src, dst_shares / "_slugs.json")
+        return True, "Synced to mock OCI edge"
+
+    app.state.oci_edge_publisher = _mock_oci_push
+
+    try:
+        lib_root = tmp_path / "primary_photos"
+        lib_id = _insert_library(db, lib_root)
+        _write_jpeg_with_gps_exif(lib_root / "portrait.jpg", size=(1200, 1800), color=(180, 110, 90))
+        _write_jpeg_with_gps_exif(lib_root / "landscape.jpg", size=(2000, 1200), color=(45, 95, 160))
+        # Minimal MP4 file for video range streaming verification
+        vid_path = lib_root / "clip.mp4"
+        vid_path.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + (b"\x00" * 512))
+
+        a_portrait = _insert_asset(
+            db, lib_id, rel_path="portrait.jpg", width=1200, height=1800, user_caption="Smiling portrait"
+        )
+        a_land = _insert_asset(
+            db, lib_id, rel_path="landscape.jpg", width=2000, height=1200, user_caption="Sunset vista"
+        )
+        with db.write_tx() as wconn:
+            v_row = wconn.execute(
+                """
+                INSERT INTO assets (
+                    library_id, rel_path, dir_path, filename, stem, ext,
+                    media_type, mime_type, file_size, mtime_ns,
+                    width, height, aspect_ratio, duration_ms,
+                    captured_at_utc, captured_year, captured_month, captured_day,
+                    user_caption, status
+                )
+                VALUES (?, 'clip.mp4', '', 'clip.mp4', 'clip', 'mp4',
+                        'video', 'video/mp4', 536, 1, 1280, 720, 1.7778, 12500,
+                        '2026-11-14T18:00:00.000Z', 2026, 11, 14, 'Family clip', 'active')
+                RETURNING id
+                """,
+                (lib_id,),
+            ).fetchone()
+            assert v_row is not None
+            a_video = int(v_row["id"])
+
+        with TestClient(app) as client, TestClient(standby_app) as oci_client:
+            # 1. Edge status reports public origin
+            status_resp = client.get("/api/share/edge-status")
+            assert status_resp.status_code == 200
+            assert status_resp.json()["public_origin"] == "https://mirrormere.app"
+
+            # 2. Create gallery with custom slug, editorial theme, description, cover, and favorites
+            create_resp = client.post(
+                "/api/share/links",
+                json={
+                    "title": "Demich Visit - Nov 14",
+                    "slug": "Demich Visit Nov 14!",
+                    "description": "Tap the heart on any photos you'd like printed!",
+                    "theme": "paper",
+                    "cover_asset_id": a_land,
+                    "asset_ids": [a_portrait, a_land, a_video],
+                    "strip_metadata": True,
+                    "bake_edits": True,
+                    "size_preset": "2k",
+                    "allow_download": True,
+                    "allow_favorites": True,
+                },
+            )
+            assert create_resp.status_code == 200
+            link = create_resp.json()
+            assert link["slug"] == "demich-visit-nov-14"
+            assert link["theme"] == "paper"
+            assert link["cover_asset_id"] == a_land
+            assert link["share_url"] == "https://mirrormere.app/s/demich-visit-nov-14"
+            assert link["edge_status"] == "synced"
+            assert link["provider"] == "oci_edge"
+            assert link["token"] in pushed_tokens
+            bver = link["bundle_version"]
+            assert bver
+
+            # Duplicate slug rejected cleanly
+            dup_resp = client.post(
+                "/api/share/links",
+                json={"title": "Dup", "slug": "demich-visit-nov-14", "asset_ids": [a_portrait]},
+            )
+            assert dup_resp.status_code == 400
+
+            # 3. Serve DIRECTLY from OCI Read-Only Standby (empty catalog.db, ZERO originals!)
+            oci_page = oci_client.get("/s/demich-visit-nov-14")
+            assert oci_page.status_code == 200
+            assert 'data-theme="paper"' in oci_page.text
+            assert "Demich Visit - Nov 14" in oci_page.text
+            assert "Tap the heart on any photos" in oci_page.text
+            assert f'og:image" content="https://mirrormere.app/s/demich-visit-nov-14/og.jpg?v={bver}"' in oci_page.text
+            assert "/s/demich-visit-nov-14/download.zip" in oci_page.text
+            assert "/s/demich-visit-nov-14/beacon" in oci_page.text
+
+            # Tiered WebP with immutable Cloudflare cache header served straight from OCI
+            w640 = oci_client.get(f"/s/demich-visit-nov-14/media/{a_portrait}?tier=640&v={bver}")
+            assert w640.status_code == 200
+            assert w640.headers["content-type"] == "image/webp"
+            assert "immutable" in w640.headers["cache-control"]
+            assert "public" in w640.headers["cache-control"]
+
+            w2560 = oci_client.get(f"/s/demich-visit-nov-14/media/{a_land}?tier=2560&v={bver}")
+            assert w2560.status_code == 200
+            assert w2560.headers["content-type"] == "image/webp"
+
+            # OpenGraph 1200x630 cover JPEG served from OCI
+            og_resp = oci_client.get("/s/demich-visit-nov-14/og.jpg")
+            assert og_resp.status_code == 200
+            assert og_resp.headers["content-type"] == "image/jpeg"
+            with Image.open(io.BytesIO(og_resp.content)) as og_img:
+                assert og_img.size == (1200, 630)
+
+            # Full Download All (.zip) served directly from OCI pre-rendered bundle!
+            zip_resp = oci_client.get("/s/demich-visit-nov-14/download.zip")
+            assert zip_resp.status_code == 200
+            assert zip_resp.headers["content-type"] == "application/zip"
+            with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
+                names = set(zf.namelist())
+                assert "portrait.jpg" in names
+                assert "landscape.jpg" in names
+
+            # Video Range streaming (206 Partial Content) from OCI
+            v_range = oci_client.get(
+                f"/s/demich-visit-nov-14/media/{a_video}?tier=video&v={bver}",
+                headers={"Range": "bytes=0-63"},
+            )
+            assert v_range.status_code == 206
+            assert v_range.headers["content-type"] == "video/mp4"
+            assert v_range.headers["content-range"].startswith("bytes 0-63/")
+            assert len(v_range.content) == 64
+
+            # 4. Guest favorites & view beacon routed to Homelab primary
+            beacon_resp = client.post("/s/demich-visit-nov-14/beacon")
+            assert beacon_resp.status_code == 204
+
+            fav1 = client.post(
+                "/s/demich-visit-nov-14/favorites",
+                json={"asset_id": a_portrait, "visitor_name": "Mom"},
+            )
+            assert fav1.status_code == 200
+            assert fav1.json()["favorited"] is True
+            assert fav1.json()["count"] == 1
+            assert "mm_share_visitor" in fav1.cookies
+
+            fav_get = client.get("/s/demich-visit-nov-14/favorites")
+            assert fav_get.status_code == 200
+            assert a_portrait in fav_get.json()["mine"]
+            assert fav_get.json()["visitor_name"] == "Mom"
+
+            owner_favs = client.get(f"/api/share/links/{link['id']}/favorites")
+            assert owner_favs.status_code == 200
+            assert owner_favs.json()["total_favorites"] == 1
+            assert owner_favs.json()["items"][0]["asset_id"] == a_portrait
+            assert owner_favs.json()["items"][0]["visitors"] == ["Mom"]
+
+            # 5. Password-protected album NEVER exposes og.jpg (403) or og:image
+            pw_resp = client.post(
+                "/api/share/links",
+                json={
+                    "title": "Locked Vault",
+                    "asset_ids": [a_portrait],
+                    "password": "my-secret-password",
+                },
+            )
+            assert pw_resp.status_code == 200
+            pw_tok = pw_resp.json()["token"]
+            assert oci_client.get(f"/s/{pw_tok}/og.jpg").status_code == 403
+            assert "og:image" not in oci_client.get(f"/s/{pw_tok}").text
+
+            # 6. Revoking on primary IMMEDIATELY purges media & returns 410 Gone on OCI standby!
+            rev = client.delete(f"/api/share/links/{link['id']}")
+            assert rev.status_code == 200
+            assert oci_client.get("/s/demich-visit-nov-14").status_code == 410
+            assert oci_client.get(f"/s/demich-visit-nov-14/media/{a_portrait}?tier=640").status_code == 410
+            assert oci_client.get("/s/demich-visit-nov-14/download.zip").status_code == 410
+    finally:
+        db.close()
+        standby_db.close()

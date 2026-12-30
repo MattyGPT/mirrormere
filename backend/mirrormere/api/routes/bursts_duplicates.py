@@ -9,11 +9,18 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from mirrormere.api.events import EventHub
 from mirrormere.db.connection import Database
+from mirrormere.db.queries import cleanup as cleanup_q
 from mirrormere.db.queries import dedup_bursts as dedup_q
 from mirrormere.db.queries import jobs as jobs_q
 from mirrormere.models import (
     BurstGroupDetail,
     BurstPickRequest,
+    CleanupCategory,
+    CleanupItemsResponse,
+    CleanupKeepRequest,
+    CleanupMutationResponse,
+    CleanupReviewAgainRequest,
+    CleanupSummaryResponse,
     DuplicateGroupListResponse,
     DuplicateListResponse,
     DuplicatePickBestRequest,
@@ -213,3 +220,52 @@ def resolve_duplicate_endpoint(
     if result is None:
         raise HTTPException(status_code=404, detail=f"Duplicate pair {pair_id} not found")
     return result
+
+
+@router.get("/api/cleanup/summary", response_model=CleanupSummaryResponse)
+def get_cleanup_summary_endpoint(request: Request) -> CleanupSummaryResponse:
+    """Return deduplicated Clean Up counts across duplicates, quality issues, clutter & date conflicts."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        return cleanup_q.get_cleanup_summary(conn)
+
+
+@router.get("/api/cleanup/items", response_model=CleanupItemsResponse)
+def list_cleanup_items_endpoint(
+    request: Request,
+    category: Annotated[CleanupCategory, Query()] = "quality",
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> CleanupItemsResponse:
+    """List paginated actionable Clean Up items for quality, clutter, date_conflicts, or dismissed."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        return cleanup_q.list_cleanup_items(
+            conn,
+            category=category,
+            limit=limit,
+            offset=offset,
+        )
+
+
+@router.post("/api/cleanup/keep", response_model=CleanupMutationResponse)
+def keep_cleanup_items_endpoint(
+    request: Request,
+    body: CleanupKeepRequest,
+) -> CleanupMutationResponse:
+    """Hide assets from Clean Up suggestions without marking them as favorites/picks."""
+    db: Database = request.app.state.db
+    with db.write_tx() as conn:
+        return cleanup_q.mark_cleanup_keep(conn, body.asset_ids)
+
+
+@router.post("/api/cleanup/review-again", response_model=CleanupMutationResponse)
+def review_cleanup_again_endpoint(
+    request: Request,
+    body: CleanupReviewAgainRequest | None = None,
+) -> CleanupMutationResponse:
+    """Restore kept/dismissed assets back into Clean Up review."""
+    db: Database = request.app.state.db
+    asset_ids = body.asset_ids if body is not None else None
+    with db.write_tx() as conn:
+        return cleanup_q.review_cleanup_again(conn, asset_ids=asset_ids)

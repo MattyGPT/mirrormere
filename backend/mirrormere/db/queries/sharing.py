@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -19,9 +20,48 @@ PBKDF2_SALT_BYTES = 16
 PBKDF2_DK_LEN = 32
 
 VALID_SHARE_PROVIDERS = frozenset(
-    {"tailscale_lan", "encrypted_gallery", "s3_r2", "self_hosted_static"}
+    {"tailscale_lan", "oci_edge", "encrypted_gallery", "s3_r2", "self_hosted_static"}
 )
 VALID_SIZE_PRESETS = frozenset({"original", "4k", "2k", "compact"})
+VALID_SHARE_THEMES = frozenset({"obsidian", "paper", "cinema"})
+VALID_EDGE_STATUSES = frozenset({"local", "bundled", "synced", "error"})
+
+_SLUG_CLEAN_RE = re.compile(r"[^a-z0-9-]+")
+_SLUG_DASH_COLLAPSE_RE = re.compile(r"-{2,}")
+_RESERVED_SLUGS = frozenset(
+    {
+        "api",
+        "media",
+        "assets",
+        "static",
+        "shares",
+        "admin",
+        "login",
+        "logout",
+        "unlock",
+        "healthz",
+        "edge-healthz",
+        "download",
+        "favorites",
+        "beacon",
+    }
+)
+
+
+def normalize_share_slug(raw_slug: str | None) -> str | None:
+    """Validate and normalize an optional custom vanity slug for /s/{slug}."""
+    if raw_slug is None:
+        return None
+    stripped = raw_slug.strip().lower()
+    if not stripped:
+        return None
+    cleaned = _SLUG_CLEAN_RE.sub("-", stripped)
+    cleaned = _SLUG_DASH_COLLAPSE_RE.sub("-", cleaned).strip("-")
+    if len(cleaned) < 3 or len(cleaned) > 72:
+        raise ValueError("Custom URL slug must be 3 to 72 URL-safe characters (a-z, 0-9, hyphens)")
+    if cleaned in _RESERVED_SLUGS:
+        raise ValueError(f"Custom URL slug {cleaned!r} is reserved")
+    return cleaned
 
 _SECRET_KEY_TOKENS = (
     "secret",
@@ -162,6 +202,13 @@ def sanitize_destination_config(config: dict[str, Any]) -> dict[str, Any]:
     return sanitized
 
 
+def _row_get(row: sqlite3.Row, key: str, default: Any = None) -> Any:
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return default
+
+
 def _hydrate_shared_link_row(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -177,12 +224,34 @@ def _hydrate_shared_link_row(
                 WHERE sla.link_id = ?
                 ORDER BY sla.position ASC, sla.asset_id ASC
                 LIMIT 1
-            ) AS cover_asset_id
+            ) AS first_asset_id
         FROM shared_link_assets
         WHERE link_id = ?
         """,
         (link_id, link_id),
     ).fetchone()
+
+    fav_count = 0
+    try:
+        fav_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM shared_link_favorites WHERE link_id = ?",
+            (link_id,),
+        ).fetchone()
+        if fav_row is not None:
+            fav_count = int(fav_row["cnt"])
+    except sqlite3.OperationalError:
+        fav_count = 0
+
+    explicit_cover = _row_get(row, "cover_asset_id")
+    cover_asset_id = (
+        int(explicit_cover)
+        if explicit_cover is not None
+        else (
+            int(stats["first_asset_id"])
+            if stats is not None and stats["first_asset_id"] is not None
+            else None
+        )
+    )
 
     raw_status = str(row["status"])
     expires_at = str(row["expires_at"]) if row["expires_at"] is not None else None
@@ -190,29 +259,43 @@ def _hydrate_shared_link_row(
     if effective_status == "active" and is_timestamp_expired(expires_at):
         effective_status = "expired"
 
+    slug_val = _row_get(row, "slug")
+    desc_val = _row_get(row, "description")
+    theme_val = str(_row_get(row, "theme") or "obsidian")
+    allow_favs = _row_get(row, "allow_favorites")
+    edge_status = str(_row_get(row, "edge_status") or "local")
+    edge_synced_at = _row_get(row, "edge_synced_at")
+    edge_error = _row_get(row, "edge_error")
+    bundle_version = _row_get(row, "bundle_version")
+
     return {
         "id": link_id,
         "token": str(row["token"]),
+        "slug": str(slug_val) if slug_val is not None else None,
         "title": str(row["title"]),
+        "description": str(desc_val) if desc_val is not None else None,
+        "theme": theme_val,
         "provider": str(row["provider"]),
         "status": effective_status,
         "strip_metadata": bool(row["strip_metadata"]),
         "bake_edits": bool(row["bake_edits"]),
         "size_preset": str(row["size_preset"]),
         "allow_download": bool(row["allow_download"]),
+        "allow_favorites": True if allow_favs is None else bool(allow_favs),
         "password_hash": str(row["password_hash"]) if row["password_hash"] is not None else None,
         "has_password": bool(row["password_hash"]),
         "expires_at": expires_at,
         "external_url": str(row["external_url"]) if row["external_url"] is not None else None,
         "view_count": int(row["view_count"]),
+        "favorite_count": fav_count,
+        "edge_status": edge_status,
+        "edge_synced_at": str(edge_synced_at) if edge_synced_at is not None else None,
+        "edge_error": str(edge_error) if edge_error is not None else None,
+        "bundle_version": str(bundle_version) if bundle_version is not None else None,
         "created_at": str(row["created_at"]),
         "revoked_at": str(row["revoked_at"]) if row["revoked_at"] is not None else None,
         "asset_count": int(stats["asset_count"]) if stats is not None else 0,
-        "cover_asset_id": (
-            int(stats["cover_asset_id"])
-            if stats is not None and stats["cover_asset_id"] is not None
-            else None
-        ),
+        "cover_asset_id": cover_asset_id,
     }
 
 
@@ -222,13 +305,19 @@ def create_shared_link(
     title: str,
     asset_ids: list[int],
     provider: str = "tailscale_lan",
+    slug: str | None = None,
+    description: str | None = None,
+    theme: str = "obsidian",
+    cover_asset_id: int | None = None,
     strip_metadata: bool = True,
     bake_edits: bool = True,
     size_preset: str = "2k",
     allow_download: bool = True,
+    allow_favorites: bool = True,
     password_hash: str | None = None,
     expires_at: str | None = None,
     external_url: str | None = None,
+    bundle_version: str | None = None,
 ) -> dict[str, Any]:
     """Create a new shared link and attach ordered asset memberships."""
     clean_title = title.strip()
@@ -236,6 +325,20 @@ def create_shared_link(
         raise ValueError("Share link title must not be empty")
     if size_preset not in VALID_SIZE_PRESETS:
         raise ValueError(f"Unsupported size_preset: {size_preset!r}")
+    clean_theme = (theme or "obsidian").strip().lower()
+    if clean_theme not in VALID_SHARE_THEMES:
+        raise ValueError(f"Unsupported gallery theme: {theme!r}")
+
+    clean_slug = normalize_share_slug(slug)
+    if clean_slug is not None:
+        clash = conn.execute(
+            "SELECT id FROM shared_links WHERE slug = ? OR token = ?",
+            (clean_slug, clean_slug),
+        ).fetchone()
+        if clash is not None:
+            raise ValueError(f"Custom URL slug '{clean_slug}' is already in use")
+
+    clean_desc = description.strip() if description and description.strip() else None
 
     deduped_ids: list[int] = []
     seen: set[int] = set()
@@ -257,29 +360,44 @@ def create_shared_link(
     if missing:
         raise ValueError(f"Asset(s) not found: {missing}")
 
+    resolved_cover: int | None = None
+    if cover_asset_id is not None:
+        cid = int(cover_asset_id)
+        if cid not in existing_ids:
+            raise ValueError(f"cover_asset_id {cid} must be one of the shared assets")
+        resolved_cover = cid
+
     token = secrets.token_urlsafe(24)
+    version = bundle_version or secrets.token_hex(6)
     now_iso = utc_now_iso()
     row = conn.execute(
         """
         INSERT INTO shared_links (
-            token, title, provider, status, strip_metadata, bake_edits,
-            size_preset, allow_download, password_hash, expires_at,
-            external_url, view_count, created_at, revoked_at
+            token, slug, title, description, theme, cover_asset_id,
+            provider, status, strip_metadata, bake_edits,
+            size_preset, allow_download, allow_favorites, password_hash, expires_at,
+            external_url, view_count, edge_status, bundle_version, created_at, revoked_at
         )
-        VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, 0, 'local', ?, ?, NULL)
         RETURNING *
         """,
         (
             token,
+            clean_slug,
             clean_title,
+            clean_desc,
+            clean_theme,
+            resolved_cover,
             provider,
             1 if strip_metadata else 0,
             1 if bake_edits else 0,
             size_preset,
             1 if allow_download else 0,
+            1 if allow_favorites else 0,
             password_hash,
             expires_at,
             external_url,
+            version,
             now_iso,
         ),
     ).fetchone()
@@ -305,14 +423,57 @@ def get_shared_link_by_id(conn: sqlite3.Connection, link_id: int) -> dict[str, A
 
 
 def get_shared_link_by_token(conn: sqlite3.Connection, token: str) -> dict[str, Any] | None:
-    """Fetch a shared link by public URL token."""
+    """Fetch a shared link by public URL token or custom vanity slug."""
     cleaned = token.strip()
     if not cleaned:
         return None
-    row = conn.execute("SELECT * FROM shared_links WHERE token = ?", (cleaned,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM shared_links WHERE token = ? OR slug = ? LIMIT 1",
+        (cleaned, cleaned.lower()),
+    ).fetchone()
     if row is None:
         return None
     return _hydrate_shared_link_row(conn, row)
+
+
+def update_shared_link_edge_state(
+    conn: sqlite3.Connection,
+    link_id: int,
+    *,
+    edge_status: str,
+    edge_synced_at: str | None = None,
+    edge_error: str | None = None,
+    bundle_version: str | None = None,
+    provider: str | None = None,
+) -> dict[str, Any] | None:
+    """Persist pre-render bundle / OCI edge sync state for a shared link."""
+    if edge_status not in VALID_EDGE_STATUSES:
+        raise ValueError(f"Unsupported edge_status: {edge_status!r}")
+    existing = conn.execute("SELECT * FROM shared_links WHERE id = ?", (int(link_id),)).fetchone()
+    if existing is None:
+        return None
+    conn.execute(
+        """
+        UPDATE shared_links
+        SET edge_status = ?,
+            edge_synced_at = COALESCE(?, edge_synced_at),
+            edge_error = ?,
+            bundle_version = COALESCE(?, bundle_version),
+            provider = COALESCE(?, provider)
+        WHERE id = ?
+        """,
+        (
+            edge_status,
+            edge_synced_at,
+            edge_error,
+            bundle_version,
+            provider,
+            int(link_id),
+        ),
+    )
+    updated = conn.execute("SELECT * FROM shared_links WHERE id = ?", (int(link_id),)).fetchone()
+    assert updated is not None
+    return _hydrate_shared_link_row(conn, updated)
 
 
 def list_shared_links(
@@ -377,27 +538,202 @@ def increment_shared_link_views(conn: sqlite3.Connection, link_id: int) -> int:
 
 
 def list_shared_link_assets(conn: sqlite3.Connection, link_id: int) -> list[dict[str, Any]]:
-    """Return active ordered assets belonging to the specified shared link."""
+    """Return active ordered assets belonging to the specified shared link with EXIF & dimensions."""
     rows = conn.execute(
         """
         SELECT
             a.id,
             a.filename,
             a.stem,
+            a.ext,
             a.media_type,
+            a.mime_type,
             a.width,
             a.height,
+            a.aspect_ratio,
+            a.duration_ms,
             a.captured_at_utc,
             a.user_caption,
-            sla.position
+            a.rating,
+            a.is_favorite,
+            a.sharpness_score,
+            sla.position,
+            m.camera_make,
+            m.camera_model,
+            m.lens_model,
+            m.focal_length_mm,
+            m.aperture_fnumber,
+            m.shutter_display,
+            m.iso
         FROM shared_link_assets sla
         JOIN assets a ON a.id = sla.asset_id
+        LEFT JOIN asset_metadata m ON m.asset_id = a.id
         WHERE sla.link_id = ? AND a.status = 'active'
         ORDER BY sla.position ASC, a.id ASC
         """,
         (int(link_id),),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def toggle_shared_link_favorite(
+    conn: sqlite3.Connection,
+    *,
+    link_id: int,
+    asset_id: int,
+    visitor_key: str,
+    visitor_name: str | None = None,
+) -> dict[str, Any]:
+    """Toggle a guest favorite heart on an asset inside a shared link."""
+    clean_key = visitor_key.strip()[:120]
+    if not clean_key:
+        raise ValueError("visitor_key must not be empty")
+    clean_name = visitor_name.strip()[:80] if visitor_name and visitor_name.strip() else None
+
+    existing = conn.execute(
+        """
+        SELECT 1 FROM shared_link_favorites
+        WHERE link_id = ? AND asset_id = ? AND visitor_key = ?
+        """,
+        (int(link_id), int(asset_id), clean_key),
+    ).fetchone()
+
+    if existing is not None:
+        conn.execute(
+            """
+            DELETE FROM shared_link_favorites
+            WHERE link_id = ? AND asset_id = ? AND visitor_key = ?
+            """,
+            (int(link_id), int(asset_id), clean_key),
+        )
+        favorited = False
+    else:
+        conn.execute(
+            """
+            INSERT INTO shared_link_favorites (link_id, asset_id, visitor_key, visitor_name, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (int(link_id), int(asset_id), clean_key, clean_name, utc_now_iso()),
+        )
+        favorited = True
+
+    if clean_name is not None:
+        conn.execute(
+            """
+            UPDATE shared_link_favorites
+            SET visitor_name = ?
+            WHERE link_id = ? AND visitor_key = ?
+            """,
+            (clean_name, int(link_id), clean_key),
+        )
+
+    asset_cnt = int(
+        conn.execute(
+            "SELECT COUNT(*) AS cnt FROM shared_link_favorites WHERE link_id = ? AND asset_id = ?",
+            (int(link_id), int(asset_id)),
+        ).fetchone()["cnt"]
+    )
+    total_cnt = int(
+        conn.execute(
+            "SELECT COUNT(*) AS cnt FROM shared_link_favorites WHERE link_id = ?",
+            (int(link_id),),
+        ).fetchone()["cnt"]
+    )
+    return {
+        "asset_id": int(asset_id),
+        "favorited": favorited,
+        "count": asset_cnt,
+        "total_favorites": total_cnt,
+    }
+
+
+def get_visitor_favorites_summary(
+    conn: sqlite3.Connection,
+    *,
+    link_id: int,
+    visitor_key: str | None = None,
+) -> dict[str, Any]:
+    """Return aggregate per-asset favorite counts and the current visitor's hearted asset IDs."""
+    count_rows = conn.execute(
+        """
+        SELECT asset_id, COUNT(*) AS cnt
+        FROM shared_link_favorites
+        WHERE link_id = ?
+        GROUP BY asset_id
+        """,
+        (int(link_id),),
+    ).fetchall()
+    counts = {int(r["asset_id"]): int(r["cnt"]) for r in count_rows}
+
+    mine: list[int] = []
+    visitor_name: str | None = None
+    if visitor_key and visitor_key.strip():
+        mine_rows = conn.execute(
+            """
+            SELECT asset_id, visitor_name
+            FROM shared_link_favorites
+            WHERE link_id = ? AND visitor_key = ?
+            ORDER BY created_at ASC
+            """,
+            (int(link_id), visitor_key.strip()),
+        ).fetchall()
+        mine = [int(r["asset_id"]) for r in mine_rows]
+        for r in mine_rows:
+            if r["visitor_name"]:
+                visitor_name = str(r["visitor_name"])
+                break
+
+    return {
+        "counts": counts,
+        "mine": mine,
+        "visitor_name": visitor_name,
+        "total_favorites": sum(counts.values()),
+    }
+
+
+def list_shared_link_favorites_for_owner(
+    conn: sqlite3.Connection,
+    link_id: int,
+) -> list[dict[str, Any]]:
+    """Return grouped guest favorites per asset for the album owner in SharedLinksView."""
+    rows = conn.execute(
+        """
+        SELECT
+            f.asset_id,
+            a.filename,
+            a.stem,
+            a.captured_at_utc,
+            f.visitor_key,
+            f.visitor_name,
+            f.created_at
+        FROM shared_link_favorites f
+        JOIN assets a ON a.id = f.asset_id
+        WHERE f.link_id = ?
+        ORDER BY f.created_at DESC
+        """,
+        (int(link_id),),
+    ).fetchall()
+
+    by_asset: dict[int, dict[str, Any]] = {}
+    for r in rows:
+        aid = int(r["asset_id"])
+        entry = by_asset.get(aid)
+        if entry is None:
+            entry = {
+                "asset_id": aid,
+                "filename": str(r["filename"]),
+                "stem": str(r["stem"]),
+                "captured_at_utc": str(r["captured_at_utc"] or ""),
+                "count": 0,
+                "visitors": [],
+            }
+            by_asset[aid] = entry
+        entry["count"] += 1
+        label = str(r["visitor_name"]).strip() if r["visitor_name"] else "Guest"
+        if label not in entry["visitors"]:
+            entry["visitors"].append(label)
+
+    return sorted(by_asset.values(), key=lambda x: (-int(x["count"]), int(x["asset_id"])))
 
 
 def is_asset_in_shared_link(conn: sqlite3.Connection, link_id: int, asset_id: int) -> bool:

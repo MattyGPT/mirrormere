@@ -280,6 +280,36 @@ def delete_asset_endpoint(
         raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
 
     targets = [ctx["primary"], *ctx["companions"]]
+    target_ids = {int(item["id"]) for item in targets}
+    survivor_ids = list(dict.fromkeys(int(sid) for sid in payload.survivor_asset_ids))
+
+    # DeletionCheck invariant: survivors must be strictly disjoint from targets
+    if survivor_ids and not target_ids.isdisjoint(survivor_ids):
+        raise HTTPException(
+            status_code=409,
+            detail="Refusing to delete: survivor asset overlaps with deletion target",
+        )
+
+    def _verify_file_unchanged(item: dict, path: Path, label: str) -> None:
+        if not path.is_file():
+            raise HTTPException(
+                status_code=409,
+                detail=f"Refusing to delete: {label} '{path.name}' is no longer present on disk",
+            )
+        st = path.stat()
+        expected_size = item.get("file_size")
+        expected_mtime = item.get("mtime_ns")
+        if expected_size is not None and int(st.st_size) != int(expected_size):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Refusing to delete: {label} '{path.name}' changed size on disk since last scan",
+            )
+        if expected_mtime is not None and int(st.st_mtime_ns) != int(expected_mtime):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Refusing to delete: {label} '{path.name}' was modified on disk since last scan",
+            )
+
     resolved_targets: list[tuple[dict, Path]] = []
     for item in targets:
         lib_root = Path(str(item["library_root_path"])).resolve()
@@ -294,7 +324,40 @@ def delete_asset_endpoint(
                 status_code=400,
                 detail="Refusing to delete a directory path",
             )
+        if payload.verify_unchanged or survivor_ids:
+            _verify_file_unchanged(item, source_path, "target")
         resolved_targets.append((item, source_path))
+
+    # Re-validate every retained survivor on disk before touching a single target file
+    if survivor_ids:
+        with db.read_conn() as conn:
+            ph = ",".join("?" for _ in survivor_ids)
+            surv_rows = conn.execute(
+                f"""
+                SELECT a.id, a.rel_path, a.file_size, a.mtime_ns, a.status,
+                       l.root_path AS library_root_path
+                FROM assets a
+                JOIN libraries l ON l.id = a.library_id
+                WHERE a.id IN ({ph})
+                """,
+                survivor_ids,
+            ).fetchall()
+        surv_by_id = {int(r["id"]): dict(r) for r in surv_rows}
+        for sid in survivor_ids:
+            s_item = surv_by_id.get(sid)
+            if s_item is None or str(s_item.get("status") or "") != "active":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Refusing to delete: retained survivor asset {sid} is not active",
+                )
+            s_root = Path(str(s_item["library_root_path"])).resolve()
+            s_path = (s_root / str(s_item["rel_path"])).resolve()
+            if not s_path.is_relative_to(s_root):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Refusing to delete: retained survivor asset {sid} path is invalid",
+                )
+            _verify_file_unchanged(s_item, s_path, "retained survivor")
 
     trash_fn = getattr(request.app.state, "asset_trash_fn", None)
     trash_dir = getattr(request.app.state, "asset_trash_dir", None)

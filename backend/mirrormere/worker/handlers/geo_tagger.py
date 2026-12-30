@@ -1184,6 +1184,22 @@ class BackgroundExifQueue:
                 sync_file_mtime=bool(job.get("sync_file_mtime", True)),
                 on_chunk_done=_on_chunk,
             )
+        elif kind == "date_per_asset":
+            succeeded = []
+            failed = []
+            for aid, src_path, item_dt in job.get("per_asset_items", []):
+                try:
+                    info = write_capture_date_exif(
+                        src_path,
+                        captured_dt=item_dt,
+                        raw_mode=job.get("raw_mode", "sidecar_xmp"),
+                        sync_file_mtime=bool(job.get("sync_file_mtime", True)),
+                    )
+                    succeeded.append((aid, info))
+                    _on_chunk(1, 0)
+                except Exception as exc:
+                    failed.append((aid, str(exc)))
+                    _on_chunk(0, 1)
         else:
             return
 
@@ -3025,11 +3041,44 @@ def suggest_capture_date_for_assets(
     return {"suggestions": suggestions, "folder_year": folder_year}
 
 
+def _shift_datetime_utc(dt: datetime, amount: int, unit: str) -> datetime:
+    """Shift a UTC datetime by years, months, days, hours, or minutes with Feb 29 safe clamping."""
+    import calendar
+
+    base = dt.astimezone(UTC)
+    if unit == "minutes":
+        return base + timedelta(minutes=int(amount))
+    if unit == "hours":
+        return base + timedelta(hours=int(amount))
+    if unit == "days":
+        return base + timedelta(days=int(amount))
+    if unit == "months":
+        total_months = (base.year * 12 + (base.month - 1)) + int(amount)
+        new_year, zero_month = divmod(total_months, 12)
+        new_month = zero_month + 1
+        if not (1 <= new_year <= 9999):
+            raise ValueError(f"Shifted year {new_year} out of valid range")
+        max_day = calendar.monthrange(new_year, new_month)[1]
+        return base.replace(year=new_year, month=new_month, day=min(base.day, max_day))
+    if unit == "years":
+        new_year = base.year + int(amount)
+        if not (1 <= new_year <= 9999):
+            raise ValueError(f"Shifted year {new_year} out of valid range")
+        max_day = calendar.monthrange(new_year, base.month)[1]
+        return base.replace(year=new_year, day=min(base.day, max_day))
+    raise ValueError(f"Unsupported date shift unit: {unit!r}")
+
+
 def apply_capture_date_to_assets(
     db: Database,
     *,
     asset_ids: list[int],
-    captured_at: str,
+    captured_at: str | None = None,
+    mode: Literal["set", "shift"] = "set",
+    shift_amount: int = 0,
+    shift_unit: Literal["years", "months", "days", "hours", "minutes"] = "hours",
+    preserve_time: bool = False,
+    precision: Literal["year", "month", "day", "time"] = "time",
     write_exif: bool = True,
     raw_mode: RawExifMode = "sidecar_xmp",
     sync_file_mtime: bool = True,
@@ -3037,15 +3086,27 @@ def apply_capture_date_to_assets(
     background_queue: BackgroundExifQueue | None = None,
     exif_date_writer_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Update capture date on one or more assets (instant catalog + batched/background ExifTool)."""
-    parsed_dt = _parse_iso_utc(captured_at)
-    if parsed_dt is None:
-        raise ValueError(f"Invalid ISO-8601 capture date: {captured_at!r}")
+    """Update or relative-shift capture dates on one or more assets (catalog + EXIF/XMP)."""
+    parsed_set_dt: datetime | None = None
+    if mode == "set":
+        if not captured_at:
+            raise ValueError("captured_at is required when mode='set'")
+        parsed_set_dt = _parse_iso_utc(captured_at)
+        if parsed_set_dt is None:
+            raise ValueError(f"Invalid ISO-8601 capture date: {captured_at!r}")
+    elif mode == "shift":
+        if int(shift_amount) == 0:
+            raise ValueError("shift_amount must be non-zero when mode='shift'")
+        if not (-9999 <= int(shift_amount) <= 9999):
+            raise ValueError("shift_amount must be between -9999 and 9999")
+    else:
+        raise ValueError(f"Invalid capture date update mode: {mode!r}")
 
-    iso_utc = parsed_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    cap_year = parsed_dt.astimezone(UTC).year
-    cap_month = parsed_dt.astimezone(UTC).month
-    cap_day = parsed_dt.astimezone(UTC).day
+    fallback_iso = (
+        parsed_set_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        if parsed_set_dt is not None
+        else ""
+    )
 
     unique_ids = list(dict.fromkeys(int(a) for a in asset_ids))
     if not unique_ids:
@@ -3054,7 +3115,7 @@ def apply_capture_date_to_assets(
             "exif_written_count": 0,
             "exif_queued_count": 0,
             "failed_count": 0,
-            "captured_at": iso_utc,
+            "captured_at": fallback_iso,
             "results": [],
         }
 
@@ -3062,7 +3123,7 @@ def apply_capture_date_to_assets(
     with db.read_conn() as rconn:
         rows = rconn.execute(
             f"""
-            SELECT a.id, a.rel_path, l.root_path
+            SELECT a.id, a.rel_path, a.captured_at_utc, a.date_precision, l.root_path
             FROM assets a
             JOIN libraries l ON l.id = a.library_id
             WHERE a.id IN ({ph}) AND a.status != 'ignored'
@@ -3076,8 +3137,9 @@ def apply_capture_date_to_assets(
     exif_queued_count = 0
     failed_count = 0
     results: list[dict[str, Any]] = []
-    db_updates: list[tuple[int, dict[str, Any] | None]] = []
-    valid_targets: list[tuple[int, Path]] = []
+    # (asset_id, target_dt, target_precision, write_info)
+    db_updates: list[tuple[int, datetime, str, dict[str, Any] | None]] = []
+    valid_targets: list[tuple[int, Path, datetime, str]] = []
 
     for aid in unique_ids:
         row = row_by_id.get(aid)
@@ -3092,43 +3154,80 @@ def apply_capture_date_to_assets(
             failed_count += 1
             results.append({"asset_id": aid, "status": "failed", "exif_written": False, "error": "Path escapes library root"})
             continue
-        valid_targets.append((aid, source_path))
+
+        existing_dt = _parse_iso_utc(str(row["captured_at_utc"] or ""))
+        existing_prec = str(row.get("date_precision") or "time")
+
+        if mode == "shift":
+            if existing_dt is None:
+                failed_count += 1
+                results.append({"asset_id": aid, "status": "failed", "exif_written": False, "error": "Asset has no valid capture date to shift"})
+                continue
+            try:
+                target_dt = _shift_datetime_utc(existing_dt, int(shift_amount), shift_unit)
+            except ValueError as exc:
+                failed_count += 1
+                results.append({"asset_id": aid, "status": "failed", "exif_written": False, "error": str(exc)})
+                continue
+            target_prec = existing_prec
+        else:
+            assert parsed_set_dt is not None
+            base_set = parsed_set_dt.astimezone(UTC)
+            if preserve_time and existing_dt is not None:
+                ex = existing_dt.astimezone(UTC)
+                target_dt = base_set.replace(hour=ex.hour, minute=ex.minute, second=ex.second)
+                target_prec = "time" if existing_prec == "time" else precision
+            else:
+                target_dt = base_set
+                target_prec = precision
+
+        valid_targets.append((aid, source_path, target_dt, target_prec))
+
+    per_asset_dates = mode == "shift" or (preserve_time and len({t[2] for t in valid_targets}) > 1)
+    first_iso = (
+        valid_targets[0][2].astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        if valid_targets
+        else fallback_iso
+    )
 
     use_bg = bool(write_exif and background and background_queue is not None and exif_date_writer_fn is None)
     if use_bg:
         if not _find_exiftool_bin():
-            for aid, _ in valid_targets:
+            for aid, _, _, _ in valid_targets:
                 failed_count += 1
                 results.append({"asset_id": aid, "status": "failed", "exif_written": False, "error": "exiftool is not installed on this system"})
         else:
-            for aid, _ in valid_targets:
-                db_updates.append((aid, None))
+            for aid, _, target_dt, target_prec in valid_targets:
+                db_updates.append((aid, target_dt, target_prec, None))
                 updated_count += 1
                 exif_queued_count += 1
                 results.append({"asset_id": aid, "status": "updated", "exif_written": False, "error": None})
-    elif write_exif and exif_date_writer_fn is None:
+    elif write_exif and exif_date_writer_fn is None and not per_asset_dates and parsed_set_dt is not None:
         succ, errs = write_capture_date_exif_batch(
-            valid_targets,
-            captured_dt=parsed_dt,
+            [(aid, p) for aid, p, _, _ in valid_targets],
+            captured_dt=parsed_set_dt,
             raw_mode=raw_mode,
             sync_file_mtime=sync_file_mtime,
         )
+        prec_by_id = {aid: (dt, pr) for aid, _, dt, pr in valid_targets}
         for aid, err_msg in errs:
             failed_count += 1
             results.append({"asset_id": aid, "status": "failed", "exif_written": False, "error": err_msg})
         for aid, write_info in succ:
-            db_updates.append((aid, write_info))
+            dt, pr = prec_by_id[aid]
+            db_updates.append((aid, dt, pr, write_info))
             updated_count += 1
             exif_written_count += 1
             results.append({"asset_id": aid, "status": "updated", "exif_written": True, "error": None})
     else:
-        for aid, source_path in valid_targets:
+        for aid, source_path, target_dt, target_prec in valid_targets:
             write_info: dict[str, Any] | None = None
-            if write_exif and exif_date_writer_fn is not None:
+            if write_exif:
                 try:
-                    write_info = exif_date_writer_fn(
+                    writer = exif_date_writer_fn or write_capture_date_exif
+                    write_info = writer(
                         source_path,
-                        captured_dt=parsed_dt,
+                        captured_dt=target_dt,
                         raw_mode=raw_mode,
                         sync_file_mtime=sync_file_mtime,
                     )
@@ -3137,7 +3236,7 @@ def apply_capture_date_to_assets(
                     results.append({"asset_id": aid, "status": "failed", "exif_written": False, "error": str(exc)})
                     continue
             elif sync_file_mtime and source_path.is_file():
-                ts = parsed_dt.astimezone(UTC).timestamp()
+                ts = target_dt.astimezone(UTC).timestamp()
                 with contextlib.suppress(OSError):
                     os.utime(source_path, (ts, ts))
                 st = source_path.stat()
@@ -3147,7 +3246,7 @@ def apply_capture_date_to_assets(
                     "mtime_ns": int(st.st_mtime_ns),
                     "sha256": None,
                 }
-            db_updates.append((aid, write_info))
+            db_updates.append((aid, target_dt, target_prec, write_info))
             updated_count += 1
             if write_exif and write_info is not None:
                 exif_written_count += 1
@@ -3155,22 +3254,26 @@ def apply_capture_date_to_assets(
 
     if db_updates:
         with db.write_tx() as wconn:
-            for aid, write_info in db_updates:
+            for aid, target_dt, target_prec, write_info in db_updates:
+                utc_dt = target_dt.astimezone(UTC)
+                item_iso = utc_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
                 if write_info and write_info.get("modified_in_place"):
                     if write_info.get("sha256"):
                         wconn.execute(
                             """
                             UPDATE assets
                             SET captured_at_utc = ?, captured_year = ?, captured_month = ?, captured_day = ?,
+                                date_precision = ?, date_origin = 'manual', date_conflict_year = NULL,
                                 file_size = ?, mtime_ns = ?, sha256 = ?,
                                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                             WHERE id = ?
                             """,
                             (
-                                iso_utc,
-                                cap_year,
-                                cap_month,
-                                cap_day,
+                                item_iso,
+                                utc_dt.year,
+                                utc_dt.month,
+                                utc_dt.day,
+                                target_prec,
                                 int(write_info["file_size"]),
                                 int(write_info["mtime_ns"]),
                                 str(write_info["sha256"]),
@@ -3182,15 +3285,17 @@ def apply_capture_date_to_assets(
                             """
                             UPDATE assets
                             SET captured_at_utc = ?, captured_year = ?, captured_month = ?, captured_day = ?,
+                                date_precision = ?, date_origin = 'manual', date_conflict_year = NULL,
                                 file_size = ?, mtime_ns = ?,
                                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                             WHERE id = ?
                             """,
                             (
-                                iso_utc,
-                                cap_year,
-                                cap_month,
-                                cap_day,
+                                item_iso,
+                                utc_dt.year,
+                                utc_dt.month,
+                                utc_dt.day,
+                                target_prec,
                                 int(write_info["file_size"]),
                                 int(write_info["mtime_ns"]),
                                 aid,
@@ -3201,32 +3306,48 @@ def apply_capture_date_to_assets(
                         """
                         UPDATE assets
                         SET captured_at_utc = ?, captured_year = ?, captured_month = ?, captured_day = ?,
+                            date_precision = ?, date_origin = 'manual', date_conflict_year = NULL,
                             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                         WHERE id = ?
                         """,
-                        (iso_utc, cap_year, cap_month, cap_day, aid),
+                        (item_iso, utc_dt.year, utc_dt.month, utc_dt.day, target_prec, aid),
                     )
                 assets_q.sync_asset_search_doc(wconn, aid)
 
     if use_bg and background_queue is not None and exif_queued_count > 0:
-        background_queue.enqueue(
-            {
-                "db": db,
-                "kind": "date",
-                "items": valid_targets,
-                "captured_dt": parsed_dt,
-                "raw_mode": raw_mode,
-                "sync_file_mtime": sync_file_mtime,
-                "label": f"Writing date EXIF → {iso_utc[:10]}",
-            }
-        )
+        if per_asset_dates or parsed_set_dt is None:
+            background_queue.enqueue(
+                {
+                    "db": db,
+                    "kind": "date_per_asset",
+                    "items": [(aid, p) for aid, p, _, _ in valid_targets],
+                    "per_asset_items": [(aid, p, dt) for aid, p, dt, _ in valid_targets],
+                    "raw_mode": raw_mode,
+                    "sync_file_mtime": sync_file_mtime,
+                    "label": f"Shifting date EXIF ({shift_amount:+d} {shift_unit})"
+                    if mode == "shift"
+                    else f"Writing date EXIF → {first_iso[:10]}",
+                }
+            )
+        else:
+            background_queue.enqueue(
+                {
+                    "db": db,
+                    "kind": "date",
+                    "items": [(aid, p) for aid, p, _, _ in valid_targets],
+                    "captured_dt": parsed_set_dt,
+                    "raw_mode": raw_mode,
+                    "sync_file_mtime": sync_file_mtime,
+                    "label": f"Writing date EXIF → {first_iso[:10]}",
+                }
+            )
 
     return {
         "updated_count": updated_count,
         "exif_written_count": exif_written_count,
         "exif_queued_count": exif_queued_count,
         "failed_count": failed_count,
-        "captured_at": iso_utc,
+        "captured_at": first_iso,
         "results": results,
     }
 

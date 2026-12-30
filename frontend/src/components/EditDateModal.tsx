@@ -9,6 +9,8 @@ import {
   X,
 } from 'lucide-react';
 import {
+  type DatePrecision,
+  type DateShiftUnit,
   type DateSuggestion,
   getDateSuggestions,
   type RawExifMode,
@@ -41,6 +43,32 @@ function splitIsoToDateTime(iso: string | null | undefined): { date: string; tim
   };
 }
 
+function previewShiftedIso(iso: string | null | undefined, amount: number, unit: DateShiftUnit): string | null {
+  if (!iso || !amount) return null;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return null;
+  const next = new Date(dt.getTime());
+  if (unit === 'minutes') next.setUTCMinutes(next.getUTCMinutes() + amount);
+  else if (unit === 'hours') next.setUTCHours(next.getUTCHours() + amount);
+  else if (unit === 'days') next.setUTCDate(next.getUTCDate() + amount);
+  else if (unit === 'months') {
+    const day = next.getUTCDate();
+    next.setUTCDate(1);
+    next.setUTCMonth(next.getUTCMonth() + amount);
+    const maxDay = new Date(Date.UTC(next.getUTCFullYear(), next.getUTCMonth() + 1, 0)).getUTCDate();
+    next.setUTCDate(Math.min(day, maxDay));
+  } else if (unit === 'years') {
+    const day = next.getUTCDate();
+    const month = next.getUTCMonth();
+    next.setUTCDate(1);
+    next.setUTCFullYear(next.getUTCFullYear() + amount);
+    next.setUTCMonth(month);
+    const maxDay = new Date(Date.UTC(next.getUTCFullYear(), month + 1, 0)).getUTCDate();
+    next.setUTCDate(Math.min(day, maxDay));
+  }
+  return next.toISOString().replace('.000Z', 'Z');
+}
+
 export function EditDateModal({ open, assets, onClose, onUpdated }: EditDateModalProps) {
   const assetIds = useMemo(() => assets.map((a) => a.id), [assets]);
   const hasRawFiles = useMemo(
@@ -48,8 +76,13 @@ export function EditDateModal({ open, assets, onClose, onUpdated }: EditDateModa
     [assets],
   );
 
+  const [mode, setMode] = useState<'set' | 'shift'>('set');
   const [dateStr, setDateStr] = useState('');
   const [timeStr, setTimeStr] = useState('12:00:00');
+  const [precision, setPrecision] = useState<DatePrecision>('time');
+  const [preserveTime, setPreserveTime] = useState(false);
+  const [shiftAmount, setShiftAmount] = useState<number>(0);
+  const [shiftUnit, setShiftUnit] = useState<DateShiftUnit>('hours');
   const [writeExif, setWriteExif] = useState(true);
   const [rawMode, setRawMode] = useState<RawExifMode>('sidecar_xmp');
   const [syncFileMtime, setSyncFileMtime] = useState(true);
@@ -61,8 +94,13 @@ export function EditDateModal({ open, assets, onClose, onUpdated }: EditDateModa
   useEffect(() => {
     if (!open) return;
     const init = splitIsoToDateTime(assets[0]?.captured_at);
+    setMode('set');
     setDateStr(init.date);
     setTimeStr(init.time);
+    setPrecision(assets[0]?.date_precision ?? 'time');
+    setPreserveTime(assets.length > 1);
+    setShiftAmount(0);
+    setShiftUnit('hours');
     setError(null);
     setSuggestions([]);
     if (assetIds.length === 0) return;
@@ -104,21 +142,40 @@ export function EditDateModal({ open, assets, onClose, onUpdated }: EditDateModa
   };
 
   const handleSave = async () => {
-    if (!dateStr || saving) return;
+    if (saving) return;
+    if (mode === 'set' && !dateStr) return;
+    if (mode === 'shift' && shiftAmount === 0) return;
+
     const normalizedTime =
       timeStr.length === 5 ? `${timeStr}:00` : timeStr || '12:00:00';
     const iso = `${dateStr}T${normalizedTime}Z`;
     setSaving(true);
     setError(null);
     try {
-      const res = await updateAssetsCaptureDate({
-        asset_ids: assetIds,
-        captured_at: iso,
-        write_exif: writeExif,
-        raw_mode: rawMode,
-        sync_file_mtime: syncFileMtime,
-        background: writeExif,
-      });
+      const res = await updateAssetsCaptureDate(
+        mode === 'shift'
+          ? {
+              asset_ids: assetIds,
+              mode: 'shift',
+              shift_amount: shiftAmount,
+              shift_unit: shiftUnit,
+              write_exif: writeExif,
+              raw_mode: rawMode,
+              sync_file_mtime: syncFileMtime,
+              background: writeExif,
+            }
+          : {
+              asset_ids: assetIds,
+              mode: 'set',
+              captured_at: iso,
+              preserve_time: preserveTime,
+              precision,
+              write_exif: writeExif,
+              raw_mode: rawMode,
+              sync_file_mtime: syncFileMtime,
+              background: writeExif,
+            },
+      );
       if (res.updated_count === 0 && res.failed_count > 0) {
         setError(res.results.find((r) => r.error)?.error || 'Failed to update capture date.');
         return;
@@ -131,6 +188,13 @@ export function EditDateModal({ open, assets, onClose, onUpdated }: EditDateModa
       setSaving(false);
     }
   };
+
+  const firstAsset = assets[0];
+  const shiftPreviewIso =
+    mode === 'shift'
+      ? previewShiftedIso(firstAsset?.captured_at, shiftAmount, shiftUnit)
+      : null;
+  const canSave = mode === 'shift' ? shiftAmount !== 0 : Boolean(dateStr);
 
   return (
     <div
@@ -220,30 +284,151 @@ export function EditDateModal({ open, assets, onClose, onUpdated }: EditDateModa
             )
           )}
 
-          {/* Date & Time Inputs */}
-          <div className="grid grid-cols-2 gap-2.5">
-            <label className="block space-y-1">
-              <span className="text-[11px] text-[var(--mm-fg-muted)]">Date (YYYY-MM-DD)</span>
-              <input
-                type="date"
-                data-testid="edit-date-input"
-                value={dateStr}
-                onChange={(e) => setDateStr(e.target.value)}
-                className="w-full px-2.5 py-1.5 text-xs font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[var(--mm-fg)]"
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className="text-[11px] text-[var(--mm-fg-muted)]">Time (UTC)</span>
-              <input
-                type="time"
-                step="1"
-                data-testid="edit-time-input"
-                value={timeStr}
-                onChange={(e) => setTimeStr(e.target.value)}
-                className="w-full px-2.5 py-1.5 text-xs font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[var(--mm-fg)]"
-              />
-            </label>
+          {/* Mode Segmented Toggle: Set Date vs Shift Dates */}
+          <div
+            role="tablist"
+            aria-label="Date adjustment mode"
+            className="grid grid-cols-2 gap-1 p-1 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius"
+          >
+            <button
+              type="button"
+              role="tab"
+              data-testid="edit-date-mode-set"
+              aria-selected={mode === 'set'}
+              onClick={() => setMode('set')}
+              className={`py-1.5 text-[11px] font-medium mm-radius transition-colors ${
+                mode === 'set'
+                  ? 'bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] border border-[var(--mm-accent)]/45'
+                  : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] border border-transparent'
+              }`}
+            >
+              Set Date
+            </button>
+            <button
+              type="button"
+              role="tab"
+              data-testid="edit-date-mode-shift"
+              aria-selected={mode === 'shift'}
+              onClick={() => setMode('shift')}
+              className={`py-1.5 text-[11px] font-medium mm-radius transition-colors ${
+                mode === 'shift'
+                  ? 'bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] border border-[var(--mm-accent)]/45'
+                  : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] border border-transparent'
+              }`}
+            >
+              Shift Dates (±)
+            </button>
           </div>
+
+          {firstAsset?.date_conflict_year && (
+            <div className="px-2.5 py-1.5 border border-[var(--mm-warning)]/45 bg-[var(--mm-warning)]/12 text-[11px] text-[var(--mm-warning)] mm-radius">
+              Detected metadata conflict: alternate source says {firstAsset.date_conflict_year}.
+            </div>
+          )}
+
+          {mode === 'set' ? (
+            <>
+              {/* Date & Time Inputs */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-[var(--mm-fg-muted)]">Date (YYYY-MM-DD)</span>
+                  <input
+                    type="date"
+                    data-testid="edit-date-input"
+                    value={dateStr}
+                    onChange={(e) => setDateStr(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[var(--mm-fg)]"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-[var(--mm-fg-muted)]">Time (UTC)</span>
+                  <input
+                    type="time"
+                    step="1"
+                    data-testid="edit-time-input"
+                    disabled={preserveTime || precision !== 'time'}
+                    value={timeStr}
+                    onChange={(e) => setTimeStr(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[var(--mm-fg)] disabled:opacity-45"
+                  />
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    data-testid="edit-date-preserve-time"
+                    checked={preserveTime}
+                    onChange={(e) => setPreserveTime(e.target.checked)}
+                    className="accent-[var(--mm-accent)]"
+                  />
+                  <span>Preserve each photo&apos;s original time</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5">
+                  <span className="text-[var(--mm-fg-muted)]">Precision</span>
+                  <select
+                    data-testid="edit-date-precision"
+                    value={precision}
+                    onChange={(e) => setPrecision(e.target.value as DatePrecision)}
+                    className="px-1.5 py-0.5 text-[11px] bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius text-[var(--mm-fg)]"
+                  >
+                    <option value="time">Exact Time</option>
+                    <option value="day">Day Only</option>
+                    <option value="month">Month &amp; Year</option>
+                    <option value="year">Year Only</option>
+                  </select>
+                </label>
+              </div>
+            </>
+          ) : (
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-[var(--mm-fg-muted)]">Offset (+/-)</span>
+                  <input
+                    type="number"
+                    min={-9999}
+                    max={9999}
+                    data-testid="edit-date-shift-amount"
+                    value={shiftAmount}
+                    onChange={(e) => setShiftAmount(Number(e.target.value) || 0)}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[var(--mm-fg)]"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-[var(--mm-fg-muted)]">Unit</span>
+                  <select
+                    data-testid="edit-date-shift-unit"
+                    value={shiftUnit}
+                    onChange={(e) => setShiftUnit(e.target.value as DateShiftUnit)}
+                    className="w-full px-2.5 py-1.5 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[var(--mm-fg)]"
+                  >
+                    <option value="minutes">Minutes</option>
+                    <option value="hours">Hours</option>
+                    <option value="days">Days</option>
+                    <option value="months">Months</option>
+                    <option value="years">Years</option>
+                  </select>
+                </label>
+              </div>
+
+              {firstAsset?.captured_at && (
+                <div
+                  data-testid="edit-date-shift-preview"
+                  className="px-2.5 py-1.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/80 font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] mm-radius"
+                >
+                  <span>{firstAsset.captured_at.slice(0, 19).replace('T', ' ')}</span>
+                  {shiftPreviewIso && (
+                    <span className="text-[var(--mm-accent)] font-semibold">
+                      {' '}
+                      → {shiftPreviewIso.slice(0, 19).replace('T', ' ')}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* EXIF & File Timestamp Options */}
           <div className="p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius space-y-2">
@@ -319,7 +504,7 @@ export function EditDateModal({ open, assets, onClose, onUpdated }: EditDateModa
           <button
             type="button"
             data-testid="edit-date-save-btn"
-            disabled={!dateStr || saving}
+            disabled={!canSave || saving}
             onClick={() => void handleSave()}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-[var(--mm-accent)] text-[#0f111a] hover:opacity-90 mm-radius disabled:opacity-45"
           >
@@ -331,7 +516,7 @@ export function EditDateModal({ open, assets, onClose, onUpdated }: EditDateModa
             ) : (
               <>
                 <Check className="w-3.5 h-3.5" />
-                <span>Save Date</span>
+                <span>{mode === 'shift' ? 'Shift Dates' : 'Save Date'}</span>
               </>
             )}
           </button>
