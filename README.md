@@ -10,6 +10,11 @@
 </p>
 
 <p align="center">
+  <a href="https://mirrormere.app/about"><strong>&#10024; Explore the Mirrormere Homepage &amp; Feature Tour &rarr; mirrormere.app/about</strong></a>
+</p>
+
+<p align="center">
+  <a href="https://mirrormere.app/about"><img alt="Homepage mirrormere.app/about" src="https://img.shields.io/badge/Homepage-mirrormere.app%2Fabout-7aa2f7?style=flat-square&logoColor=1a1b26&labelColor=24283b" /></a>
   <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-7aa2f7?style=flat-square&logo=python&logoColor=1a1b26&labelColor=24283b" />
   <img alt="React 19 + TypeScript" src="https://img.shields.io/badge/React_19-TypeScript-7dcfff?style=flat-square&logo=react&logoColor=1a1b26&labelColor=24283b" />
   <img alt="Android Kotlin + Compose" src="https://img.shields.io/badge/Android-Kotlin_%2B_Compose-a6e3a1?style=flat-square&logo=android&logoColor=1a1b26&labelColor=24283b" />
