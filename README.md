@@ -288,6 +288,10 @@ cd frontend && pnpm typecheck && pnpm test && pnpm build
 cd android && ./gradlew testDebugUnitTest assembleDebug --no-daemon
 ```
 
+## Acknowledgments
+
+Many darkroom, archival, and curation improvements in Mirrormere — including the 32³ OKLab procedural film LUT engine with skin-tone protection and gamut projection, closed-loop local Auto Enhance, highlight-rolloff exposure & endpoint-anchored contrast, archival scan date parsing & batch date shifting, unified Clean Up triage, and Loupe/comparison ergonomics — were inspired by [LVLY](https://github.com/christianreber/LVLY) ([lvly.christianreber.com](https://lvly.christianreber.com)) by [Christian Reber](https://github.com/christianreber) (MIT). Thank you, Christian, for sharing such thoughtful photo-engineering work!
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Offline GeoNames reference data is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
