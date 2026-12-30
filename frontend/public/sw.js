@@ -1,6 +1,6 @@
 // Mirrormere PWA Service Worker — caches static app shell & immutable hashed bundles only.
-// Never caches /api/* or /media/* to preserve strict authentication & fresh library updates.
-const CACHE_NAME = 'mirrormere-shell-v1';
+// Never caches /api/*, /media/*, or HTML entrypoints so deploys never serve stale bundles.
+const CACHE_NAME = 'mirrormere-shell-v2';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

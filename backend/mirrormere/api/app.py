@@ -309,14 +309,24 @@ def create_app(
                     if not has_session:
                         return public_site.render_homepage_response(request)
 
+            no_cache_headers = {
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+            }
             if normalized:
                 candidate = (static_root_resolved / normalized).resolve()
                 if candidate.is_relative_to(static_root_resolved) and candidate.is_file():
                     if candidate.suffix == ".webmanifest":
-                        return FileResponse(candidate, media_type="application/manifest+json")
+                        return FileResponse(
+                            candidate,
+                            media_type="application/manifest+json",
+                            headers=no_cache_headers,
+                        )
+                    if candidate.name == "sw.js":
+                        return FileResponse(candidate, headers=no_cache_headers)
                     return FileResponse(candidate)
 
-            return FileResponse(index_html)
+            return FileResponse(index_html, headers=no_cache_headers)
 
     # Merge env-configured public hosts (e.g. MIRRORMERE_PUBLIC_HOSTS="mirrormere.app,www.mirrormere.app")
     env_hosts = [
