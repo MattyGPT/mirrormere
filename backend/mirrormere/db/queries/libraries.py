@@ -34,10 +34,22 @@ def _row_to_library(row: sqlite3.Row) -> LibraryOut:
     )
 
 
+def _has_inbox_ignored_table(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'inbox_ignored_assets'"
+    ).fetchone()
+    return row is not None
+
+
 def list_libraries(conn: sqlite3.Connection) -> list[LibraryOut]:
     """Return all configured libraries with active top-level asset counts."""
+    ignored_filter = (
+        "AND (lib.role != 'inbox' OR NOT EXISTS (SELECT 1 FROM inbox_ignored_assets ig WHERE ig.asset_id = a.id))"
+        if _has_inbox_ignored_table(conn)
+        else ""
+    )
     rows = conn.execute(
-        """
+        f"""
         SELECT
             lib.id,
             lib.name,
@@ -56,6 +68,7 @@ def list_libraries(conn: sqlite3.Connection) -> list[LibraryOut]:
                 WHERE a.library_id = lib.id
                   AND a.status = 'active'
                   AND a.primary_asset_id IS NULL
+                  {ignored_filter}
             ) AS asset_count
         FROM libraries lib
         ORDER BY lib.id ASC
@@ -66,8 +79,13 @@ def list_libraries(conn: sqlite3.Connection) -> list[LibraryOut]:
 
 def get_library(conn: sqlite3.Connection, library_id: int) -> LibraryOut | None:
     """Fetch a single library by ID."""
+    ignored_filter = (
+        "AND (lib.role != 'inbox' OR NOT EXISTS (SELECT 1 FROM inbox_ignored_assets ig WHERE ig.asset_id = a.id))"
+        if _has_inbox_ignored_table(conn)
+        else ""
+    )
     row = conn.execute(
-        """
+        f"""
         SELECT
             lib.id,
             lib.name,
@@ -86,6 +104,7 @@ def get_library(conn: sqlite3.Connection, library_id: int) -> LibraryOut | None:
                 WHERE a.library_id = lib.id
                   AND a.status = 'active'
                   AND a.primary_asset_id IS NULL
+                  {ignored_filter}
             ) AS asset_count
         FROM libraries lib
         WHERE lib.id = ?

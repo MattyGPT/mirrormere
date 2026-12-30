@@ -31,6 +31,8 @@ import app.mirrormere.android.data.model.GeoRecommendationsResponse
 import app.mirrormere.android.data.model.GeoSearchResponse
 import app.mirrormere.android.data.model.GeoTagRequest
 import app.mirrormere.android.data.model.GeoTagResponse
+import app.mirrormere.android.data.model.InboxIgnoreRequest
+import app.mirrormere.android.data.model.InboxIgnoreResponse
 import app.mirrormere.android.data.model.InboxOverviewResponse
 import app.mirrormere.android.data.model.LoginRequest
 import app.mirrormere.android.data.model.LoginResponse
@@ -226,7 +228,20 @@ interface MirrormereApi {
     // --- Inbox & Smart Filing ---
 
     @GET("api/inbox/items")
-    suspend fun getInboxOverview(@Query("limit") limit: Int = 60): InboxOverviewResponse
+    suspend fun getInboxOverview(
+        @Query("limit") limit: Int = 60,
+        @Query("show_ignored") showIgnored: Boolean = false,
+    ): InboxOverviewResponse
+
+    @POST("api/inbox/ignore")
+    suspend fun ignoreInboxAssets(
+        @Body payload: InboxIgnoreRequest,
+    ): InboxIgnoreResponse
+
+    @POST("api/inbox/unignore")
+    suspend fun unignoreInboxAssets(
+        @Body payload: InboxIgnoreRequest,
+    ): InboxIgnoreResponse
 
     @POST("api/inbox/suggest-folders")
     suspend fun suggestInboxFolders(

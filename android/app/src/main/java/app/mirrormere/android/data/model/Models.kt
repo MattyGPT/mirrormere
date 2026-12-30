@@ -465,7 +465,21 @@ data class InboxOverviewResponse(
     @SerialName("inbox_libraries") val inboxLibraries: List<InboxLibraryOut> = emptyList(),
     @SerialName("main_libraries") val mainLibraries: List<InboxLibraryOut> = emptyList(),
     @SerialName("total_items") val totalItems: Int = 0,
+    @SerialName("ignored_count") val ignoredCount: Int = 0,
     val groups: List<InboxEventGroup> = emptyList(),
+)
+
+@Serializable
+data class InboxIgnoreRequest(
+    @SerialName("asset_ids") val assetIds: List<Long> = emptyList(),
+    @SerialName("ignore_all") val ignoreAll: Boolean = false,
+    @SerialName("library_id") val libraryId: Int? = null,
+)
+
+@Serializable
+data class InboxIgnoreResponse(
+    val count: Int = 0,
+    @SerialName("ignored_count") val ignoredCount: Int = 0,
 )
 
 @Serializable

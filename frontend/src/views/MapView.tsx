@@ -252,6 +252,7 @@ export function MapView({
 
   // GeoTagModal for fine-grained tagging of any untagged group
   const [modalGroup, setModalGroup] = useState<{
+    groupKey?: string;
     assets: AssetSummary[];
     initialLat?: number | null;
     initialLon?: number | null;
@@ -785,6 +786,7 @@ export function MapView({
 
   const openGroupInGeoTagModal = (g: UntaggedGroup) => {
     setModalGroup({
+      groupKey: g.group_key,
       assets: buildGroupAssetSummaries(g),
       initialLat: g.top_recommendation?.lat ?? studioPin?.lat ?? null,
       initialLon: g.top_recommendation?.lon ?? studioPin?.lon ?? null,
@@ -1828,11 +1830,43 @@ export function MapView({
           onEnableOnlineTiles={onEnableOnlineTiles}
           onClose={() => setModalGroup(null)}
           onTagged={(res) => {
-            setStudioToast(
-              `Tagged ${res.tagged_count} ${res.tagged_count === 1 ? 'photo' : 'photos'} → ${res.display_path}`,
+            const taggedIds = new Set(
+              res.results.filter((r) => r.status === 'tagged').map((r) => r.asset_id),
             );
+            const taggedGroupKey = modalGroup.groupKey;
+            setStudioToast(
+              `Tagged ${res.tagged_count} ${res.tagged_count === 1 ? 'photo' : 'photos'} → ${res.display_path}` +
+                ((res.exif_queued_count ?? 0) > 0
+                  ? ` (saving ${res.exif_queued_count} EXIF in background…)`
+                  : ''),
+            );
+            // Immediately remove the tagged group/photos from Needs GPS (0ms) instead of waiting for a full re-scan
+            setUntaggedData((prev) => {
+              if (!prev) return prev;
+              const nextGroups = prev.groups
+                .filter((item) => !taggedGroupKey || item.group_key !== taggedGroupKey)
+                .map((item) => {
+                  if (taggedIds.size === 0) return item;
+                  const remIds = item.asset_ids.filter((id) => !taggedIds.has(id));
+                  if (remIds.length === item.asset_ids.length) return item;
+                  return {
+                    ...item,
+                    asset_ids: remIds,
+                    photo_count: remIds.length,
+                    previews: item.previews.filter((p) => !taggedIds.has(p.id)),
+                  };
+                })
+                .filter((item) => item.asset_ids.length > 0);
+              return {
+                ...prev,
+                total_untagged_assets: Math.max(0, prev.total_untagged_assets - res.tagged_count),
+                groups: nextGroups,
+              };
+            });
+            if (taggedGroupKey && focusedGroupKey === taggedGroupKey) {
+              setFocusedGroupKey(null);
+            }
             setClusterRefreshSeq((s) => s + 1);
-            void loadUntaggedGroups(0, false);
             onAssetsGeoTagged?.(res);
           }}
         />

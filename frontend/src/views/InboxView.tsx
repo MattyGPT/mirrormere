@@ -8,6 +8,8 @@ import {
   Columns2,
   Copy,
   Edit3,
+  Eye,
+  EyeOff,
   Film,
   Flag,
   FolderCheck,
@@ -33,6 +35,7 @@ import {
   fileInboxItems,
   type FolderSuggestion,
   getInboxItems,
+  ignoreInboxItems,
   type InboxEventGroup,
   type InboxIndexedSummary,
   type InboxItem,
@@ -40,6 +43,7 @@ import {
   inboxThumbUrl,
   suggestInboxFolders,
   trashInboxItems,
+  unignoreInboxItems,
   upsertInboxLibrary,
 } from '../api/inbox';
 import type { AssetSummary } from '../api/types';
@@ -213,6 +217,9 @@ export function InboxView({
 
   const [groups, setGroups] = useState<InboxEventGroup[]>([]);
   const [totalItems, setTotalItems] = useState(0);
+  const [ignoredCount, setIgnoredCount] = useState(0);
+  const [showIgnored, setShowIgnored] = useState(false);
+  const [ignoringBusy, setIgnoringBusy] = useState(false);
   const [indexedSummary, setIndexedSummary] = useState<InboxIndexedSummary>({
     total: 0,
     thumbs_done: 0,
@@ -286,8 +293,20 @@ export function InboxView({
   }, []);
 
   const loadInbox = useCallback(
-    async (opts: { libraryId?: number | null; offset?: number; append?: boolean } = {}) => {
-      const { libraryId = activeInboxId, offset = 0, append = false } = opts;
+    async (
+      opts: {
+        libraryId?: number | null;
+        offset?: number;
+        append?: boolean;
+        showIgnoredOverride?: boolean;
+      } = {},
+    ) => {
+      const {
+        libraryId = activeInboxId,
+        offset = 0,
+        append = false,
+        showIgnoredOverride = showIgnored,
+      } = opts;
       if (!append) {
         abortRef.current?.abort();
       }
@@ -307,6 +326,7 @@ export function InboxView({
             library_id: libraryId,
             limit: PAGE_LIMIT,
             offset,
+            show_ignored: showIgnoredOverride,
           },
           controller.signal,
         );
@@ -315,6 +335,7 @@ export function InboxView({
         setInboxLibraries(res.inbox_libraries ?? []);
         setMainLibraries(res.main_libraries ?? []);
         setTotalItems(res.total_items ?? 0);
+        setIgnoredCount(res.ignored_count ?? 0);
         setIndexedSummary(
           res.indexed_summary ?? {
             total: 0,
@@ -382,7 +403,71 @@ export function InboxView({
         }
       }
     },
-    [activeInboxId],
+    [activeInboxId, showIgnored],
+  );
+
+  const handleToggleShowIgnored = useCallback(() => {
+    const next = !showIgnored;
+    setShowIgnored(next);
+    setSelectedIds(new Set());
+    void loadInbox({ libraryId: activeInboxId, offset: 0, append: false, showIgnoredOverride: next });
+  }, [activeInboxId, loadInbox, showIgnored]);
+
+  const handleIgnoreOrRestoreAssets = useCallback(
+    async (assetIds: number[], restore: boolean) => {
+      if (assetIds.length === 0 || ignoringBusy) return;
+      setIgnoringBusy(true);
+      try {
+        const res = restore
+          ? await unignoreInboxItems({ asset_ids: assetIds })
+          : await ignoreInboxItems({ asset_ids: assetIds });
+        const removedSet = new Set(assetIds);
+        setGroups((prev) =>
+          prev
+            .map((g) => {
+              const rem = g.items.filter((item) => !removedSet.has(item.asset.id));
+              return { ...g, items: rem, item_count: rem.length };
+            })
+            .filter((g) => g.items.length > 0),
+        );
+        setTotalItems((prev) => Math.max(0, prev - res.count));
+        setIgnoredCount(res.ignored_count);
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of assetIds) next.delete(id);
+          return next;
+        });
+        setStagedFileFolders((prev) => {
+          const next = { ...prev };
+          for (const id of assetIds) delete next[id];
+          return next;
+        });
+        setStagedTrashIds((prev) => {
+          const next = new Set(prev);
+          for (const id of assetIds) next.delete(id);
+          return next;
+        });
+        showToast(
+          'success',
+          restore
+            ? `Restored ${res.count} ${res.count === 1 ? 'item' : 'items'} back to Phone Inbox.`
+            : `Ignored ${res.count} ${res.count === 1 ? 'item' : 'items'} (view anytime in Ignored).`,
+        );
+        onLibraryChanged?.();
+      } catch (err) {
+        showToast(
+          'error',
+          err instanceof Error
+            ? err.message
+            : restore
+              ? 'Failed to restore ignored items.'
+              : 'Failed to ignore inbox items.',
+        );
+      } finally {
+        setIgnoringBusy(false);
+      }
+    },
+    [ignoringBusy, onLibraryChanged, showToast],
   );
 
   useEffect(() => {
@@ -1456,6 +1541,27 @@ export function InboxView({
                 {duplicatesOnly && <X className="w-3 h-3 ml-0.5" />}
               </button>
             )}
+
+            {(ignoredCount > 0 || showIgnored) && (
+              <button
+                type="button"
+                data-testid="inbox-show-ignored-btn"
+                onClick={handleToggleShowIgnored}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 border font-medium transition-colors mm-radius ${
+                  showIgnored
+                    ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
+                    : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/60'
+                }`}
+              >
+                {showIgnored ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                <span>
+                  {showIgnored
+                    ? `Viewing Ignored (${ignoredCount})`
+                    : `Show Ignored (${ignoredCount})`}
+                </span>
+                {showIgnored && <X className="w-3 h-3 ml-0.5" />}
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -1631,6 +1737,25 @@ export function InboxView({
                     <span className="px-2 py-0.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] mm-radius">
                       {group.item_count} {group.item_count === 1 ? 'item' : 'items'}
                     </span>
+                    <button
+                      type="button"
+                      disabled={ignoringBusy}
+                      data-testid={`inbox-ignore-group-${group.group_id}`}
+                      onClick={() => void handleIgnoreOrRestoreAssets(groupAssetIds, showIgnored)}
+                      title={
+                        showIgnored
+                          ? 'Restore this group back to Phone Inbox'
+                          : 'Ignore this group (hide from Inbox without deleting)'
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-0.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/60 disabled:opacity-45 transition-colors mm-radius font-sans"
+                    >
+                      {showIgnored ? (
+                        <Eye className="w-3 h-3 text-[var(--mm-accent)]" />
+                      ) : (
+                        <EyeOff className="w-3 h-3" />
+                      )}
+                      <span>{showIgnored ? 'Restore' : 'Ignore'}</span>
+                    </button>
                   </div>
                 </div>
 
@@ -2150,6 +2275,21 @@ export function InboxView({
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>Stage for Trash</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={ignoringBusy}
+              data-testid="inbox-ignore-selected-btn"
+              onClick={() => void handleIgnoreOrRestoreAssets(Array.from(selectedIds), showIgnored)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] disabled:opacity-45 transition-colors mm-radius whitespace-nowrap"
+            >
+              {showIgnored ? (
+                <Eye className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+              ) : (
+                <EyeOff className="w-3.5 h-3.5 text-[var(--mm-fg-muted)]" />
+              )}
+              <span>{showIgnored ? 'Restore' : 'Ignore'}</span>
             </button>
 
             {onSetLocation && (

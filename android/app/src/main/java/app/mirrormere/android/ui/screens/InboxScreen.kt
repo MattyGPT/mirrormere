@@ -44,11 +44,14 @@ import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
@@ -80,6 +83,7 @@ import app.mirrormere.android.data.model.FileAssetsRequest
 import app.mirrormere.android.data.model.FileItemRequest
 import app.mirrormere.android.data.model.FolderSuggestionOut
 import app.mirrormere.android.data.model.InboxEventGroup
+import app.mirrormere.android.data.model.InboxIgnoreRequest
 import app.mirrormere.android.data.model.LibraryFolderRoot
 import app.mirrormere.android.data.model.SuggestFoldersRequest
 import app.mirrormere.android.data.model.TrashAssetsRequest
@@ -110,6 +114,8 @@ fun InboxScreen(
     val scope = rememberCoroutineScope()
     var groups by remember { mutableStateOf<List<InboxEventGroup>>(emptyList()) }
     var totalItems by remember { mutableIntStateOf(0) }
+    var ignoredCount by remember { mutableIntStateOf(0) }
+    var showIgnored by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var uploadingText by remember { mutableStateOf<String?>(null) }
     var targetLibId by remember { mutableStateOf<Int?>(null) }
@@ -137,17 +143,18 @@ fun InboxScreen(
         selectedIds = emptySet()
     }
 
-    suspend fun refreshInbox() {
+    suspend fun refreshInbox(showIgnoredOverride: Boolean = showIgnored) {
         loading = true
         error = null
         try {
-            val overview = api.getInboxOverview(limit = 120)
+            val overview = api.getInboxOverview(limit = 120, showIgnored = showIgnoredOverride)
             totalItems = overview.totalItems
+            ignoredCount = overview.ignoredCount
             groups = overview.groups
             if (targetLibId == null && overview.mainLibraries.isNotEmpty()) {
                 targetLibId = overview.mainLibraries.first().id
             }
-            // Keep open group selection valid after filing/trashing
+            // Keep open group selection valid after filing/trashing/ignoring
             val currentOpen = overview.groups.firstOrNull { it.groupId == openGroupId }
             if (openGroupId != null && currentOpen == null) {
                 openGroupId = null
@@ -160,6 +167,37 @@ fun InboxScreen(
             error = e.message ?: "Failed to load Inbox"
         } finally {
             loading = false
+        }
+    }
+
+    fun ignoreOrRestoreAssets(assetIds: List<Long>, restore: Boolean) {
+        if (assetIds.isEmpty() || readOnly) return
+        scope.launch {
+            busyAction = true
+            try {
+                val req = InboxIgnoreRequest(assetIds = assetIds)
+                val res = if (restore) api.unignoreInboxAssets(req) else api.ignoreInboxAssets(req)
+                ignoredCount = res.ignoredCount
+                selectedIds = selectedIds - assetIds.toSet()
+                Toast.makeText(
+                    context,
+                    if (restore) {
+                        "Restored ${res.count} ${if (res.count == 1) "item" else "items"} to Inbox"
+                    } else {
+                        "Ignored ${res.count} ${if (res.count == 1) "item" else "items"}"
+                    },
+                    Toast.LENGTH_SHORT,
+                ).show()
+                refreshInbox(showIgnored)
+            } catch (e: Exception) {
+                Toast.makeText(
+                    context,
+                    "${if (restore) "Restore" else "Ignore"} failed: ${ApiClientFactory.friendlyError(e)}",
+                    Toast.LENGTH_LONG,
+                ).show()
+            } finally {
+                busyAction = false
+            }
         }
     }
 
@@ -465,6 +503,16 @@ fun InboxScreen(
                     }
                     IconButton(
                         enabled = hasSelection,
+                        onClick = { ignoreOrRestoreAssets(activeIds, restore = showIgnored) },
+                    ) {
+                        Icon(
+                            if (showIgnored) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
+                            if (showIgnored) "Restore selected" else "Ignore selected",
+                            tint = if (hasSelection) MirrormereColors.Accent else MirrormereColors.FgMuted,
+                        )
+                    }
+                    IconButton(
+                        enabled = hasSelection,
                         onClick = { pendingTrashIds = activeIds },
                     ) {
                         Icon(
@@ -488,9 +536,14 @@ fun InboxScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Phone Inbox", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MirrormereColors.Fg)
                     Text(
-                        text = uploadingText ?: "%,d items awaiting filing · tap any date to batch-action".format(totalItems),
+                        text = uploadingText
+                            ?: if (showIgnored) {
+                                "Viewing %,d ignored items".format(totalItems)
+                            } else {
+                                "%,d items awaiting filing · tap any date to batch-action".format(totalItems)
+                            },
                         fontSize = 11.sp,
-                        color = if (uploadingText != null) MirrormereColors.Accent else MirrormereColors.FgMuted,
+                        color = if (uploadingText != null || showIgnored) MirrormereColors.Accent else MirrormereColors.FgMuted,
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -518,48 +571,77 @@ fun InboxScreen(
                 }
             }
 
-            // Smart AI Folder Filing Banner
-            if (!readOnly && groups.isNotEmpty()) {
+            // Show Ignored toggle + Smart AI Folder Filing Banner
+            if (!readOnly && (groups.isNotEmpty() || ignoredCount > 0 || showIgnored)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(MirrormereColors.Accent.copy(alpha = 0.08f))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
                 ) {
-                    Text(
-                        text = "AI Smart Filing or pick any folder yourself",
-                        fontSize = 12.sp,
-                        color = MirrormereColors.FgMuted,
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedButton(
-                        enabled = !suggesting,
-                        onClick = {
-                            scope.launch {
-                                suggesting = true
-                                try {
-                                    val ids = groups.flatMap { g -> g.items.map { it.asset.id } }.take(120)
-                                    val res = api.suggestInboxFolders(SuggestFoldersRequest(ids))
-                                    targetLibId = res.targetLibraryId
-                                    suggestionsByAsset = res.suggestions.associateBy { it.assetId }
-                                    Toast.makeText(
-                                        context,
-                                        "Suggested folders for ${res.suggestions.size} items!",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                } catch (e: Exception) {
-                                    Toast.makeText(context, "Suggest failed: ${ApiClientFactory.friendlyError(e)}", Toast.LENGTH_LONG).show()
-                                } finally {
-                                    suggesting = false
+                    if (ignoredCount > 0 || showIgnored) {
+                        FilterChip(
+                            selected = showIgnored,
+                            onClick = {
+                                val next = !showIgnored
+                                showIgnored = next
+                                openGroupId = null
+                                selectedIds = emptySet()
+                                scope.launch { refreshInbox(next) }
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    if (showIgnored) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
+                                    null,
+                                    Modifier.size(15.dp),
+                                )
+                            },
+                            label = {
+                                Text(
+                                    if (showIgnored) "Ignored ($ignoredCount)" else "Show Ignored ($ignoredCount)",
+                                    fontSize = 11.sp,
+                                )
+                            },
+                        )
+                    } else {
+                        Text(
+                            text = "AI Smart Filing or pick any folder",
+                            fontSize = 12.sp,
+                            color = MirrormereColors.FgMuted,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (groups.isNotEmpty() && !showIgnored) {
+                        OutlinedButton(
+                            enabled = !suggesting,
+                            onClick = {
+                                scope.launch {
+                                    suggesting = true
+                                    try {
+                                        val ids = groups.flatMap { g -> g.items.map { it.asset.id } }.take(120)
+                                        val res = api.suggestInboxFolders(SuggestFoldersRequest(ids))
+                                        targetLibId = res.targetLibraryId
+                                        suggestionsByAsset = res.suggestions.associateBy { it.assetId }
+                                        Toast.makeText(
+                                            context,
+                                            "Suggested folders for ${res.suggestions.size} items!",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    } catch (e: Exception) {
+                                        Toast.makeText(context, "Suggest failed: ${ApiClientFactory.friendlyError(e)}", Toast.LENGTH_LONG).show()
+                                    } finally {
+                                        suggesting = false
+                                    }
                                 }
-                            }
-                        },
-                    ) {
-                        Icon(Icons.Filled.AutoAwesome, null, Modifier.size(15.dp), tint = MirrormereColors.Warning)
-                        Spacer(Modifier.size(5.dp))
-                        Text(if (suggesting) "Analyzing…" else "Suggest Folders", fontSize = 12.sp)
+                            },
+                        ) {
+                            Icon(Icons.Filled.AutoAwesome, null, Modifier.size(15.dp), tint = MirrormereColors.Warning)
+                            Spacer(Modifier.size(5.dp))
+                            Text(if (suggesting) "Analyzing…" else "Suggest", fontSize = 12.sp)
+                        }
                     }
                 }
             }
@@ -740,6 +822,16 @@ fun InboxScreen(
                                             },
                                         ) {
                                             Text("Review All", fontSize = 12.sp)
+                                        }
+                                        IconButton(
+                                            enabled = !busyAction,
+                                            onClick = { ignoreOrRestoreAssets(groupIds, restore = showIgnored) },
+                                        ) {
+                                            Icon(
+                                                if (showIgnored) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
+                                                if (showIgnored) "Restore group" else "Ignore group",
+                                                tint = if (showIgnored) MirrormereColors.Accent else MirrormereColors.FgMuted,
+                                            )
                                         }
                                     }
                                 }

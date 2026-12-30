@@ -82,12 +82,155 @@ def _row_to_inbox_library(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _ensure_inbox_ignored_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS inbox_ignored_assets (
+            asset_id INTEGER PRIMARY KEY,
+            ignored_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        )
+        """
+    )
+
+
+def _inbox_ignored_table_exists(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'inbox_ignored_assets'"
+    ).fetchone()
+    return row is not None
+
+
+def ignore_inbox_assets(conn: sqlite3.Connection, asset_ids: list[int]) -> int:
+    """Mark specific inbox assets as ignored (hidden from default Inbox queue)."""
+    unique_ids = list(dict.fromkeys(int(a) for a in asset_ids))
+    if not unique_ids:
+        return 0
+    _ensure_inbox_ignored_table(conn)
+    ph = ",".join("?" for _ in unique_ids)
+    valid_rows = conn.execute(
+        f"""
+        SELECT a.id
+        FROM assets a
+        JOIN libraries lib ON lib.id = a.library_id
+        WHERE lib.role = 'inbox'
+          AND a.status = 'active'
+          AND a.id IN ({ph})
+        """,
+        unique_ids,
+    ).fetchall()
+    valid_ids = [int(r["id"]) for r in valid_rows]
+    if not valid_ids:
+        return 0
+    conn.executemany(
+        "INSERT OR IGNORE INTO inbox_ignored_assets (asset_id) VALUES (?)",
+        [(aid,) for aid in valid_ids],
+    )
+    return len(valid_ids)
+
+
+def ignore_all_inbox_assets(
+    conn: sqlite3.Connection,
+    *,
+    library_id: int | None = None,
+) -> int:
+    """Mark all currently un-ignored active inbox assets (optionally for one inbox library) as ignored."""
+    _ensure_inbox_ignored_table(conn)
+    if library_id is not None:
+        lib = get_inbox_library(conn, library_id)
+        if lib is None:
+            raise LookupError(f"Library {library_id} not found")
+        if lib["role"] != "inbox":
+            raise ValueError(f"Library {library_id} is not configured with role='inbox'")
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO inbox_ignored_assets (asset_id)
+            SELECT a.id
+            FROM assets a
+            WHERE a.library_id = ?
+              AND a.status = 'active'
+              AND a.primary_asset_id IS NULL
+            """,
+            (int(library_id),),
+        )
+        return int(cur.rowcount or 0)
+
+    cur = conn.execute(
+        """
+        INSERT OR IGNORE INTO inbox_ignored_assets (asset_id)
+        SELECT a.id
+        FROM assets a
+        JOIN libraries lib ON lib.id = a.library_id
+        WHERE lib.role = 'inbox'
+          AND a.status = 'active'
+          AND a.primary_asset_id IS NULL
+        """
+    )
+    return int(cur.rowcount or 0)
+
+
+def unignore_inbox_assets(conn: sqlite3.Connection, asset_ids: list[int]) -> int:
+    """Restore ignored inbox assets back into the default Inbox queue."""
+    unique_ids = list(dict.fromkeys(int(a) for a in asset_ids))
+    if not unique_ids:
+        return 0
+    _ensure_inbox_ignored_table(conn)
+    ph = ",".join("?" for _ in unique_ids)
+    cur = conn.execute(
+        f"DELETE FROM inbox_ignored_assets WHERE asset_id IN ({ph})",
+        unique_ids,
+    )
+    return int(cur.rowcount or 0)
+
+
+def count_ignored_inbox_assets(
+    conn: sqlite3.Connection,
+    target_lib_ids: list[int] | None = None,
+) -> int:
+    """Count active top-level inbox assets currently marked as ignored."""
+    if not _inbox_ignored_table_exists(conn):
+        return 0
+    if target_lib_ids is not None:
+        if not target_lib_ids:
+            return 0
+        ph = ",".join("?" for _ in target_lib_ids)
+        row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt
+            FROM assets a
+            JOIN inbox_ignored_assets ig ON ig.asset_id = a.id
+            WHERE a.library_id IN ({ph})
+              AND a.status = 'active'
+              AND a.primary_asset_id IS NULL
+            """,
+            target_lib_ids,
+        ).fetchone()
+    else:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM assets a
+            JOIN libraries lib ON lib.id = a.library_id
+            JOIN inbox_ignored_assets ig ON ig.asset_id = a.id
+            WHERE lib.role = 'inbox'
+              AND a.status = 'active'
+              AND a.primary_asset_id IS NULL
+            """
+        ).fetchone()
+    return int(row["cnt"]) if row is not None else 0
+
+
 def list_inbox_and_main_libraries(
     conn: sqlite3.Connection,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return (inbox_libraries, main_libraries) with active and indexed asset counts."""
+    has_ignored = _inbox_ignored_table_exists(conn)
+    ignored_filter = (
+        "AND (lib.role != 'inbox' OR NOT EXISTS (SELECT 1 FROM inbox_ignored_assets ig WHERE ig.asset_id = a.id))"
+        if has_ignored
+        else ""
+    )
     rows = conn.execute(
-        """
+        f"""
         SELECT
             lib.id,
             lib.name,
@@ -99,6 +242,7 @@ def list_inbox_and_main_libraries(
                 WHERE a.library_id = lib.id
                   AND a.status = 'active'
                   AND a.primary_asset_id IS NULL
+                  {ignored_filter}
             ) AS asset_count,
             (
                 SELECT COUNT(*)
@@ -106,6 +250,7 @@ def list_inbox_and_main_libraries(
                 WHERE a.library_id = lib.id
                   AND a.status = 'active'
                   AND a.primary_asset_id IS NULL
+                  {ignored_filter}
                   AND (
                       EXISTS (SELECT 1 FROM asset_proxies ap WHERE ap.asset_id = a.id)
                       OR EXISTS (SELECT 1 FROM asset_metadata am WHERE am.asset_id = a.id)
@@ -131,8 +276,14 @@ def list_inbox_and_main_libraries(
 
 def get_inbox_library(conn: sqlite3.Connection, library_id: int) -> dict[str, Any] | None:
     """Return a single library with inbox role and indexing counts."""
+    has_ignored = _inbox_ignored_table_exists(conn)
+    ignored_filter = (
+        "AND (lib.role != 'inbox' OR NOT EXISTS (SELECT 1 FROM inbox_ignored_assets ig WHERE ig.asset_id = a.id))"
+        if has_ignored
+        else ""
+    )
     row = conn.execute(
-        """
+        f"""
         SELECT
             lib.id,
             lib.name,
@@ -144,6 +295,7 @@ def get_inbox_library(conn: sqlite3.Connection, library_id: int) -> dict[str, An
                 WHERE a.library_id = lib.id
                   AND a.status = 'active'
                   AND a.primary_asset_id IS NULL
+                  {ignored_filter}
             ) AS asset_count,
             (
                 SELECT COUNT(*)
@@ -151,6 +303,7 @@ def get_inbox_library(conn: sqlite3.Connection, library_id: int) -> dict[str, An
                 WHERE a.library_id = lib.id
                   AND a.status = 'active'
                   AND a.primary_asset_id IS NULL
+                  {ignored_filter}
                   AND (
                       EXISTS (SELECT 1 FROM asset_proxies ap WHERE ap.asset_id = a.id)
                       OR EXISTS (SELECT 1 FROM asset_metadata am WHERE am.asset_id = a.id)
@@ -337,6 +490,7 @@ def get_inbox_overview(
     library_id: int | None = None,
     limit: int = 120,
     offset: int = 0,
+    show_ignored: bool = False,
 ) -> dict[str, Any]:
     """Return event-grouped inbox items, indexing readiness counts, and cross-library duplicates."""
     inbox_libs, main_libs = list_inbox_and_main_libraries(conn)
@@ -366,11 +520,35 @@ def get_inbox_overview(
             "inbox_libraries": inbox_libs,
             "main_libraries": main_libs,
             "total_items": 0,
+            "ignored_count": 0,
             "indexed_summary": empty_summary,
             "groups": [],
             "has_more": False,
             "next_offset": None,
         }
+
+    has_ignored_table = _inbox_ignored_table_exists(conn)
+    ignored_count = count_ignored_inbox_assets(conn, target_lib_ids)
+    if show_ignored and not has_ignored_table:
+        return {
+            "inbox_libraries": inbox_libs,
+            "main_libraries": main_libs,
+            "total_items": 0,
+            "ignored_count": 0,
+            "indexed_summary": empty_summary,
+            "groups": [],
+            "has_more": False,
+            "next_offset": None,
+        }
+
+    if has_ignored_table:
+        ignore_clause = (
+            "AND EXISTS (SELECT 1 FROM inbox_ignored_assets ig WHERE ig.asset_id = a.id)"
+            if show_ignored
+            else "AND NOT EXISTS (SELECT 1 FROM inbox_ignored_assets ig WHERE ig.asset_id = a.id)"
+        )
+    else:
+        ignore_clause = ""
 
     lib_placeholders = ",".join("?" for _ in target_lib_ids)
 
@@ -417,6 +595,7 @@ def get_inbox_overview(
         WHERE a.library_id IN ({lib_placeholders})
           AND a.status = 'active'
           AND a.primary_asset_id IS NULL
+          {ignore_clause}
         """,
         target_lib_ids,
     ).fetchone()
@@ -505,6 +684,7 @@ def get_inbox_overview(
         WHERE a.library_id IN ({lib_placeholders})
           AND a.status = 'active'
           AND a.primary_asset_id IS NULL
+          {ignore_clause}
         ORDER BY a.captured_at_utc DESC, a.id DESC
         LIMIT ? OFFSET ?
         """,
@@ -625,6 +805,7 @@ def get_inbox_overview(
         "inbox_libraries": inbox_libs,
         "main_libraries": main_libs,
         "total_items": total_items,
+        "ignored_count": ignored_count,
         "indexed_summary": indexed_summary,
         "groups": groups_out,
         "has_more": has_more,
@@ -1055,6 +1236,9 @@ def update_asset_in_place_after_move(
         ),
     )
 
+    if _inbox_ignored_table_exists(conn):
+        conn.execute("DELETE FROM inbox_ignored_assets WHERE asset_id = ?", (int(asset_id),))
+
     # Keep existing cached proxies valid without regeneration.
     conn.execute(
         "UPDATE asset_proxies SET source_mtime_ns = ? WHERE asset_id = ?",
@@ -1102,6 +1286,8 @@ def mark_asset_trashed(
         """,
         (int(asset_id),),
     )
+    if _inbox_ignored_table_exists(conn):
+        conn.execute("DELETE FROM inbox_ignored_assets WHERE asset_id = ?", (int(asset_id),))
     cur = conn.execute(
         """
         INSERT INTO inbox_filing_history (

@@ -6,6 +6,7 @@ import app.mirrormere.android.data.model.AssetListResponse
 import app.mirrormere.android.data.model.AssetPatchRequest
 import app.mirrormere.android.data.model.CloudApproveRequest
 import app.mirrormere.android.data.model.GeoSearchResponse
+import app.mirrormere.android.data.model.InboxIgnoreRequest
 import app.mirrormere.android.data.model.InboxOverviewResponse
 import app.mirrormere.android.data.model.MapClustersResponse
 import app.mirrormere.android.data.model.MobileCapabilities
@@ -103,10 +104,16 @@ class ApiModelsTest {
         assertEquals("2026/Winter", filing.suggestions[0].alternatives[0].folder)
 
         val inbox = ApiClientFactory.json.decodeFromString<InboxOverviewResponse>(
-            """{"main_libraries":[{"id":1,"name":"Main Photos","role":"main","asset_count":100000}],"total_items":2,"groups":[{"group_id":"g1","title":"Dec 26","date_label":"2026-12-26","location_label":"Pittsburgh","item_count":2,"items":[]}]}"""
+            """{"main_libraries":[{"id":1,"name":"Main Photos","role":"main","asset_count":100000}],"total_items":2,"ignored_count":17,"groups":[{"group_id":"g1","title":"Dec 26","date_label":"2026-12-26","location_label":"Pittsburgh","item_count":2,"items":[]}]}"""
         )
         assertEquals(1, inbox.mainLibraries[0].id)
+        assertEquals(17, inbox.ignoredCount)
         assertEquals("Pittsburgh", inbox.groups[0].locationLabel)
+
+        val ignoreJson = ApiClientFactory.json.encodeToString(
+            InboxIgnoreRequest(assetIds = listOf(5L, 6L)),
+        )
+        assertTrue(ignoreJson.contains("\"asset_ids\":[5,6]"))
 
         val geoSearch = ApiClientFactory.json.decodeFromString<GeoSearchResponse>(
             """{"query":"Austin","online_used":true,"items":[{"display_name":"Austin, Travis County, Texas, USA","short_name":"Austin","subtitle":"Texas, United States","lat":30.2672,"lon":-97.7431,"source":"photon"}]}"""

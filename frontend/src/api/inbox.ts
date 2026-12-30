@@ -66,6 +66,7 @@ export interface InboxItemsResponse {
   inbox_libraries: InboxLibrary[];
   main_libraries: InboxLibrary[];
   total_items: number;
+  ignored_count?: number;
   indexed_summary: InboxIndexedSummary;
   groups: InboxEventGroup[];
   has_more: boolean;
@@ -76,6 +77,18 @@ export interface InboxItemsQueryParams {
   library_id?: number | null;
   limit?: number;
   offset?: number;
+  show_ignored?: boolean;
+}
+
+export interface InboxIgnoreRequest {
+  asset_ids?: number[];
+  ignore_all?: boolean;
+  library_id?: number | null;
+}
+
+export interface InboxIgnoreResponse {
+  count: number;
+  ignored_count: number;
 }
 
 export interface FolderSuggestionAlternative {
@@ -299,6 +312,9 @@ export async function getInboxItems(
   }
   search.set('limit', String(params.limit ?? 120));
   search.set('offset', String(params.offset ?? 0));
+  if (params.show_ignored) {
+    search.set('show_ignored', 'true');
+  }
   return inboxRequest<InboxItemsResponse>(`/api/inbox/items?${search.toString()}`, {
     method: 'GET',
     signal,
@@ -328,6 +344,24 @@ export async function trashInboxItems(payload: TrashInboxRequest): Promise<Trash
   });
 }
 
+export async function ignoreInboxItems(
+  payload: InboxIgnoreRequest,
+): Promise<InboxIgnoreResponse> {
+  return inboxRequest<InboxIgnoreResponse>('/api/inbox/ignore', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function unignoreInboxItems(
+  payload: InboxIgnoreRequest,
+): Promise<InboxIgnoreResponse> {
+  return inboxRequest<InboxIgnoreResponse>('/api/inbox/unignore', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export const inboxApi = {
   getInboxLibraries,
   upsertInboxLibrary,
@@ -335,5 +369,7 @@ export const inboxApi = {
   suggestInboxFolders,
   fileInboxItems,
   trashInboxItems,
+  ignoreInboxItems,
+  unignoreInboxItems,
   inboxThumbUrl,
 };

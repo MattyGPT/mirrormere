@@ -91,10 +91,22 @@ class InboxOverviewResponse(BaseModel):
     inbox_libraries: list[InboxLibraryOut] = Field(default_factory=list)
     main_libraries: list[InboxLibraryOut] = Field(default_factory=list)
     total_items: int = 0
+    ignored_count: int = 0
     indexed_summary: InboxIndexedSummaryOut = Field(default_factory=InboxIndexedSummaryOut)
     groups: list[InboxEventGroupOut] = Field(default_factory=list)
     has_more: bool = False
     next_offset: int | None = None
+
+
+class InboxIgnoreRequest(BaseModel):
+    asset_ids: list[int] = Field(default_factory=list)
+    ignore_all: bool = False
+    library_id: int | None = None
+
+
+class InboxIgnoreResponse(BaseModel):
+    count: int = 0
+    ignored_count: int = 0
 
 
 class SuggestFoldersRequest(BaseModel):
@@ -250,6 +262,7 @@ def get_inbox_items_endpoint(
     library_id: str | None = Query(default=None),
     limit: int = Query(default=120, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    show_ignored: bool = Query(default=False),
 ) -> InboxOverviewResponse:
     """Return event-grouped inbox assets with indexing status and exact main-library duplicates."""
     parsed_library_id: int | None = None
@@ -267,6 +280,7 @@ def get_inbox_items_endpoint(
                 library_id=parsed_library_id,
                 limit=limit,
                 offset=offset,
+                show_ignored=show_ignored,
             )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -361,3 +375,37 @@ def trash_assets_endpoint(
         trash_dir=trash_dir,
     )
     return TrashAssetsResponse(**result)
+
+
+@router.post("/ignore", response_model=InboxIgnoreResponse)
+def ignore_inbox_assets_endpoint(
+    request: Request,
+    payload: InboxIgnoreRequest,
+) -> InboxIgnoreResponse:
+    """Hide selected inbox items (or all remaining inbox items) from the active Inbox queue."""
+    db: Database = request.app.state.db
+    try:
+        with db.write_tx() as conn:
+            if payload.ignore_all:
+                count = inbox_q.ignore_all_inbox_assets(conn, library_id=payload.library_id)
+            else:
+                count = inbox_q.ignore_inbox_assets(conn, payload.asset_ids)
+            total_ignored = inbox_q.count_ignored_inbox_assets(conn)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return InboxIgnoreResponse(count=count, ignored_count=total_ignored)
+
+
+@router.post("/unignore", response_model=InboxIgnoreResponse)
+def unignore_inbox_assets_endpoint(
+    request: Request,
+    payload: InboxIgnoreRequest,
+) -> InboxIgnoreResponse:
+    """Restore ignored inbox items back into the active Inbox queue."""
+    db: Database = request.app.state.db
+    with db.write_tx() as conn:
+        count = inbox_q.unignore_inbox_assets(conn, payload.asset_ids)
+        total_ignored = inbox_q.count_ignored_inbox_assets(conn)
+    return InboxIgnoreResponse(count=count, ignored_count=total_ignored)
