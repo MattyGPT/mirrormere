@@ -17,6 +17,13 @@ upstream mirrormere_share_edge {
     keepalive 16;
 }
 
+# Route unauthenticated visitors at "/" directly to OCI public homepage, while signed-in
+# owners (with mm_session cookie) go straight to Homelab primary.
+map $http_cookie $mirrormere_root_upstream {
+    default          mirrormere_share_edge;
+    "~*mm_session="  mirrormere_hybrid;
+}
+
 server {
     listen 8080;
     server_name _;
@@ -58,6 +65,20 @@ server {
         proxy_request_buffering off;
         proxy_connect_timeout 3s;
         proxy_read_timeout 300s;
+    }
+
+    # Root "/" — unauthenticated visitors see OCI public Mirrormere homepage; signed-in owners go straight to Homelab
+    location = / {
+        proxy_pass http://$mirrormere_root_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Mirrormere-Edge "1";
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 30s;
+        proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;
     }
 
     # Public Mirrormere Homepage (/about, /home) & Showcase Assets (/site/*) — served directly from OCI

@@ -46,6 +46,12 @@ describe('Remote AuthGate, SecuritySettingsPanel & Mobile PWA Nav', () => {
       />,
     );
 
+    expect(screen.getByTestId('auth-gate-about-link')).toHaveAttribute('href', '/about');
+    expect(screen.getByTestId('auth-gate-github-link')).toHaveAttribute(
+      'href',
+      'https://github.com/MattyGPT/mirrormere',
+    );
+
     fireEvent.change(screen.getByTestId('auth-login-username'), { target: { value: 'matt' } });
     fireEvent.change(screen.getByTestId('auth-login-password'), {
       target: { value: 'correct-horse-battery-staple' },

@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
+  ExternalLink,
   Fingerprint,
   KeyRound,
   Loader2,
@@ -338,18 +340,38 @@ export function AuthGate({ status, onAuthenticated }: AuthGateProps) {
             </form>
           )}
         </div>
-        <div className="flex items-center justify-center gap-3 text-[11px] text-[var(--mm-fg-muted)]">
-          <a href="/about" className="hover:text-[var(--mm-accent)] transition-colors">
-            About Mirrormere
+      </div>
+
+      {/* Prominent Public Homepage & Open-Source CTA */}
+      <div className="mt-4 w-full max-w-sm border border-[var(--mm-accent)]/35 bg-[var(--mm-bg-elevated)]/90 shadow-xl mm-radius p-4 space-y-3">
+        <div className="space-y-1">
+          <div className="text-xs font-semibold text-[var(--mm-fg)] flex items-center gap-1.5">
+            <Sparkles className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+            <span>What is Mirrormere?</span>
+          </div>
+          <p className="text-[11px] text-[var(--mm-fg-muted)] leading-relaxed">
+            Open-source, local-first 6K photo library, OKLab darkroom, native Android app &amp;
+            instant Cloudflare-cached shared galleries.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <a
+            href="/about"
+            data-testid="auth-gate-about-link"
+            className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold bg-[var(--mm-accent)]/15 border border-[var(--mm-accent)]/55 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)] hover:text-[#11121a] transition-colors mm-radius"
+          >
+            <span>Explore Mirrormere</span>
+            <ArrowRight className="w-3.5 h-3.5" />
           </a>
-          <span aria-hidden="true">·</span>
           <a
             href="https://github.com/MattyGPT/mirrormere"
             target="_blank"
             rel="noopener noreferrer"
-            className="hover:text-[var(--mm-accent)] transition-colors"
+            data-testid="auth-gate-github-link"
+            className="inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium bg-[var(--mm-bg)] border border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/50 transition-colors mm-radius"
           >
-            GitHub
+            <span>GitHub</span>
+            <ExternalLink className="w-3 h-3" />
           </a>
         </div>
       </div>
