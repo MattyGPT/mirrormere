@@ -21,6 +21,7 @@ import {
   RotateCcw,
   Route,
   Search,
+  SlidersHorizontal,
   Sparkles,
   SquareDashedMousePointer,
   WifiOff,
@@ -249,6 +250,8 @@ export function MapView({
     privacyNote?: string;
   } | null>(null);
   const [studioToast, setStudioToast] = useState<string | null>(null);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [mobileStudioMapOpen, setMobileStudioMapOpen] = useState(false);
 
   // GeoTagModal for fine-grained tagging of any untagged group
   const [modalGroup, setModalGroup] = useState<{
@@ -1291,12 +1294,63 @@ export function MapView({
       {mode === 'needs_gps' && (
         <div
           data-testid="needs-gps-studio"
-          className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12"
+          className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-12 overflow-hidden"
         >
           {/* Left Panel: Filters + Untagged Event Groups + AI Recommendations */}
-          <div className="lg:col-span-7 flex flex-col min-h-0 border-r border-[var(--mm-border)]">
-            {/* Studio Filter & EXIF Controls Bar */}
-            <div className="p-3 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60 space-y-2.5 shrink-0">
+          <div className="flex-1 lg:col-span-7 flex flex-col min-h-0 lg:border-r border-[var(--mm-border)]">
+            {/* Mobile Compact Bar: Toggle Filters, Ignored, and Preview Map so Groups get full height */}
+            <div className="flex lg:hidden items-center justify-between gap-2 px-3 py-2 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/80 shrink-0">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setMobileFiltersOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs border mm-radius transition-colors ${
+                    mobileFiltersOpen || untaggedFolder || untaggedYear !== null || untaggedCamera
+                      ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] font-medium'
+                      : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg)]'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>{mobileFiltersOpen ? 'Hide Filters' : 'Filters'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowIgnored((v) => !v)}
+                  className={`inline-flex items-center gap-1 px-2 py-1 text-xs border mm-radius transition-colors ${
+                    showIgnored
+                      ? 'border-[var(--mm-warning)] bg-[var(--mm-warning)]/15 text-[var(--mm-warning)] font-medium'
+                      : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)]'
+                  }`}
+                >
+                  {showIgnored ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                  <span>
+                    {showIgnored ? 'Ignored' : 'Ignored'}
+                    {(untaggedData?.ignored_count ?? 0) > 0
+                      ? ` (${(untaggedData?.ignored_count ?? 0).toLocaleString()})`
+                      : ''}
+                  </span>
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileStudioMapOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs border mm-radius transition-colors ${
+                  mobileStudioMapOpen
+                    ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] font-medium'
+                    : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg)]'
+                }`}
+              >
+                <MapPin className="w-3.5 h-3.5" />
+                <span>{mobileStudioMapOpen ? 'Hide Map' : 'Show Map'}</span>
+              </button>
+            </div>
+
+            {/* Studio Filter & EXIF Controls Bar (always shown on lg+, collapsible on mobile) */}
+            <div
+              className={`${
+                mobileFiltersOpen ? 'block' : 'hidden'
+              } lg:block p-3 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60 space-y-2.5 shrink-0`}
+            >
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative flex-1 min-w-[160px]">
                   <FolderOpen className="w-3.5 h-3.5 text-[var(--mm-fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1433,8 +1487,10 @@ export function MapView({
                   </div>
                 )}
               </div>
+            </div>
 
-              {studioToast && (
+            {studioToast && (
+              <div className="px-3 pt-2 shrink-0">
                 <div
                   role="status"
                   data-testid="needs-gps-toast"
@@ -1449,8 +1505,8 @@ export function MapView({
                     <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
-              )}
-            </div>
+              </div>
+            )}
 
             {/* Untagged Event Groups List */}
             <div className="flex-1 overflow-y-auto p-3 space-y-3">
@@ -1758,7 +1814,11 @@ export function MapView({
           </div>
 
           {/* Right Panel: Live Preview & Quick-Drop Map for Focused Untagged Group */}
-          <div className="lg:col-span-5 flex flex-col min-h-[320px] relative">
+          <div
+            className={`${
+              mobileStudioMapOpen ? 'flex h-[240px] shrink-0' : 'hidden'
+            } lg:flex lg:h-auto lg:col-span-5 flex-col lg:min-h-[320px] relative border-t lg:border-t-0 border-[var(--mm-border)]`}
+          >
             <LeafletMapCanvas
               centerLat={studioMapCenter.lat}
               centerLon={studioMapCenter.lon}
