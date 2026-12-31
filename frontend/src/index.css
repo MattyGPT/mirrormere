@@ -22,6 +22,9 @@ body,
 #root {
   height: 100%;
   width: 100%;
+  max-width: 100vw;
+  overflow-x: hidden;
+  overscroll-behavior-x: none;
   margin: 0;
   padding: 0;
   background-color: var(--mm-bg);

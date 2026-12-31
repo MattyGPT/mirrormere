@@ -699,11 +699,11 @@ export function TimelineView({
     filters.month !== null;
 
   return (
-    <div className="flex flex-col h-full w-full bg-[var(--mm-bg)] text-[var(--mm-fg)]">
+    <div className="flex flex-col h-full w-full max-w-full overflow-hidden bg-[var(--mm-bg)] text-[var(--mm-fg)]">
       {/* Compact Top Bar (deduplicated from LeftNavRail) */}
-      <header className="shrink-0 h-11 px-3 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/70 flex items-center justify-between gap-2 select-none">
+      <header className="shrink-0 min-h-11 py-1.5 md:py-0 md:h-11 px-2.5 md:px-3 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/70 flex flex-wrap md:flex-nowrap items-center justify-between gap-2 select-none overflow-hidden">
         {/* Left: Count + Quick Filter Pills + 1-Click Quality Pills */}
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2 min-w-0 max-w-full flex-1">
           <span
             className="font-mono-tabular text-[11px] font-semibold text-[var(--mm-fg-muted)] pr-2 border-r border-[var(--mm-border)] shrink-0"
             data-testid="total-asset-count"
@@ -782,10 +782,10 @@ export function TimelineView({
         </div>
 
         {/* Right: Density, Stack Bursts, Collect, Search, Ctrl+K, Briefing, Library, Offline */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 md:gap-2 min-w-0 max-w-full w-full md:w-auto md:shrink-0">
           {/* Tile Density (- / +) */}
           <div
-            className="inline-flex items-center h-7 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius overflow-hidden"
+            className="hidden md:inline-flex items-center h-7 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius overflow-hidden shrink-0"
             role="group"
             aria-label="Tile density"
             data-testid="tile-density-control"
@@ -826,7 +826,7 @@ export function TimelineView({
               onClick={onToggleCollapseBursts}
               aria-pressed={collapseBursts}
               title="Collapse continuous burst shots into stacks"
-              className={`inline-flex items-center gap-1 px-2 h-7 text-[11px] font-medium border mm-radius transition-colors ${
+              className={`hidden lg:inline-flex items-center gap-1 px-2 h-7 text-[11px] font-medium border mm-radius transition-colors shrink-0 ${
                 collapseBursts
                   ? 'border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/18 text-[var(--mm-accent)]'
                   : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
@@ -870,16 +870,22 @@ export function TimelineView({
           )}
 
           {/* Quick Text Search (/) + Ctrl+K button */}
-          <div className="relative flex items-center">
+          <div className="relative flex items-center flex-1 min-w-0 md:flex-none">
             <Search className="w-3.5 h-3.5 text-[var(--mm-fg-muted)] absolute left-2 pointer-events-none" />
             <input
               ref={searchInputRef}
-              type="text"
+              type="search"
+              enterKeyHint="search"
               value={filters.q}
               onChange={(e) => onFiltersChange({ ...filters, q: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.currentTarget.blur();
+                }
+              }}
               placeholder="Search… (/)"
               aria-label="Search photos"
-              className="w-36 sm:w-48 h-7 pl-7 pr-6 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] mm-radius"
+              className="w-full md:w-48 h-8 md:h-7 pl-7 pr-7 text-base md:text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] mm-radius"
             />
             {filters.q && (
               <button
@@ -888,7 +894,7 @@ export function TimelineView({
                 aria-label="Clear search"
                 className="absolute right-1.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
               >
-                <X className="w-3 h-3" />
+                <X className="w-3.5 h-3.5" />
               </button>
             )}
           </div>
@@ -898,7 +904,7 @@ export function TimelineView({
               type="button"
               onClick={onOpenCommandSearch}
               title="Search & Filters (Ctrl+K)"
-              className="px-2 h-7 text-[11px] font-mono-tabular border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] mm-radius"
+              className="hidden md:inline-flex items-center px-2 h-7 text-[11px] font-mono-tabular border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] mm-radius shrink-0"
             >
               Ctrl+K
             </button>
@@ -910,10 +916,10 @@ export function TimelineView({
               onClick={onOpenBriefing}
               data-testid="topbar-briefing-button"
               title="Darkroom Briefing — 100% local (g h)"
-              className="inline-flex items-center gap-1 px-2 h-7 text-[11px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] hover:text-[var(--mm-accent)] mm-radius transition-colors"
+              className="inline-flex items-center gap-1 px-2 h-8 md:h-7 text-[11px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] hover:text-[var(--mm-accent)] mm-radius transition-colors shrink-0"
             >
               <Sunrise className="w-3.5 h-3.5 text-[var(--mm-warning)]" />
-              <span>Briefing</span>
+              <span className="hidden sm:inline">Briefing</span>
             </button>
           )}
 
@@ -928,7 +934,7 @@ export function TimelineView({
                   libraryId: e.target.value ? Number(e.target.value) : null,
                 })
               }
-              className="h-7 px-2 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] mm-radius max-w-[150px]"
+              className="hidden sm:block h-7 px-2 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] mm-radius max-w-[150px] shrink-0"
             >
               <option value="">All Libraries</option>
               {libraries.map((lib) => (
