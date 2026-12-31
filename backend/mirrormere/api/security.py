@@ -172,6 +172,20 @@ def _extract_client_ip(headers: dict[bytes, bytes], scope: Scope) -> str:
     return "127.0.0.1"
 
 
+_DEFAULT_CSP = (
+    b"default-src 'self'; "
+    b"script-src 'self' 'unsafe-inline'; "
+    b"style-src 'self' 'unsafe-inline'; "
+    b"img-src 'self' data: blob: https://*.tile.openstreetmap.org https://server.arcgisonline.com https://*.basemaps.cartocdn.com; "
+    b"font-src 'self' data:; "
+    b"connect-src 'self'; "
+    b"media-src 'self' blob:; "
+    b"frame-ancestors 'none'; "
+    b"base-uri 'self'; "
+    b"form-action 'self'"
+)
+
+
 async def _send_json_error(
     send: Send,
     status_code: int,
@@ -399,8 +413,14 @@ class LocalhostSecurityMiddleware:
                 existing_names = {k.lower() for k, _ in resp_headers}
                 if b"x-content-type-options" not in existing_names:
                     resp_headers.append((b"x-content-type-options", b"nosniff"))
+                if b"x-frame-options" not in existing_names:
+                    resp_headers.append((b"x-frame-options", b"DENY"))
                 if b"referrer-policy" not in existing_names:
                     resp_headers.append((b"referrer-policy", b"same-origin"))
+                if b"permissions-policy" not in existing_names:
+                    resp_headers.append((b"permissions-policy", b"camera=(), microphone=(), geolocation=()"))
+                if b"content-security-policy" not in existing_names:
+                    resp_headers.append((b"content-security-policy", _DEFAULT_CSP))
                 message = {**message, "headers": resp_headers}
             await send(message)
 

@@ -122,6 +122,8 @@ def create_app(
 
             with database.write_tx() as conn:
                 auth_core.ensure_auth_tables(conn)
+            if os.environ.get("MIRRORMERE_TOTP_KEY", "").strip():
+                auth_core.migrate_plaintext_totp_secrets(database)
         event_hub.bind_loop(asyncio.get_running_loop())
 
         watcher: OmarchyThemeWatcher | None = None

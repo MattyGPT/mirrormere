@@ -29,6 +29,7 @@ services:
       - MIRRORMERE_PUBLIC_HOSTS=${MIRRORMERE_PUBLIC_HOSTS:-mirrormere.app,www.mirrormere.app}
       - MIRRORMERE_RP_ID=${MIRRORMERE_RP_ID:-mirrormere.app}
       - MIRRORMERE_PUBLIC_ORIGIN=${MIRRORMERE_PUBLIC_ORIGIN:-https://mirrormere.app}
+      - MIRRORMERE_TOTP_KEY=${MIRRORMERE_TOTP_KEY:-}
     volumes:
       - /opt/mirrormere-edge/data:/data
       - /opt/mirrormere-edge/cache:/cache:ro

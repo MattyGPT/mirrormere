@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import io
 import json
+import os
 import secrets
 import sqlite3
 import threading
@@ -29,6 +30,7 @@ from typing import Any
 import pyotp
 import segno
 import webauthn
+from cryptography.fernet import Fernet, InvalidToken
 from webauthn.helpers import base64url_to_bytes, bytes_to_base64url
 from webauthn.helpers.structs import (
     AuthenticatorSelectionCriteria,
@@ -38,6 +40,7 @@ from webauthn.helpers.structs import (
 )
 
 from mirrormere.db.connection import Database
+from mirrormere.secrets import TOTP_ENCRYPTION_KEY_NAME, get_secret, set_secret
 
 SESSION_COOKIE_NAME = "mirrormere_session"
 MFA_COOKIE_NAME = "mirrormere_mfa"
@@ -51,6 +54,69 @@ _SCRYPT_R = 8
 _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 _SCRYPT_MAXMEM = 64 * 1024 * 1024
+_TOTP_ENC_PREFIX = "enc:v1:"
+
+
+def _get_totp_fernet(*, create_if_missing: bool = False) -> Fernet | None:
+    """Resolve Fernet cipher for TOTP secrets from MIRRORMERE_TOTP_KEY or secret store."""
+    env_key = os.environ.get("MIRRORMERE_TOTP_KEY", "").strip()
+    if env_key:
+        return Fernet(env_key.encode("ascii"))
+
+    disable_kr = os.environ.get("MIRRORMERE_DISABLE_KEYRING", "").strip().lower() in ("1", "true", "yes")
+    stored = get_secret(TOTP_ENCRYPTION_KEY_NAME, use_keyring=not disable_kr)
+    if stored:
+        return Fernet(stored.strip().encode("ascii"))
+
+    if not create_if_missing:
+        return None
+
+    fresh_key = Fernet.generate_key().decode("ascii")
+    set_secret(TOTP_ENCRYPTION_KEY_NAME, fresh_key, use_keyring=not disable_kr)
+    return Fernet(fresh_key.encode("ascii"))
+
+
+def encrypt_totp_secret(plain_secret: str) -> str:
+    """Encrypt a Base32 TOTP secret at rest using Fernet (`enc:v1:` prefix)."""
+    cleaned = plain_secret.strip()
+    if not cleaned or cleaned.startswith(_TOTP_ENC_PREFIX):
+        return cleaned
+    fernet = _get_totp_fernet(create_if_missing=True)
+    assert fernet is not None
+    token = fernet.encrypt(cleaned.encode("utf-8")).decode("ascii")
+    return f"{_TOTP_ENC_PREFIX}{token}"
+
+
+def decrypt_totp_secret(stored_value: str) -> str:
+    """Decrypt a stored TOTP secret, transparently accepting legacy plaintext Base32."""
+    cleaned = stored_value.strip()
+    if not cleaned.startswith(_TOTP_ENC_PREFIX):
+        return cleaned
+    fernet = _get_totp_fernet(create_if_missing=False)
+    if fernet is None:
+        raise ValueError("MIRRORMERE_TOTP_KEY is required to decrypt TOTP secrets.")
+    token = cleaned[len(_TOTP_ENC_PREFIX) :].encode("ascii")
+    try:
+        return fernet.decrypt(token).decode("utf-8")
+    except InvalidToken as exc:
+        raise ValueError("Unable to decrypt stored TOTP secret with current key.") from exc
+
+
+def migrate_plaintext_totp_secrets(db: Database) -> int:
+    """Encrypt any legacy plaintext auth_users.totp_secret rows in place."""
+    upgraded = 0
+    with db.write_tx() as conn:
+        ensure_auth_tables(conn)
+        rows = conn.execute(
+            "SELECT id, totp_secret FROM auth_users WHERE totp_secret IS NOT NULL AND totp_secret != ''"
+        ).fetchall()
+        for row in rows:
+            raw = str(row["totp_secret"]).strip()
+            if raw and not raw.startswith(_TOTP_ENC_PREFIX):
+                enc = encrypt_totp_secret(raw)
+                conn.execute("UPDATE auth_users SET totp_secret = ? WHERE id = ?", (enc, int(row["id"])))
+                upgraded += 1
+    return upgraded
 
 
 def _utc_now() -> datetime:
@@ -542,7 +608,7 @@ def start_totp_enrollment(db: Database, user_id: int, issuer: str = "Mirrormere"
         username = str(row["username"])
         conn.execute(
             "UPDATE auth_users SET totp_secret = ? WHERE id = ?",
-            (secret, user_id),
+            (encrypt_totp_secret(secret), user_id),
         )
     uri = pyotp.TOTP(secret).provisioning_uri(name=username, issuer_name=issuer)
     qr = segno.make(uri, error="m")
@@ -581,7 +647,7 @@ def confirm_totp_enrollment(db: Database, user_id: int, code: str) -> list[str]:
         ).fetchone()
         if row is None or not row["totp_secret"]:
             raise ValueError("TOTP enrollment has not been started.")
-        totp = pyotp.TOTP(str(row["totp_secret"]))
+        totp = pyotp.TOTP(decrypt_totp_secret(str(row["totp_secret"])))
         if not totp.verify(clean_code, valid_window=1):
             raise ValueError("Invalid 6-digit authenticator code.")
         conn.execute("UPDATE auth_users SET totp_enabled = 1 WHERE id = ?", (user_id,))
@@ -601,10 +667,13 @@ def verify_totp_or_recovery(db: Database, user_id: int, code: str) -> bool:
         ).fetchone()
         if row is None:
             return False
-        if row["totp_secret"] and len(digits) == 6 and pyotp.TOTP(str(row["totp_secret"])).verify(
-            digits, valid_window=1
-        ):
-            return True
+        if row["totp_secret"] and len(digits) == 6:
+            try:
+                plain_totp = decrypt_totp_secret(str(row["totp_secret"]))
+            except ValueError:
+                plain_totp = ""
+            if plain_totp and pyotp.TOTP(plain_totp).verify(digits, valid_window=1):
+                return True
         # Fallback: single-use recovery code (XXXX-XXXX)
         normalized = raw.replace(" ", "")
         if len(normalized) == 8 and "-" not in normalized:
@@ -640,7 +709,8 @@ def disable_totp(db: Database, user_id: int, *, password: str | None = None, cod
             ok = True
         elif code and row["totp_secret"]:
             digits = "".join(ch for ch in code if ch.isdigit())
-            if len(digits) == 6 and pyotp.TOTP(str(row["totp_secret"])).verify(digits, valid_window=1):
+            plain_totp = decrypt_totp_secret(str(row["totp_secret"]))
+            if len(digits) == 6 and pyotp.TOTP(plain_totp).verify(digits, valid_window=1):
                 ok = True
         if not ok:
             raise ValueError("Provide a valid password or 6-digit authenticator code to disable MFA.")
