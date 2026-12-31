@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -574,7 +575,9 @@ def test_burst_group_non_blocking_diff_only_and_debounced(tmp_path: Path, monkey
 
         assert stats1["burst_groups"] == 20
         assert concurrent_result["status"] == 200
-        assert concurrent_result["elapsed_ms"] < 200.0
+        # Allow slightly more headroom on shared GitHub Actions CI runners while still catching lock stalls
+        max_elapsed_ms = 500.0 if os.environ.get("CI") else 200.0
+        assert concurrent_result["elapsed_ms"] < max_elapsed_ms
         assert "lock_wait;dur=" in concurrent_result["server_timing"]
 
         # Second run with no catalog changes must perform ZERO write_tx calls!

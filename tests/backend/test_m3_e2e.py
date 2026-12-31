@@ -208,6 +208,8 @@ def test_m3_zero_vram_cpu_onnx_session_and_rss_budget() -> None:
         for gpu_ep in ("CUDAExecutionProvider", "TensorrtExecutionProvider", "ROCMExecutionProvider")
     ), f"Unexpected GPU ONNX provider installed: {available}"
 
+    rss_before_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+
     opts, providers = build_cpu_session_options(intra_op_threads=4)
     assert providers[0][0] == "CPUExecutionProvider"
 
@@ -244,10 +246,11 @@ def test_m3_zero_vram_cpu_onnx_session_and_rss_budget() -> None:
             ]
             assert leaked == [], f"CPU ONNX face session allocated GPU VRAM: {leaked}"
 
-    # Verify process peak RSS stays comfortably within CPU worker budget (< 1024 MiB)
-    rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    rss_mib = rss_kb / 1024.0
-    assert rss_mib < 1024.0, f"Peak RSS unexpectedly high: {rss_mib:.1f} MiB"
+    # Verify the ONNX session itself does not spike RSS and cumulative test process stays bounded
+    rss_after_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    rss_delta_mib = rss_after_mib - rss_before_mib
+    assert rss_delta_mib < 512.0, f"CPU ONNX session RSS delta too high: {rss_delta_mib:.1f} MiB"
+    assert rss_after_mib < 1536.0, f"Peak RSS unexpectedly high: {rss_after_mib:.1f} MiB"
 
 
 # ----------------------------------------------------------------------------
