@@ -794,7 +794,7 @@ def render_public_home_html(
     origin = public_origin.rstrip("/")
     safe_github = html.escape(github_url, quote=True)
     safe_og_url = html.escape(origin, quote=True)
-    safe_og_img = html.escape(f"{origin}/site/screenshots/01-timeline-grid.png", quote=True)
+    safe_og_img = html.escape(f"{origin}/site/screenshots/01-timeline-grid.png?v=2", quote=True)
 
     return f"""<!DOCTYPE html>
 <html lang="en" data-theme="dark">
@@ -901,14 +901,14 @@ def render_public_home_html(
             <div class="mono">SQLite WAL + libvips</div>
           </div>
           <div class="app-stage" id="showcase-stage" title="Click to inspect full feature details">
-            <img class="active" src="/site/screenshots/01-timeline-grid.png" alt="Mirrormere 6K virtualized timeline grid with 24 travel photos" decoding="async" fetchpriority="high">
-            <img src="/site/screenshots/05-share-gallery.png" alt="Mirrormere OCI Edge Public Share Gallery with scrolling hero cover reel and justified grid" loading="lazy" decoding="async">
-            <img src="/site/screenshots/06-share-sheet-lightbox.png" alt="Mirrormere Share Gallery fullscreen lightbox with in-page Share Sheet and scannable QR code" loading="lazy" decoding="async">
-            <img src="/site/screenshots/02-loupe-editor.png" alt="Mirrormere Loupe OKLab darkroom editor with 64-bin luminance histogram and film looks" loading="lazy" decoding="async">
-            <img src="/site/screenshots/07-hybrid-search.png" alt="Mirrormere Hybrid AI Search command bar with tags, EXIF filters, and sub-2ms RRF results" loading="lazy" decoding="async">
-            <img src="/site/screenshots/03-world-map.png" alt="Mirrormere interactive world map with clustered photo pins across continents" loading="lazy" decoding="async">
-            <img src="/site/screenshots/04-photobook-builder.png" alt="Mirrormere print-ready photo book spread composer with Blurb Print Lab preset" loading="lazy" decoding="async">
-            <img src="/site/screenshots/08-mobile-companion.png" alt="Mirrormere mobile experience across mobile library, editorial share gallery, and QR share sheet" loading="lazy" decoding="async">
+            <img class="active" src="/site/screenshots/01-timeline-grid.png?v=2" alt="Mirrormere 6K virtualized timeline grid with 24 travel photos" decoding="async" fetchpriority="high">
+            <img src="/site/screenshots/05-share-gallery.png?v=2" alt="Mirrormere OCI Edge Public Share Gallery with scrolling hero cover reel and justified grid" loading="lazy" decoding="async">
+            <img src="/site/screenshots/06-share-sheet-lightbox.png?v=2" alt="Mirrormere Share Gallery fullscreen lightbox with in-page Share Sheet and scannable QR code" loading="lazy" decoding="async">
+            <img src="/site/screenshots/02-loupe-editor.png?v=2" alt="Mirrormere Loupe OKLab darkroom editor with 64-bin luminance histogram and film looks" loading="lazy" decoding="async">
+            <img src="/site/screenshots/07-hybrid-search.png?v=2" alt="Mirrormere Hybrid AI Search command bar with tags, EXIF filters, and sub-2ms RRF results" loading="lazy" decoding="async">
+            <img src="/site/screenshots/03-world-map.png?v=2" alt="Mirrormere interactive world map with clustered photo pins across continents" loading="lazy" decoding="async">
+            <img src="/site/screenshots/04-photobook-builder.png?v=2" alt="Mirrormere print-ready photo book spread composer with Blurb Print Lab preset" loading="lazy" decoding="async">
+            <img src="/site/screenshots/08-mobile-companion.png?v=2" alt="Mirrormere mobile experience across mobile library, editorial share gallery, and QR share sheet" loading="lazy" decoding="async">
           </div>
           <div class="app-caption">
             <span id="showcase-caption">Virtualized 60fps timeline with golden star badges, folder browser, Year/Month date scrubber, Compare Selected, and unified Clean Up hub.</span>
@@ -930,7 +930,7 @@ def render_public_home_html(
       <div class="bento">
         <button type="button" class="card feature-card" data-feature="sharing">
           <div class="card-thumb">
-            <img src="/site/screenshots/05-share-gallery.png" alt="Editorial Public Share Gallery preview" loading="lazy" decoding="async">
+            <img src="/site/screenshots/05-share-gallery.png?v=2" alt="Editorial Public Share Gallery preview" loading="lazy" decoding="async">
           </div>
           <div class="card-head">
             <div class="card-ico">&#9889;</div>
@@ -950,7 +950,7 @@ def render_public_home_html(
 
         <button type="button" class="card feature-card" data-feature="darkroom">
           <div class="card-thumb">
-            <img src="/site/screenshots/02-loupe-editor.png" alt="OKLab Darkroom editor preview" loading="lazy" decoding="async">
+            <img src="/site/screenshots/02-loupe-editor.png?v=2" alt="OKLab Darkroom editor preview" loading="lazy" decoding="async">
           </div>
           <div class="card-head">
             <div class="card-ico">&#127912;</div>
@@ -970,7 +970,7 @@ def render_public_home_html(
 
         <button type="button" class="card feature-card" data-feature="ai-search">
           <div class="card-thumb">
-            <img src="/site/screenshots/07-hybrid-search.png" alt="Hybrid AI Search command bar preview" loading="lazy" decoding="async">
+            <img src="/site/screenshots/07-hybrid-search.png?v=2" alt="Hybrid AI Search command bar preview" loading="lazy" decoding="async">
           </div>
           <div class="card-head">
             <div class="card-ico">&#128269;</div>
@@ -990,7 +990,7 @@ def render_public_home_html(
 
         <button type="button" class="card feature-card" data-feature="maps">
           <div class="card-thumb">
-            <img src="/site/screenshots/03-world-map.png" alt="Interactive World Photo Map preview" loading="lazy" decoding="async">
+            <img src="/site/screenshots/03-world-map.png?v=2" alt="Interactive World Photo Map preview" loading="lazy" decoding="async">
           </div>
           <div class="card-head">
             <div class="card-ico">&#127758;</div>
@@ -1010,7 +1010,7 @@ def render_public_home_html(
 
         <button type="button" class="card feature-card" data-feature="mobile">
           <div class="card-thumb">
-            <img src="/site/screenshots/08-mobile-companion.png" alt="Mobile Responsive PWA and Native Android preview" loading="lazy" decoding="async">
+            <img src="/site/screenshots/08-mobile-companion.png?v=2" alt="Mobile Responsive PWA and Native Android preview" loading="lazy" decoding="async">
           </div>
           <div class="card-head">
             <div class="card-ico">&#128241;</div>
@@ -1030,7 +1030,7 @@ def render_public_home_html(
 
         <button type="button" class="card feature-card" data-feature="books">
           <div class="card-thumb">
-            <img src="/site/screenshots/04-photobook-builder.png" alt="Print-Ready Photo Book Builder preview" loading="lazy" decoding="async">
+            <img src="/site/screenshots/04-photobook-builder.png?v=2" alt="Print-Ready Photo Book Builder preview" loading="lazy" decoding="async">
           </div>
           <div class="card-head">
             <div class="card-ico">&#128214;</div>
@@ -1201,11 +1201,11 @@ def render_public_home_html(
         <div class="fmodal-visual">
           <div id="fmodal-shot-tabs" class="fmodal-shot-tabs" role="tablist" aria-label="Feature screenshots"></div>
           <div class="fmodal-img-frame">
-            <img id="fmodal-img" src="/site/screenshots/01-timeline-grid.png" alt="Mirrormere feature screenshot">
+            <img id="fmodal-img" src="/site/screenshots/01-timeline-grid.png?v=2" alt="Mirrormere feature screenshot">
           </div>
           <div class="fmodal-shot-cap">
             <span id="fmodal-shot-caption"></span>
-            <a id="fmodal-raw-link" href="/site/screenshots/01-timeline-grid.png" target="_blank" rel="noopener noreferrer">Open full resolution &#8599;</a>
+            <a id="fmodal-raw-link" href="/site/screenshots/01-timeline-grid.png?v=2" target="_blank" rel="noopener noreferrer">Open full resolution &#8599;</a>
           </div>
         </div>
         <div class="fmodal-details">
@@ -1320,12 +1320,12 @@ def render_public_home_html(
         shots: [
           {{
             label: "Gallery & Scrolling Hero Reel",
-            src: "/site/screenshots/05-share-gallery.png",
+            src: "/site/screenshots/05-share-gallery.png?v=2",
             cap: "Scrolling hero cover reel, Grid / Editorial toggle, Guest Favorites filter, and zero-crop justified masonry."
           }},
           {{
             label: "Lightbox & QR Share Sheet",
-            src: "/site/screenshots/06-share-sheet-lightbox.png",
+            src: "/site/screenshots/06-share-sheet-lightbox.png?v=2",
             cap: "Ambient-glow lightbox with filmstrip and in-page Share Sheet offering deep links, SMS/WhatsApp/Email, and instant QR scan."
           }}
         ]
@@ -1346,12 +1346,12 @@ def render_public_home_html(
         shots: [
           {{
             label: "OKLab Darkroom & Histogram",
-            src: "/site/screenshots/02-loupe-editor.png",
+            src: "/site/screenshots/02-loupe-editor.png?v=2",
             cap: "Loupe view with Edit drawer open: 64-bin Luminance Histogram, OKLab Film Looks, tone sliders, and Auto Enhance."
           }},
           {{
             label: "6K Virtualized Culling Grid",
-            src: "/site/screenshots/01-timeline-grid.png",
+            src: "/site/screenshots/01-timeline-grid.png?v=2",
             cap: "Instant 60fps culling with golden star badges, green Pick flags, Year/Month scrubbing, and Compare Selected (1\u00D7\u20138\u00D7 synced zoom)."
           }}
         ]
@@ -1372,12 +1372,12 @@ def render_public_home_html(
         shots: [
           {{
             label: "Hybrid Search Command Bar",
-            src: "/site/screenshots/07-hybrid-search.png",
+            src: "/site/screenshots/07-hybrid-search.png?v=2",
             cap: "Smart / Keywords / Meaning modes with EXIF facets, quality gates, 96 live tags, and 1.7 ms Smart Search results."
           }},
           {{
             label: "6K Timeline & Smart Curation",
-            src: "/site/screenshots/01-timeline-grid.png",
+            src: "/site/screenshots/01-timeline-grid.png?v=2",
             cap: "Jump straight from Search or Smart Collections into the 60fps virtualized 6K timeline."
           }}
         ]
@@ -1398,7 +1398,7 @@ def render_public_home_html(
         shots: [
           {{
             label: "Interactive World Photo Map",
-            src: "/site/screenshots/03-world-map.png",
+            src: "/site/screenshots/03-world-map.png?v=2",
             cap: "Dark world map with R-Tree circular photo clusters spanning North America, Patagonia, Europe, Morocco, and Japan."
           }}
         ]
@@ -1419,12 +1419,12 @@ def render_public_home_html(
         shots: [
           {{
             label: "Mobile Library, Gallery & QR Sheet",
-            src: "/site/screenshots/08-mobile-companion.png",
+            src: "/site/screenshots/08-mobile-companion.png?v=2",
             cap: "Side-by-side mobile views: Touch Timeline, Editorial Public Share Gallery, and Mobile In-Page Share Sheet with QR."
           }},
           {{
             label: "Desktop & Tablet Share Gallery",
-            src: "/site/screenshots/05-share-gallery.png",
+            src: "/site/screenshots/05-share-gallery.png?v=2",
             cap: "Responsive editorial gallery layout scales seamlessly from phones to 6K displays."
           }}
         ]
@@ -1445,12 +1445,12 @@ def render_public_home_html(
         shots: [
           {{
             label: "Photo Book Spread Composer",
-            src: "/site/screenshots/04-photobook-builder.png",
+            src: "/site/screenshots/04-photobook-builder.png?v=2",
             cap: "Multi-photo spread composer with Narrative Arc, live Color Harmony Palette, and Blurb Print Lab preset."
           }},
           {{
             label: "Fast Culling & Star Ratings",
-            src: "/site/screenshots/01-timeline-grid.png",
+            src: "/site/screenshots/01-timeline-grid.png?v=2",
             cap: "Rapidly pick and 5-star candidate frames before pulling them straight into a Photo Book."
           }}
         ]
