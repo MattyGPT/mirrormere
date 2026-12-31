@@ -691,6 +691,26 @@ export interface IgnoredClustersResponse {
   offset: number;
 }
 
+export type SuggestionsSortOrder = 'confidence_desc' | 'confidence_asc' | 'person';
+
+export interface SuggestionPersonSummaryOut {
+  person_id: number;
+  name: string;
+  entity_type?: EntityType;
+  cover_face_id: number | null;
+  cover_crop_url: string | null;
+  suggestion_count: number;
+}
+
+export interface AllSuggestionsResponse {
+  suggestions: FaceDetectionOut[];
+  people: SuggestionPersonSummaryOut[];
+  total_count: number;
+  global_total_count: number;
+  limit: number;
+  offset: number;
+}
+
 export interface PersonMergeResponse {
   target_person: PersonSummaryOut;
   batch_uuid: string;
@@ -710,6 +730,16 @@ export interface ConfirmAllSuggestionsResponse {
 
 export interface ConfirmAllGlobalSuggestionsResponse {
   confirmed_count: number;
+  confirmed_face_ids?: number[];
+  affected_people_count: number;
+  affected_person_ids: number[];
+  batch_uuid: string | null;
+  updated_people?: PersonSummaryOut[];
+}
+
+export interface RejectGlobalSuggestionsResponse {
+  rejected_count: number;
+  rejected_face_ids?: number[];
   affected_people_count: number;
   affected_person_ids: number[];
   batch_uuid: string | null;

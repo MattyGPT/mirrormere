@@ -888,6 +888,24 @@ class IgnoredClustersResponse(BaseModel):
     offset: int = 0
 
 
+class SuggestionPersonSummaryOut(BaseModel):
+    person_id: int
+    name: str
+    entity_type: EntityType = "person"
+    cover_face_id: int | None = None
+    cover_crop_url: str | None = None
+    suggestion_count: int = 0
+
+
+class AllSuggestionsResponse(BaseModel):
+    suggestions: list[FaceDetectionOut]
+    people: list[SuggestionPersonSummaryOut] = Field(default_factory=list)
+    total_count: int = 0
+    global_total_count: int = 0
+    limit: int = 60
+    offset: int = 0
+
+
 class PersonCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     entity_type: EntityType = "person"
@@ -930,6 +948,10 @@ class PersonSuggestionsBatchRequest(BaseModel):
 
 class ConfirmAllSuggestionsRequest(BaseModel):
     entity_type: Literal["all", "person", "pet"] = "all"
+
+
+class GlobalSuggestionsBatchRequest(BaseModel):
+    face_ids: list[int] = Field(min_length=1)
 
 
 class PersonMergeRequest(BaseModel):

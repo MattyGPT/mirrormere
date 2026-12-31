@@ -1810,6 +1810,14 @@ function MirrormereShell() {
             onClearInitialPerson={() => setFocusedPersonId(null)}
             onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
             onPeopleChanged={setPeopleList}
+            manualCollections={manualCollections}
+            onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
+            onBulkRetag={handleBulkRetag}
+            onShareAssets={openShareModal}
+            onSetLocation={(chosen) => openGeoTagModal(chosen)}
+            onEditDate={openEditDateModal}
+            onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+            onCompareAssets={(selected) => setCompareAssets(selected)}
           />
         )}
 

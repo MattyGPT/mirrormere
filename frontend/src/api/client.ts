@@ -1,5 +1,6 @@
 import type {
   ActiveCloudJobOut,
+  AllSuggestionsResponse,
   AskRequest,
   AskResponse,
   AssetDetail,
@@ -83,6 +84,7 @@ import type {
   PickDirectoryRequest,
   PickDirectoryResponse,
   PipelineStatusResponse,
+  RejectGlobalSuggestionsResponse,
   RejectSuggestionsResponse,
   RenderVersionRequest,
   RenderVersionResponse,
@@ -93,6 +95,7 @@ import type {
   SettingsExportPayload,
   SettingsImportResult,
   SettingsPatchResponse,
+  SuggestionsSortOrder,
   SettingsResponse,
   SimilarPhotosResponse,
   SlotAssignRequest,
@@ -739,6 +742,53 @@ export const apiClient = {
         body: JSON.stringify(payload),
       },
     );
+  },
+
+  async getAllSuggestions(
+    options: {
+      entityType?: EntityTypeFilter;
+      personId?: number | null;
+      sort?: SuggestionsSortOrder;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Promise<AllSuggestionsResponse> {
+    const params = new URLSearchParams();
+    if (options.entityType && options.entityType !== 'all') {
+      params.set('entity_type', options.entityType);
+    }
+    if (options.personId !== undefined && options.personId !== null) {
+      params.set('person_id', String(options.personId));
+    }
+    if (options.sort) {
+      params.set('sort', options.sort);
+    }
+    if (options.limit !== undefined) {
+      params.set('limit', String(options.limit));
+    }
+    if (options.offset !== undefined) {
+      params.set('offset', String(options.offset));
+    }
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return request<AllSuggestionsResponse>(`/api/people/suggestions${qs}`);
+  },
+
+  async confirmGlobalSuggestions(
+    faceIds: number[],
+  ): Promise<ConfirmAllGlobalSuggestionsResponse> {
+    return request<ConfirmAllGlobalSuggestionsResponse>('/api/people/suggestions/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ face_ids: faceIds }),
+    });
+  },
+
+  async rejectGlobalSuggestions(
+    faceIds: number[],
+  ): Promise<RejectGlobalSuggestionsResponse> {
+    return request<RejectGlobalSuggestionsResponse>('/api/people/suggestions/reject', {
+      method: 'POST',
+      body: JSON.stringify({ face_ids: faceIds }),
+    });
   },
 
   async confirmAllSuggestions(

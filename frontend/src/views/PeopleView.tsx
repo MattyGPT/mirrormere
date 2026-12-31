@@ -1,13 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Calendar,
   Check,
   CheckCheck,
   ChevronDown,
+  Columns2,
+  ExternalLink,
   Eye,
   EyeOff,
+  FileCode2,
+  Film,
+  Flag,
+  FolderPlus,
   GitMerge,
   Image as ImageIcon,
+  Layers,
+  MapPin,
   PawPrint,
   Pencil,
   Pin,
@@ -15,6 +24,7 @@ import {
   RotateCcw,
   Scissors,
   Search,
+  Share2,
   Sparkles,
   Star,
   Undo2,
@@ -25,7 +35,9 @@ import {
 } from 'lucide-react';
 import { ApiError, apiClient } from '../api/client';
 import type {
+  AssetFlag,
   AssetSummary,
+  CollectionOut,
   EntityType,
   EntityTypeFilter,
   FaceClusterOut,
@@ -33,7 +45,10 @@ import type {
   PeopleOverviewResponse,
   PersonDetailOut,
   PersonSummaryOut,
+  SuggestionPersonSummaryOut,
+  SuggestionsSortOrder,
 } from '../api/types';
+import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
 import { FaceContextModal } from '../components/FaceContextModal';
 import { StarRatingBadge } from '../components/StarRatingBadge';
 import { formatUndoAction } from '../utils/labels';
@@ -42,6 +57,21 @@ const UNNAMED_GROUPS_PAGE_SIZE = 24;
 const HIDDEN_GROUPS_PAGE_SIZE = 24;
 const PERSON_ASSETS_PAGE_SIZE = 120;
 const SUGGESTIONS_INITIAL_VISIBLE = 40;
+const ALL_SUGGESTIONS_PAGE_SIZE = 60;
+
+function formatDuration(sec?: number | null): string {
+  if (sec === undefined || sec === null || !Number.isFinite(sec)) return 'VIDEO';
+  const total = Math.max(0, Math.round(sec));
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
 
 function getIgnoredClusterCount(ov: PeopleOverviewResponse | null): number {
   if (!ov) return 0;
@@ -425,6 +455,14 @@ export interface PeopleViewProps {
   onConsumedInitialPerson?: () => void;
   onOpenLoupeWithAssets: (assets: AssetSummary[], index: number) => void;
   onPeopleChanged?: (people: PersonSummaryOut[]) => void;
+  manualCollections?: CollectionOut[];
+  onBulkExportXmp?: (assetIds: number[]) => void;
+  onBulkRetag?: (assetIds: number[]) => Promise<void> | void;
+  onShareAssets?: (assetIds: number[], title?: string) => void;
+  onSetLocation?: (assets: AssetSummary[]) => void;
+  onEditDate?: (assets: AssetSummary[]) => void;
+  onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
+  onCompareAssets?: (assets: AssetSummary[]) => void;
 }
 
 export function PeopleView({
@@ -435,6 +473,14 @@ export function PeopleView({
   onConsumedInitialPerson,
   onOpenLoupeWithAssets,
   onPeopleChanged,
+  manualCollections = [],
+  onBulkExportXmp,
+  onBulkRetag,
+  onShareAssets,
+  onSetLocation,
+  onEditDate,
+  onOpenCloudApproval,
+  onCompareAssets,
 }: PeopleViewProps) {
   const [overview, setOverview] = useState<PeopleOverviewResponse | null>(null);
   const [entityFilter, setEntityFilter] = useState<EntityTypeFilter>('all');
@@ -492,6 +538,36 @@ export function PeopleView({
 
   // Global "Approve All Suggestions" inline confirmation state
   const [confirmApproveAllSuggestions, setConfirmApproveAllSuggestions] = useState(false);
+
+  // All Suggestions global review panel state
+  const [showAllSuggestionsPanel, setShowAllSuggestionsPanel] = useState(false);
+  const [allSuggestions, setAllSuggestions] = useState<FaceDetectionOut[]>([]);
+  const [allSuggestionsPeople, setAllSuggestionsPeople] = useState<SuggestionPersonSummaryOut[]>([]);
+  const [allSuggestionsTotalCount, setAllSuggestionsTotalCount] = useState(0);
+  const [allSuggestionsGlobalTotal, setAllSuggestionsGlobalTotal] = useState(0);
+  const [allSuggestionsFilterPersonId, setAllSuggestionsFilterPersonId] = useState<number | null>(
+    null,
+  );
+  const [allSuggestionsSort, setAllSuggestionsSort] =
+    useState<SuggestionsSortOrder>('confidence_desc');
+  const [loadingAllSuggestions, setLoadingAllSuggestions] = useState(false);
+  const [loadingMoreAllSuggestions, setLoadingMoreAllSuggestions] = useState(false);
+  const [selectedGlobalSuggestionIds, setSelectedGlobalSuggestionIds] = useState<number[]>([]);
+  const lastSelectedGlobalSuggestionIdRef = useRef<number | null>(null);
+  const showAllSuggestionsPanelRef = useRef(showAllSuggestionsPanel);
+  showAllSuggestionsPanelRef.current = showAllSuggestionsPanel;
+  const allSuggestionsFilterPersonIdRef = useRef(allSuggestionsFilterPersonId);
+  allSuggestionsFilterPersonIdRef.current = allSuggestionsFilterPersonId;
+  const allSuggestionsSortRef = useRef(allSuggestionsSort);
+  allSuggestionsSortRef.current = allSuggestionsSort;
+
+  // Person Detail Photos tab multi-select & bulk actions state
+  const [selectedPhotoIds, setSelectedPhotoIds] = useState<Set<number>>(new Set());
+  const [lastClickedPhotoIndex, setLastClickedPhotoIndex] = useState<number | null>(null);
+  const [bulkPhotoBusy, setBulkPhotoBusy] = useState(false);
+  const [bulkCollectionOpen, setBulkCollectionOpen] = useState(false);
+  const [fetchedCollections, setFetchedCollections] = useState<CollectionOut[] | null>(null);
+  const [bulkPhotoFeedback, setBulkPhotoFeedback] = useState<string | null>(null);
 
   // Progressive pagination for Unnamed Face Groups (prevents mounting thousands of face <img>s at once)
   const [visibleClusterCount, setVisibleClusterCount] = useState(UNNAMED_GROUPS_PAGE_SIZE);
@@ -672,6 +748,68 @@ export function PeopleView({
     [entityFilter, commitOverviewUpdate],
   );
 
+  const loadAllSuggestions = useCallback(
+    async (
+      options: {
+        silent?: boolean;
+        append?: boolean;
+        offset?: number;
+        personId?: number | null;
+        sort?: SuggestionsSortOrder;
+      } = {},
+    ) => {
+      const silent = Boolean(options.silent);
+      const append = Boolean(options.append);
+      const offset = options.offset ?? 0;
+      const personId =
+        options.personId !== undefined
+          ? options.personId
+          : allSuggestionsFilterPersonIdRef.current;
+      const sort = options.sort ?? allSuggestionsSortRef.current;
+      if (append) {
+        setLoadingMoreAllSuggestions(true);
+      } else if (!silent) {
+        setLoadingAllSuggestions(true);
+      }
+      try {
+        const res = await apiClient.getAllSuggestions({
+          entityType: entityFilter,
+          personId,
+          sort,
+          limit: ALL_SUGGESTIONS_PAGE_SIZE,
+          offset,
+        });
+        setAllSuggestionsPeople(res.people ?? []);
+        setAllSuggestionsTotalCount(res.total_count);
+        setAllSuggestionsGlobalTotal(res.global_total_count);
+        setAllSuggestions((prev) => {
+          if (!append) return res.suggestions ?? [];
+          const seen = new Set(prev.map((f) => f.id));
+          const merged = [...prev];
+          for (const item of res.suggestions ?? []) {
+            if (!seen.has(item.id)) {
+              seen.add(item.id);
+              merged.push(item);
+            }
+          }
+          return merged;
+        });
+      } catch {
+        if (!silent && !append) {
+          setAllSuggestions([]);
+          setAllSuggestionsTotalCount(0);
+        }
+      } finally {
+        if (append) {
+          setLoadingMoreAllSuggestions(false);
+        } else if (!silent) {
+          setLoadingAllSuggestions(false);
+        }
+      }
+    },
+    [entityFilter],
+  );
+
   const flushPendingSilentRefresh = useCallback(() => {
     if (inFlightMutationsRef.current === 0 && pendingSilentRefreshRef.current) {
       pendingSilentRefreshRef.current = false;
@@ -679,8 +817,11 @@ export function PeopleView({
       if (showHiddenGroupsRef.current) {
         void loadHiddenClusters({ silent: true });
       }
+      if (showAllSuggestionsPanelRef.current) {
+        void loadAllSuggestions({ silent: true });
+      }
     }
-  }, [loadOverview, loadHiddenClusters]);
+  }, [loadOverview, loadHiddenClusters, loadAllSuggestions]);
 
   const loadPersonDetail = useCallback(async (personId: number) => {
     setLoadingDetail(true);
@@ -763,6 +904,22 @@ export function PeopleView({
   }, [showHiddenGroups, loadHiddenClusters]);
 
   useEffect(() => {
+    if (!showAllSuggestionsPanel) return;
+    setSelectedGlobalSuggestionIds([]);
+    lastSelectedGlobalSuggestionIdRef.current = null;
+    void loadAllSuggestions({
+      personId: allSuggestionsFilterPersonId,
+      sort: allSuggestionsSort,
+      offset: 0,
+    });
+  }, [
+    showAllSuggestionsPanel,
+    allSuggestionsFilterPersonId,
+    allSuggestionsSort,
+    loadAllSuggestions,
+  ]);
+
+  useEffect(() => {
     if (refreshSignal === lastRefreshSignalRef.current) return;
     lastRefreshSignalRef.current = refreshSignal;
     if (inFlightMutationsRef.current > 0) {
@@ -773,7 +930,10 @@ export function PeopleView({
     if (showHiddenGroupsRef.current) {
       void loadHiddenClusters({ silent: true });
     }
-  }, [refreshSignal, loadOverview, loadHiddenClusters]);
+    if (showAllSuggestionsPanelRef.current) {
+      void loadAllSuggestions({ silent: true });
+    }
+  }, [refreshSignal, loadOverview, loadHiddenClusters, loadAllSuggestions]);
 
   const onConsumedInitialPersonRef = useRef(onConsumedInitialPerson);
   onConsumedInitialPersonRef.current = onConsumedInitialPerson;
@@ -790,6 +950,10 @@ export function PeopleView({
     setShowAllSuggestions(false);
     setSelectedSuggestionIds([]);
     setConfirmApproveAllSuggestions(false);
+    setSelectedPhotoIds(new Set());
+    setLastClickedPhotoIndex(null);
+    setBulkCollectionOpen(false);
+    setBulkPhotoFeedback(null);
     lastSelectedSuggestionIdRef.current = null;
     lastSelectedFaceIdRef.current = null;
     if (selectedPersonId !== null) {
@@ -802,6 +966,24 @@ export function PeopleView({
     }
   }, [selectedPersonId, loadPersonDetail]);
 
+  // Clear photo selection on Escape when viewing Person Detail Photos tab
+  useEffect(() => {
+    if (selectedPersonId === null || detailTab !== 'photos' || selectedPhotoIds.size === 0) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (contextModal !== null) return;
+      if (isEditableTarget(e.target)) return;
+      setSelectedPhotoIds(new Set());
+      setLastClickedPhotoIndex(null);
+      setBulkCollectionOpen(false);
+      setBulkPhotoFeedback(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedPersonId, detailTab, selectedPhotoIds.size, contextModal]);
+
   const handleUndo = useCallback(async () => {
     const batchUuid = overview?.latest_undo_batch_uuid ?? undefined;
     setBusy('undo');
@@ -813,6 +995,9 @@ export function PeopleView({
       await loadOverview();
       if (showHiddenGroupsRef.current) {
         await loadHiddenClusters({ silent: true });
+      }
+      if (showAllSuggestionsPanelRef.current) {
+        await loadAllSuggestions({ silent: true });
       }
       if (selectedPersonId !== null) {
         await loadPersonDetail(selectedPersonId);
@@ -827,6 +1012,7 @@ export function PeopleView({
     showToast,
     loadOverview,
     loadHiddenClusters,
+    loadAllSuggestions,
     selectedPersonId,
     loadPersonDetail,
   ]);
@@ -1995,7 +2181,21 @@ export function PeopleView({
     setBusy('confirm-all-global');
     inFlightMutationsRef.current += 1;
 
+    const prevAllSuggestions = allSuggestions;
+    const prevAllSuggestionsPeople = allSuggestionsPeople;
+    const prevAllSuggestionsTotal = allSuggestionsTotalCount;
+    const prevAllSuggestionsGlobal = allSuggestionsGlobalTotal;
+    const prevSelectedGlobal = selectedGlobalSuggestionIds;
+
     // 0ms optimistic update: clear suggestion badges & bump face counts immediately
+    if (showAllSuggestionsPanelRef.current) {
+      setAllSuggestions([]);
+      setAllSuggestionsPeople([]);
+      setAllSuggestionsTotalCount(0);
+      setAllSuggestionsGlobalTotal(0);
+      setSelectedGlobalSuggestionIds([]);
+      lastSelectedGlobalSuggestionIdRef.current = null;
+    }
     commitOverviewUpdate((prev) => {
       const prevCleared = prev.people.reduce((acc, p) => acc + p.suggestion_count, 0);
       const delta = prevCleared > 0 ? prevCleared : prev.stats.suggested_faces;
@@ -2065,6 +2265,13 @@ export function PeopleView({
       // Clean rollback on failure
       overviewRef.current = prevOverview;
       setOverview(prevOverview);
+      if (showAllSuggestionsPanelRef.current) {
+        setAllSuggestions(prevAllSuggestions);
+        setAllSuggestionsPeople(prevAllSuggestionsPeople);
+        setAllSuggestionsTotalCount(prevAllSuggestionsTotal);
+        setAllSuggestionsGlobalTotal(prevAllSuggestionsGlobal);
+        setSelectedGlobalSuggestionIds(prevSelectedGlobal);
+      }
       if (entityFilter === 'all') {
         onPeopleChanged?.(prevOverview.people);
       }
@@ -2075,6 +2282,319 @@ export function PeopleView({
       flushPendingSilentRefresh();
     }
   };
+
+  const handleToggleGlobalSuggestionSelect = useCallback(
+    (faceId: number, shiftKey: boolean) => {
+      if (shiftKey && lastSelectedGlobalSuggestionIdRef.current !== null) {
+        const anchorIdx = allSuggestions.findIndex(
+          (f) => f.id === lastSelectedGlobalSuggestionIdRef.current,
+        );
+        const targetIdx = allSuggestions.findIndex((f) => f.id === faceId);
+        if (anchorIdx >= 0 && targetIdx >= 0) {
+          const start = Math.min(anchorIdx, targetIdx);
+          const end = Math.max(anchorIdx, targetIdx);
+          const rangeIds = allSuggestions.slice(start, end + 1).map((f) => f.id);
+          setSelectedGlobalSuggestionIds((prev) => {
+            const merged = new Set(prev);
+            for (const id of rangeIds) merged.add(id);
+            return Array.from(merged);
+          });
+          lastSelectedGlobalSuggestionIdRef.current = faceId;
+          return;
+        }
+      }
+      setSelectedGlobalSuggestionIds((prev) =>
+        prev.includes(faceId) ? prev.filter((id) => id !== faceId) : [...prev, faceId],
+      );
+      lastSelectedGlobalSuggestionIdRef.current = faceId;
+    },
+    [allSuggestions],
+  );
+
+  const handleSelectAllLoadedGlobalSuggestions = useCallback(() => {
+    setSelectedGlobalSuggestionIds(allSuggestions.map((f) => f.id));
+    lastSelectedGlobalSuggestionIdRef.current =
+      allSuggestions[allSuggestions.length - 1]?.id ?? null;
+  }, [allSuggestions]);
+
+  const handleClearGlobalSuggestionSelection = useCallback(() => {
+    setSelectedGlobalSuggestionIds([]);
+    lastSelectedGlobalSuggestionIdRef.current = null;
+  }, []);
+
+  const runGlobalSuggestionBatchAction = async (
+    mode: 'confirm' | 'reject',
+    faceIds: number[],
+  ) => {
+    const uniqueIds = Array.from(new Set(faceIds));
+    if (uniqueIds.length === 0) return;
+
+    const targetSet = new Set(uniqueIds);
+    const affectedFaces = allSuggestions.filter((f) => targetSet.has(f.id));
+    const removedCount = affectedFaces.length > 0 ? affectedFaces.length : uniqueIds.length;
+    const perPersonRemoved = new Map<number, number>();
+    for (const f of affectedFaces) {
+      if (f.suggested_person_id !== null) {
+        perPersonRemoved.set(
+          f.suggested_person_id,
+          (perPersonRemoved.get(f.suggested_person_id) ?? 0) + 1,
+        );
+      }
+    }
+
+    const prevSuggestions = allSuggestions;
+    const prevPeopleSummary = allSuggestionsPeople;
+    const prevTotal = allSuggestionsTotalCount;
+    const prevGlobalTotal = allSuggestionsGlobalTotal;
+    const prevSelected = selectedGlobalSuggestionIds;
+    const prevOverview = overviewRef.current;
+
+    // 0ms optimistic removal & count sync across All Suggestions panel and People overview
+    setSelectedGlobalSuggestionIds((prev) => prev.filter((id) => !targetSet.has(id)));
+    if (
+      lastSelectedGlobalSuggestionIdRef.current !== null &&
+      targetSet.has(lastSelectedGlobalSuggestionIdRef.current)
+    ) {
+      lastSelectedGlobalSuggestionIdRef.current = null;
+    }
+    setAllSuggestions((prev) => prev.filter((f) => !targetSet.has(f.id)));
+    setAllSuggestionsTotalCount((prev) => Math.max(0, prev - removedCount));
+    setAllSuggestionsGlobalTotal((prev) => Math.max(0, prev - removedCount));
+    setAllSuggestionsPeople((prev) =>
+      prev
+        .map((p) => {
+          const dec = perPersonRemoved.get(p.person_id) ?? 0;
+          return dec > 0 ? { ...p, suggestion_count: Math.max(0, p.suggestion_count - dec) } : p;
+        })
+        .filter((p) => p.suggestion_count > 0),
+    );
+    commitOverviewUpdate((prev) => ({
+      ...prev,
+      people: sortPeopleList(
+        prev.people.map((p) => {
+          const dec = perPersonRemoved.get(p.id) ?? 0;
+          if (dec <= 0) return p;
+          return {
+            ...p,
+            suggestion_count: Math.max(0, p.suggestion_count - dec),
+            face_count: mode === 'confirm' ? p.face_count + dec : p.face_count,
+          };
+        }),
+      ),
+      stats: {
+        ...prev.stats,
+        suggested_faces: Math.max(0, prev.stats.suggested_faces - removedCount),
+        assigned_faces:
+          mode === 'confirm'
+            ? prev.stats.assigned_faces + removedCount
+            : prev.stats.assigned_faces,
+      },
+    }));
+
+    setBusy(`global-sug-${mode}`);
+    inFlightMutationsRef.current += 1;
+    try {
+      if (mode === 'confirm') {
+        const res = await apiClient.confirmGlobalSuggestions(uniqueIds);
+        const updatedPeople = res.updated_people ?? [];
+        commitOverviewUpdate((prev) => {
+          let nextPeople = prev.people;
+          for (const updated of updatedPeople) {
+            nextPeople = upsertPersonForFilter(nextPeople, updated, entityFilter);
+          }
+          return {
+            ...prev,
+            people: nextPeople,
+            latest_undo_batch_uuid: res.batch_uuid ?? prev.latest_undo_batch_uuid,
+          };
+        });
+        showToast(
+          `Confirmed ${res.confirmed_count} suggestion${res.confirmed_count === 1 ? '' : 's'}${
+            res.affected_people_count > 1 ? ` across ${res.affected_people_count} people` : ''
+          } (Ctrl+Z to undo)`,
+        );
+      } else {
+        const res = await apiClient.rejectGlobalSuggestions(uniqueIds);
+        const updatedPeople = res.updated_people ?? [];
+        commitOverviewUpdate((prev) => {
+          let nextPeople = prev.people;
+          for (const updated of updatedPeople) {
+            nextPeople = upsertPersonForFilter(nextPeople, updated, entityFilter);
+          }
+          return {
+            ...prev,
+            people: nextPeople,
+            latest_undo_batch_uuid: res.batch_uuid ?? prev.latest_undo_batch_uuid,
+          };
+        });
+        showToast(
+          `Rejected ${res.rejected_count} suggestion${res.rejected_count === 1 ? '' : 's'} — won't suggest again (Ctrl+Z to undo)`,
+        );
+      }
+    } catch (err) {
+      // Clean rollback on failure
+      setAllSuggestions(prevSuggestions);
+      setAllSuggestionsPeople(prevPeopleSummary);
+      setAllSuggestionsTotalCount(prevTotal);
+      setAllSuggestionsGlobalTotal(prevGlobalTotal);
+      setSelectedGlobalSuggestionIds(prevSelected);
+      if (prevOverview) {
+        overviewRef.current = prevOverview;
+        setOverview(prevOverview);
+      }
+      showToast(
+        formatPeopleError(
+          err,
+          mode === 'confirm' ? 'Failed to confirm suggestions' : 'Failed to reject suggestions',
+        ).text,
+        'error',
+      );
+    } finally {
+      setBusy(null);
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      flushPendingSilentRefresh();
+    }
+  };
+
+  // Person Detail Photos tab multi-select & bulk actions
+  const togglePersonPhotoSelected = useCallback(
+    (idx: number, shiftKey: boolean) => {
+      const target = personAssets[idx];
+      if (!target) return;
+      setSelectedPhotoIds((prev) => {
+        const next = new Set(prev);
+        if (shiftKey && lastClickedPhotoIndex !== null) {
+          const lo = Math.max(0, Math.min(lastClickedPhotoIndex, idx));
+          const hi = Math.min(personAssets.length - 1, Math.max(lastClickedPhotoIndex, idx));
+          for (let i = lo; i <= hi; i += 1) {
+            const a = personAssets[i];
+            if (a) next.add(a.id);
+          }
+        } else if (next.has(target.id)) {
+          next.delete(target.id);
+        } else {
+          next.add(target.id);
+        }
+        return next;
+      });
+      setLastClickedPhotoIndex(idx);
+      setBulkPhotoFeedback(null);
+    },
+    [personAssets, lastClickedPhotoIndex],
+  );
+
+  const bulkCollectionsList =
+    manualCollections.length > 0 ? manualCollections : (fetchedCollections ?? []);
+
+  const handleToggleBulkCollections = async () => {
+    const nextOpen = !bulkCollectionOpen;
+    setBulkCollectionOpen(nextOpen);
+    if (nextOpen && manualCollections.length === 0 && fetchedCollections === null) {
+      try {
+        const res = await apiClient.getCollections('manual');
+        setFetchedCollections(res.items ?? []);
+      } catch {
+        setFetchedCollections([]);
+      }
+    }
+  };
+
+  const runBulkPhotoPatch = async (patch: { rating?: number; flag?: AssetFlag }, label: string) => {
+    const ids = Array.from(selectedPhotoIds);
+    if (ids.length === 0 || bulkPhotoBusy) return;
+    setBulkPhotoBusy(true);
+    setBulkPhotoFeedback(null);
+    try {
+      await Promise.all(ids.map((id) => apiClient.patchAsset(id, patch)));
+      const idSet = new Set(ids);
+      setPersonAssets((prev) =>
+        prev.map((a) =>
+          idSet.has(a.id)
+            ? {
+                ...a,
+                ...(patch.rating !== undefined ? { rating: patch.rating } : {}),
+                ...(patch.flag !== undefined ? { flag: patch.flag } : {}),
+              }
+            : a,
+        ),
+      );
+      setBulkPhotoFeedback(`${label} (${ids.length})`);
+    } catch (err) {
+      setBulkPhotoFeedback(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkPhotoBusy(false);
+    }
+  };
+
+  const runBulkPhotoAddToCollection = async (col: CollectionOut) => {
+    const ids = Array.from(selectedPhotoIds);
+    if (ids.length === 0 || bulkPhotoBusy) return;
+    setBulkCollectionOpen(false);
+    setBulkPhotoBusy(true);
+    setBulkPhotoFeedback(null);
+    try {
+      await apiClient.addCollectionItems(col.id, ids);
+      setBulkPhotoFeedback(`Added ${ids.length} to "${col.name}"`);
+    } catch (err) {
+      setBulkPhotoFeedback(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkPhotoBusy(false);
+    }
+  };
+
+  const runBulkPhotoExportXmp = async () => {
+    const ids = Array.from(selectedPhotoIds);
+    if (ids.length === 0 || bulkPhotoBusy) return;
+    if (onBulkExportXmp) {
+      onBulkExportXmp(ids);
+      return;
+    }
+    setBulkPhotoBusy(true);
+    setBulkPhotoFeedback(null);
+    try {
+      const res = await apiClient.exportXmp({ asset_ids: ids, mode: 'export_bundle' });
+      setBulkPhotoFeedback(`Exported ${res.exported_count} .xmp`);
+    } catch (err) {
+      setBulkPhotoFeedback(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkPhotoBusy(false);
+    }
+  };
+
+  const runBulkPhotoRetag = async () => {
+    const ids = Array.from(selectedPhotoIds);
+    if (ids.length === 0 || bulkPhotoBusy) return;
+    setBulkPhotoBusy(true);
+    setBulkPhotoFeedback(null);
+    try {
+      if (onBulkRetag) {
+        await onBulkRetag(ids);
+      } else {
+        await Promise.all(ids.map((id) => apiClient.retagAssetVlm(id)));
+      }
+      setBulkPhotoFeedback(`Queued ${ids.length} for re-tag`);
+    } catch (err) {
+      setBulkPhotoFeedback(`Re-tag failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkPhotoBusy(false);
+    }
+  };
+
+  const handleSharePersonPhotos = useCallback(
+    (ids: number[]) => {
+      if (!onShareAssets || ids.length === 0) return;
+      const personName = personDetail?.name;
+      const title =
+        ids.length === 1
+          ? (personAssets.find((a) => a.id === ids[0])?.filename ??
+              (personName ? `${personName} Photo` : 'Shared Photo'))
+          : personName
+            ? `${personName} (${ids.length} photos)`
+            : `${ids.length} Selected Photos`;
+      onShareAssets(ids, title);
+    },
+    [onShareAssets, personDetail?.name, personAssets],
+  );
 
   const handlePinExemplar = async (faceId: number, setAsCover = false) => {
     if (!personDetail) return;
@@ -2198,6 +2718,9 @@ export function PeopleView({
     setSelectedClusterIds([]);
     lastSelectedClusterIdRef.current = null;
     setConfirmApproveAllSuggestions(false);
+    setAllSuggestionsFilterPersonId(null);
+    setSelectedGlobalSuggestionIds([]);
+    lastSelectedGlobalSuggestionIdRef.current = null;
   }, [entityFilter]);
 
   useEffect(() => {
@@ -2263,7 +2786,7 @@ export function PeopleView({
   if (selectedPersonId !== null) {
     return (
       <div
-        className="flex flex-col h-full w-full bg-[var(--mm-bg)] text-[var(--mm-fg)]"
+        className="relative flex flex-col h-full w-full bg-[var(--mm-bg)] text-[var(--mm-fg)]"
         data-testid="person-detail-view"
       >
         {/* Detail Header */}
@@ -2382,6 +2905,31 @@ export function PeopleView({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {onShareAssets && detailTab === 'photos' && personAssets.length > 0 && (
+              <button
+                type="button"
+                data-testid="person-detail-share-btn"
+                onClick={() => {
+                  const ids =
+                    selectedPhotoIds.size > 0
+                      ? Array.from(selectedPhotoIds)
+                      : personAssets.map((a) => a.id);
+                  handleSharePersonPhotos(ids);
+                }}
+                title={
+                  selectedPhotoIds.size > 0
+                    ? `Share ${selectedPhotoIds.size} selected photo${selectedPhotoIds.size === 1 ? '' : 's'}`
+                    : `Share loaded photos of ${personDetail?.name ?? 'this person'}`
+                }
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius transition-colors"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>
+                  {selectedPhotoIds.size > 0 ? `Share (${selectedPhotoIds.size})` : 'Share'}
+                </span>
+              </button>
+            )}
+
             <div className="flex items-center gap-1">
               {(['photos', 'faces'] as const).map((tab) => (
                 <button
@@ -2431,7 +2979,12 @@ export function PeopleView({
           </div>
         )}
 
-        <div ref={personDetailScrollRef} className="flex-1 overflow-y-auto p-4 space-y-5">
+        <div
+          ref={personDetailScrollRef}
+          className={`flex-1 overflow-y-auto p-4 space-y-5 ${
+            detailTab === 'photos' && selectedPhotoIds.size > 0 ? 'pb-20' : ''
+          }`}
+        >
           {loadingDetail && !personDetail ? (
             <div className="text-xs font-mono-tabular text-[var(--mm-fg-muted)] py-10 text-center">
               Loading person details…
@@ -2673,47 +3226,187 @@ export function PeopleView({
                     </div>
                   ) : (
                     <>
-                      {personAssetsTotalCount > personAssets.length && (
-                        <div className="flex items-center justify-end">
-                          <span
-                            data-testid="person-assets-progress"
-                            className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]"
-                          >
-                            Showing {personAssets.length.toLocaleString()} of{' '}
-                            {personAssetsTotalCount.toLocaleString()} photos
-                          </span>
-                        </div>
-                      )}
-                      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
-                        {personAssets.map((asset, idx) => (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] text-[var(--mm-fg-muted)]">
+                          {selectedPhotoIds.size > 0
+                            ? `${selectedPhotoIds.size} photo${selectedPhotoIds.size === 1 ? '' : 's'} selected · Shift+click for range · Esc to clear`
+                            : 'Click checkbox or Ctrl/Shift+click photos to select & share'}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          {personAssetsTotalCount > personAssets.length && (
+                            <span
+                              data-testid="person-assets-progress"
+                              className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]"
+                            >
+                              Showing {personAssets.length.toLocaleString()} of{' '}
+                              {personAssetsTotalCount.toLocaleString()} photos
+                            </span>
+                          )}
                           <button
-                            key={asset.id}
                             type="button"
-                            onClick={() => onOpenLoupeWithAssets(personAssets, idx)}
-                            className="relative aspect-square overflow-hidden mm-radius border border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] cursor-pointer text-left"
+                            data-testid="person-photos-select-all-top"
+                            onClick={() => {
+                              if (selectedPhotoIds.size === personAssets.length) {
+                                setSelectedPhotoIds(new Set());
+                                setLastClickedPhotoIndex(null);
+                                setBulkCollectionOpen(false);
+                                setBulkPhotoFeedback(null);
+                              } else {
+                                setSelectedPhotoIds(new Set(personAssets.map((a) => a.id)));
+                                setLastClickedPhotoIndex(personAssets.length - 1);
+                                setBulkPhotoFeedback(null);
+                              }
+                            }}
+                            className="px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius transition-colors"
                           >
-                            {asset.grid_url || asset.micro_url ? (
-                              <img
-                                src={asset.grid_url || asset.micro_url || ''}
-                                alt={asset.filename}
-                                loading="lazy"
-                                decoding="async"
-                                className="w-full h-full object-cover"
-                              />
-                            ) : (
-                              <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)] px-1">
-                                {asset.filename}
-                              </div>
-                            )}
-                            {asset.rating > 0 && (
-                              <StarRatingBadge
-                                rating={asset.rating}
-                                testId={`person-tile-stars-${asset.id}`}
-                                className="absolute bottom-1.5 right-1.5 z-10"
-                              />
-                            )}
+                            {selectedPhotoIds.size === personAssets.length
+                              ? 'Clear Selection'
+                              : personAssetsTotalCount > personAssets.length
+                                ? `Select All Loaded (${personAssets.length})`
+                                : `Select All (${personAssets.length})`}
                           </button>
-                        ))}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
+                        {personAssets.map((asset, idx) => {
+                          const isMultiSelected = selectedPhotoIds.has(asset.id);
+                          const isRejected = asset.flag === 'reject';
+                          return (
+                            <div
+                              key={asset.id}
+                              role="button"
+                              tabIndex={0}
+                              data-testid={`person-photo-tile-${asset.id}`}
+                              data-multi-selected={isMultiSelected ? 'true' : 'false'}
+                              onClick={(e) => {
+                                if (e.shiftKey) {
+                                  e.preventDefault();
+                                  togglePersonPhotoSelected(idx, true);
+                                  return;
+                                }
+                                if (e.ctrlKey || e.metaKey) {
+                                  e.preventDefault();
+                                  togglePersonPhotoSelected(idx, false);
+                                  return;
+                                }
+                                setLastClickedPhotoIndex(idx);
+                                onOpenLoupeWithAssets(personAssets, idx);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  onOpenLoupeWithAssets(personAssets, idx);
+                                }
+                              }}
+                              className={`group relative aspect-square overflow-hidden mm-radius bg-[var(--mm-bg-elevated)] cursor-pointer text-left border focus:outline-none transition-[border-color,opacity] ${
+                                isMultiSelected
+                                  ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)] z-10'
+                                  : 'border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)]'
+                              } ${isRejected ? 'opacity-45' : 'opacity-100'}`}
+                            >
+                              {asset.grid_url || asset.micro_url ? (
+                                <img
+                                  src={asset.grid_url || asset.micro_url || ''}
+                                  alt={asset.filename}
+                                  loading="lazy"
+                                  decoding="async"
+                                  className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                                />
+                              ) : (
+                                <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)] px-1">
+                                  {asset.filename}
+                                </div>
+                              )}
+
+                              {/* Top-left selection checkbox & media badges */}
+                              <div className="absolute top-1.5 left-1.5 z-20 flex items-center gap-1 pointer-events-none">
+                                <button
+                                  type="button"
+                                  role="checkbox"
+                                  aria-checked={isMultiSelected}
+                                  aria-label={`Select ${asset.filename}`}
+                                  data-testid={`person-photo-select-${asset.id}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    togglePersonPhotoSelected(idx, e.shiftKey);
+                                  }}
+                                  className={`pointer-events-auto w-5 h-5 rounded flex items-center justify-center border shadow transition-opacity ${
+                                    isMultiSelected
+                                      ? 'opacity-100 bg-[var(--mm-accent)] border-[var(--mm-accent)] text-[#11121a]'
+                                      : selectedPhotoIds.size > 0
+                                        ? 'opacity-90 bg-black/65 border-white/60 text-transparent hover:border-[var(--mm-accent)]'
+                                        : 'opacity-0 group-hover:opacity-100 focus:opacity-100 bg-black/65 border-white/60 text-transparent hover:border-[var(--mm-accent)]'
+                                  }`}
+                                >
+                                  <Check className="w-3 h-3 stroke-[3]" />
+                                </button>
+
+                                {asset.media_type === 'video' && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold bg-black/75 text-white rounded">
+                                    <Film className="w-2.5 h-2.5" />
+                                    {formatDuration(asset.duration_sec)}
+                                  </span>
+                                )}
+                                {asset.has_live_photo && (
+                                  <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold bg-black/75 text-[var(--mm-warning)] rounded">
+                                    LIVE
+                                  </span>
+                                )}
+                                {asset.has_raw_pair && (
+                                  <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold bg-black/75 text-[var(--mm-accent)] rounded">
+                                    RAW
+                                  </span>
+                                )}
+                                {(asset.burst_count ?? 1) > 1 && (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold bg-black/80 text-white border border-white/20 rounded">
+                                    <Layers className="w-2.5 h-2.5 text-[var(--mm-accent)]" />
+                                    <span>{asset.burst_count}</span>
+                                  </span>
+                                )}
+                              </div>
+
+                              {/* Top-right Pick / Reject badge */}
+                              {asset.flag !== 'none' && (
+                                <div
+                                  className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full flex items-center justify-center shadow pointer-events-none"
+                                  style={{
+                                    backgroundColor:
+                                      asset.flag === 'pick'
+                                        ? 'var(--mm-success)'
+                                        : 'var(--mm-danger)',
+                                    color: '#11121a',
+                                  }}
+                                  title={asset.flag === 'pick' ? 'Picked' : 'Rejected'}
+                                >
+                                  {asset.flag === 'pick' ? (
+                                    <Check className="w-3 h-3 stroke-[3]" />
+                                  ) : (
+                                    <X className="w-3 h-3 stroke-[3]" />
+                                  )}
+                                </div>
+                              )}
+
+                              {asset.rating > 0 && (
+                                <StarRatingBadge
+                                  rating={asset.rating}
+                                  testId={`person-tile-stars-${asset.id}`}
+                                  className="absolute bottom-1.5 right-1.5 z-10"
+                                />
+                              )}
+
+                              {/* Bottom filename strip on hover */}
+                              <div className="pointer-events-none absolute inset-x-0 bottom-0 px-2 py-1.5 bg-gradient-to-t from-black/80 via-black/40 to-transparent opacity-0 group-hover:opacity-100 transition-opacity">
+                                <span
+                                  className={`block truncate text-[10px] text-white/90 ${
+                                    asset.rating > 0 ? 'pr-20' : ''
+                                  }`}
+                                >
+                                  {asset.filename}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
 
                       {personAssetsNextCursor !== null && (
@@ -2779,6 +3472,29 @@ export function PeopleView({
                       >
                         Split into New Person
                       </button>
+                      {onShareAssets && (
+                        <button
+                          type="button"
+                          data-testid="faces-tab-share-btn"
+                          onClick={() => {
+                            const selectedSet = new Set(selectedFaceIds);
+                            const uniqueAssetIds = Array.from(
+                              new Set(
+                                personDetail.recent_faces
+                                  .filter((f) => selectedSet.has(f.id))
+                                  .map((f) => f.asset_id),
+                              ),
+                            );
+                            if (uniqueAssetIds.length > 0) {
+                              handleSharePersonPhotos(uniqueAssetIds);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-bg)] text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/15 mm-radius"
+                        >
+                          <Share2 className="w-3.5 h-3.5" />
+                          <span>Share Photos</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -2903,6 +3619,275 @@ export function PeopleView({
           )}
         </div>
 
+        {/* Floating Bulk Action Bar for Person Photos Selection */}
+        {detailTab === 'photos' && selectedPhotoIds.size > 0 && (
+          <div
+            role="region"
+            aria-label="Bulk photo actions"
+            data-testid="person-photo-bulk-bar"
+            className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 max-w-[95%] flex flex-wrap items-center gap-2 px-3 py-2 border border-[var(--mm-accent)]/60 bg-[var(--mm-bg-elevated)]/95 backdrop-blur-xs shadow-2xl mm-radius text-xs"
+          >
+            <span
+              data-testid="person-bulk-selected-count"
+              className="font-mono-tabular font-semibold text-[var(--mm-accent)] whitespace-nowrap"
+            >
+              {selectedPhotoIds.size} selected
+            </span>
+
+            <button
+              type="button"
+              data-testid="person-bulk-select-all"
+              onClick={() => {
+                setSelectedPhotoIds(new Set(personAssets.map((a) => a.id)));
+                setLastClickedPhotoIndex(personAssets.length - 1);
+              }}
+              className="px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius whitespace-nowrap"
+            >
+              {personAssetsTotalCount > personAssets.length ? 'Select All Loaded' : 'Select All'}
+            </button>
+
+            <button
+              type="button"
+              data-testid="person-bulk-clear"
+              onClick={() => {
+                setSelectedPhotoIds(new Set());
+                setLastClickedPhotoIndex(null);
+                setBulkCollectionOpen(false);
+                setBulkPhotoFeedback(null);
+              }}
+              className="px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-danger)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] bg-[var(--mm-bg)] mm-radius whitespace-nowrap"
+            >
+              Clear
+            </button>
+
+            <span className="h-4 w-px bg-[var(--mm-border)]" aria-hidden="true" />
+
+            {onShareAssets && (
+              <button
+                type="button"
+                disabled={bulkPhotoBusy}
+                data-testid="person-bulk-share-btn"
+                onClick={() => handleSharePersonPhotos(Array.from(selectedPhotoIds))}
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <Share2 className="w-3 h-3" />
+                <span>Share</span>
+              </button>
+            )}
+
+            <div className="relative">
+              <button
+                type="button"
+                disabled={bulkPhotoBusy}
+                data-testid="person-bulk-add-collection-btn"
+                onClick={() => void handleToggleBulkCollections()}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <FolderPlus className="w-3 h-3 text-[var(--mm-accent)]" />
+                <span>Add to Collection</span>
+              </button>
+              {bulkCollectionOpen && (
+                <div
+                  data-testid="person-bulk-collection-popover"
+                  className="absolute bottom-full left-0 mb-1.5 w-52 max-h-48 overflow-y-auto z-40 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-xl mm-radius py-1"
+                >
+                  {bulkCollectionsList.length === 0 ? (
+                    <div className="px-3 py-2 text-[11px] text-[var(--mm-fg-muted)]">
+                      No manual collections yet
+                    </div>
+                  ) : (
+                    bulkCollectionsList.map((col) => (
+                      <button
+                        key={col.id}
+                        type="button"
+                        data-testid={`person-bulk-collection-option-${col.id}`}
+                        onClick={() => void runBulkPhotoAddToCollection(col)}
+                        className="w-full px-3 py-1.5 text-left text-xs hover:bg-[var(--mm-bg)] truncate"
+                      >
+                        {col.name}
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+
+            <span className="h-4 w-px bg-[var(--mm-border)]" aria-hidden="true" />
+
+            <div className="flex items-center gap-0.5" role="group" aria-label="Bulk rate">
+              {[0, 1, 2, 3, 4, 5].map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  disabled={bulkPhotoBusy}
+                  data-testid={`person-bulk-rate-${r}`}
+                  aria-label={r === 0 ? 'Clear rating for selected' : `Rate selected ${r} stars`}
+                  onClick={() =>
+                    void runBulkPhotoPatch(
+                      { rating: r },
+                      r === 0 ? 'Cleared rating' : `Rated ${r}★`,
+                    )
+                  }
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[11px] font-mono-tabular border border-[var(--mm-border)] hover:border-[var(--mm-warning)] hover:text-[var(--mm-warning)] bg-[var(--mm-bg)] mm-radius disabled:opacity-50"
+                >
+                  <span>{r}</span>
+                  {r > 0 && <Star className="w-2.5 h-2.5 fill-current" />}
+                </button>
+              ))}
+            </div>
+
+            <span className="h-4 w-px bg-[var(--mm-border)]" aria-hidden="true" />
+
+            <div className="flex items-center gap-1" role="group" aria-label="Bulk flag">
+              <button
+                type="button"
+                disabled={bulkPhotoBusy}
+                data-testid="person-bulk-flag-pick"
+                onClick={() => void runBulkPhotoPatch({ flag: 'pick' }, 'Picked')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-success)]/50 text-[var(--mm-success)] hover:bg-[var(--mm-success)]/15 bg-[var(--mm-bg)] mm-radius disabled:opacity-50"
+              >
+                <Check className="w-3 h-3" />
+                <span>Pick</span>
+              </button>
+              <button
+                type="button"
+                disabled={bulkPhotoBusy}
+                data-testid="person-bulk-flag-reject"
+                onClick={() => void runBulkPhotoPatch({ flag: 'reject' }, 'Rejected')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15 bg-[var(--mm-bg)] mm-radius disabled:opacity-50"
+              >
+                <X className="w-3 h-3" />
+                <span>Reject</span>
+              </button>
+              <button
+                type="button"
+                disabled={bulkPhotoBusy}
+                data-testid="person-bulk-flag-none"
+                onClick={() => void runBulkPhotoPatch({ flag: 'none' }, 'Unflagged')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] bg-[var(--mm-bg)] mm-radius disabled:opacity-50"
+              >
+                <Flag className="w-3 h-3" />
+                <span>Unflag</span>
+              </button>
+            </div>
+
+            {onCompareAssets && selectedPhotoIds.size >= 2 && selectedPhotoIds.size <= 12 && (
+              <button
+                type="button"
+                disabled={bulkPhotoBusy}
+                data-testid="person-bulk-compare-btn"
+                onClick={() => {
+                  const chosen = personAssets.filter((a) => selectedPhotoIds.has(a.id));
+                  if (chosen.length >= 2) onCompareAssets(chosen);
+                }}
+                title="Compare selected photos side-by-side"
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/25 mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <Columns2 className="w-3 h-3" />
+                <span>Compare</span>
+              </button>
+            )}
+
+            {onOpenCloudApproval && selectedPhotoIds.size >= 2 && selectedPhotoIds.size <= 12 && (
+              <button
+                type="button"
+                disabled={bulkPhotoBusy}
+                data-testid="person-bulk-pick-best-shot-btn"
+                onClick={() => {
+                  const chosen = personAssets.filter((a) => selectedPhotoIds.has(a.id));
+                  if (chosen.length < 2) return;
+                  onOpenCloudApproval({
+                    operationType: 'cloud_burst_score',
+                    assets: chosen,
+                    bestShotContext: {
+                      source: 'timeline',
+                      onAssetsPatched: (ids, patch) => {
+                        if (!patch.flag) return;
+                        const idSet = new Set(ids);
+                        setPersonAssets((prev) =>
+                          prev.map((a) =>
+                            idSet.has(a.id) ? { ...a, flag: patch.flag! } : a,
+                          ),
+                        );
+                      },
+                    },
+                  });
+                }}
+                title="Ask Cloud AI to compare these selected photos and pick the best shot"
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-amber-400/55 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>Pick Best Shot</span>
+              </button>
+            )}
+
+            {onSetLocation && (
+              <button
+                type="button"
+                disabled={bulkPhotoBusy}
+                data-testid="person-bulk-geotag-btn"
+                onClick={() => {
+                  const chosen = personAssets.filter((a) => selectedPhotoIds.has(a.id));
+                  if (chosen.length > 0) onSetLocation(chosen);
+                }}
+                title="Set or recommend GPS location for selected photos"
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <MapPin className="w-3 h-3 text-[var(--mm-accent)]" />
+                <span>Set Location</span>
+              </button>
+            )}
+
+            {onEditDate && (
+              <button
+                type="button"
+                disabled={bulkPhotoBusy}
+                data-testid="person-bulk-edit-date-btn"
+                onClick={() => {
+                  const chosen = personAssets.filter((a) => selectedPhotoIds.has(a.id));
+                  if (chosen.length > 0) onEditDate(chosen);
+                }}
+                title="Edit capture date & EXIF DateTimeOriginal for selected photos"
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <Calendar className="w-3 h-3 text-[var(--mm-accent)]" />
+                <span>Edit Date</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={bulkPhotoBusy}
+              data-testid="person-bulk-export-xmp-btn"
+              onClick={() => void runBulkPhotoExportXmp()}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50 whitespace-nowrap"
+            >
+              <FileCode2 className="w-3 h-3 text-[var(--mm-accent)]" />
+              <span>Export .xmp</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={bulkPhotoBusy}
+              data-testid="person-bulk-retag-btn"
+              onClick={() => void runBulkPhotoRetag()}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw className="w-3 h-3 text-[var(--mm-accent)]" />
+              <span>Re-tag</span>
+            </button>
+
+            {bulkPhotoFeedback && (
+              <span
+                data-testid="person-bulk-feedback"
+                className="text-[11px] text-[var(--mm-success)] font-medium whitespace-nowrap"
+              >
+                {bulkPhotoFeedback}
+              </span>
+            )}
+          </div>
+        )}
+
         <FaceContextModal
           open={contextModal !== null}
           faces={contextModal?.faces ?? []}
@@ -2969,17 +3954,33 @@ export function PeopleView({
           </div>
 
           {overview?.stats && (
-            <div className="hidden sm:flex items-center gap-1.5 font-mono-tabular text-[11px]">
-              <span className="px-2 py-0.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] rounded text-[var(--mm-fg)]">
+            <div className="flex items-center gap-1.5 font-mono-tabular text-[11px]">
+              <span className="hidden sm:inline px-2 py-0.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] rounded text-[var(--mm-fg)]">
                 {overview.stats.named_people} Named
               </span>
-              <span className="px-2 py-0.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] rounded text-[var(--mm-fg-muted)]">
+              <span className="hidden sm:inline px-2 py-0.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] rounded text-[var(--mm-fg-muted)]">
                 {overview.stats.unnamed_clusters} Unnamed Groups
               </span>
-              {overview.stats.suggested_faces > 0 && (
-                <span className="px-2 py-0.5 border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/12 rounded text-[var(--mm-warning)]">
-                  {overview.stats.suggested_faces} Suggestions
-                </span>
+              {(totalPendingSuggestions > 0 || showAllSuggestionsPanel) && (
+                <button
+                  type="button"
+                  data-testid="toggle-all-suggestions-btn"
+                  aria-pressed={showAllSuggestionsPanel}
+                  onClick={() => setShowAllSuggestionsPanel((v) => !v)}
+                  title={
+                    showAllSuggestionsPanel
+                      ? 'Close all suggestions review'
+                      : 'Click to review all pending face suggestions'
+                  }
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 border rounded cursor-pointer transition-colors ${
+                    showAllSuggestionsPanel
+                      ? 'border-[var(--mm-warning)] bg-[var(--mm-warning)]/25 text-[var(--mm-warning)] ring-1 ring-[var(--mm-warning)]/50'
+                      : 'border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)] hover:bg-[var(--mm-warning)]/22 hover:border-[var(--mm-warning)]'
+                  }`}
+                >
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                  <span>{totalPendingSuggestions.toLocaleString()} Suggestions</span>
+                </button>
               )}
             </div>
           )}
@@ -3191,6 +4192,427 @@ export function PeopleView({
           </div>
         ) : (
           <>
+            {/* All Suggestions Global Review Panel (toggled from header Suggestions pill) */}
+            {showAllSuggestionsPanel && (() => {
+              const validSelectedIds = selectedGlobalSuggestionIds.filter((id) =>
+                allSuggestions.some((f) => f.id === id),
+              );
+              const selectedCount = validSelectedIds.length;
+              const allLoadedSelected =
+                allSuggestions.length > 0 && selectedCount === allSuggestions.length;
+              const hasMoreAllSuggestions = allSuggestions.length < allSuggestionsTotalCount;
+              const remainingAllSuggestions = Math.max(
+                0,
+                allSuggestionsTotalCount - allSuggestions.length,
+              );
+              const activePersonFilterSummary =
+                allSuggestionsFilterPersonId !== null
+                  ? allSuggestionsPeople.find(
+                      (p) => p.person_id === allSuggestionsFilterPersonId,
+                    ) ?? null
+                  : null;
+              const personCoverById = new Map<number, string | null>();
+              for (const p of people) {
+                personCoverById.set(p.id, p.cover_crop_url);
+              }
+              for (const sp of allSuggestionsPeople) {
+                if (!personCoverById.has(sp.person_id)) {
+                  personCoverById.set(sp.person_id, sp.cover_crop_url);
+                }
+              }
+
+              return (
+                <section
+                  data-testid="all-suggestions-panel"
+                  className="border border-[var(--mm-warning)]/45 bg-[var(--mm-warning)]/8 p-4 mm-radius space-y-3.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <Sparkles className="w-4 h-4 text-[var(--mm-warning)]" />
+                      <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--mm-warning)]">
+                        Review All Suggestions ({allSuggestionsTotalCount.toLocaleString()})
+                      </h2>
+                      {allSuggestionsTotalCount > allSuggestions.length && (
+                        <span
+                          data-testid="all-suggestions-progress"
+                          className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]"
+                        >
+                          Showing {allSuggestions.length.toLocaleString()} of{' '}
+                          {allSuggestionsTotalCount.toLocaleString()}
+                        </span>
+                      )}
+                      {selectedCount > 0 && (
+                        <span
+                          data-testid="all-suggestions-selected-count"
+                          className="px-1.5 py-0.5 text-[10px] font-mono-tabular font-medium rounded border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]"
+                        >
+                          {selectedCount} selected
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--mm-fg-muted)]">
+                        <span>Sort:</span>
+                        <select
+                          aria-label="Sort all suggestions"
+                          data-testid="all-suggestions-sort-select"
+                          value={allSuggestionsSort}
+                          onChange={(e) =>
+                            setAllSuggestionsSort(e.target.value as SuggestionsSortOrder)
+                          }
+                          className="h-7 px-2 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[var(--mm-fg)]"
+                        >
+                          <option value="confidence_desc">Highest confidence</option>
+                          <option value="confidence_asc">Lowest confidence</option>
+                          <option value="person">By person</option>
+                        </select>
+                      </label>
+
+                      {activePersonFilterSummary && (
+                        <button
+                          type="button"
+                          data-testid="all-suggestions-open-person-btn"
+                          onClick={() => {
+                            setSelectedPersonId(activePersonFilterSummary.person_id);
+                            setDetailTab('photos');
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius"
+                        >
+                          <span>Open {activePersonFilterSummary.name}</span>
+                          <ExternalLink className="w-3 h-3 text-[var(--mm-accent)]" />
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        data-testid="close-all-suggestions-btn"
+                        onClick={() => setShowAllSuggestionsPanel(false)}
+                        aria-label="Close all suggestions review"
+                        className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Person Filter Chips */}
+                  {allSuggestionsPeople.length > 0 && (
+                    <div
+                      data-testid="all-suggestions-person-filters"
+                      className="flex items-center gap-1.5 overflow-x-auto pb-1"
+                    >
+                      <button
+                        type="button"
+                        data-testid="all-suggestions-filter-all"
+                        aria-pressed={allSuggestionsFilterPersonId === null}
+                        onClick={() => setAllSuggestionsFilterPersonId(null)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border mm-radius shrink-0 transition-colors ${
+                          allSuggestionsFilterPersonId === null
+                            ? 'border-[var(--mm-warning)] bg-[var(--mm-warning)]/20 text-[var(--mm-warning)]'
+                            : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]'
+                        }`}
+                      >
+                        <span>All</span>
+                        <span className="font-mono-tabular text-[10px] opacity-85">
+                          {allSuggestionsGlobalTotal.toLocaleString()}
+                        </span>
+                      </button>
+
+                      {allSuggestionsPeople.map((sp) => {
+                        const active = allSuggestionsFilterPersonId === sp.person_id;
+                        return (
+                          <button
+                            key={sp.person_id}
+                            type="button"
+                            data-testid={`all-suggestions-filter-person-${sp.person_id}`}
+                            aria-pressed={active}
+                            onClick={() =>
+                              setAllSuggestionsFilterPersonId(active ? null : sp.person_id)
+                            }
+                            className={`inline-flex items-center gap-1.5 pl-1.5 pr-2.5 py-0.5 text-[11px] font-medium border mm-radius shrink-0 transition-colors ${
+                              active
+                                ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/18 text-[var(--mm-accent)]'
+                                : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/70'
+                            }`}
+                          >
+                            {sp.cover_crop_url ? (
+                              <img
+                                src={sp.cover_crop_url}
+                                alt=""
+                                loading="lazy"
+                                decoding="async"
+                                className="w-4 h-4 rounded-full object-cover shrink-0 border border-[var(--mm-border)]"
+                              />
+                            ) : (
+                              <Users className="w-3.5 h-3.5 text-[var(--mm-fg-muted)] shrink-0" />
+                            )}
+                            <span className="max-w-[140px] truncate">{sp.name}</span>
+                            <span className="font-mono-tabular text-[10px] text-[var(--mm-warning)]">
+                              {sp.suggestion_count.toLocaleString()}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Batch Selection Toolbar */}
+                  {allSuggestions.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[11px] text-[var(--mm-fg-muted)]">
+                        Click a face to inspect full photo · Shift+click checkboxes for range select
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {!allLoadedSelected && (
+                          <button
+                            type="button"
+                            data-testid="all-suggestions-select-all-btn"
+                            disabled={busy !== null}
+                            onClick={handleSelectAllLoadedGlobalSuggestions}
+                            className="px-2 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+                          >
+                            {hasMoreAllSuggestions
+                              ? `Select Loaded (${allSuggestions.length})`
+                              : `Select All (${allSuggestions.length})`}
+                          </button>
+                        )}
+                        {selectedCount > 0 && (
+                          <>
+                            <button
+                              type="button"
+                              data-testid="all-suggestions-confirm-selected-btn"
+                              disabled={busy !== null}
+                              onClick={() =>
+                                void runGlobalSuggestionBatchAction('confirm', validSelectedIds)
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-[var(--mm-success)] text-[#11121a] hover:opacity-90 mm-radius disabled:opacity-50"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Confirm Selected ({selectedCount})</span>
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="all-suggestions-reject-selected-btn"
+                              disabled={busy !== null}
+                              onClick={() =>
+                                void runGlobalSuggestionBatchAction('reject', validSelectedIds)
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-danger)]/60 bg-[var(--mm-danger)]/15 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/25 mm-radius disabled:opacity-50"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              <span>Reject Selected ({selectedCount})</span>
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="all-suggestions-clear-selection-btn"
+                              disabled={busy !== null}
+                              onClick={handleClearGlobalSuggestionSelection}
+                              className="px-2 py-1 text-[11px] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+                            >
+                              Clear
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {loadingAllSuggestions && allSuggestions.length === 0 ? (
+                    <div className="py-8 text-center text-xs font-mono-tabular text-[var(--mm-fg-muted)]">
+                      Loading pending face suggestions…
+                    </div>
+                  ) : allSuggestions.length === 0 ? (
+                    <div
+                      data-testid="all-suggestions-empty"
+                      className="p-4 border border-dashed border-[var(--mm-border)] bg-[var(--mm-bg)]/40 mm-radius text-xs text-[var(--mm-fg-muted)] flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <span>
+                        {allSuggestionsFilterPersonId !== null && allSuggestionsGlobalTotal > 0
+                          ? 'No remaining suggestions for this person.'
+                          : 'All caught up — no pending face suggestions to review.'}
+                      </span>
+                      {allSuggestionsFilterPersonId !== null && allSuggestionsGlobalTotal > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setAllSuggestionsFilterPersonId(null)}
+                          className="px-2.5 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius"
+                        >
+                          Show all remaining ({allSuggestionsGlobalTotal.toLocaleString()})
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      <div
+                        data-testid="all-suggestions-grid"
+                        className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-7 xl:grid-cols-8 gap-2.5"
+                      >
+                        {allSuggestions.map((face, faceIdx) => {
+                          const isSelected = selectedGlobalSuggestionIds.includes(face.id);
+                          const suggestedName = face.suggested_person_name ?? 'Unknown';
+                          const suggestedCoverUrl =
+                            face.suggested_person_id !== null
+                              ? (personCoverById.get(face.suggested_person_id) ?? null)
+                              : null;
+                          return (
+                            <div
+                              key={face.id}
+                              data-testid={`global-suggestion-face-${face.id}`}
+                              className={`border bg-[var(--mm-bg-elevated)] mm-radius overflow-hidden transition-colors flex flex-col ${
+                                isSelected
+                                  ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)]/70'
+                                  : 'border-[var(--mm-border)]'
+                              }`}
+                            >
+                              <div className="relative aspect-square bg-[var(--mm-bg)]">
+                                <button
+                                  type="button"
+                                  data-testid={`global-suggestion-thumb-${face.id}`}
+                                  onClick={() =>
+                                    openFaceContext(
+                                      allSuggestions,
+                                      faceIdx,
+                                      activePersonFilterSummary
+                                        ? `${activePersonFilterSummary.name} · Suggestions`
+                                        : 'All Suggestions',
+                                    )
+                                  }
+                                  title={`Click to view full photo in context (suggested: ${suggestedName})`}
+                                  aria-label={`View photo in context for suggested face ${face.id} (${suggestedName})`}
+                                  className="relative block w-full h-full bg-[var(--mm-bg)] cursor-pointer overflow-hidden hover:ring-2 hover:ring-inset hover:ring-[var(--mm-accent)] focus:outline-none focus:ring-2 focus:ring-inset focus:ring-[var(--mm-accent)] transition group"
+                                >
+                                  {face.crop_url ? (
+                                    <img
+                                      src={face.crop_url}
+                                      alt={`Suggested ${suggestedName} face ${face.id}`}
+                                      loading="lazy"
+                                      decoding="async"
+                                      className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                                    />
+                                  ) : (
+                                    <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                                      Face #{face.id}
+                                    </div>
+                                  )}
+                                  {face.suggestion_confidence !== null && (
+                                    <span className="pointer-events-none absolute bottom-1 right-1 px-1 py-0.5 text-[10px] font-mono-tabular bg-black/75 text-[var(--mm-warning)] rounded">
+                                      {Math.round(face.suggestion_confidence * 100)}%
+                                    </span>
+                                  )}
+                                </button>
+
+                                <label
+                                  onClick={(e) => e.stopPropagation()}
+                                  title="Select suggestion (Shift+click for range)"
+                                  className="absolute top-1.5 left-1.5 z-10 flex items-center justify-center p-0.5 rounded bg-black/55 backdrop-blur-[1px] cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    data-testid={`global-suggestion-checkbox-${face.id}`}
+                                    aria-label={`Select suggestion ${face.id} for ${suggestedName}`}
+                                    checked={isSelected}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleToggleGlobalSuggestionSelect(face.id, e.shiftKey);
+                                    }}
+                                    onChange={() => {}}
+                                    className="w-4 h-4 accent-[var(--mm-accent)] cursor-pointer"
+                                  />
+                                </label>
+                              </div>
+
+                              {/* Suggested person reference strip */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (face.suggested_person_id !== null) {
+                                    setAllSuggestionsFilterPersonId(
+                                      allSuggestionsFilterPersonId === face.suggested_person_id
+                                        ? null
+                                        : face.suggested_person_id,
+                                    );
+                                  }
+                                }}
+                                title={`Filter suggestions to ${suggestedName}`}
+                                className="px-1.5 py-1 flex items-center gap-1.5 border-t border-[var(--mm-border)]/70 bg-[var(--mm-bg)]/60 hover:bg-[var(--mm-bg)] text-left transition-colors min-w-0"
+                              >
+                                {suggestedCoverUrl ? (
+                                  <img
+                                    src={suggestedCoverUrl}
+                                    alt=""
+                                    loading="lazy"
+                                    decoding="async"
+                                    className="w-4 h-4 rounded-full object-cover shrink-0 border border-[var(--mm-border)]"
+                                  />
+                                ) : (
+                                  <Users className="w-3.5 h-3.5 text-[var(--mm-fg-muted)] shrink-0" />
+                                )}
+                                <span className="text-[11px] font-medium truncate text-[var(--mm-fg)]">
+                                  {suggestedName}
+                                </span>
+                              </button>
+
+                              {/* Individual Confirm / Reject buttons */}
+                              <div className="grid grid-cols-2 divide-x divide-[var(--mm-border)] border-t border-[var(--mm-border)]">
+                                <button
+                                  type="button"
+                                  data-testid={`global-suggestion-confirm-${face.id}`}
+                                  disabled={busy !== null}
+                                  onClick={() =>
+                                    void runGlobalSuggestionBatchAction('confirm', [face.id])
+                                  }
+                                  aria-label={`Confirm ${suggestedName} suggestion ${face.id}`}
+                                  title={`Confirm as ${suggestedName}`}
+                                  className="py-1.5 flex items-center justify-center text-[var(--mm-success)] hover:bg-[var(--mm-success)]/15 disabled:opacity-50"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`global-suggestion-reject-${face.id}`}
+                                  disabled={busy !== null}
+                                  onClick={() =>
+                                    void runGlobalSuggestionBatchAction('reject', [face.id])
+                                  }
+                                  aria-label={`Reject ${suggestedName} suggestion ${face.id}`}
+                                  title={`Not ${suggestedName} (won't suggest again)`}
+                                  className="py-1.5 flex items-center justify-center text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/15 disabled:opacity-50"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {hasMoreAllSuggestions && (
+                        <div className="flex justify-center pt-1">
+                          <button
+                            type="button"
+                            disabled={loadingMoreAllSuggestions}
+                            data-testid="load-more-all-suggestions-btn"
+                            onClick={() =>
+                              void loadAllSuggestions({
+                                append: true,
+                                offset: allSuggestions.length,
+                              })
+                            }
+                            className="px-4 py-1.5 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius transition-colors disabled:opacity-50"
+                          >
+                            {loadingMoreAllSuggestions
+                              ? 'Loading…'
+                              : `Load More Suggestions (${Math.min(ALL_SUGGESTIONS_PAGE_SIZE, remainingAllSuggestions)} of ${remainingAllSuggestions.toLocaleString()} remaining)`}
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </section>
+              );
+            })()}
+
             {/* Hidden Face Groups Panel (toggled from header button) */}
             {showHiddenGroups && (
               <section

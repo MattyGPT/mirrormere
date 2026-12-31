@@ -456,3 +456,211 @@ def test_confirm_all_global_suggestions_entity_scoping_and_undo(tmp_path: Path) 
                     assert vec_row["assignment_state"] == "auto_suggested"
     finally:
         db.close()
+
+
+def test_list_all_suggestions_and_cross_person_batch_confirm_reject_undo(tmp_path: Path) -> None:
+    db, cfg = _make_env(tmp_path)
+    try:
+        base_alex = _unit_vec(1)
+        base_evie = _unit_vec(2)
+        base_milo = _unit_vec(3)
+        base_hidden = _unit_vec(4)
+
+        with db.write_tx() as conn:
+            lib = libs_q.create_library(
+                conn, LibraryCreate(name="Main", root_path=str(tmp_path / "photos"))
+            )
+            lib_id = lib.id
+            landmarks = [
+                [0.25, 0.25],
+                [0.35, 0.25],
+                [0.30, 0.32],
+                [0.26, 0.40],
+                [0.34, 0.40],
+            ]
+
+            def _make_person(
+                name: str,
+                vec: np.ndarray,
+                *,
+                entity_type: str = "person",
+                hidden: bool = False,
+            ) -> int:
+                aid = _insert_asset(conn, lib_id, f"{name.lower()}_seed.jpg")
+                fid = faces_q.upsert_face_detection(
+                    conn,
+                    asset_id=aid,
+                    bbox_x=0.1,
+                    bbox_y=0.1,
+                    bbox_w=0.2,
+                    bbox_h=0.2,
+                    landmarks_5pt=landmarks,
+                    det_score=0.98,
+                    quality_score=0.95,
+                    embedding_f32=vec.tobytes(),
+                    entity_type=entity_type,
+                )
+                res = faces_q.assign_face(conn, fid, new_person_name=name, entity_type=entity_type)
+                pid = int(res["face"].person_id)
+                if hidden:
+                    conn.execute("UPDATE people SET is_hidden = 1 WHERE id = ?", (pid,))
+                return pid
+
+            alex_id = _make_person("Alex", base_alex)
+            evie_id = _make_person("Evie", base_evie)
+            milo_id = _make_person("Milo", base_milo, entity_type="pet")
+            hidden_id = _make_person("HiddenGuy", base_hidden, hidden=True)
+
+            def _add_sug(
+                pid: int,
+                tag: str,
+                vec: np.ndarray,
+                conf: float,
+                *,
+                entity_type: str = "person",
+            ) -> int:
+                aid = _insert_asset(conn, lib_id, f"{tag}.jpg")
+                fid = faces_q.upsert_face_detection(
+                    conn,
+                    asset_id=aid,
+                    bbox_x=0.2,
+                    bbox_y=0.2,
+                    bbox_w=0.2,
+                    bbox_h=0.2,
+                    landmarks_5pt=landmarks,
+                    det_score=0.95,
+                    quality_score=0.9,
+                    embedding_f32=vec.tobytes(),
+                    entity_type=entity_type,
+                )
+                conn.execute(
+                    """
+                    UPDATE face_detections
+                    SET assignment_state = 'auto_suggested',
+                        suggested_person_id = ?,
+                        suggestion_confidence = ?
+                    WHERE id = ?
+                    """,
+                    (pid, conf, fid),
+                )
+                return fid
+
+            alex_f1 = _add_sug(alex_id, "alex_1", base_alex, 0.92)
+            alex_f2 = _add_sug(alex_id, "alex_2", base_alex, 0.61)
+            alex_f3 = _add_sug(alex_id, "alex_3", base_alex, 0.78)
+            evie_f1 = _add_sug(evie_id, "evie_1", base_evie, 0.85)
+            evie_f2 = _add_sug(evie_id, "evie_2", base_evie, 0.55)
+            milo_f1 = _add_sug(milo_id, "milo_1", base_milo, 0.88, entity_type="pet")
+            hidden_f1 = _add_sug(hidden_id, "hidden_1", base_hidden, 0.99)
+
+        app = create_app(db=db, config=cfg)
+        with TestClient(app) as client:
+            headers = _csrf_headers(client)
+
+            # 1. GET /api/people/suggestions default (confidence_desc) excludes hidden person
+            res_all = client.get("/api/people/suggestions")
+            assert res_all.status_code == 200
+            body_all = res_all.json()
+            assert body_all["total_count"] == 6
+            assert body_all["global_total_count"] == 6
+            ids_desc = [f["id"] for f in body_all["suggestions"]]
+            assert hidden_f1 not in ids_desc
+            assert ids_desc == [alex_f1, milo_f1, evie_f1, alex_f3, alex_f2, evie_f2]
+            assert [p["person_id"] for p in body_all["people"]] == [alex_id, evie_id, milo_id]
+            assert body_all["people"][0]["suggestion_count"] == 3
+
+            # 2. Sort confidence_asc puts lowest confidence first
+            res_asc = client.get("/api/people/suggestions?sort=confidence_asc")
+            assert res_asc.status_code == 200
+            assert [f["id"] for f in res_asc.json()["suggestions"]] == [
+                evie_f2,
+                alex_f2,
+                alex_f3,
+                evie_f1,
+                milo_f1,
+                alex_f1,
+            ]
+
+            # 3. Sort by person groups most-suggestions-first
+            res_person_sort = client.get("/api/people/suggestions?sort=person")
+            assert res_person_sort.status_code == 200
+            assert [f["suggested_person_id"] for f in res_person_sort.json()["suggestions"]] == [
+                alex_id,
+                alex_id,
+                alex_id,
+                evie_id,
+                evie_id,
+                milo_id,
+            ]
+
+            # 4. Filter by person_id & paginate while keeping full people summary
+            res_evie = client.get(f"/api/people/suggestions?person_id={evie_id}&limit=1&offset=0")
+            assert res_evie.status_code == 200
+            evie_body = res_evie.json()
+            assert evie_body["total_count"] == 2
+            assert evie_body["global_total_count"] == 6
+            assert len(evie_body["people"]) == 3
+            assert [f["id"] for f in evie_body["suggestions"]] == [evie_f1]
+
+            # 5. Entity type filter (pet)
+            res_pet = client.get("/api/people/suggestions?entity_type=pet")
+            assert res_pet.status_code == 200
+            assert res_pet.json()["total_count"] == 1
+            assert [f["id"] for f in res_pet.json()["suggestions"]] == [milo_f1]
+
+            # 6. Cross-person batch CONFIRM (Alex + Evie in one atomic undoable batch)
+            conf_resp = client.post(
+                "/api/people/suggestions/confirm",
+                json={"face_ids": [alex_f1, evie_f1]},
+                headers=headers,
+            )
+            assert conf_resp.status_code == 200
+            conf_body = conf_resp.json()
+            assert conf_body["confirmed_count"] == 2
+            assert sorted(conf_body["confirmed_face_ids"]) == sorted([alex_f1, evie_f1])
+            assert conf_body["affected_people_count"] == 2
+            assert sorted(conf_body["affected_person_ids"]) == sorted([alex_id, evie_id])
+            assert conf_body["batch_uuid"]
+            assert client.get("/api/people/suggestions").json()["total_count"] == 4
+
+            # 7. Cross-person batch REJECT (Alex + Evie) creates negative constraints per person
+            rej_resp = client.post(
+                "/api/people/suggestions/reject",
+                json={"face_ids": [alex_f2, evie_f2]},
+                headers=headers,
+            )
+            assert rej_resp.status_code == 200
+            rej_body = rej_resp.json()
+            assert rej_body["rejected_count"] == 2
+            assert rej_body["affected_people_count"] == 2
+            assert rej_body["batch_uuid"]
+            assert client.get("/api/people/suggestions").json()["total_count"] == 2
+
+            with db.read_conn() as rconn:
+                negs = {
+                    (int(r["face_id"]), int(r["rejected_person_id"]))
+                    for r in rconn.execute(
+                        "SELECT face_id, rejected_person_id FROM person_negative_constraints"
+                    ).fetchall()
+                }
+                assert (alex_f2, alex_id) in negs
+                assert (evie_f2, evie_id) in negs
+
+            # 8. Undo cross-person REJECT restores both faces & removes negative constraints
+            undo_rej = client.post("/api/people/undo", json={}, headers=headers)
+            assert undo_rej.status_code == 200
+            assert undo_rej.json()["action_type"] == "reject_suggestions"
+            assert undo_rej.json()["affected_faces"] == 2
+            assert client.get("/api/people/suggestions").json()["total_count"] == 4
+            with db.read_conn() as rconn:
+                cnt = rconn.execute("SELECT COUNT(*) FROM person_negative_constraints").fetchone()[0]
+                assert cnt == 0
+
+            # 9. Undo cross-person CONFIRM restores both confirmed faces back to auto_suggested
+            undo_conf = client.post("/api/people/undo", json={}, headers=headers)
+            assert undo_conf.status_code == 200
+            assert undo_conf.json()["action_type"] == "confirm_suggestions"
+            assert undo_conf.json()["affected_faces"] == 2
+            assert client.get("/api/people/suggestions").json()["total_count"] == 6
+    finally:
+        db.close()

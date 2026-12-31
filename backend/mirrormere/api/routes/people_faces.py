@@ -16,6 +16,7 @@ from mirrormere.db.queries import assets as assets_q
 from mirrormere.db.queries import faces as faces_q
 from mirrormere.db.queries import jobs as jobs_q
 from mirrormere.models import (
+    AllSuggestionsResponse,
     AssetListResponse,
     ClusterIgnoreRequest,
     ClusterNameRequest,
@@ -25,6 +26,7 @@ from mirrormere.models import (
     FaceDetectionOut,
     FacePinRequest,
     FaceRejectRequest,
+    GlobalSuggestionsBatchRequest,
     IgnoredClustersResponse,
     PeopleOverviewResponse,
     PersonDetailOut,
@@ -232,6 +234,121 @@ def undo_face_action_endpoint(
         affected_faces=result.affected_faces,
         affected_people=result.affected_people,
     )
+
+
+@router.get("/api/people/suggestions", response_model=AllSuggestionsResponse)
+def list_all_suggestions_endpoint(
+    request: Request,
+    entity_type: Annotated[Literal["all", "person", "pet"], Query()] = "all",
+    person_id: Annotated[int | None, Query(ge=1)] = None,
+    sort: Annotated[Literal["confidence_desc", "confidence_asc", "person"], Query()] = "confidence_desc",
+    limit: Annotated[int, Query(ge=1, le=200)] = 60,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> AllSuggestionsResponse:
+    """List paginated pending face suggestions across all active people/pets."""
+    db: Database = request.app.state.db
+    resolved_entity_type = None if entity_type == "all" else entity_type
+    with db.read_conn() as conn:
+        return faces_q.list_all_suggestions(
+            conn,
+            entity_type=resolved_entity_type,
+            person_id=person_id,
+            sort=sort,
+            limit=limit,
+            offset=offset,
+        )
+
+
+@router.post("/api/people/suggestions/confirm")
+def confirm_global_suggestions_endpoint(
+    request: Request,
+    body: GlobalSuggestionsBatchRequest,
+    background_tasks: BackgroundTasks,
+) -> dict[str, Any]:
+    """Confirm selected pending face suggestions across one or more people in one undoable batch."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+    changed: list[int] = []
+    deferred: list[int] = []
+    try:
+        with db.write_tx() as conn:
+            result = faces_q.confirm_global_suggestions(
+                conn,
+                body.face_ids,
+                sync_search_threshold=_INLINE_SEARCH_SYNC_LIMIT,
+            )
+            changed = _enqueue_text_embeds(conn, result.get("changed_asset_ids", []))
+            deferred = list(result.get("deferred_search_asset_ids", []))
+    except ValueError as exc:
+        _raise_for_value_error(exc)
+
+    if result["confirmed_count"] > 0:
+        _post_face_mutation(
+            db,
+            hub,
+            background_tasks,
+            action="confirm_suggestions",
+            person_id=(
+                result["affected_person_ids"][0]
+                if len(result["affected_person_ids"]) == 1
+                else None
+            ),
+            changed_asset_ids=changed,
+            deferred_asset_ids=deferred,
+        )
+    updated_people: list[PersonSummaryOut] = result.get("updated_people", [])
+    return {
+        "confirmed_count": result["confirmed_count"],
+        "confirmed_face_ids": result.get("confirmed_face_ids", []),
+        "affected_people_count": result["affected_people_count"],
+        "affected_person_ids": result["affected_person_ids"],
+        "batch_uuid": result["batch_uuid"],
+        "updated_people": [p.model_dump() for p in updated_people],
+    }
+
+
+@router.post("/api/people/suggestions/reject")
+def reject_global_suggestions_endpoint(
+    request: Request,
+    body: GlobalSuggestionsBatchRequest,
+    background_tasks: BackgroundTasks,
+) -> dict[str, Any]:
+    """Reject selected pending face suggestions across one or more people in one undoable batch."""
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+    try:
+        with db.write_tx() as conn:
+            result = faces_q.reject_global_suggestions(
+                conn,
+                body.face_ids,
+                sync_search_threshold=_INLINE_SEARCH_SYNC_LIMIT,
+            )
+    except ValueError as exc:
+        _raise_for_value_error(exc)
+
+    if result["rejected_count"] > 0:
+        _post_face_mutation(
+            db,
+            hub,
+            background_tasks,
+            action="reject_suggestions",
+            person_id=(
+                result["affected_person_ids"][0]
+                if len(result["affected_person_ids"]) == 1
+                else None
+            ),
+            changed_asset_ids=[],
+            deferred_asset_ids=[],
+        )
+    updated_people: list[PersonSummaryOut] = result.get("updated_people", [])
+    return {
+        "rejected_count": result["rejected_count"],
+        "rejected_face_ids": result.get("rejected_face_ids", []),
+        "affected_people_count": result["affected_people_count"],
+        "affected_person_ids": result["affected_person_ids"],
+        "batch_uuid": result["batch_uuid"],
+        "updated_people": [p.model_dump() for p in updated_people],
+    }
 
 
 @router.post("/api/people/suggestions/confirm-all")
