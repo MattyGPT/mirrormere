@@ -50,6 +50,16 @@ import {
 
 const RAW_EXT_REGEX = /\.(arw|cr2|cr3|nef|nrw|dng|raf|orf|rw2|pef|srw|sr2|srf|iiq|3fr|x3f)$/i;
 
+export interface OptimisticGeoSavePayload {
+  assetIds: number[];
+  lat: number;
+  lon: number;
+  placeName: string | null;
+  displayLabel: string;
+  writeExif: boolean;
+  rawMode: RawExifMode;
+}
+
 export interface GeoTagModalProps {
   open: boolean;
   assets: AssetSummary[];
@@ -62,6 +72,7 @@ export interface GeoTagModalProps {
   onEnableOnlineTiles?: () => void;
   onClose: () => void;
   onTagged: (result: GeoTagResponse) => void;
+  onOptimisticSave?: (payload: OptimisticGeoSavePayload) => void;
   onCleared?: (assetIds: number[]) => void;
 }
 
@@ -94,6 +105,7 @@ export function GeoTagModal({
   onEnableOnlineTiles,
   onClose,
   onTagged,
+  onOptimisticSave,
   onCleared,
 }: GeoTagModalProps) {
   const assetIds = useMemo(() => assets.map((a) => a.id), [assets]);
@@ -370,6 +382,21 @@ export function GeoTagModal({
 
   const handleSave = async () => {
     if (pinLat === null || pinLon === null || saving) return;
+    if (onOptimisticSave) {
+      const label =
+        placeName.trim() || resolvedPath.trim() || `${pinLat.toFixed(5)}, ${pinLon.toFixed(5)}`;
+      onOptimisticSave({
+        assetIds,
+        lat: pinLat,
+        lon: pinLon,
+        placeName: placeName.trim() || null,
+        displayLabel: label,
+        writeExif,
+        rawMode,
+      });
+      onClose();
+      return;
+    }
     setSaving(true);
     setError(null);
     try {

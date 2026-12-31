@@ -1829,43 +1829,82 @@ export function MapView({
           mapOnlineTiles={mapOnlineTiles}
           onEnableOnlineTiles={onEnableOnlineTiles}
           onClose={() => setModalGroup(null)}
-          onTagged={(res) => {
-            const taggedIds = new Set(
-              res.results.filter((r) => r.status === 'tagged').map((r) => r.asset_id),
-            );
+          onOptimisticSave={(payload) => {
             const taggedGroupKey = modalGroup.groupKey;
+            const prevSnapshot = untaggedData;
+            const assetIdSet = new Set(payload.assetIds);
+            // 0ms optimistic removal so rapid-fire tagging never waits on HDD/SQLite/network
             setStudioToast(
-              `Tagged ${res.tagged_count} ${res.tagged_count === 1 ? 'photo' : 'photos'} → ${res.display_path}` +
-                ((res.exif_queued_count ?? 0) > 0
-                  ? ` (saving ${res.exif_queued_count} EXIF in background…)`
-                  : ''),
+              `Saving GPS for ${payload.assetIds.length} ${payload.assetIds.length === 1 ? 'photo' : 'photos'} → ${payload.displayLabel}…`,
             );
-            // Immediately remove the tagged group/photos from Needs GPS (0ms) instead of waiting for a full re-scan
             setUntaggedData((prev) => {
               if (!prev) return prev;
               const nextGroups = prev.groups
                 .filter((item) => !taggedGroupKey || item.group_key !== taggedGroupKey)
                 .map((item) => {
-                  if (taggedIds.size === 0) return item;
-                  const remIds = item.asset_ids.filter((id) => !taggedIds.has(id));
+                  const remIds = item.asset_ids.filter((id) => !assetIdSet.has(id));
                   if (remIds.length === item.asset_ids.length) return item;
                   return {
                     ...item,
                     asset_ids: remIds,
                     photo_count: remIds.length,
-                    previews: item.previews.filter((p) => !taggedIds.has(p.id)),
+                    previews: item.previews.filter((p) => !assetIdSet.has(p.id)),
                   };
                 })
                 .filter((item) => item.asset_ids.length > 0);
               return {
                 ...prev,
-                total_untagged_assets: Math.max(0, prev.total_untagged_assets - res.tagged_count),
+                total_untagged_assets: Math.max(
+                  0,
+                  prev.total_untagged_assets - payload.assetIds.length,
+                ),
                 groups: nextGroups,
               };
             });
             if (taggedGroupKey && focusedGroupKey === taggedGroupKey) {
               setFocusedGroupKey(null);
             }
+            void tagAssetsGeo({
+              asset_ids: payload.assetIds,
+              lat: payload.lat,
+              lon: payload.lon,
+              place_name: payload.placeName,
+              write_exif: payload.writeExif,
+              raw_mode: payload.rawMode,
+              background: payload.writeExif,
+            })
+              .then((res) => {
+                if (res.tagged_count === 0 && res.failed_count > 0) {
+                  if (prevSnapshot) setUntaggedData(prevSnapshot);
+                  setStudioToast(
+                    `Failed to tag GPS: ${res.results[0]?.error || 'EXIF write failed'}`,
+                  );
+                  return;
+                }
+                const exifSuffix =
+                  (res.exif_queued_count ?? 0) > 0
+                    ? ` (saving ${res.exif_queued_count} EXIF in background…)`
+                    : res.exif_written_count > 0
+                      ? ` (${res.exif_written_count} EXIF written)`
+                      : '';
+                setStudioToast(
+                  `Tagged ${res.tagged_count} ${res.tagged_count === 1 ? 'photo' : 'photos'} → ${res.display_path}` +
+                    exifSuffix,
+                );
+                setClusterRefreshSeq((s) => s + 1);
+                onAssetsGeoTagged?.(res);
+              })
+              .catch((err) => {
+                if (prevSnapshot) setUntaggedData(prevSnapshot);
+                setStudioToast(
+                  `Failed to save GPS: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              });
+          }}
+          onTagged={(res) => {
+            setStudioToast(
+              `Tagged ${res.tagged_count} ${res.tagged_count === 1 ? 'photo' : 'photos'} → ${res.display_path}`,
+            );
             setClusterRefreshSeq((s) => s + 1);
             onAssetsGeoTagged?.(res);
           }}
