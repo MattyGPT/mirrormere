@@ -1007,6 +1007,42 @@ def _read_live_effective_concurrencies(
     return result
 
 
+def _has_job_lane_status_counts(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'job_lane_status_counts'"
+    ).fetchone()
+    return row is not None
+
+
+def _read_cloud_optin_queued_split(conn: sqlite3.Connection) -> tuple[int, int]:
+    """Split queued cloud_optin jobs into (active_approved, expired_or_unapproved) via partial index."""
+    row = conn.execute(
+        """
+        SELECT
+            COALESCE(SUM(CASE
+                WHEN EXISTS (
+                    SELECT 1 FROM ai_approvals ap
+                    WHERE ap.id = j.approval_id
+                      AND ap.status = 'approved'
+                      AND (ap.expires_at IS NULL OR ap.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ) THEN 1 ELSE 0 END), 0) AS active_cnt,
+            COALESCE(SUM(CASE
+                WHEN NOT EXISTS (
+                    SELECT 1 FROM ai_approvals ap
+                    WHERE ap.id = j.approval_id
+                      AND ap.status = 'approved'
+                      AND (ap.expires_at IS NULL OR ap.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ) THEN 1 ELSE 0 END), 0) AS expired_cnt
+        FROM jobs j
+        WHERE j.lane = 'cloud_optin'
+          AND j.status = 'queued'
+        """
+    ).fetchone()
+    if row is None:
+        return (0, 0)
+    return (int(row["active_cnt"]), int(row["expired_cnt"]))
+
+
 def get_pipeline_status(
     conn: sqlite3.Connection,
     *,
@@ -1014,43 +1050,76 @@ def get_pipeline_status(
 ) -> PipelineStatus:
     """Return full pipeline lane states and aggregate job counts."""
     live_effective = _read_live_effective_concurrencies(conn)
-    lane_rows = conn.execute(
-        """
-        SELECT
-            pl.lane,
-            pl.lane_order,
-            pl.state,
-            pl.concurrency_limit,
-            pl.circuit_state,
-            pl.circuit_open_until,
-            pl.consecutive_failures,
-            COALESCE(SUM(CASE
-                WHEN j.status = 'queued' AND (
-                    j.lane != 'cloud_optin'
-                    OR EXISTS (
-                        SELECT 1 FROM ai_approvals ap
-                        WHERE ap.id = j.approval_id
-                          AND ap.status = 'approved'
-                          AND (ap.expires_at IS NULL OR ap.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-                    )
-                ) THEN 1 ELSE 0 END), 0) AS queued_cnt,
-            COALESCE(SUM(CASE
-                WHEN j.status = 'queued' AND j.lane = 'cloud_optin' AND NOT EXISTS (
-                    SELECT 1 FROM ai_approvals ap
-                    WHERE ap.id = j.approval_id
-                      AND ap.status = 'approved'
-                      AND (ap.expires_at IS NULL OR ap.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-                ) THEN 1 ELSE 0 END), 0) AS expired_queued_cnt,
-            COALESCE(SUM(CASE WHEN j.status IN ('leased', 'running') THEN 1 ELSE 0 END), 0) AS running_cnt,
-            COALESCE(SUM(CASE WHEN j.status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded_cnt,
-            COALESCE(SUM(CASE WHEN j.status = 'failed' THEN 1 ELSE 0 END), 0) AS retrying_cnt,
-            COALESCE(SUM(CASE WHEN j.status = 'dead_letter' THEN 1 ELSE 0 END), 0) AS dead_letter_cnt
-        FROM pipeline_lanes pl
-        LEFT JOIN jobs j ON j.lane = pl.lane
-        GROUP BY pl.lane
-        ORDER BY pl.lane_order ASC
-        """
-    ).fetchall()
+    if _has_job_lane_status_counts(conn):
+        raw_lane_rows = conn.execute(
+            """
+            SELECT
+                pl.lane,
+                pl.lane_order,
+                pl.state,
+                pl.concurrency_limit,
+                pl.circuit_state,
+                pl.circuit_open_until,
+                pl.consecutive_failures,
+                COALESCE(SUM(CASE WHEN c.status = 'queued' THEN c.cnt ELSE 0 END), 0) AS queued_cnt,
+                0 AS expired_queued_cnt,
+                COALESCE(SUM(CASE WHEN c.status IN ('leased', 'running') THEN c.cnt ELSE 0 END), 0) AS running_cnt,
+                COALESCE(SUM(CASE WHEN c.status = 'succeeded' THEN c.cnt ELSE 0 END), 0) AS succeeded_cnt,
+                COALESCE(SUM(CASE WHEN c.status = 'failed' THEN c.cnt ELSE 0 END), 0) AS retrying_cnt,
+                COALESCE(SUM(CASE WHEN c.status = 'dead_letter' THEN c.cnt ELSE 0 END), 0) AS dead_letter_cnt
+            FROM pipeline_lanes pl
+            LEFT JOIN job_lane_status_counts c ON c.lane = pl.lane
+            GROUP BY pl.lane
+            ORDER BY pl.lane_order ASC
+            """
+        ).fetchall()
+        lane_rows = [dict(r) for r in raw_lane_rows]
+        for row_dict in lane_rows:
+            if row_dict["lane"] == "cloud_optin" and int(row_dict["queued_cnt"]) > 0:
+                active_cnt, expired_cnt = _read_cloud_optin_queued_split(conn)
+                row_dict["queued_cnt"] = active_cnt
+                row_dict["expired_queued_cnt"] = expired_cnt
+    else:
+        lane_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT
+                    pl.lane,
+                    pl.lane_order,
+                    pl.state,
+                    pl.concurrency_limit,
+                    pl.circuit_state,
+                    pl.circuit_open_until,
+                    pl.consecutive_failures,
+                    COALESCE(SUM(CASE
+                        WHEN j.status = 'queued' AND (
+                            j.lane != 'cloud_optin'
+                            OR EXISTS (
+                                SELECT 1 FROM ai_approvals ap
+                                WHERE ap.id = j.approval_id
+                                  AND ap.status = 'approved'
+                                  AND (ap.expires_at IS NULL OR ap.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                            )
+                        ) THEN 1 ELSE 0 END), 0) AS queued_cnt,
+                    COALESCE(SUM(CASE
+                        WHEN j.status = 'queued' AND j.lane = 'cloud_optin' AND NOT EXISTS (
+                            SELECT 1 FROM ai_approvals ap
+                            WHERE ap.id = j.approval_id
+                              AND ap.status = 'approved'
+                              AND (ap.expires_at IS NULL OR ap.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                        ) THEN 1 ELSE 0 END), 0) AS expired_queued_cnt,
+                    COALESCE(SUM(CASE WHEN j.status IN ('leased', 'running') THEN 1 ELSE 0 END), 0) AS running_cnt,
+                    COALESCE(SUM(CASE WHEN j.status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded_cnt,
+                    COALESCE(SUM(CASE WHEN j.status = 'failed' THEN 1 ELSE 0 END), 0) AS retrying_cnt,
+                    COALESCE(SUM(CASE WHEN j.status = 'dead_letter' THEN 1 ELSE 0 END), 0) AS dead_letter_cnt
+                FROM pipeline_lanes pl
+                LEFT JOIN jobs j ON j.lane = pl.lane
+                GROUP BY pl.lane
+                ORDER BY pl.lane_order ASC
+                """
+            ).fetchall()
+        ]
 
     lanes: list[LaneState] = []
     total_retrying = 0
