@@ -1121,6 +1121,13 @@ def extract_metadata(
                 "SELECT media_type, primary_asset_id FROM assets WHERE id = ?",
                 (asset_id,),
             ).fetchone()
+            already_has_vlm = (
+                wconn.execute(
+                    "SELECT 1 FROM vlm_annotations WHERE asset_id = ? AND is_active = 1 LIMIT 1",
+                    (asset_id,),
+                ).fetchone()
+                is not None
+            )
             skip_dup_vlm = (
                 wconn.execute(
                     """
@@ -1141,6 +1148,7 @@ def extract_metadata(
                 latest is not None
                 and str(latest["media_type"]) == "photo"
                 and latest["primary_asset_id"] is None
+                and not already_has_vlm
                 and not skip_dup_vlm
             ):
                 enqueue_job(

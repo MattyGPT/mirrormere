@@ -184,12 +184,14 @@ def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
             raise ValueError("vlm_tag job missing asset_id")
         model_override = payload.get("model_override") or payload.get("model_id")
         prompt_version = str(payload.get("prompt_version", "v1"))
+        force_retag = bool(payload.get("force_retag", False))
         process_vlm_tag(
             ctx.db,
             ctx.config,
             asset_id,
             model_override=str(model_override) if model_override else None,
             prompt_version=prompt_version,
+            force_retag=force_retag,
             http_client=ctx.http_client,
         )
         return

@@ -166,3 +166,66 @@ def test_cloud_optin_approval_expiry_split_uses_partial_index(tmp_path: Path) ->
             assert "idx_jobs_dequeue" in plan_text
     finally:
         db.close()
+
+
+def test_vlm_local_skips_already_tagged_asset_unless_force_retag(tmp_path: Path) -> None:
+    """EXIF re-scans must not re-tag already-annotated photos locally unless force_retag=True."""
+    from mirrormere.config import BootstrapConfig
+    from mirrormere.worker.handlers.vlm_local import process_vlm_tag
+
+    cfg = BootstrapConfig(data_dir=tmp_path / "data", cache_dir=tmp_path / "cache")
+    cfg.ensure_directories()
+    db = Database(cfg.catalog_db_path)
+    try:
+        db.migrate(backups_dir=cfg.backups_dir)
+        with db.write_tx() as conn:
+            lib_id = int(
+                conn.execute(
+                    "INSERT INTO libraries (name, root_path) VALUES ('Main', ?)",
+                    (str(tmp_path / "photos"),),
+                ).lastrowid
+            )
+            asset_id = int(
+                conn.execute(
+                    """
+                    INSERT INTO assets (
+                        library_id, rel_path, dir_path, filename, stem, ext,
+                        media_type, mime_type, file_size, mtime_ns,
+                        captured_at_utc, captured_year, captured_month, captured_day
+                    )
+                    VALUES (
+                        ?, 'img1.jpg', '', 'img1.jpg', 'img1', '.jpg',
+                        'photo', 'image/jpeg', 1024, 1,
+                        '2026-06-01T12:00:00.000Z', 2026, 6, 1
+                    )
+                    """,
+                    (lib_id,),
+                ).lastrowid
+            )
+            mc_id = int(
+                conn.execute(
+                    """
+                    INSERT INTO ai_model_configs (provider, model_id, task_type, prompt_version, schema_version)
+                    VALUES ('openai_compat', 'qwen3.8-flash', 'vlm_tag', 'v1', 'v1')
+                    """
+                ).lastrowid
+            )
+            conn.execute(
+                """
+                INSERT INTO vlm_annotations (
+                    asset_id, model_config_id, is_active, scene_summary, raw_response_json
+                )
+                VALUES (?, ?, 1, 'Already tagged by cloud AI', '{}')
+                """,
+                (asset_id, mc_id),
+            )
+
+        class _BoomClient:
+            def get(self, *args: object, **kwargs: object) -> object:
+                raise AssertionError("Should not call llama-server for already-tagged asset")
+
+        # Default (force_retag=False): skips immediately without touching HTTP client
+        skipped = process_vlm_tag(db, cfg, asset_id, http_client=_BoomClient())  # type: ignore[arg-type]
+        assert skipped == 0
+    finally:
+        db.close()

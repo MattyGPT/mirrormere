@@ -398,6 +398,7 @@ def process_vlm_tag(
     *,
     model_override: str | None = None,
     prompt_version: str = "v1",
+    force_retag: bool = False,
     http_client: httpx.Client | None = None,
     cold_wake_timeout_s: float = COLD_WAKE_TIMEOUT_S,
 ) -> int:
@@ -421,8 +422,24 @@ def process_vlm_tag(
         if asset is None:
             raise ValueError(f"Asset {asset_id} not found")
 
+        # Skip redundant VLM inference when asset already has an active annotation
+        # (e.g. already tagged by Cloud AI or prior Local AI before an EXIF GPS write re-scan),
+        # unless the caller explicitly requested a re-tag or a specific model override.
+        if not force_retag and model_override is None:
+            existing_vlm = rconn.execute(
+                "SELECT id FROM vlm_annotations WHERE asset_id = ? AND is_active = 1 LIMIT 1",
+                (asset_id,),
+            ).fetchone()
+            if existing_vlm is not None:
+                logger.info(
+                    "Skipping redundant VLM inference for asset %d (active annotation %d already exists)",
+                    asset_id,
+                    int(existing_vlm["id"]),
+                )
+                return 0
+
         # Skip redundant VLM inference on secondary exact duplicates when primary already has VLM
-        if model_override is None:
+        if not force_retag and model_override is None:
             dup_primary = rconn.execute(
                 """
                 SELECT ap.primary_asset_id
