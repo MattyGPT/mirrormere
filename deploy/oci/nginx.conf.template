@@ -18,10 +18,11 @@ upstream mirrormere_share_edge {
 }
 
 # Route unauthenticated visitors at "/" directly to OCI public homepage, while signed-in
-# owners (with mm_session cookie) go straight to Homelab primary.
+# owners (with mirrormere_session cookie) go straight to Homelab primary.
 map $http_cookie $mirrormere_root_upstream {
-    default          mirrormere_share_edge;
-    "~*mm_session="  mirrormere_hybrid;
+    default                 mirrormere_share_edge;
+    "~*mirrormere_session=" mirrormere_hybrid;
+    "~*mm_session="         mirrormere_hybrid;
 }
 
 server {
