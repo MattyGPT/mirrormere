@@ -1159,12 +1159,28 @@ def test_public_homepage_screenshots_and_remote_root_behavior(tmp_path: Path) ->
                 assert res.status_code == 200
                 assert "https://github.com/MattyGPT/mirrormere" in res.text
                 assert "/site/screenshots/01-timeline-grid.png" in res.text
+                assert "/site/screenshots/05-share-gallery.png" in res.text
+                assert "/site/screenshots/06-share-sheet-lightbox.png" in res.text
+                assert "/site/screenshots/07-hybrid-search.png" in res.text
+                assert "/site/screenshots/08-mobile-companion.png" in res.text
+                assert 'id="feature-modal"' in res.text
+                assert 'data-feature="sharing"' in res.text
                 assert 'href="/app"' in res.text
 
-            # 2. Public showcase screenshots & logo serve cleanly; invalid paths return 404
-            ss = client.get("/site/screenshots/01-timeline-grid.png", headers={"Host": "mirrormere.app"})
-            assert ss.status_code == 200
-            assert ss.headers["content-type"] == "image/png"
+            # 2. All 8 public showcase screenshots & logo serve cleanly; invalid paths return 404
+            for ss_name in (
+                "01-timeline-grid.png",
+                "02-loupe-editor.png",
+                "03-world-map.png",
+                "04-photobook-builder.png",
+                "05-share-gallery.png",
+                "06-share-sheet-lightbox.png",
+                "07-hybrid-search.png",
+                "08-mobile-companion.png",
+            ):
+                ss = client.get(f"/site/screenshots/{ss_name}", headers={"Host": "mirrormere.app"})
+                assert ss.status_code == 200, f"Expected 200 for {ss_name}"
+                assert ss.headers["content-type"] == "image/png"
             assert client.get("/site/screenshots/not-real.png", headers={"Host": "mirrormere.app"}).status_code == 404
 
             logo = client.get("/site/logo.svg", headers={"Host": "mirrormere.app"})

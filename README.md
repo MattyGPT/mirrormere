@@ -37,20 +37,40 @@ Browse 130,000+ photos at 60fps with keyset pagination (`<1 ms` deep cursor p95)
 
 ![Mirrormere Timeline Grid](docs/screenshots/01-timeline-grid.png)
 
-### 2. Non-Destructive Darkroom Editor, OKLab Film Looks, Auto Enhance, Local AI Masks & 4K Nano Banana Edits
-Develop frames non-destructively in Loupe view (`e`) with 32³ **OKLab procedural Film Looks** (8 skin-protected, gamut-projected looks + `.cube` 3D LUTs), highlight-rolloff exposure & endpoint-anchored contrast, a live **64-bin Luminance Histogram**, zero-LLM closed-loop local **Auto Enhance**, on-demand **Selective Masks (Local AI)** (`0 MiB VRAM`), **My Darkroom Style** (`Apply My Style` learned locally with per-slider locks), **Loupe Mini-Map**, HDR/depth-safe **Replace Original**, safe **Delete to Trash**, press-and-hold Original peek, and opt-in **4K Nano Banana 3** distraction cleanup / Best Take with a live **Before / After** split slider (`\`).
+### 2. Editorial Public Share Galleries (OCI Edge + Cloudflare CDN)
+Publish stunning, zero-crop justified & **Editorial Magazine Stream** public albums (`/s/{slug-or-token}`) directly to OCI Edge with scrolling Ken Burns hero cover reels, 3 live-switchable editorial themes (*Obsidian*, *Editorial Paper*, *Cinema*), **Guest Favorites (`♥`)**, Range-streamed faststart MP4 video, OpenGraph `1200×630` link cards, 1-click **Download All / Download My Favorites (`.zip`)**, and instant revocation.
 
-![Mirrormere Loupe Editor with Film Looks, Local AI Selective Masks, and Apply My Style](docs/screenshots/02-loupe-editor.png)
+![Mirrormere Public Share Gallery with Scrolling Hero Reel and Justified Grid](docs/screenshots/05-share-gallery.png)
 
-### 3. Interactive Photo Map & AI GPS Tagging Studio
+### 3. 0ms Fullscreen Lightbox, In-Page Share Sheet & Scannable QR Codes
+Tap any photo for a pre-decoded fullscreen lightbox with ambient color glow, filmstrip navigation, EXIF drawer, and an **In-Page Share Sheet** offering `#photo=ID` deep links, instant scannable SVG QR codes, native device share, SMS, WhatsApp, and Email — zero login or app required for guests.
+
+![Mirrormere Share Gallery Lightbox and In-Page Share Sheet with QR Code](docs/screenshots/06-share-sheet-lightbox.png)
+
+### 4. Non-Destructive OKLab Darkroom, Luminance Histogram & Local AI Masks
+Develop frames non-destructively in Loupe view (`e`) with 32³ **OKLab procedural Film Looks** (8 skin-protected, gamut-projected looks + `.cube` 3D LUTs), highlight-rolloff exposure & endpoint-anchored contrast, a live **64-bin Luminance Histogram**, zero-LLM closed-loop local **Auto Enhance**, on-demand **Selective Masks (Local AI)** (`0 MiB VRAM`), **My Darkroom Style**, **Loupe Mini-Map**, and opt-in **4K Nano Banana 3** cleanup with a live **Before / After** split slider (`\`).
+
+![Mirrormere Loupe Editor with OKLab Film Looks and 64-Bin Luminance Histogram](docs/screenshots/02-loupe-editor.png)
+
+### 5. Sub-2ms Hybrid AI Search Command Bar (`0 MiB VRAM`)
+Press `/` to search across your entire catalog with Reciprocal Rank Fusion uniting SQLite FTS5 keywords, 384-d `bge-small` text vectors, and 512-d CLIP visual embeddings — complete with Country/City/Camera/Lens/Year facets, Sharpness & Exposure quality gates, auto-extracted tags, and 1-click **Smart Collections**.
+
+![Mirrormere Hybrid AI Search Command Bar](docs/screenshots/07-hybrid-search.png)
+
+### 6. Interactive Photo Map & AI GPS Tagging Studio
 Explore your geotagged library on key-free locally proxied/cached **Dark / Streets / Satellite / Terrain / Offline** maps (`g m`) powered by SQLite R-Tree clustering (`rtree_asset_gps`), or triage untagged shots in **Needs GPS** with Phone Time-Sync, CLIP Visual Match, Cloud AI location clues, Saved Places (Home), Capture Date fixing, and batched background **ExifTool** EXIF/XMP writing.
 
 ![Mirrormere Photo Map with Photo Clusters](docs/screenshots/03-world-map.png)
 
-### 4. Print-Ready Photo Book Builder & Print Lab Presets
+### 7. Print-Ready Photo Book Builder & Print Lab Presets
 Compose coffee-table books (`g b`) with a Narrative Arc outline, 6 physical mm spread templates, live **Color Harmony Palette** extraction, real-time `<240 DPI` print warnings, and one-click **Print Lab Presets** (*Blurb*, *Saal Digital*, *WhiteWall*, *Artifact Uprising*) for print-ready PDF and 300-DPI spread JPEG export.
 
-![Mirrormere Photo Book Builder with 2-Photo Spread, Color Harmony Palette, and Blurb Print Lab Preset](docs/screenshots/04-photobook-builder.png)
+![Mirrormere Photo Book Builder with Spread Composer and Blurb Print Lab Preset](docs/screenshots/04-photobook-builder.png)
+
+### 8. Responsive Mobile PWA & Native Android Companion
+Access your private library, editorial shared albums, and instant QR share sheets seamlessly from any phone — via our lightweight ~9 MB **Kotlin + Jetpack Compose** Android app or Passkey-protected mobile web UI.
+
+![Mirrormere Mobile Library, Editorial Share Gallery, and Share Sheet](docs/screenshots/08-mobile-companion.png)
 
 ---
 

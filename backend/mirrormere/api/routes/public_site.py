@@ -19,6 +19,10 @@ _ALLOWED_SCREENSHOTS = frozenset(
         "02-loupe-editor.png",
         "03-world-map.png",
         "04-photobook-builder.png",
+        "05-share-gallery.png",
+        "06-share-sheet-lightbox.png",
+        "07-hybrid-search.png",
+        "08-mobile-companion.png",
     }
 )
 

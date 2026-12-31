@@ -307,9 +307,10 @@ button { font: inherit; color: inherit; }
 }
 .app-stage {
   position: relative;
-  aspect-ratio: 16 / 9;
+  aspect-ratio: 16 / 10;
   background: #0b0d14;
   overflow: hidden;
+  cursor: zoom-in;
 }
 .app-stage img {
   position: absolute;
@@ -317,7 +318,7 @@ button { font: inherit; color: inherit; }
   width: 100%;
   height: 100%;
   object-fit: cover;
-  object-position: top center;
+  object-position: center;
   opacity: 0;
   transition: opacity 0.35s ease;
 }
@@ -378,39 +379,252 @@ button { font: inherit; color: inherit; }
   display: flex;
   flex-direction: column;
   gap: 0.65rem;
-  transition: border-color 0.18s ease, transform 0.18s ease;
+  text-align: left;
+  width: 100%;
+  cursor: pointer;
+  position: relative;
+  overflow: hidden;
+  transition: border-color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
 }
-.card:hover { border-color: var(--accent); transform: translateY(-2px); }
-.card-ico {
-  width: 38px;
-  height: 38px;
+.card:hover,
+.card:focus-visible {
+  border-color: var(--accent);
+  transform: translateY(-3px);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.28);
+  outline: none;
+}
+.card-thumb {
+  width: 100%;
+  aspect-ratio: 16 / 10;
   border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #0b0d14;
+  margin-bottom: 0.2rem;
+}
+.card-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.35s ease;
+}
+.card:hover .card-thumb img { transform: scale(1.03); }
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+.card-ico {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border-radius: 9px;
   background: var(--accent-soft);
   border: 1px solid rgba(122, 162, 247, 0.28);
   color: var(--accent);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 1.05rem;
+  font-size: 0.98rem;
 }
 .card h3 {
-  margin: 0.15rem 0 0;
-  font-size: 1.06rem;
+  margin: 0;
+  font-size: 1.04rem;
   font-weight: 700;
   letter-spacing: -0.015em;
 }
 .card p {
   margin: 0;
-  font-size: 0.89rem;
+  font-size: 0.87rem;
   color: var(--fg-muted);
   line-height: 1.55;
 }
 .card-tags {
   margin-top: auto;
-  padding-top: 0.5rem;
+  padding-top: 0.45rem;
   display: flex;
   flex-wrap: wrap;
   gap: 0.35rem;
+}
+.card-cta {
+  margin-top: 0.35rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+.card-cta .arrow { transition: transform 0.16s ease; }
+.card:hover .card-cta .arrow { transform: translateX(4px); }
+
+/* Feature Detail & Screenshot Showcase Modal */
+.fmodal {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: clamp(0.75rem, 2.5vw, 1.75rem);
+  background: rgba(6, 8, 14, 0.82);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+.fmodal.open { opacity: 1; pointer-events: auto; }
+.fmodal-card {
+  width: 100%;
+  max-width: 1120px;
+  max-height: 92vh;
+  overflow-y: auto;
+  border-radius: 20px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: 0 36px 96px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+}
+.fmodal-top {
+  padding: 1rem 1.35rem;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-surface);
+}
+.fmodal-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-width: 0;
+}
+.fmodal-kicker {
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.fmodal-title {
+  margin: 0.1rem 0 0;
+  font-size: clamp(1.05rem, 2vw, 1.32rem);
+  font-weight: 750;
+  letter-spacing: -0.02em;
+}
+.fmodal-body {
+  padding: 1.35rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(260px, 1fr);
+  gap: 1.4rem;
+  align-items: start;
+}
+.fmodal-visual {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+.fmodal-shot-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.fmodal-shot-tab {
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--fg-muted);
+  padding: 0.34rem 0.78rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fmodal-shot-tab.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.fmodal-img-frame {
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  background: #0b0d14;
+  aspect-ratio: 16 / 10;
+}
+.fmodal-img-frame img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.fmodal-shot-cap {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.82rem;
+  color: var(--fg-muted);
+}
+.fmodal-shot-cap a {
+  color: var(--accent);
+  font-weight: 600;
+}
+.fmodal-shot-cap a:hover { text-decoration: underline; }
+.fmodal-details {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+.fmodal-lead {
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--fg-soft);
+  line-height: 1.6;
+}
+.fmodal-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+.fmodal-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  font-size: 0.86rem;
+  color: var(--fg-soft);
+  line-height: 1.48;
+}
+.fmodal-list li::before {
+  content: "\2713";
+  color: var(--ok);
+  font-weight: 700;
+  flex-shrink: 0;
+  margin-top: 0.02rem;
+}
+.fmodal-foot {
+  padding: 0.9rem 1.35rem;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  background: var(--bg-card);
+}
+@media (max-width: 900px) {
+  .fmodal-body { grid-template-columns: 1fr; }
 }
 .tag {
   font-size: 0.72rem;
@@ -670,10 +884,14 @@ def render_public_home_html(
 
       <div id="showcase" class="showcase-wrap">
         <div class="showcase-tabs" role="tablist" aria-label="Mirrormere product screenshots">
-          <button class="showcase-tab active" type="button" role="tab" aria-selected="true" data-slide="0">6K Timeline &amp; Culling</button>
-          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="1">OKLab Darkroom &amp; AI Edits</button>
-          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="2">Interactive Photo Map</button>
-          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="3">Print-Ready Photo Books</button>
+          <button class="showcase-tab active" type="button" role="tab" aria-selected="true" data-slide="0">6K Timeline</button>
+          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="1">Public Share Galleries</button>
+          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="2">Share Sheet &amp; QR</button>
+          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="3">OKLab Darkroom</button>
+          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="4">Hybrid AI Search</button>
+          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="5">Interactive Map</button>
+          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="6">Photo Books</button>
+          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="7">Mobile Experience</button>
         </div>
 
         <div class="app-window">
@@ -682,15 +900,19 @@ def render_public_home_html(
             <div id="showcase-url" class="mono">mirrormere &mdash; Timeline Grid (6K HiDPI)</div>
             <div class="mono">SQLite WAL + libvips</div>
           </div>
-          <div class="app-stage">
-            <img class="active" src="/site/screenshots/01-timeline-grid.png" alt="Mirrormere 6K virtualized timeline grid" decoding="async" fetchpriority="high">
-            <img src="/site/screenshots/02-loupe-editor.png" alt="Mirrormere Loupe OKLab darkroom editor with selective masks" loading="lazy" decoding="async">
-            <img src="/site/screenshots/03-world-map.png" alt="Mirrormere interactive world map with photo clusters" loading="lazy" decoding="async">
-            <img src="/site/screenshots/04-photobook-builder.png" alt="Mirrormere print-ready photo book builder" loading="lazy" decoding="async">
+          <div class="app-stage" id="showcase-stage" title="Click to inspect full feature details">
+            <img class="active" src="/site/screenshots/01-timeline-grid.png" alt="Mirrormere 6K virtualized timeline grid with 24 travel photos" decoding="async" fetchpriority="high">
+            <img src="/site/screenshots/05-share-gallery.png" alt="Mirrormere OCI Edge Public Share Gallery with scrolling hero cover reel and justified grid" loading="lazy" decoding="async">
+            <img src="/site/screenshots/06-share-sheet-lightbox.png" alt="Mirrormere Share Gallery fullscreen lightbox with in-page Share Sheet and scannable QR code" loading="lazy" decoding="async">
+            <img src="/site/screenshots/02-loupe-editor.png" alt="Mirrormere Loupe OKLab darkroom editor with 64-bin luminance histogram and film looks" loading="lazy" decoding="async">
+            <img src="/site/screenshots/07-hybrid-search.png" alt="Mirrormere Hybrid AI Search command bar with tags, EXIF filters, and sub-2ms RRF results" loading="lazy" decoding="async">
+            <img src="/site/screenshots/03-world-map.png" alt="Mirrormere interactive world map with clustered photo pins across continents" loading="lazy" decoding="async">
+            <img src="/site/screenshots/04-photobook-builder.png" alt="Mirrormere print-ready photo book spread composer with Blurb Print Lab preset" loading="lazy" decoding="async">
+            <img src="/site/screenshots/08-mobile-companion.png" alt="Mirrormere mobile experience across mobile library, editorial share gallery, and QR share sheet" loading="lazy" decoding="async">
           </div>
           <div class="app-caption">
-            <span id="showcase-caption">Virtualized 60fps timeline with star badges, folder browser, Compare Selected (1&times;&ndash;8&times; synced zoom), and unified Clean Up hub.</span>
-            <span class="mono" style="font-size:0.76rem;color:var(--fg-muted);">Built for Linux, macOS, Windows &amp; Android</span>
+            <span id="showcase-caption">Virtualized 60fps timeline with golden star badges, folder browser, Year/Month date scrubber, Compare Selected, and unified Clean Up hub.</span>
+            <span class="mono" style="font-size:0.76rem;color:var(--fg-muted);">Click any feature card below for full screenshots &amp; details</span>
           </div>
         </div>
       </div>
@@ -702,75 +924,129 @@ def render_public_home_html(
       <div class="section-head">
         <div class="section-kicker">Capabilities</div>
         <h2>Everything you wish Google Photos &amp; Lightroom did &mdash; without owning your files.</h2>
-        <p>Zero database daemons, zero mandatory cloud uploads, and obsessive attention to visual craft and speed.</p>
+        <p>Zero database daemons, zero mandatory cloud uploads, and obsessive attention to visual craft. Click any card below to inspect live screenshots and technical details.</p>
       </div>
 
       <div class="bento">
-        <article class="card">
-          <div class="card-ico">&#9889;</div>
-          <h3>Editorial Public Share Galleries</h3>
+        <button type="button" class="card feature-card" data-feature="sharing">
+          <div class="card-thumb">
+            <img src="/site/screenshots/05-share-gallery.png" alt="Editorial Public Share Gallery preview" loading="lazy" decoding="async">
+          </div>
+          <div class="card-head">
+            <div class="card-ico">&#9889;</div>
+            <h3>Editorial Public Share Galleries</h3>
+          </div>
           <p>Publish stunning, zero-crop justified &amp; magazine-stream albums with scrolling hero reels, 0ms pre-decoded lightbox, QR &amp; native share sheets, Range-streamed video, Guest Favorites, and 1-click ZIP downloads.</p>
           <div class="card-tags">
             <span class="tag">OCI + Cloudflare CDN</span>
             <span class="tag">Custom /s/ Slugs</span>
-            <span class="tag">Instant Revoke</span>
+            <span class="tag">QR Share Sheet</span>
           </div>
-        </article>
+          <div class="card-cta">
+            <span>View 2 screenshots &amp; details</span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </div>
+        </button>
 
-        <article class="card">
-          <div class="card-ico">&#127912;</div>
-          <h3>Non-Destructive OKLab Darkroom</h3>
+        <button type="button" class="card feature-card" data-feature="darkroom">
+          <div class="card-thumb">
+            <img src="/site/screenshots/02-loupe-editor.png" alt="OKLab Darkroom editor preview" loading="lazy" decoding="async">
+          </div>
+          <div class="card-head">
+            <div class="card-ico">&#127912;</div>
+            <h3>Non-Destructive OKLab Darkroom</h3>
+          </div>
           <p>Develop RAW &amp; JPEG non-destructively with skin-protected 32&sup3; OKLab film looks, .cube LUTs, 64-bin luminance histogram, zero-LLM Auto Enhance, local CPU selective masks, and opt-in 4K Nano Banana 3 cleanup.</p>
           <div class="card-tags">
             <span class="tag">OKLab Film Looks</span>
+            <span class="tag">64-Bin Histogram</span>
             <span class="tag">XMP Sidecars</span>
-            <span class="tag">Before / After</span>
           </div>
-        </article>
+          <div class="card-cta">
+            <span>View 2 screenshots &amp; details</span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </div>
+        </button>
 
-        <article class="card">
-          <div class="card-ico">&#128269;</div>
-          <h3>0-VRAM Private AI Search &amp; People</h3>
+        <button type="button" class="card feature-card" data-feature="ai-search">
+          <div class="card-thumb">
+            <img src="/site/screenshots/07-hybrid-search.png" alt="Hybrid AI Search command bar preview" loading="lazy" decoding="async">
+          </div>
+          <div class="card-head">
+            <div class="card-ico">&#128269;</div>
+            <h3>0-VRAM Private AI Search &amp; People</h3>
+          </div>
           <p>Reciprocal Rank Fusion combines FTS5 keywords, 384-d text, 512-d CLIP visual embeddings (Find Similar), RapidOCR, Whisper video transcripts, and InsightFace people &amp; pets clustering strictly on local CPU.</p>
           <div class="card-tags">
             <span class="tag">CLIP + bge-small</span>
-            <span class="tag">Blink Culling</span>
+            <span class="tag">Sub-2ms RRF</span>
             <span class="tag">100% Offline</span>
           </div>
-        </article>
+          <div class="card-cta">
+            <span>View 2 screenshots &amp; details</span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </div>
+        </button>
 
-        <article class="card">
-          <div class="card-ico">&#127758;</div>
-          <h3>AI GPS Studio &amp; Offline Maps</h3>
+        <button type="button" class="card feature-card" data-feature="maps">
+          <div class="card-thumb">
+            <img src="/site/screenshots/03-world-map.png" alt="Interactive World Photo Map preview" loading="lazy" decoding="async">
+          </div>
+          <div class="card-head">
+            <div class="card-ico">&#127758;</div>
+            <h3>AI GPS Studio &amp; Offline Maps</h3>
+          </div>
           <p>Explore geotagged memories on key-free locally cached Dark, Streets, Satellite, and Terrain maps with R-Tree clustering, Phone Time-Sync, CLIP visual GPS clues, and batched ExifTool metadata writing.</p>
           <div class="card-tags">
             <span class="tag">SQLite R-Tree</span>
             <span class="tag">Offline GeoNames</span>
             <span class="tag">ExifTool</span>
           </div>
-        </article>
+          <div class="card-cta">
+            <span>View screenshot &amp; details</span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </div>
+        </button>
 
-        <article class="card">
-          <div class="card-ico">&#128241;</div>
-          <h3>Native Kotlin + Compose Android App</h3>
-          <p>Lightweight ~9 MB signed Android companion with Media3 ExoPlayer video, interactive tile maps, Ask Mirrormere AI, 4K Nano Banana edits, Phone Inbox filing, and strictly opt-in background camera sync.</p>
+        <button type="button" class="card feature-card" data-feature="mobile">
+          <div class="card-thumb">
+            <img src="/site/screenshots/08-mobile-companion.png" alt="Mobile Responsive PWA and Native Android preview" loading="lazy" decoding="async">
+          </div>
+          <div class="card-head">
+            <div class="card-ico">&#128241;</div>
+            <h3>Mobile PWA &amp; Native Android App</h3>
+          </div>
+          <p>Browse your private library and shared albums seamlessly on phones with our ~9 MB Kotlin + Compose Android app (ExoPlayer, offline maps, Phone Inbox, opt-in sync) and responsive Passkey-protected mobile web UI.</p>
           <div class="card-tags">
             <span class="tag">Android 9&ndash;15</span>
-            <span class="tag">Biometric Lock</span>
-            <span class="tag">Device Tokens</span>
+            <span class="tag">Passkeys + MFA</span>
+            <span class="tag">Touch Lightbox</span>
           </div>
-        </article>
+          <div class="card-cta">
+            <span>View 2 screenshots &amp; details</span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </div>
+        </button>
 
-        <article class="card">
-          <div class="card-ico">&#128214;</div>
-          <h3>Print-Ready Photo Books &amp; Clean Up</h3>
+        <button type="button" class="card feature-card" data-feature="books">
+          <div class="card-thumb">
+            <img src="/site/screenshots/04-photobook-builder.png" alt="Print-Ready Photo Book Builder preview" loading="lazy" decoding="async">
+          </div>
+          <div class="card-head">
+            <div class="card-ico">&#128214;</div>
+            <h3>Print-Ready Photo Books &amp; Clean Up</h3>
+          </div>
           <p>Compose coffee-table books with 6 physical mm spread templates, Color Harmony palettes, &lt;240 DPI warnings, and Print Lab presets (Blurb, Saal Digital, WhiteWall), alongside a unified blur &amp; duplicate triage hub.</p>
           <div class="card-tags">
             <span class="tag">300-DPI PDF/JPEG</span>
+            <span class="tag">Blurb / Saal / WhiteWall</span>
             <span class="tag">Clean Up Hub</span>
-            <span class="tag">Vim Shortcuts</span>
           </div>
-        </article>
+          <div class="card-cta">
+            <span>View 2 screenshots &amp; details</span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </div>
+        </button>
       </div>
     </div>
   </section>
@@ -908,6 +1184,44 @@ def render_public_home_html(
     </div>
   </footer>
 
+  <!-- Interactive Feature Detail & Screenshot Showcase Modal -->
+  <div id="feature-modal" class="fmodal" role="dialog" aria-modal="true" aria-labelledby="fmodal-title" aria-hidden="true">
+    <div class="fmodal-card">
+      <div class="fmodal-top">
+        <div class="fmodal-title-wrap">
+          <div id="fmodal-ico" class="card-ico" aria-hidden="true">&#9889;</div>
+          <div>
+            <div id="fmodal-kicker" class="fmodal-kicker">Feature Deep Dive</div>
+            <h3 id="fmodal-title" class="fmodal-title">Feature</h3>
+          </div>
+        </div>
+        <button id="fmodal-close" type="button" class="btn icon-only" aria-label="Close feature details">&times;</button>
+      </div>
+      <div class="fmodal-body">
+        <div class="fmodal-visual">
+          <div id="fmodal-shot-tabs" class="fmodal-shot-tabs" role="tablist" aria-label="Feature screenshots"></div>
+          <div class="fmodal-img-frame">
+            <img id="fmodal-img" src="/site/screenshots/01-timeline-grid.png" alt="Mirrormere feature screenshot">
+          </div>
+          <div class="fmodal-shot-cap">
+            <span id="fmodal-shot-caption"></span>
+            <a id="fmodal-raw-link" href="/site/screenshots/01-timeline-grid.png" target="_blank" rel="noopener noreferrer">Open full resolution &#8599;</a>
+          </div>
+        </div>
+        <div class="fmodal-details">
+          <p id="fmodal-lead" class="fmodal-lead"></p>
+          <ul id="fmodal-list" class="fmodal-list"></ul>
+          <div id="fmodal-tags" class="card-tags" style="margin-top:0.25rem;padding-top:0;"></div>
+        </div>
+      </div>
+      <div class="fmodal-foot">
+        <button id="fmodal-prev" type="button" class="btn">&larr; Previous Feature</button>
+        <span id="fmodal-counter" class="mono" style="font-size:0.78rem;color:var(--fg-muted);">1 / 6</span>
+        <button id="fmodal-next" type="button" class="btn">Next Feature &rarr;</button>
+      </div>
+    </div>
+  </div>
+
   <script>
   (() => {{
     // Light / Dark theme toggle
@@ -924,7 +1238,7 @@ def render_public_home_html(
       }});
     }}
 
-    // Interactive product screenshot tabs
+    // Interactive product screenshot tabs (8 full-frame HiDPI showcase captures)
     const tabs = Array.from(document.querySelectorAll(".showcase-tab"));
     const imgs = Array.from(document.querySelectorAll(".app-stage img"));
     const urlEl = document.getElementById("showcase-url");
@@ -932,24 +1246,50 @@ def render_public_home_html(
     const META = [
       {{
         url: "mirrormere — Timeline Grid (6K HiDPI)",
-        cap: "Virtualized 60fps timeline with star badges, folder browser, Compare Selected (1×–8× synced zoom), and unified Clean Up hub."
+        cap: "Virtualized 60fps timeline with golden star badges, folder browser, Year/Month date scrubber, Compare Selected, and unified Clean Up hub.",
+        feature: "ai-search"
+      }},
+      {{
+        url: "mirrormere.app/s/autumn-horizons — OCI Edge Share Gallery",
+        cap: "Scrolling Ken Burns hero cover reel, zero-crop justified grid & Editorial Magazine Stream toggle, Guest Favorites, and 1-click ZIP downloads.",
+        feature: "sharing"
+      }},
+      {{
+        url: "mirrormere.app/s/autumn-horizons#photo — Lightbox & Share Sheet",
+        cap: "0ms pre-decoded fullscreen lightbox with ambient color glow, filmstrip, #photo deep links, native share, and instant scannable QR codes.",
+        feature: "sharing"
       }},
       {{
         url: "mirrormere — OKLab Darkroom & Selective Masks",
-        cap: "Non-destructive OKLab procedural film looks, 64-bin luminance histogram, zero-LLM Auto Enhance, local CPU masks, and 4K Nano Banana 3 edits."
+        cap: "Non-destructive OKLab procedural film looks, 64-bin luminance histogram, zero-LLM Auto Enhance, local CPU masks, and 4K Nano Banana 3 edits.",
+        feature: "darkroom"
+      }},
+      {{
+        url: "mirrormere — Hybrid AI Search Command Bar (/)",
+        cap: "Sub-2ms Reciprocal Rank Fusion uniting FTS5 keywords, 384-d text & 512-d CLIP visual search, EXIF filters, quality gates, and Smart Collections.",
+        feature: "ai-search"
       }},
       {{
         url: "mirrormere — Interactive World Photo Map",
-        cap: "Key-free locally cached Dark, Streets, Satellite, and Terrain maps powered by SQLite R-Tree clustering and AI GPS Tagging Studio."
+        cap: "Key-free locally cached Dark, Streets, Satellite, and Terrain maps powered by SQLite R-Tree clustering and the AI GPS Tagging Studio.",
+        feature: "maps"
       }},
       {{
         url: "mirrormere — Print-Ready Photo Book Builder",
-        cap: "Coffee-table spread templates with live Color Harmony palettes, <240 DPI print warnings, and Blurb / Saal Digital / WhiteWall presets."
+        cap: "Coffee-table spread templates with live Color Harmony palettes, <240 DPI print warnings, and Blurb / Saal Digital / WhiteWall presets.",
+        feature: "books"
+      }},
+      {{
+        url: "mirrormere — Mobile PWA & Native Android Companion",
+        cap: "Touch-first mobile library, responsive editorial public share galleries, and instant QR & native OS share sheets — zero app required for guests.",
+        feature: "mobile"
       }}
     ];
+    let currentSlide = 0;
     tabs.forEach((tab) => {{
       tab.addEventListener("click", () => {{
         const idx = Number(tab.dataset.slide || 0);
+        currentSlide = idx;
         tabs.forEach((t, i) => {{
           t.classList.toggle("active", i === idx);
           t.setAttribute("aria-selected", String(i === idx));
@@ -960,6 +1300,278 @@ def render_public_home_html(
           if (capEl) capEl.textContent = META[idx].cap;
         }}
       }});
+    }});
+
+    // Feature Detail & Screenshot Showcase Modal
+    const FEATURES = [
+      {{
+        id: "sharing",
+        ico: "⚡",
+        kicker: "Direct OCI Edge + Cloudflare CDN",
+        title: "Editorial Public Share Galleries",
+        lead: "Publish magazine-grade photo & video albums straight to your own OCI edge server with zero guest sign-in nags, zero aggressive recompression, and instant 410 revocation.",
+        bullets: [
+          "Scrolling Ken Burns hero cover reel with play/pause & indicator pills, plus custom hero cover selection and 3 editorial themes (Obsidian, Editorial Paper, Cinema).",
+          "Zero-crop Justified Aspect-Ratio Grid & Editorial Magazine Stream toggle, paired with a 0ms pre-decoded fullscreen lightbox, ambient color glow, and Range-streamed faststart MP4 video.",
+          "In-page Share Sheet on every album and photo with #photo=ID deep links, scannable inline SVG QR codes, native Web Share / file share, SMS, WhatsApp, and Email.",
+          "Guest Favorites (hearts) with optional voter names plus 1-click Download All (.zip) and Download My Favorites (.zip) — with GPS & EXIF stripped by default."
+        ],
+        tags: ["OCI Edge", "Cloudflare CDN", "Tiered 2560w WebP", "QR Share Sheet", "Guest Favorites", "Instant Revoke"],
+        shots: [
+          {{
+            label: "Gallery & Scrolling Hero Reel",
+            src: "/site/screenshots/05-share-gallery.png",
+            cap: "Scrolling hero cover reel, Grid / Editorial toggle, Guest Favorites filter, and zero-crop justified masonry."
+          }},
+          {{
+            label: "Lightbox & QR Share Sheet",
+            src: "/site/screenshots/06-share-sheet-lightbox.png",
+            cap: "Ambient-glow lightbox with filmstrip and in-page Share Sheet offering deep links, SMS/WhatsApp/Email, and instant QR scan."
+          }}
+        ]
+      }},
+      {{
+        id: "darkroom",
+        ico: "🎨",
+        kicker: "Non-Destructive Parametric Engine",
+        title: "Non-Destructive OKLab Darkroom",
+        lead: "Develop RAW and JPEG photos with film-grade color science while your original files remain strictly untouched (O_RDONLY) on disk.",
+        bullets: [
+          "8 skin-protected 32\u00B3 OKLab procedural Film Looks with gamut projection, plus custom .cube 3D LUT import and highlight-rolloff tone curves.",
+          "Live 64-bin Luminance Histogram, zero-LLM closed-loop Auto Enhance, and locally learned 'Apply My Style' with per-slider locks.",
+          "On-demand 0-VRAM local CPU Selective Masks (Subject, Sky, Background) and opt-in 4K Nano Banana 3 distraction cleanup with interactive Before / After split slider.",
+          "Full lossless edit history stored in SQLite + optional XMP sidecar export, safe Replace Original (HDR/depth-safe), and press-and-hold Original peek."
+        ],
+        tags: ["32\u00B3 OKLab LUTs", "64-Bin Histogram", "0-VRAM Masks", "XMP Sidecars", "Before / After"],
+        shots: [
+          {{
+            label: "OKLab Darkroom & Histogram",
+            src: "/site/screenshots/02-loupe-editor.png",
+            cap: "Loupe view with Edit drawer open: 64-bin Luminance Histogram, OKLab Film Looks, tone sliders, and Auto Enhance."
+          }},
+          {{
+            label: "6K Virtualized Culling Grid",
+            src: "/site/screenshots/01-timeline-grid.png",
+            cap: "Instant 60fps culling with golden star badges, green Pick flags, Year/Month scrubbing, and Compare Selected (1\u00D7\u20138\u00D7 synced zoom)."
+          }}
+        ]
+      }},
+      {{
+        id: "ai-search",
+        ico: "🔍",
+        kicker: "100% Local CPU ONNX Pipeline",
+        title: "0-VRAM Private AI Search & People",
+        lead: "Search 130,000+ photos by natural language, visual similarity, faces, pets, or text inside images — entirely on local CPU with zero cloud uploads.",
+        bullets: [
+          "Sub-2ms Reciprocal Rank Fusion blending SQLite FTS5 keywords, 384-d bge-small text vectors, and 512-d CLIP visual embeddings (Find Similar).",
+          "Instant faceted filtering by Country, City, Camera, Lens, Year Range, Media Type, Star Rating, Sharpness/Exposure quality gates, and auto-extracted tags.",
+          "InsightFace people clustering with Eye Aspect Ratio (EAR) blink detection, Pets Re-ID, RapidOCR image text indexing, and faster-whisper video transcripts.",
+          "Save any search query as a live auto-updating Smart Collection or open Ask Mirrormere conversational discovery."
+        ],
+        tags: ["CLIP + bge-small", "SQLite FTS5 + vec", "InsightFace + Blink", "RapidOCR", "0 MiB VRAM"],
+        shots: [
+          {{
+            label: "Hybrid Search Command Bar",
+            src: "/site/screenshots/07-hybrid-search.png",
+            cap: "Smart / Keywords / Meaning modes with EXIF facets, quality gates, 96 live tags, and 1.7 ms Smart Search results."
+          }},
+          {{
+            label: "6K Timeline & Smart Curation",
+            src: "/site/screenshots/01-timeline-grid.png",
+            cap: "Jump straight from Search or Smart Collections into the 60fps virtualized 6K timeline."
+          }}
+        ]
+      }},
+      {{
+        id: "maps",
+        ico: "🌎",
+        kicker: "Geospatial Indexing & Tagging",
+        title: "AI GPS Studio & Offline Maps",
+        lead: "Explore decades of travel across continents on key-free locally cached tile maps, and rescue untagged camera photos with AI-assisted GPS workflows.",
+        bullets: [
+          "5 key-free locally proxied and cached map styles (Dark, Streets, Satellite, Terrain, and fully Offline vector/GeoNames fallback) with SQLite R-Tree clustering.",
+          "Instant bounding-box viewport queries and Select Area lasso filtering across tens of thousands of geotagged photos.",
+          "Dedicated Needs GPS studio combining Phone Time-Sync interpolation, CLIP visual location clues, Saved Places, and Capture Date timezone fixes.",
+          "Safe batched background ExifTool writing so corrected coordinates and dates persist directly in standard EXIF/XMP metadata."
+        ],
+        tags: ["SQLite R-Tree", "5 Map Styles", "Offline GeoNames", "CLIP GPS Clues", "Batched ExifTool"],
+        shots: [
+          {{
+            label: "Interactive World Photo Map",
+            src: "/site/screenshots/03-world-map.png",
+            cap: "Dark world map with R-Tree circular photo clusters spanning North America, Patagonia, Europe, Morocco, and Japan."
+          }}
+        ]
+      }},
+      {{
+        id: "mobile",
+        ico: "📱",
+        kicker: "Anywhere Access & Android Companion",
+        title: "Mobile PWA & Native Android App",
+        lead: "Take your entire library and editorial share galleries everywhere — via our lightweight ~9 MB native Kotlin + Compose Android app or responsive mobile web.",
+        bullets: [
+          "Native Android 9\u201315 companion with Media3 ExoPlayer video, interactive tile maps, Ask Mirrormere AI, 4K Nano Banana edits, and biometric lock.",
+          "Strictly opt-in background camera upload into the dedicated Phone Inbox with event grouping and AI-suggested folder filing.",
+          "Passkey (WebAuthn) and TOTP MFA remote access over Tailscale WireGuard + Cloudflare Tunnel with zero open home firewall ports.",
+          "Public Share Galleries feel native on iOS and Android browsers: swipe lightbox, pinch-zoom, QR codes, and one-tap OS Share Sheet."
+        ],
+        tags: ["Kotlin + Compose", "~9 MB APK", "Passkeys + TOTP", "Phone Inbox", "Touch Swipe"],
+        shots: [
+          {{
+            label: "Mobile Library, Gallery & QR Sheet",
+            src: "/site/screenshots/08-mobile-companion.png",
+            cap: "Side-by-side mobile views: Touch Timeline, Editorial Public Share Gallery, and Mobile In-Page Share Sheet with QR."
+          }},
+          {{
+            label: "Desktop & Tablet Share Gallery",
+            src: "/site/screenshots/05-share-gallery.png",
+            cap: "Responsive editorial gallery layout scales seamlessly from phones to 6K displays."
+          }}
+        ]
+      }},
+      {{
+        id: "books",
+        ico: "📖",
+        kicker: "Physical Print Craft & Library Hygiene",
+        title: "Print-Ready Photo Books & Clean Up",
+        lead: "Turn your favorite trips into archival coffee-table books with real millimeter bleed geometry, while keeping your catalog spotless with unified blur & duplicate triage.",
+        bullets: [
+          "6 physical-millimeter spread templates (Cover, 1-Photo Full Bleed, 2-Photo Asymmetric, 2-Photo Split, 4-Photo Grid, Editorial Essay) with Narrative Arc outlining.",
+          "Automatic Color Harmony Palette extraction per spread and live <240 DPI resolution preflight warnings before export.",
+          "One-click Print Lab Presets for Blurb, Saal Digital, WhiteWall, and Artifact Uprising exporting print-ready 300-DPI PDF and spread JPEGs.",
+          "Unified Clean Up & Duplicates hub catches exact/perceptual duplicates, blurry or overexposed frames, and screenshots with safe desktop Trash."
+        ],
+        tags: ["300-DPI PDF/JPEG", "Blurb / Saal / WhiteWall", "Color Harmony", "DPI Preflight", "Clean Up Hub"],
+        shots: [
+          {{
+            label: "Photo Book Spread Composer",
+            src: "/site/screenshots/04-photobook-builder.png",
+            cap: "Multi-photo spread composer with Narrative Arc, live Color Harmony Palette, and Blurb Print Lab preset."
+          }},
+          {{
+            label: "Fast Culling & Star Ratings",
+            src: "/site/screenshots/01-timeline-grid.png",
+            cap: "Rapidly pick and 5-star candidate frames before pulling them straight into a Photo Book."
+          }}
+        ]
+      }}
+    ];
+
+    const modal = document.getElementById("feature-modal");
+    const mIco = document.getElementById("fmodal-ico");
+    const mKicker = document.getElementById("fmodal-kicker");
+    const mTitle = document.getElementById("fmodal-title");
+    const mTabs = document.getElementById("fmodal-shot-tabs");
+    const mImg = document.getElementById("fmodal-img");
+    const mCap = document.getElementById("fmodal-shot-caption");
+    const mRaw = document.getElementById("fmodal-raw-link");
+    const mLead = document.getElementById("fmodal-lead");
+    const mList = document.getElementById("fmodal-list");
+    const mTags = document.getElementById("fmodal-tags");
+    const mCounter = document.getElementById("fmodal-counter");
+    const mClose = document.getElementById("fmodal-close");
+    const mPrev = document.getElementById("fmodal-prev");
+    const mNext = document.getElementById("fmodal-next");
+
+    let activeFeatIdx = 0;
+
+    function renderShot(feat, shotIdx) {{
+      const s = feat.shots[shotIdx] || feat.shots[0];
+      if (!s) return;
+      mImg.src = s.src;
+      mImg.alt = feat.title + " — " + s.label;
+      mCap.textContent = s.cap;
+      mRaw.href = s.src;
+      Array.from(mTabs.children).forEach((btn, i) => {{
+        btn.classList.toggle("active", i === shotIdx);
+        btn.setAttribute("aria-selected", String(i === shotIdx));
+      }});
+    }}
+
+    function openFeature(idx, shotIdx = 0) {{
+      activeFeatIdx = (idx + FEATURES.length) % FEATURES.length;
+      const feat = FEATURES[activeFeatIdx];
+      mIco.textContent = feat.ico;
+      mKicker.textContent = feat.kicker;
+      mTitle.textContent = feat.title;
+      mLead.textContent = feat.lead;
+      mCounter.textContent = (activeFeatIdx + 1) + " / " + FEATURES.length;
+
+      mList.innerHTML = "";
+      feat.bullets.forEach((b) => {{
+        const li = document.createElement("li");
+        li.textContent = b;
+        mList.appendChild(li);
+      }});
+
+      mTags.innerHTML = "";
+      feat.tags.forEach((t) => {{
+        const sp = document.createElement("span");
+        sp.className = "tag";
+        sp.textContent = t;
+        mTags.appendChild(sp);
+      }});
+
+      mTabs.innerHTML = "";
+      if (feat.shots.length > 1) {{
+        mTabs.style.display = "flex";
+        feat.shots.forEach((s, si) => {{
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "fmodal-shot-tab" + (si === shotIdx ? " active" : "");
+          btn.setAttribute("role", "tab");
+          btn.setAttribute("aria-selected", String(si === shotIdx));
+          btn.textContent = s.label;
+          btn.addEventListener("click", () => renderShot(feat, si));
+          mTabs.appendChild(btn);
+        }});
+      }} else {{
+        mTabs.style.display = "none";
+      }}
+
+      renderShot(feat, shotIdx);
+      modal.classList.add("open");
+      modal.setAttribute("aria-hidden", "false");
+      document.body.style.overflow = "hidden";
+    }}
+
+    function closeFeature() {{
+      modal.classList.remove("open");
+      modal.setAttribute("aria-hidden", "true");
+      document.body.style.overflow = "";
+    }}
+
+    document.querySelectorAll(".feature-card").forEach((card) => {{
+      card.addEventListener("click", () => {{
+        const id = card.getAttribute("data-feature");
+        const idx = FEATURES.findIndex((f) => f.id === id);
+        if (idx >= 0) openFeature(idx, 0);
+      }});
+    }});
+
+    const stage = document.getElementById("showcase-stage");
+    if (stage) {{
+      stage.addEventListener("click", () => {{
+        const meta = META[currentSlide];
+        const idx = meta ? FEATURES.findIndex((f) => f.id === meta.feature) : 0;
+        const shotIdx = currentSlide === 2 ? 1 : 0;
+        openFeature(idx >= 0 ? idx : 0, shotIdx);
+      }});
+    }}
+
+    if (mClose) mClose.addEventListener("click", closeFeature);
+    if (mPrev) mPrev.addEventListener("click", () => openFeature(activeFeatIdx - 1, 0));
+    if (mNext) mNext.addEventListener("click", () => openFeature(activeFeatIdx + 1, 0));
+    if (modal) {{
+      modal.addEventListener("click", (e) => {{
+        if (e.target === modal) closeFeature();
+      }});
+    }}
+    document.addEventListener("keydown", (e) => {{
+      if (!modal || !modal.classList.contains("open")) return;
+      if (e.key === "Escape") closeFeature();
+      else if (e.key === "ArrowLeft") openFeature(activeFeatIdx - 1, 0);
+      else if (e.key === "ArrowRight") openFeature(activeFeatIdx + 1, 0);
     }});
 
     // Copy quickstart command
