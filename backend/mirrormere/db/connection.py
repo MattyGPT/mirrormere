@@ -73,7 +73,16 @@ def open_connection(
         conn.execute("PRAGMA query_only = ON")
     else:
         if not is_memory:
-            conn.execute("PRAGMA journal_mode = WAL")
+            # SQLite can return SQLITE_BUSY immediately (ignoring busy_timeout) when
+            # multiple processes transition a brand-new DB file to WAL mode simultaneously.
+            for attempt in range(12):
+                try:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if not is_sqlite_lock_error(exc) or attempt == 11:
+                        raise
+                    time.sleep(min(0.25, 0.02 * (attempt + 1)) + random.uniform(0.0, 0.02))
             conn.execute("PRAGMA wal_autocheckpoint = 4000")
         conn.execute("PRAGMA synchronous = NORMAL")
 
