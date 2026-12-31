@@ -1688,6 +1688,9 @@ export function LoupeView({
       } else if (dx > 0 && hasPrev) {
         handleGuardedPrev();
       }
+    } else if (zoomLevel <= 1 && dy >= 80 && Math.abs(dy) > Math.abs(dx) * 1.3) {
+      // Swipe down to return to thumbnail grid (mobile friendly)
+      handleGuardedClose();
     }
   };
 
@@ -2124,25 +2127,54 @@ export function LoupeView({
       ].filter((p): p is string => Boolean(p && p.trim()))
     : [];
 
+  // Allow mobile browser Back button / edge-swipe to close Loupe instead of leaving the site
+  const onCloseLatestRef = useRef(handleGuardedClose);
+  onCloseLatestRef.current = handleGuardedClose;
+  useEffect(() => {
+    let pushed = false;
+    try {
+      window.history.pushState({ mirrormereLoupe: true }, '');
+      pushed = true;
+    } catch {
+      // ignore restricted history environments
+    }
+    const handlePopState = () => {
+      pushed = false;
+      onCloseLatestRef.current();
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      if (pushed && (window.history.state as { mirrormereLoupe?: boolean } | null)?.mirrormereLoupe) {
+        try {
+          window.history.back();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
+
   return (
     <div
-      className="fixed inset-0 z-30 flex flex-col bg-[var(--mm-bg)] text-[var(--mm-fg)]"
+      className="fixed inset-0 z-30 flex flex-col bg-[var(--mm-bg)] text-[var(--mm-fg)] overflow-hidden"
       data-testid="loupe-view"
     >
-      {/* Top Loupe Toolbar */}
-      <header className="shrink-0 h-11 px-2.5 xl:px-3 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/85 flex items-center justify-between gap-2 xl:gap-3 select-none">
-        <div className="flex items-center gap-2 min-w-0 flex-1">
-          <button
-            type="button"
-            onClick={handleGuardedClose}
-            aria-label="Back to Grid"
-            className="flex items-center gap-1.5 px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius shrink-0"
-            title="Back to Grid (Esc)"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Grid</span>
-          </button>
+      {/* Top Loupe Toolbar — Back button pinned left; actions scroll horizontally on mobile */}
+      <header className="shrink-0 h-12 md:h-11 px-2 md:px-3 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/90 flex items-center gap-2 xl:gap-3 select-none overflow-hidden">
+        {/* Pinned Back Button (never clipped on narrow mobile viewports) */}
+        <button
+          type="button"
+          onClick={handleGuardedClose}
+          aria-label="Back to Grid"
+          className="flex items-center gap-1.5 px-2.5 py-1.5 md:px-2 md:py-1 text-xs font-medium border border-[var(--mm-accent)]/60 md:border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius shrink-0"
+          title="Back to Grid (Esc)"
+        >
+          <ArrowLeft className="w-4 h-4 md:w-3.5 md:h-3.5" />
+          <span className="hidden sm:inline">Grid</span>
+        </button>
 
+        <div className="hidden lg:flex items-center gap-2 min-w-0 flex-1">
           <span className="text-xs font-medium min-w-0 truncate" title={asset.rel_path}>
             {asset.filename}
           </span>
@@ -2151,6 +2183,8 @@ export function LoupeView({
           </span>
         </div>
 
+        {/* Scrollable Curation & Action Strip (swipeable on mobile, centered/right-aligned on desktop) */}
+        <div className="flex-1 lg:flex-none min-w-0 flex items-center justify-start lg:justify-end gap-1.5 xl:gap-2 overflow-x-auto py-0.5">
         {/* Center Curation Controls */}
         <div className="flex items-center gap-1.5 xl:gap-2 shrink-0">
           {/* Star Rating */}
@@ -2449,6 +2483,7 @@ export function LoupeView({
             <Info className="w-3.5 h-3.5" />
             <span className="hidden xl:inline">Inspector</span>
           </button>
+        </div>
         </div>
       </header>
 
