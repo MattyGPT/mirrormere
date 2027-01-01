@@ -36,6 +36,7 @@ import {
 import type { AssetFlag, AssetSummary, CollectionOut } from '../api/types';
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
 import { StarRatingBadge } from '../components/StarRatingBadge';
+import { formatCaptureShortDate } from '../utils/captureDate';
 
 export interface FoldersViewProps {
   onOpenAsset?: (asset: AssetSummary, loadedAssets: AssetSummary[]) => void;
@@ -66,7 +67,6 @@ interface FilteredTreeResult {
 }
 
 const PAGE_LIMIT = 80;
-const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 function nodeKey(libraryId: number, folderPath: string): string {
   return `${libraryId}:${folderPath}`;
@@ -149,10 +149,7 @@ function formatDuration(sec?: number | null): string {
 }
 
 function formatShortDate(iso: string | null): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
-  return `${MONTH_NAMES[d.getUTCMonth()] ?? ''} ${d.getUTCDate()}, ${d.getUTCFullYear()}`;
+  return formatCaptureShortDate(iso) || (iso ? iso.slice(0, 10) : '');
 }
 
 function placeholderBg(color: string | null): string {

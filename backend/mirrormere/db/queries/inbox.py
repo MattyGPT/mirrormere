@@ -624,6 +624,10 @@ def get_inbox_overview(
             a.height,
             a.aspect_ratio,
             a.captured_at_utc,
+            a.captured_tz_offset_min,
+            a.captured_year,
+            a.captured_month,
+            a.captured_day,
             a.rating,
             a.flag,
             a.duration_ms,
@@ -722,7 +726,17 @@ def get_inbox_overview(
 
         captured_raw = str(row["captured_at_utc"])
         captured_dt = _parse_iso_utc(captured_raw)
-        date_label = captured_raw[:10] if len(captured_raw) >= 10 else "unknown"
+        cy = row["captured_year"]
+        cm = row["captured_month"]
+        cd = row["captured_day"]
+        tz_off = row["captured_tz_offset_min"]
+        if cy is not None and cm is not None and cd is not None:
+            date_label = f"{int(cy):04d}-{int(cm):02d}-{int(cd):02d}"
+        elif captured_dt is not None and tz_off is not None:
+            local_dt = captured_dt + timedelta(minutes=int(tz_off))
+            date_label = local_dt.strftime("%Y-%m-%d")
+        else:
+            date_label = captured_raw[:10] if len(captured_raw) >= 10 else "unknown"
 
         item_dict = {
             "asset": summary,

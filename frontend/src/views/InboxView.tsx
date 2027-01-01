@@ -48,6 +48,7 @@ import {
 } from '../api/inbox';
 import type { AssetSummary } from '../api/types';
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
+import { formatCaptureMonthYear } from '../utils/captureDate';
 import { CompareSelectedModal } from '../components/CompareSelectedModal';
 import { deriveFolderName, FolderPickerModal } from '../components/FolderPickerModal';
 import {
@@ -83,20 +84,6 @@ type LibraryPickerTarget =
   | { kind: 'photo'; item: InboxItem; groupId: string };
 
 const PAGE_LIMIT = 120;
-const MONTH_NAMES = [
-  'January',
-  'February',
-  'March',
-  'April',
-  'May',
-  'June',
-  'July',
-  'August',
-  'September',
-  'October',
-  'November',
-  'December',
-];
 
 function isAbortError(err: unknown): boolean {
   return err instanceof DOMException && err.name === 'AbortError';
@@ -110,13 +97,9 @@ function normalizeFolderInput(raw: string): string {
 }
 
 function fallbackFolderForAsset(asset: AssetSummary): string {
-  if (asset.captured_at) {
-    const parsed = new Date(asset.captured_at);
-    if (!Number.isNaN(parsed.getTime())) {
-      const year = parsed.getUTCFullYear();
-      const monthName = MONTH_NAMES[parsed.getUTCMonth()] ?? 'Inbox';
-      return `${year}/${monthName} ${year}`;
-    }
+  const info = formatCaptureMonthYear(asset.captured_at);
+  if (info) {
+    return `${info.year}/${info.monthName || 'Inbox'} ${info.year}`;
   }
   return 'Inbox';
 }

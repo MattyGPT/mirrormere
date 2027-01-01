@@ -49,6 +49,7 @@ _BRIEFING_ASSET_SELECT = """
     a.height,
     a.aspect_ratio,
     a.captured_at_utc,
+    a.captured_tz_offset_min,
     a.rating,
     a.flag,
     a.duration_ms,

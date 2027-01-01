@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Clock, Images, Sparkles, X } from 'lucide-react';
 import { apiClient } from '../api/client';
+import { formatCaptureShortDate } from '../utils/captureDate';
 import type { AssetSummary, SimilarAssetItem } from '../api/types';
 
 interface SimilarPhotosModalProps {
@@ -17,15 +18,7 @@ function formatSimilarityPct(sim: number): number {
 }
 
 function formatShortDate(iso: string | null): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
-  return d.toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    timeZone: 'UTC',
-  });
+  return formatCaptureShortDate(iso) || (iso ? iso.slice(0, 10) : '');
 }
 
 export function SimilarPhotosModal({

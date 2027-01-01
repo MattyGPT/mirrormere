@@ -2004,7 +2004,7 @@ def get_person_assets(
         f"""
         SELECT
             a.id, a.library_id, a.rel_path, a.filename, a.media_type,
-            a.width, a.height, a.aspect_ratio, a.captured_at_utc,
+            a.width, a.height, a.aspect_ratio, a.captured_at_utc, a.captured_tz_offset_min,
             a.rating, a.flag, a.duration_ms, a.burst_group_id,
             COALESCE(bg.frame_count, 1) AS burst_count,
             a.sharpness_score, a.file_size,

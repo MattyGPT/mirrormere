@@ -791,12 +791,18 @@ def parse_normalized_metadata(
         )
     )
 
+    local_captured_dt = (
+        captured_dt + timedelta(minutes=tz_offset_min)
+        if tz_offset_min is not None
+        else captured_dt
+    )
+
     return {
         "captured_at_utc": format_utc_iso(captured_dt),
         "captured_tz_offset_min": tz_offset_min,
-        "captured_year": captured_dt.year,
-        "captured_month": captured_dt.month,
-        "captured_day": captured_dt.day,
+        "captured_year": local_captured_dt.year,
+        "captured_month": local_captured_dt.month,
+        "captured_day": local_captured_dt.day,
         "date_source": date_source,
         "date_precision": date_precision,
         "date_origin": date_origin,

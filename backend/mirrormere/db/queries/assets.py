@@ -8,6 +8,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from mirrormere.models import (
@@ -110,6 +111,37 @@ def _parse_json_dict(raw: str | None) -> dict[str, Any] | None:
     return None
 
 
+def format_captured_at_iso(
+    captured_at_utc: str,
+    tz_offset_min: int | None = None,
+) -> str:
+    """Format a UTC capture timestamp in its camera-local RFC-3339 offset when known.
+
+    When ``tz_offset_min`` is None (e.g. older cameras that wrote naive local EXIF),
+    returns ``captured_at_utc`` unchanged. When ``tz_offset_min`` is known (e.g. -300
+    for EST), shifts the UTC instant to the camera's local wall-clock time with the
+    explicit ``±HH:MM`` offset (e.g. ``2026-12-31T20:57:35.130-05:00``) so all UI views
+    and date slices agree on the local calendar date and time while preserving the exact
+    instant in time.
+    """
+    if tz_offset_min is None or tz_offset_min == 0:
+        return captured_at_utc
+    try:
+        raw = captured_at_utc.strip()
+        dt_utc = datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+        if dt_utc.tzinfo is None:
+            dt_utc = dt_utc.replace(tzinfo=UTC)
+        offset_int = int(tz_offset_min)
+        local_dt = dt_utc.astimezone(UTC) + timedelta(minutes=offset_int)
+        sign = "+" if offset_int >= 0 else "-"
+        abs_min = abs(offset_int)
+        hh, mm = divmod(abs_min, 60)
+        ms = local_dt.microsecond // 1000
+        return f"{local_dt.strftime('%Y-%m-%dT%H:%M:%S')}.{ms:03d}{sign}{hh:02d}:{mm:02d}"
+    except Exception:
+        return captured_at_utc
+
+
 def row_to_summary(row: sqlite3.Row) -> AssetSummary:
     """Hydrate an AssetSummary DTO from a standard joined asset row."""
     asset_id = int(row["id"])
@@ -150,7 +182,12 @@ def row_to_summary(row: sqlite3.Row) -> AssetSummary:
         width=row["width"],
         height=row["height"],
         aspect_ratio=row["aspect_ratio"],
-        captured_at=str(row["captured_at_utc"]),
+        captured_at=format_captured_at_iso(
+            str(row["captured_at_utc"]),
+            int(row["captured_tz_offset_min"])
+            if "captured_tz_offset_min" in keys and row["captured_tz_offset_min"] is not None
+            else None,
+        ),
         rating=int(row["rating"]),
         flag=row["flag"],
         has_live_photo=bool(row["has_live_photo"]),
@@ -376,6 +413,7 @@ def list_assets(
             a.height,
             a.aspect_ratio,
             a.captured_at_utc,
+            a.captured_tz_offset_min,
             a.rating,
             a.flag,
             a.duration_ms,
@@ -500,6 +538,7 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
             a.height,
             a.aspect_ratio,
             a.captured_at_utc,
+            a.captured_tz_offset_min,
             a.rating,
             a.flag,
             a.duration_ms,
@@ -746,7 +785,12 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
         width=row["width"],
         height=row["height"],
         aspect_ratio=row["aspect_ratio"],
-        captured_at=str(row["captured_at_utc"]),
+        captured_at=format_captured_at_iso(
+            str(row["captured_at_utc"]),
+            int(row["captured_tz_offset_min"])
+            if row["captured_tz_offset_min"] is not None
+            else None,
+        ),
         rating=int(row["rating"]),
         flag=row["flag"],
         has_live_photo=has_live_photo,

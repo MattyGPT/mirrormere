@@ -42,6 +42,7 @@ import {
   EMPTY_HYBRID_SEARCH,
   hasActiveHybridCriteria,
 } from '../components/SearchCommandBar';
+import { formatCaptureMonthYear, formatCaptureShortDate } from '../utils/captureDate';
 import { formatSearchMode, formatTimestampMmSs } from '../utils/labels';
 
 export type QuickFilter = 'all' | 'picks' | 'four_plus' | 'videos' | 'unreviewed';
@@ -109,20 +110,6 @@ export interface TimelineViewProps {
 }
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const FULL_MONTH_NAMES = [
-  'January',
-  'February',
-  'March',
-  'April',
-  'May',
-  'June',
-  'July',
-  'August',
-  'September',
-  'October',
-  'November',
-  'December',
-];
 const TILE_DENSITY_STORAGE_KEY = 'mirrormere.timeline.density';
 const DENSITY_LABELS: Record<TileDensity, string> = {
   cozy: 'Cozy',
@@ -212,10 +199,7 @@ function formatDuration(sec?: number | null): string {
 }
 
 function formatShortDate(iso: string | null): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
-  return `${MONTH_NAMES[d.getUTCMonth()] ?? ''} ${d.getUTCDate()}, ${d.getUTCFullYear()}`;
+  return formatCaptureShortDate(iso) || (iso ? iso.slice(0, 10) : '');
 }
 
 function placeholderBg(color: string | null): string {
@@ -504,14 +488,11 @@ export function TimelineView({
     const firstRowIdx = virtualRows[0]?.index ?? 0;
     const rowStart = firstRowIdx * Math.max(1, columns);
     const candidate = assets[rowStart] ?? assets[0];
-    if (!candidate?.captured_at) return null;
-    const d = new Date(candidate.captured_at);
-    if (Number.isNaN(d.getTime())) return null;
-    const monthName = FULL_MONTH_NAMES[d.getUTCMonth()] ?? '';
-    const year = d.getUTCFullYear();
+    const info = formatCaptureMonthYear(candidate?.captured_at);
+    if (!info) return null;
     return {
-      label: `${monthName} ${year}`,
-      year,
+      label: info.label,
+      year: info.year,
     };
   }, [assets, virtualRows, columns]);
 

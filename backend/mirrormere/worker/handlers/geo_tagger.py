@@ -2477,7 +2477,14 @@ def list_untagged_groups(
     group_rows = conn.execute(
         f"""
         SELECT
-            substr(a.captured_at_utc, 1, 10) AS capture_day,
+            COALESCE(
+                CASE
+                    WHEN a.captured_year IS NOT NULL AND a.captured_month IS NOT NULL AND a.captured_day IS NOT NULL
+                    THEN printf('%04d-%02d-%02d', a.captured_year, a.captured_month, a.captured_day)
+                    ELSE NULL
+                END,
+                substr(a.captured_at_utc, 1, 10)
+            ) AS capture_day,
             a.library_id,
             COALESCE(a.dir_path, '') AS dir_path,
             COALESCE(NULLIF(TRIM(m.camera_model), ''), 'Unknown Camera') AS camera_model,
@@ -2997,7 +3004,14 @@ def suggest_capture_date_for_assets(
         # Look for sibling photos in the exact same folder (excluding selected IDs)
         sib_rows = conn.execute(
             f"""
-            SELECT substr(captured_at_utc, 1, 10) AS day,
+            SELECT COALESCE(
+                       CASE
+                           WHEN captured_year IS NOT NULL AND captured_month IS NOT NULL AND captured_day IS NOT NULL
+                           THEN printf('%04d-%02d-%02d', captured_year, captured_month, captured_day)
+                           ELSE NULL
+                       END,
+                       substr(captured_at_utc, 1, 10)
+                   ) AS day,
                    MIN(captured_at_utc) AS sample_iso,
                    COUNT(*) AS cnt
             FROM assets
@@ -3008,7 +3022,7 @@ def suggest_capture_date_for_assets(
               AND id NOT IN ({ph})
             GROUP BY day
             ORDER BY
-                CASE WHEN ? IS NOT NULL AND CAST(substr(captured_at_utc, 1, 4) AS INTEGER) = ? THEN 0 ELSE 1 END ASC,
+                CASE WHEN ? IS NOT NULL AND COALESCE(captured_year, CAST(substr(captured_at_utc, 1, 4) AS INTEGER)) = ? THEN 0 ELSE 1 END ASC,
                 cnt DESC
             LIMIT 3
             """,
