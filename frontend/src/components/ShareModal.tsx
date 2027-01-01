@@ -35,6 +35,7 @@ import {
   deleteShareDestination,
   downloadShareZip,
   exportShareFolder,
+  fetchRenderedShareFile,
   getShareEdgeStatus,
   listShareDestinations,
   publishShare,
@@ -156,6 +157,54 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   return false;
 }
 
+interface BrowserWritableFileStream {
+  write(data: Blob): Promise<void>;
+  close(): Promise<void>;
+}
+
+interface BrowserDirectoryHandle {
+  name: string;
+  getFileHandle(
+    name: string,
+    options?: { create?: boolean },
+  ): Promise<{ createWritable(): Promise<BrowserWritableFileStream> }>;
+}
+
+type ShowDirectoryPickerFn = (options?: {
+  id?: string;
+  mode?: 'read' | 'readwrite';
+}) => Promise<BrowserDirectoryHandle>;
+
+function isRemoteBrowserOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = (window.location?.hostname ?? '').trim().toLowerCase();
+  return Boolean(host) && host !== 'localhost' && host !== '127.0.0.1' && host !== '::1' && host !== '[::1]';
+}
+
+function getShowDirectoryPicker(): ShowDirectoryPickerFn | null {
+  if (typeof window === 'undefined') return null;
+  const fn = (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker;
+  return typeof fn === 'function' ? (fn as ShowDirectoryPickerFn) : null;
+}
+
+function deduplicateFilename(suggested: string, used: Set<string>): string {
+  const clean = suggested.replace(/[\\/]/g, '_').trim() || 'photo.jpg';
+  if (!used.has(clean.toLowerCase())) {
+    used.add(clean.toLowerCase());
+    return clean;
+  }
+  const dotIdx = clean.lastIndexOf('.');
+  const stem = dotIdx > 0 ? clean.slice(0, dotIdx) : clean;
+  const ext = dotIdx > 0 ? clean.slice(dotIdx) : '';
+  let idx = 2;
+  while (used.has(`${stem}_${idx}${ext}`.toLowerCase())) {
+    idx += 1;
+  }
+  const next = `${stem}_${idx}${ext}`;
+  used.add(next.toLowerCase());
+  return next;
+}
+
 export function ShareModal({
   isOpen,
   assetIds,
@@ -180,9 +229,13 @@ export function ShareModal({
   const [zipBusy, setZipBusy] = useState(false);
   const [zipResult, setZipResult] = useState<ShareZipDownloadResult | null>(null);
   const [exportOutputDir, setExportOutputDir] = useState('');
+  const [localDirHandle, setLocalDirHandle] = useState<BrowserDirectoryHandle | null>(null);
   const [exportFormat, setExportFormat] = useState<ShareOutputFormat>('jpeg');
   const [exportBusy, setExportBusy] = useState(false);
-  const [exportResult, setExportResult] = useState<ShareExportFolderResponse | null>(null);
+  const [exportProgress, setExportProgress] = useState<{ done: number; total: number } | null>(null);
+  const [exportResult, setExportResult] = useState<
+    (ShareExportFolderResponse & { saved_locally?: boolean }) | null
+  >(null);
 
   // Share Link state
   const [linkPassword, setLinkPassword] = useState('');
@@ -346,12 +399,35 @@ export function ShareModal({
     setPickingFolder(true);
     setError(null);
     try {
+      // On remote access (e.g. Tailscale / mirrormere.app), browse this device's local
+      // filesystem via the browser File System Access API instead of the server's disk.
+      if (target === 'quick_folder' && isRemoteBrowserOrigin()) {
+        const picker = getShowDirectoryPicker();
+        if (picker) {
+          try {
+            const dirHandle = await picker({ id: 'mirrormere-export', mode: 'readwrite' });
+            setLocalDirHandle(dirHandle);
+            setExportOutputDir(dirHandle.name);
+          } catch (err) {
+            if (!(err instanceof DOMException && err.name === 'AbortError')) {
+              setError(`Could not pick local folder: ${String(err)}`);
+            }
+          }
+          return;
+        }
+        setError(
+          'Direct folder export requires Chrome, Edge, or Vivaldi over HTTPS. Use "Download ZIP Archive" above to save to this device.',
+        );
+        return;
+      }
+
       const current = currentFolderForTarget(target).trim();
       const res = await apiClient.pickDirectory({
         title: pickerTitle,
         initial_path: current || undefined,
       });
       if (res.status === 'selected' && res.path) {
+        setLocalDirHandle(null);
         applyFolderForTarget(target, res.path);
       } else if (res.status === 'unavailable') {
         setFolderPickerTarget(target);
@@ -386,6 +462,30 @@ export function ShareModal({
     setError(null);
     setClipboardResult(null);
     try {
+      if (
+        isRemoteBrowserOrigin() &&
+        typeof navigator !== 'undefined' &&
+        typeof navigator.clipboard?.write === 'function' &&
+        typeof ClipboardItem !== 'undefined'
+      ) {
+        const rendered = await fetchRenderedShareFile({
+          asset_id: firstId,
+          strip_metadata: stripMetadata,
+          bake_edits: bakeEdits,
+          size_preset: sizePreset,
+          output_format: 'png',
+        });
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': rendered.blob })]);
+        setClipboardResult({
+          copied: true,
+          method: 'browser-clipboard',
+          byte_size: rendered.byte_size,
+          filename: rendered.filename,
+          message: `Copied ${rendered.filename} to clipboard.`,
+        });
+        return;
+      }
+
       const res = await copyAssetToClipboard({
         asset_id: firstId,
         strip_metadata: stripMetadata,
@@ -424,10 +524,92 @@ export function ShareModal({
 
   const handleExportFolder = async () => {
     if (assetIds.length === 0) return;
-    setExportBusy(true);
     setError(null);
     setRevealMessage(null);
     setExportResult(null);
+
+    // Remote browser device export via File System Access API (writes directly to this device!)
+    const isRemote = isRemoteBrowserOrigin();
+    const picker = getShowDirectoryPicker();
+    if (localDirHandle || (isRemote && picker)) {
+      let targetHandle = localDirHandle;
+      if (!targetHandle && picker) {
+        try {
+          targetHandle = await picker({ id: 'mirrormere-export', mode: 'readwrite' });
+          setLocalDirHandle(targetHandle);
+          setExportOutputDir(targetHandle.name);
+        } catch (err) {
+          if (!(err instanceof DOMException && err.name === 'AbortError')) {
+            setError(`Could not open local folder picker: ${String(err)}`);
+          }
+          return;
+        }
+      }
+      if (!targetHandle) return;
+
+      setExportBusy(true);
+      setExportProgress({ done: 0, total: assetIds.length });
+      try {
+        const usedNames = new Set<string>();
+        const writtenFiles: string[] = [];
+        let totalBytes = 0;
+        let doneCount = 0;
+        let cursor = 0;
+        const concurrency = Math.min(3, assetIds.length);
+
+        const worker = async () => {
+          while (true) {
+            const idx = cursor;
+            cursor += 1;
+            if (idx >= assetIds.length) break;
+            const aid = assetIds[idx];
+            if (aid === undefined) continue;
+            const rendered = await fetchRenderedShareFile({
+              asset_id: aid,
+              strip_metadata: stripMetadata,
+              bake_edits: bakeEdits,
+              size_preset: sizePreset,
+              output_format: exportFormat,
+            });
+            const uniqueName = deduplicateFilename(rendered.filename, usedNames);
+            const fileHandle = await targetHandle.getFileHandle(uniqueName, { create: true });
+            const writable = await fileHandle.createWritable();
+            try {
+              await writable.write(rendered.blob);
+            } finally {
+              await writable.close();
+            }
+            writtenFiles.push(uniqueName);
+            totalBytes += rendered.byte_size;
+            doneCount += 1;
+            setExportProgress({ done: doneCount, total: assetIds.length });
+          }
+        };
+
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
+        setExportResult({
+          exported_count: writtenFiles.length,
+          output_dir: `${targetHandle.name} (saved on this device)`,
+          files: writtenFiles,
+          total_bytes: totalBytes,
+          handoff_url: null,
+          saved_locally: true,
+        });
+      } catch (err) {
+        setError(`Could not export photos to local folder: ${String(err)}`);
+      } finally {
+        setExportBusy(false);
+        setExportProgress(null);
+      }
+      return;
+    }
+
+    if (isRemote) {
+      await handleDownloadZip();
+      return;
+    }
+
+    setExportBusy(true);
     try {
       const res = await exportShareFolder({
         asset_ids: assetIds,
@@ -1031,8 +1213,16 @@ export function ShareModal({
                       data-testid="quick-export-folder-input"
                       spellCheck={false}
                       value={exportOutputDir}
-                      onChange={(e) => setExportOutputDir(e.target.value)}
-                      placeholder="Choose destination folder or leave blank for Mirrormere exports…"
+                      readOnly={Boolean(localDirHandle)}
+                      onChange={(e) => {
+                        setLocalDirHandle(null);
+                        setExportOutputDir(e.target.value);
+                      }}
+                      placeholder={
+                        isRemoteBrowserOrigin()
+                          ? 'Click Browse… to pick a folder on this device…'
+                          : 'Choose destination folder or leave blank for Mirrormere exports…'
+                      }
                       className="flex-1 h-8 px-2.5 font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
                     />
                     <button
@@ -1054,7 +1244,13 @@ export function ShareModal({
                       onClick={() => void handleExportFolder()}
                       className="inline-flex items-center gap-1.5 px-3.5 h-8 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-40 mm-radius shrink-0"
                     >
-                      <span>{exportBusy ? 'Exporting…' : 'Export Clean Copies'}</span>
+                      <span>
+                        {exportBusy
+                          ? exportProgress
+                            ? `Exporting ${exportProgress.done}/${exportProgress.total}…`
+                            : 'Exporting…'
+                          : 'Export Clean Copies'}
+                      </span>
                     </button>
                   </div>
 
@@ -1076,15 +1272,17 @@ export function ShareModal({
                           {exportResult.output_dir}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        data-testid="quick-export-reveal-btn"
-                        onClick={() => void handleRevealPath(exportResult.output_dir)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-success)]/60 bg-[var(--mm-bg)]/80 text-[var(--mm-fg)] hover:border-[var(--mm-accent)] mm-radius font-medium shrink-0"
-                      >
-                        <FolderOpen className="w-3.5 h-3.5 text-[var(--mm-success)]" />
-                        <span>Reveal in File Manager</span>
-                      </button>
+                      {!exportResult.saved_locally && (
+                        <button
+                          type="button"
+                          data-testid="quick-export-reveal-btn"
+                          onClick={() => void handleRevealPath(exportResult.output_dir)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-success)]/60 bg-[var(--mm-bg)]/80 text-[var(--mm-fg)] hover:border-[var(--mm-accent)] mm-radius font-medium shrink-0"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5 text-[var(--mm-success)]" />
+                          <span>Reveal in File Manager</span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

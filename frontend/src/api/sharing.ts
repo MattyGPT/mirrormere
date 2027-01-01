@@ -352,6 +352,48 @@ export async function exportShareFolder(
   });
 }
 
+export interface ShareExportFileRequest {
+  asset_id: number;
+  strip_metadata: boolean;
+  bake_edits: boolean;
+  size_preset: ShareSizePreset;
+  output_format: ShareOutputFormat;
+}
+
+export interface ShareRenderedFileResult {
+  blob: Blob;
+  filename: string;
+  mime_type: string;
+  byte_size: number;
+}
+
+export async function fetchRenderedShareFile(
+  payload: ShareExportFileRequest,
+): Promise<ShareRenderedFileResult> {
+  const response = await shareFetch('/api/share/export-file', {
+    method: 'POST',
+    headers: {
+      Accept: 'image/*, application/octet-stream, application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  const blob = await response.blob();
+  const headerName = response.headers.get('x-mirrormere-filename');
+  const fallbackExt = payload.output_format === 'png' ? 'png' : payload.output_format === 'webp' ? 'webp' : 'jpg';
+  const filename =
+    (headerName && headerName.trim()) ||
+    parseFilenameFromDisposition(
+      response.headers.get('content-disposition'),
+      `photo_${payload.asset_id}.${fallbackExt}`,
+    );
+  return {
+    blob,
+    filename,
+    mime_type: response.headers.get('content-type') || blob.type || 'application/octet-stream',
+    byte_size: blob.size,
+  };
+}
+
 export async function downloadShareZip(
   payload: Omit<ShareExportRequest, 'mode'>,
   autoDownload = true,

@@ -91,6 +91,14 @@ class ShareExportRequest(BaseModel):
     output_format: ShareOutputFormat = "jpeg"
 
 
+class ShareExportFileRequest(BaseModel):
+    asset_id: int
+    strip_metadata: bool = True
+    bake_edits: bool = True
+    size_preset: ShareSizePreset = "2k"
+    output_format: ShareOutputFormat = "jpeg"
+
+
 class ShareExportFolderResponse(BaseModel):
     exported_count: int
     output_dir: str
@@ -628,6 +636,41 @@ async def share_clipboard_endpoint(
         byte_size=len(png_bytes),
         filename=filename,
         message=message,
+    )
+
+
+@router.post("/export-file")
+async def share_export_file_endpoint(
+    request: Request,
+    body: ShareExportFileRequest,
+) -> Response:
+    """Render a single privacy-controlled share copy and stream bytes for browser-direct folder/clipboard export."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    try:
+        img_bytes, mime, filename = await asyncio.to_thread(
+            render_share_image,
+            db,
+            body.asset_id,
+            strip_metadata=body.strip_metadata,
+            bake_edits=body.bake_edits,
+            size_preset=body.size_preset,
+            output_format=body.output_format,
+            config=config,
+        )
+    except Exception as exc:
+        _raise_for_error(exc)
+        raise  # pragma: no cover
+
+    safe_name = filename.replace('"', "_").replace("\r", "").replace("\n", "")
+    return Response(
+        content=img_bytes,
+        media_type=mime,
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "X-Mirrormere-Filename": safe_name,
+            "Cache-Control": "no-store",
+        },
     )
 
 
