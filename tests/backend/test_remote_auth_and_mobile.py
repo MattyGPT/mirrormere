@@ -89,9 +89,75 @@ def test_remote_host_blocks_unauthenticated_and_local_fs(tmp_path: Path) -> None
         assert authed_boot.status_code == 200
         assert authed_boot.json()["is_remote"] is True
 
-        # Local filesystem directory browsing is ALWAYS blocked over remote even when authenticated
+        # Local filesystem directory browsing is ALWAYS blocked over public edge even when authenticated
         fs_resp = client.get("/api/fs/list", headers={"Host": "mirrormere.app"})
         assert fs_resp.status_code == 403
+        fs_browse_public = client.get("/api/fs/browse", headers={"Host": "mirrormere.app"})
+        assert fs_browse_public.status_code == 403
+
+
+def test_tailscale_authenticated_fs_browse_allowed_but_edge_and_unauth_blocked(tmp_path: Path) -> None:
+    db = Database(tmp_path / "catalog.db")
+    cfg = BootstrapConfig(data_dir=tmp_path / "data", cache_dir=tmp_path / "cache")
+    app = create_app(
+        config=cfg,
+        db=db,
+        extra_allowed_hosts=("mirrormere.app", "homelab.tailnet-example.ts.net"),
+        enable_theme_watcher=False,
+        allow_hyprctl=False,
+        probe_llama_in_status=False,
+        pipeline_sse_interval_sec=0.0,
+    )
+    client = TestClient(app)
+    with client:
+        # Unauthenticated Tailscale request must return 401
+        unauth = client.get("/api/fs/browse", headers={"Host": "homelab.tailnet-example.ts.net"})
+        assert unauth.status_code == 401
+
+        st = client.get("/api/auth/status", headers={"Host": "homelab.tailnet-example.ts.net"}).json()
+        setup = client.post(
+            "/api/auth/setup",
+            headers={
+                "Host": "homelab.tailnet-example.ts.net",
+                "X-Mirrormere-CSRF": st["csrf_token"],
+            },
+            json={
+                "username": "matt",
+                "display_name": "Matt",
+                "password": "correct-horse-battery-staple",
+            },
+        )
+        assert setup.status_code == 200
+
+        # Authenticated direct Tailscale browse succeeds (read-only)
+        ok_resp = client.get(
+            "/api/fs/browse",
+            params={"path": str(tmp_path)},
+            headers={"Host": "homelab.tailnet-example.ts.net"},
+        )
+        assert ok_resp.status_code == 200
+
+        # Edge-proxied request claiming Tailscale host is still blocked (403)
+        edge_resp = client.get(
+            "/api/fs/browse",
+            params={"path": str(tmp_path)},
+            headers={
+                "Host": "homelab.tailnet-example.ts.net",
+                "X-Mirrormere-Edge": "1",
+            },
+        )
+        assert edge_resp.status_code == 403
+
+        # Mutating /api/fs/pick-directory stays blocked remotely (403)
+        pick_resp = client.post(
+            "/api/fs/pick-directory",
+            headers={
+                "Host": "homelab.tailnet-example.ts.net",
+                "X-Mirrormere-CSRF": st["csrf_token"],
+            },
+            json={},
+        )
+        assert pick_resp.status_code == 403
 
 
 def test_totp_mfa_recovery_codes_and_passkey_options(tmp_path: Path) -> None:

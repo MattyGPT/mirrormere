@@ -21,6 +21,7 @@ MUTATING_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
 LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
 TEST_HOSTNAMES = frozenset({"testserver"})
 ALLOWED_SEC_FETCH_SITES = frozenset({"same-origin", "none"})
+_TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 _PUBLIC_AUTH_PATHS = frozenset(
     {
@@ -62,6 +63,18 @@ def is_loopback_host(host: str) -> bool:
         return True
     try:
         return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def is_tailscale_host(host: str) -> bool:
+    """Return True if host is a private Tailscale MagicDNS (*.ts.net) or CGNAT (100.64.0.0/10) host."""
+    cleaned = host.strip().lower().strip("[]").rstrip(".")
+    if cleaned.endswith(".ts.net") and len(cleaned) > len(".ts.net"):
+        return True
+    try:
+        ip = ipaddress.ip_address(cleaned)
+        return isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_CGNAT_NET
     except ValueError:
         return False
 
@@ -305,9 +318,9 @@ class LocalhostSecurityMiddleware:
             or path == "/media"
             or path.startswith("/media/")
         )
-        is_remote = (
-            headers.get(b"x-mirrormere-edge", b"").decode("latin-1").strip() == "1"
-            or (not is_loopback_host(hostname) and hostname not in TEST_HOSTNAMES)
+        is_edge_proxy = headers.get(b"x-mirrormere-edge", b"").decode("latin-1").strip() == "1"
+        is_remote = is_edge_proxy or (
+            not is_loopback_host(hostname) and hostname not in TEST_HOSTNAMES
         )
 
         auth_method: str | None = None
@@ -333,10 +346,23 @@ class LocalhostSecurityMiddleware:
                 )
                 return
 
-        # 3. Never expose raw host filesystem directory browser over remote access
+        # 3. Never expose raw host filesystem directory browser over public/edge remote access.
+        #    Allow read-only GET /api/fs/browse strictly for authenticated direct Tailscale
+        #    admin sessions (so headless homelab libraries/inboxes can be configured remotely).
         if is_remote and (path == "/api/fs" or path.startswith("/api/fs/")):
-            await _send_json_error(send, 403, "Local filesystem browsing is disabled over remote access")
-            return
+            allow_tailscale_browse = (
+                method == "GET"
+                and path == "/api/fs/browse"
+                and auth_method is not None
+                and not is_edge_proxy
+                and not self.read_only_mode
+                and is_tailscale_host(hostname)
+            )
+            if not allow_tailscale_browse:
+                await _send_json_error(
+                    send, 403, "Local filesystem browsing is disabled over remote access"
+                )
+                return
 
         # 4. Read-only standby replica guard (used on OCI standby when home PC is asleep)
         if (
