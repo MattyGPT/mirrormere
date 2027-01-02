@@ -10,6 +10,8 @@ data class MobileCapabilities(
     @SerialName("read_only") val readOnly: Boolean = false,
     @SerialName("upload_supported") val uploadSupported: Boolean = false,
     @SerialName("max_upload_bytes") val maxUploadBytes: Long = 524288000L,
+    @SerialName("max_chunked_upload_bytes") val maxChunkedUploadBytes: Long = 17179869184L,
+    @SerialName("chunk_size") val chunkSize: Int = 8388608,
     @SerialName("target_library_id") val targetLibraryId: Int? = null,
     @SerialName("target_library_name") val targetLibraryName: String? = null,
 )
@@ -82,6 +84,10 @@ data class AssetSummary(
     @SerialName("grid_url") val gridUrl: String? = null,
     @SerialName("duration_sec") val durationSec: Double? = null,
     @SerialName("burst_count") val burstCount: Int? = null,
+    @SerialName("edit_proxy_rev") val editProxyRev: Int = 0,
+    @SerialName("video_proxy_url") val videoProxyUrl: String? = null,
+    @SerialName("has_motion_photo") val hasMotionPhoto: Boolean = false,
+    @SerialName("motion_video_url") val motionVideoUrl: String? = null,
 )
 
 @Serializable
@@ -163,11 +169,17 @@ data class AssetDetail(
     val rating: Int = 0,
     val flag: String = "none",
     @SerialName("location_short") val locationShort: String? = null,
+    @SerialName("has_live_photo") val hasLivePhoto: Boolean = false,
+    @SerialName("has_raw_pair") val hasRawPair: Boolean = false,
     @SerialName("micro_url") val microUrl: String? = null,
     @SerialName("grid_url") val gridUrl: String? = null,
     @SerialName("loupe_url") val loupeUrl: String? = null,
     @SerialName("original_url") val originalUrl: String? = null,
     @SerialName("live_video_url") val liveVideoUrl: String? = null,
+    @SerialName("edit_proxy_rev") val editProxyRev: Int = 0,
+    @SerialName("video_proxy_url") val videoProxyUrl: String? = null,
+    @SerialName("has_motion_photo") val hasMotionPhoto: Boolean = false,
+    @SerialName("motion_video_url") val motionVideoUrl: String? = null,
     @SerialName("byte_size") val byteSize: Long? = null,
     val metadata: AssetMetadata? = null,
     val location: AssetLocation? = null,
@@ -181,6 +193,28 @@ data class AssetPatchRequest(
     val rating: Int? = null,
     val flag: String? = null,
     @SerialName("user_caption") val userCaption: String? = null,
+)
+
+@Serializable
+data class BatchAssetPatchRequest(
+    @SerialName("asset_ids") val assetIds: List<Long>,
+    val rating: Int? = null,
+    val flag: String? = null,
+)
+
+@Serializable
+data class BatchAssetPatchResponse(
+    @SerialName("updated_ids") val updatedIds: List<Long> = emptyList(),
+    @SerialName("updated_count") val updatedCount: Int = 0,
+    val rating: Int? = null,
+    val flag: String? = null,
+)
+
+@Serializable
+data class AssetIdsResponse(
+    @SerialName("asset_ids") val assetIds: List<Long> = emptyList(),
+    @SerialName("total_count") val totalCount: Int = 0,
+    val truncated: Boolean = false,
 )
 
 @Serializable
@@ -371,6 +405,8 @@ data class UntaggedGroupsResponse(
     @SerialName("total_untagged_assets") val totalUntaggedAssets: Int = 0,
     @SerialName("ignored_count") val ignoredCount: Int = 0,
     val groups: List<UntaggedGroup> = emptyList(),
+    @SerialName("has_more") val hasMore: Boolean = false,
+    @SerialName("next_offset") val nextOffset: Int? = null,
 )
 
 // --- Folders, Collections, Trips & On This Day ---
@@ -406,6 +442,53 @@ data class FolderAssetsResponse(
     val total: Int = 0,
     @SerialName("has_more") val hasMore: Boolean = false,
     @SerialName("next_offset") val nextOffset: Int? = null,
+)
+
+@Serializable
+data class FolderSearchHit(
+    @SerialName("library_id") val libraryId: Int,
+    @SerialName("library_name") val libraryName: String = "",
+    @SerialName("folder_path") val folderPath: String = "",
+    @SerialName("leaf_name") val leafName: String = "",
+    @SerialName("asset_count") val assetCount: Int = 0,
+    @SerialName("direct_count") val directCount: Int = 0,
+    @SerialName("cover_asset_id") val coverAssetId: Long? = null,
+    @SerialName("cover_url") val coverUrl: String? = null,
+    val score: Double = 0.0,
+    @SerialName("match_reason") val matchReason: String = "tokens",
+)
+
+@Serializable
+data class FolderSearchResponse(
+    val query: String = "",
+    val items: List<FolderSearchHit> = emptyList(),
+    val total: Int = 0,
+    @SerialName("used_semantic") val usedSemantic: Boolean = false,
+)
+
+@Serializable
+data class MoveAssetsRequest(
+    @SerialName("asset_ids") val assetIds: List<Long>,
+    @SerialName("target_library_id") val targetLibraryId: Int,
+    @SerialName("target_folder_path") val targetFolderPath: String = "",
+    @SerialName("create_folder") val createFolder: Boolean = true,
+    @SerialName("move_companions") val moveCompanions: Boolean = true,
+)
+
+@Serializable
+data class MoveAssetError(
+    @SerialName("asset_id") val assetId: Long,
+    val error: String = "",
+)
+
+@Serializable
+data class MoveAssetsResponse(
+    @SerialName("moved_count") val movedCount: Int = 0,
+    @SerialName("skipped_count") val skippedCount: Int = 0,
+    @SerialName("failed_count") val failedCount: Int = 0,
+    @SerialName("target_library_id") val targetLibraryId: Int = 0,
+    @SerialName("target_folder_path") val targetFolderPath: String = "",
+    val errors: List<MoveAssetError> = emptyList(),
 )
 
 @Serializable
@@ -484,6 +567,8 @@ data class InboxOverviewResponse(
     @SerialName("total_items") val totalItems: Int = 0,
     @SerialName("ignored_count") val ignoredCount: Int = 0,
     val groups: List<InboxEventGroup> = emptyList(),
+    @SerialName("has_more") val hasMore: Boolean = false,
+    @SerialName("next_offset") val nextOffset: Int? = null,
 )
 
 @Serializable
@@ -669,8 +754,59 @@ data class CheckHashesResponse(
 @Serializable
 data class MobileUploadResponse(
     val status: String = "uploaded",
+    @SerialName("session_id") val sessionId: String? = null,
+    @SerialName("library_id") val libraryId: Int? = null,
     val filename: String = "",
     @SerialName("rel_path") val relPath: String = "",
     @SerialName("byte_size") val byteSize: Long = 0,
     val sha256: String = "",
+    @SerialName("asset_id") val assetId: Long? = null,
+)
+
+@Serializable
+data class ChunkedUploadInitRequest(
+    val filename: String,
+    @SerialName("total_bytes") val totalBytes: Long,
+    val sha256: String? = null,
+    @SerialName("captured_at") val capturedAt: String? = null,
+    @SerialName("chunk_size") val chunkSize: Int? = null,
+)
+
+@Serializable
+data class ChunkedUploadInitResponse(
+    val status: String = "initialized",
+    @SerialName("session_id") val sessionId: String = "",
+    @SerialName("library_id") val libraryId: Int? = null,
+    val filename: String = "",
+    @SerialName("total_bytes") val totalBytes: Long = 0L,
+    @SerialName("received_bytes") val receivedBytes: Long = 0L,
+    @SerialName("chunk_size") val chunkSize: Int = 4 * 1024 * 1024,
+    @SerialName("upload_url") val uploadUrl: String? = null,
+    @SerialName("complete_url") val completeUrl: String? = null,
+    @SerialName("asset_id") val assetId: Long? = null,
+    @SerialName("rel_path") val relPath: String = "",
+    val sha256: String = "",
+)
+
+@Serializable
+data class ChunkedUploadStatusResponse(
+    val status: String = "uploading",
+    @SerialName("session_id") val sessionId: String = "",
+    val filename: String = "",
+    @SerialName("received_bytes") val receivedBytes: Long = 0L,
+    @SerialName("total_bytes") val totalBytes: Long = 0L,
+    @SerialName("remaining_bytes") val remainingBytes: Long = 0L,
+    val complete: Boolean = false,
+)
+
+@Serializable
+data class ChunkedUploadCompleteRequest(
+    val sha256: String? = null,
+    @SerialName("captured_at") val capturedAt: String? = null,
+)
+
+@Serializable
+data class ChunkedUploadAbortResponse(
+    val status: String = "aborted",
+    @SerialName("session_id") val sessionId: String = "",
 )

@@ -15,7 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CompareArrows
+import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -160,7 +160,7 @@ fun BeforeAfterSlider(
                         .border(2.dp, Color.White, CircleShape),
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.CompareArrows,
+                        imageVector = Icons.AutoMirrored.Filled.CompareArrows,
                         contentDescription = "Drag to compare",
                         tint = Color(0xFF11121A),
                         modifier = Modifier.size(20.dp),

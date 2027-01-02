@@ -152,6 +152,12 @@ class AppPrefs {
             prefs?.edit()?.putBoolean(KEY_BIOMETRIC_LOCK, value)?.apply()
         }
 
+    var inboxImmediateTrashEnabled: Boolean
+        get() = prefs?.getBoolean(KEY_INBOX_IMMEDIATE_TRASH, false) ?: false
+        set(value) {
+            prefs?.edit()?.putBoolean(KEY_INBOX_IMMEDIATE_TRASH, value)?.apply()
+        }
+
     var lastSyncSummary: String
         get() = prefs?.getString(KEY_LAST_SYNC_SUMMARY, "Never synced") ?: "Never synced"
         set(value) {
@@ -191,6 +197,7 @@ class AppPrefs {
         private const val KEY_SYNC_CHARGING_ONLY = "sync_charging_only"
         private const val KEY_SYNC_INCLUDE_VIDEOS = "sync_include_videos"
         private const val KEY_BIOMETRIC_LOCK = "biometric_lock"
+        private const val KEY_INBOX_IMMEDIATE_TRASH = "inbox_immediate_trash"
         private const val KEY_LAST_SYNC_SUMMARY = "last_sync_summary"
         private const val KEY_CAMERA_BACKUP_STATE = "camera_backup_state_v1"
 

@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MotionPhotosOn
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Icon
@@ -52,7 +53,11 @@ fun PhotoGridTile(
     selected: Boolean = false,
     onLongClick: (() -> Unit)? = null,
 ) {
-    val thumbUrl = ApiClientFactory.resolveMediaUrl(baseUrl, asset.gridUrl ?: asset.microUrl)
+    val thumbUrl = ApiClientFactory.resolveProxyUrl(
+        baseUrl = baseUrl,
+        relativeOrAbsolute = asset.gridUrl ?: asset.microUrl,
+        editProxyRev = asset.editProxyRev,
+    )
     val isRejected = asset.flag == "reject"
 
     Box(
@@ -132,6 +137,23 @@ fun PhotoGridTile(
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
+            }
+        } else if (asset.hasMotionPhoto || asset.hasLivePhoto) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(5.dp)
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.68f)),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.MotionPhotosOn,
+                    contentDescription = if (asset.hasMotionPhoto) "Motion Photo" else "Live Photo",
+                    tint = Color.White,
+                    modifier = Modifier.size(13.dp),
+                )
             }
         }
 

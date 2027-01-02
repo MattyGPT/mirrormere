@@ -1,5 +1,8 @@
 package app.mirrormere.android.ui.components
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,7 +50,12 @@ import app.mirrormere.android.data.api.ApiClientFactory
 import app.mirrormere.android.data.model.MapClusterOut
 import app.mirrormere.android.ui.theme.MirrormereColors
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan
 import kotlin.math.cos
 import kotlin.math.floor
@@ -57,6 +66,8 @@ import kotlin.math.sinh
 import kotlin.math.tan
 
 private const val TILE_SIZE_DP = 256f
+const val MAP_VIEWPORT_DEBOUNCE_MS = 300L
+const val MAP_CLUSTER_EXPAND_MAX_ZOOM = 14.0
 
 fun lonToTileX(lon: Double, zoom: Double): Double = ((lon + 180.0) / 360.0) * 2.0.pow(zoom)
 
@@ -82,10 +93,84 @@ data class MapViewport(
 )
 
 /**
+ * Pure-Kotlin debouncer that collapses rapid 60/120Hz map pan/zoom events into a single
+ * settled fetch after [debounceMs] AND immediately cancels any in-flight fetch coroutine
+ * when the user pans or zooms again.
+ */
+class MapViewportDebouncer(
+    private val scope: CoroutineScope,
+    private val debounceMs: Long = MAP_VIEWPORT_DEBOUNCE_MS,
+    private val onViewportSettled: suspend (MapViewport) -> Unit,
+) {
+    private var pendingJob: Job? = null
+    private var lastViewport: MapViewport? = null
+
+    fun submit(viewport: MapViewport) {
+        if (viewport == lastViewport && pendingJob?.isActive == true) return
+        lastViewport = viewport
+        pendingJob?.cancel()
+        pendingJob = scope.launch {
+            delay(debounceMs)
+            onViewportSettled(viewport)
+        }
+    }
+
+    fun cancel() {
+        pendingJob?.cancel()
+        pendingJob = null
+    }
+}
+
+sealed interface ClusterTapAction {
+    data class ZoomIntoCluster(
+        val targetLat: Double,
+        val targetLon: Double,
+        val targetZoom: Double,
+    ) : ClusterTapAction
+
+    data class OpenPhotos(val cluster: MapClusterOut) : ClusterTapAction
+}
+
+/**
+ * Pure-Kotlin decision policy for tapping a map pin/cluster:
+ * - Multi-photo cluster pins at zoom < 14 zoom smoothly into the cluster rather than
+ *   opening an unexpected grid over wide geographic regions.
+ * - Individual photo pins (or co-located pins already zoomed in >= 14) open the photo(s).
+ */
+object MapClusterBehavior {
+    fun decideTap(cluster: MapClusterOut, currentZoom: Double): ClusterTapAction {
+        val isMultiCluster = (cluster.isCluster || cluster.count > 1) && cluster.count > 1
+        if (isMultiCluster && currentZoom < MAP_CLUSTER_EXPAND_MAX_ZOOM) {
+            val spanTargetZoom = computeZoomForBbox(cluster.bbox, currentZoom)
+            return ClusterTapAction.ZoomIntoCluster(
+                targetLat = cluster.lat.coerceIn(-82.0, 82.0),
+                targetLon = cluster.lon.coerceIn(-180.0, 180.0),
+                targetZoom = spanTargetZoom,
+            )
+        }
+        return ClusterTapAction.OpenPhotos(cluster)
+    }
+
+    private fun computeZoomForBbox(bbox: List<Double>, currentZoom: Double): Double {
+        val defaultStep = (currentZoom + 2.5).coerceAtMost(15.0)
+        if (bbox.size != 4) return defaultStep
+        // Backend `map_ocr.py` returns bbox as [min_lat, max_lat, min_lon, max_lon]
+        val latSpan = abs(bbox[1] - bbox[0])
+        val lonSpan = abs(bbox[3] - bbox[2])
+        val maxSpan = maxOf(latSpan, lonSpan)
+        if (maxSpan <= 1e-5) {
+            return maxOf(defaultStep, 14.5).coerceAtMost(16.0)
+        }
+        val fitted = (ln(360.0 / (maxSpan * 2.2)) / ln(2.0)).coerceIn(currentZoom + 1.5, 16.0)
+        return maxOf(fitted, currentZoom + 1.8).coerceAtMost(16.0)
+    }
+}
+
+/**
  * Pure Jetpack Compose slippy Web Mercator tile map powered by Mirrormere's own
  * `/api/geo/tiles/{style}/{z}/{x}/{y}` proxy (zero API keys, uses Coil 3 disk cache).
- * Supports pan, pinch-to-zoom, map style switcher (Dark / Streets / Satellite),
- * clickable photo clusters, and tap-to-place GPS pin.
+ * Supports pan, pinch-to-zoom, 300ms viewport debouncing, smooth animated cluster zoom,
+ * map style switcher (Dark / Streets / Satellite), and tap-to-place GPS pin.
  */
 @Composable
 fun InteractiveTileMap(
@@ -100,10 +185,33 @@ fun InteractiveTileMap(
     onViewportChanged: ((MapViewport) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val scope = rememberCoroutineScope()
     var centerLat by remember(initialLat, initialLon) { mutableDoubleStateOf(initialLat) }
     var centerLon by remember(initialLat, initialLon) { mutableDoubleStateOf(initialLon) }
     var zoom by remember(initialZoom) { mutableDoubleStateOf(initialZoom.coerceIn(2.0, 17.0)) }
     var mapStyle by remember { mutableStateOf("dark") } // "dark" | "streets" | "satellite"
+    var cameraAnimJob by remember { mutableStateOf<Job?>(null) }
+
+    fun animateCameraTo(targetLat: Double, targetLon: Double, targetZoom: Double) {
+        cameraAnimJob?.cancel()
+        val startLat = centerLat
+        val startLon = centerLon
+        val startZoom = zoom
+        val clampedLat = targetLat.coerceIn(-82.0, 82.0)
+        val clampedZoom = targetZoom.coerceIn(2.0, 17.0)
+        cameraAnimJob = scope.launch {
+            val anim = Animatable(0f)
+            anim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+            ) {
+                val t = value.toDouble()
+                centerLat = startLat + (clampedLat - startLat) * t
+                centerLon = startLon + (targetLon - startLon) * t
+                zoom = startZoom + (clampedZoom - startZoom) * t
+            }
+        }
+    }
 
     val density = LocalDensity.current
     val tilePx = with(density) { TILE_SIZE_DP.dp.toPx() }
@@ -124,9 +232,10 @@ fun InteractiveTileMap(
         val centerTileX = lonToTileX(centerLon, zInt.toDouble())
         val centerTileY = latToTileY(centerLat, zInt.toDouble())
 
-        // Notify parent when viewport changes
+        // Debounce viewport notifications by 300ms so dragging/pinching never triggers a 120 req/s storm
         LaunchedEffect(centerLat, centerLon, zInt, widthPx, heightPx) {
             if (onViewportChanged != null && widthPx > 0f && heightPx > 0f) {
+                delay(MAP_VIEWPORT_DEBOUNCE_MS)
                 val halfCols = (widthPx / 2.0) / renderedTilePx
                 val halfRows = (heightPx / 2.0) / renderedTilePx
                 val minLon = tileXToLon(centerTileX - halfCols, zInt.toDouble()).coerceIn(-180.0, 180.0)
@@ -143,6 +252,7 @@ fun InteractiveTileMap(
                 .fillMaxSize()
                 .pointerInput(zInt, renderedTilePx) {
                     detectTransformGestures { _, pan, gestureZoom, _ ->
+                        cameraAnimJob?.cancel()
                         val nextZoom = (zoom + ln(gestureZoom.toDouble()) / ln(2.0)).coerceIn(2.0, 17.0)
                         val curX = lonToTileX(centerLon, zoom) - pan.x / tilePx
                         val curY = latToTileY(centerLat, zoom) - pan.y / tilePx
@@ -212,12 +322,18 @@ fun InteractiveTileMap(
                         modifier = Modifier
                             .offset { IntOffset(px - markerHalfPx, py - markerHalfPx) }
                             .clickable {
-                                if (cluster.count > 1 && zoom < 14.0) {
-                                    centerLat = cluster.lat
-                                    centerLon = cluster.lon
-                                    zoom = (zoom + 2.5).coerceAtMost(15.0)
+                                when (val action = MapClusterBehavior.decideTap(cluster, zoom)) {
+                                    is ClusterTapAction.ZoomIntoCluster -> {
+                                        animateCameraTo(
+                                            targetLat = action.targetLat,
+                                            targetLon = action.targetLon,
+                                            targetZoom = action.targetZoom,
+                                        )
+                                    }
+                                    is ClusterTapAction.OpenPhotos -> {
+                                        onClusterClick?.invoke(action.cluster)
+                                    }
                                 }
-                                onClusterClick?.invoke(cluster)
                             },
                     ) {
                         Box(
@@ -309,7 +425,7 @@ fun InteractiveTileMap(
                 .padding(8.dp),
         ) {
             IconButton(
-                onClick = { zoom = (zoom + 1.5).coerceAtMost(17.0) },
+                onClick = { animateCameraTo(centerLat, centerLon, (zoom + 1.5).coerceAtMost(17.0)) },
                 modifier = Modifier
                     .size(34.dp)
                     .clip(CircleShape)
@@ -318,7 +434,7 @@ fun InteractiveTileMap(
                 Icon(Icons.Filled.Add, "Zoom in", tint = Color.White, modifier = Modifier.size(18.dp))
             }
             IconButton(
-                onClick = { zoom = (zoom - 1.5).coerceAtLeast(2.0) },
+                onClick = { animateCameraTo(centerLat, centerLon, (zoom - 1.5).coerceAtLeast(2.0)) },
                 modifier = Modifier
                     .size(34.dp)
                     .clip(CircleShape)

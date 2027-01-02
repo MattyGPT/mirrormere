@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -32,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GridView
@@ -46,14 +46,11 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,18 +64,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.paging.LoadState
+import androidx.paging.compose.collectAsLazyPagingItems
+import androidx.paging.compose.itemKey
 import app.mirrormere.android.data.api.ApiClientFactory
 import app.mirrormere.android.data.api.MediaFileHelper
 import app.mirrormere.android.data.api.MirrormereApi
-import app.mirrormere.android.data.model.AddCollectionItemsRequest
-import app.mirrormere.android.data.model.AssetPatchRequest
 import app.mirrormere.android.data.model.AssetSummary
-import app.mirrormere.android.data.model.CollectionOut
-import app.mirrormere.android.data.model.DeleteAssetRequest
-import app.mirrormere.android.data.model.ShareLinkCreateRequest
-import app.mirrormere.android.data.model.TimelineBucket
 import app.mirrormere.android.ui.components.PhotoGridTile
 import app.mirrormere.android.ui.theme.MirrormereColors
+import app.mirrormere.android.ui.viewmodel.TimelineUiItem
+import app.mirrormere.android.ui.viewmodel.TimelineViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -93,32 +90,14 @@ enum class TimelineFilter(val label: String) {
     VIDEOS("Videos"),
 }
 
-private val MONTH_NAMES = listOf(
-    "January", "February", "March", "April", "May", "June",
-    "July", "August", "September", "October", "November", "December",
-)
-
-private fun monthHeaderFor(capturedAt: String?): String {
-    if (capturedAt.isNullOrBlank() || capturedAt.length < 7) return "Undated"
-    val year = capturedAt.substring(0, 4)
-    val m = capturedAt.substring(5, 7).toIntOrNull() ?: return year
-    val monthName = MONTH_NAMES.getOrNull(m - 1) ?: return year
-    return "$monthName $year"
-}
-
-private sealed class TimelineGridRow {
-    data class Header(val key: String, val label: String) : TimelineGridRow()
-    data class Photo(val asset: AssetSummary, val flatIndex: Int) : TimelineGridRow()
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TimelineScreen(
+    viewModel: TimelineViewModel,
     api: MirrormereApi,
     okHttpClient: OkHttpClient,
     baseUrl: String,
     readOnly: Boolean,
-    refreshTick: Int,
     onOpenLoupe: (List<AssetSummary>, Int) -> Unit,
     onOpenAsk: () -> Unit,
 ) {
@@ -126,108 +105,37 @@ fun TimelineScreen(
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
 
-    var filter by remember { mutableStateOf(TimelineFilter.ALL) }
-    var activeYear by remember { mutableStateOf<Int?>(null) }
-    var columns by remember { mutableIntStateOf(3) }
-    var items by remember { mutableStateOf<List<AssetSummary>>(emptyList()) }
-    var buckets by remember { mutableStateOf<List<TimelineBucket>>(emptyList()) }
-    var nextCursor by remember { mutableStateOf<String?>(null) }
-    var totalCount by remember { mutableIntStateOf(0) }
-    var loading by remember { mutableStateOf(true) }
-    var loadingMore by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    val filter by viewModel.filter.collectAsStateWithLifecycle()
+    val activeYear by viewModel.activeYear.collectAsStateWithLifecycle()
+    val columns by viewModel.columns.collectAsStateWithLifecycle()
+    val years by viewModel.years.collectAsStateWithLifecycle()
+    val totalCount by viewModel.totalCount.collectAsStateWithLifecycle()
+    val selectedIds by viewModel.selectedIds.collectAsStateWithLifecycle()
+    val manualCollections by viewModel.manualCollections.collectAsStateWithLifecycle()
+    val pagingItems = viewModel.pagedItems.collectAsLazyPagingItems()
 
-    // Long-press multi-select state
-    var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     val selectionMode = selectedIds.isNotEmpty()
     var showBulkGpsSheet by remember { mutableStateOf(false) }
     var showBulkRateDialog by remember { mutableStateOf(false) }
     var showBulkCollectionDialog by remember { mutableStateOf(false) }
-    var manualCollections by remember { mutableStateOf<List<CollectionOut>>(emptyList()) }
     var confirmBulkTrash by remember { mutableStateOf(false) }
 
     BackHandler(enabled = selectionMode) {
-        selectedIds = emptySet()
-    }
-
-    val years by remember(buckets) {
-        derivedStateOf {
-            buckets.map { it.year }.distinct().sortedDescending()
-        }
-    }
-
-    val rows by remember(items) {
-        derivedStateOf {
-            val out = ArrayList<TimelineGridRow>(items.size + 12)
-            var lastHeader: String? = null
-            items.forEachIndexed { idx, asset ->
-                val h = monthHeaderFor(asset.capturedAt)
-                if (h != lastHeader) {
-                    out.add(TimelineGridRow.Header("hdr:$h:$idx", h))
-                    lastHeader = h
-                }
-                out.add(TimelineGridRow.Photo(asset, idx))
-            }
-            out
-        }
-    }
-
-    suspend fun loadPage(cursor: String?) {
-        if (cursor == null) loading = true else loadingMore = true
-        error = null
-        try {
-            val res = api.listAssets(
-                cursor = cursor,
-                limit = 90,
-                flag = if (filter == TimelineFilter.PICKS) "pick" else null,
-                minRating = if (filter == TimelineFilter.FOUR_PLUS) 4 else null,
-                mediaType = if (filter == TimelineFilter.VIDEOS) "video" else null,
-                year = activeYear,
-            )
-            if (cursor == null) {
-                items = res.items
-            } else {
-                val seen = items.map { it.id }.toHashSet()
-                items = items + res.items.filter { it.id !in seen }
-            }
-            nextCursor = res.nextCursor
-            totalCount = res.totalCount
-        } catch (e: Exception) {
-            error = e.message ?: "Failed to load timeline"
-        } finally {
-            loading = false
-            loadingMore = false
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        try {
-            buckets = api.getTimelineBuckets().buckets
-        } catch (_: Exception) {
-        }
-    }
-
-    LaunchedEffect(filter, activeYear, refreshTick) {
-        loadPage(null)
-    }
-
-    val shouldLoadMore by remember {
-        derivedStateOf {
-            val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            rows.isNotEmpty() && lastVisible >= rows.size - 18 && nextCursor != null && !loadingMore && !loading
-        }
-    }
-
-    LaunchedEffect(shouldLoadMore) {
-        if (shouldLoadMore) loadPage(nextCursor)
+        viewModel.clearSelection()
     }
 
     fun toast(msg: String, longDuration: Boolean = false) {
         Toast.makeText(context, msg, if (longDuration) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
     }
 
+    fun snapshotLoadedPhotos(): List<AssetSummary> {
+        return pagingItems.itemSnapshotList.items
+            .filterIsInstance<TimelineUiItem.Photo>()
+            .map { it.asset }
+    }
+
     fun shareSelectedNatively() {
-        val chosen = items.filter { it.id in selectedIds }.take(10)
+        val chosen = snapshotLoadedPhotos().filter { it.id in selectedIds }.take(10)
         if (chosen.isEmpty()) return
         scope.launch {
             toast("Preparing ${chosen.size} items to share…")
@@ -248,7 +156,11 @@ fun TimelineScreen(
 
                         var sharedEntry: Pair<android.net.Uri, String>? = null
                         for (path in candidatePaths) {
-                            val url = ApiClientFactory.resolveMediaUrl(baseUrl, path) ?: continue
+                            val url = if (isVideo) {
+                                ApiClientFactory.resolveMediaUrl(baseUrl, path)
+                            } else {
+                                ApiClientFactory.resolveProxyUrl(baseUrl, path, asset.editProxyRev)
+                            } ?: continue
                             val req = Request.Builder().url(url).build()
                             val entry = okHttpClient.newCall(req).execute().use { resp ->
                                 if (!resp.isSuccessful) return@use null
@@ -301,7 +213,7 @@ fun TimelineScreen(
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
                     context.startActivity(Intent.createChooser(intent, "Share ${uris.size} items"))
-                    selectedIds = emptySet()
+                    viewModel.clearSelection()
                 } else {
                     toast("Could not download selected items for sharing", longDuration = true)
                 }
@@ -310,6 +222,10 @@ fun TimelineScreen(
             }
         }
     }
+
+    val refreshState = pagingItems.loadState.refresh
+    val appendState = pagingItems.loadState.append
+    val isOfflineWithCache = refreshState is LoadState.Error && pagingItems.itemCount > 0
 
     Column(
         modifier = Modifier
@@ -327,7 +243,7 @@ fun TimelineScreen(
                     .padding(horizontal = 8.dp, vertical = 6.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { selectedIds = emptySet() }) {
+                    IconButton(onClick = { viewModel.clearSelection() }) {
                         Icon(Icons.Filled.Close, "Cancel selection", tint = MirrormereColors.Fg)
                     }
                     Text(
@@ -347,37 +263,25 @@ fun TimelineScreen(
                         }
                         IconButton(
                             onClick = {
-                                scope.launch {
-                                    try {
-                                        manualCollections = api.getCollections("manual").items
-                                        showBulkCollectionDialog = true
-                                    } catch (e: Exception) {
-                                        toast("Failed to load collections: ${e.message}")
-                                    }
-                                }
+                                viewModel.loadManualCollections(
+                                    onLoaded = { showBulkCollectionDialog = true },
+                                    onError = { toast(it) },
+                                )
                             },
                         ) {
                             Icon(Icons.Filled.CollectionsBookmark, "Add to collection", tint = MirrormereColors.Fg)
                         }
                         IconButton(
                             onClick = {
-                                scope.launch {
-                                    try {
-                                        val link = api.createShareLink(
-                                            ShareLinkCreateRequest(
-                                                title = "Shared Album (${selectedIds.size} photos)",
-                                                assetIds = selectedIds.toList(),
-                                            )
-                                        )
-                                        val fullUrl = ApiClientFactory.resolveMediaUrl(baseUrl, link.shareUrl) ?: link.shareUrl
+                                viewModel.createShareLinkForSelected(
+                                    baseUrl = baseUrl,
+                                    onSuccess = { fullUrl, count ->
                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                         cm.setPrimaryClip(ClipData.newPlainText("Mirrormere Share Link", fullUrl))
-                                        toast("Share link for ${selectedIds.size} photos copied!")
-                                        selectedIds = emptySet()
-                                    } catch (e: Exception) {
-                                        toast("Share link failed: ${e.message}")
-                                    }
-                                }
+                                        toast("Share link for $count photos copied!")
+                                    },
+                                    onError = { toast(it) },
+                                )
                             },
                         ) {
                             Icon(Icons.Filled.Link, "Create album share link", tint = MirrormereColors.Fg)
@@ -419,12 +323,49 @@ fun TimelineScreen(
                     IconButton(onClick = onOpenAsk) {
                         Icon(Icons.Filled.AutoAwesome, "Ask Mirrormere AI", tint = MirrormereColors.Warning)
                     }
-                    IconButton(onClick = { columns = if (columns == 3) 4 else 3 }) {
+                    IconButton(onClick = { viewModel.toggleColumns() }) {
                         Icon(Icons.Filled.GridView, "Toggle grid density", tint = MirrormereColors.FgMuted)
                     }
-                    IconButton(onClick = { scope.launch { loadPage(null) } }) {
+                    IconButton(
+                        onClick = {
+                            viewModel.loadBuckets()
+                            pagingItems.refresh()
+                        },
+                    ) {
                         Icon(Icons.Filled.Refresh, "Refresh", tint = MirrormereColors.FgMuted)
                     }
+                }
+            }
+        }
+
+        // Offline Cache Banner (non-blocking — Room cached items remain browsable below!)
+        if (isOfflineWithCache) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MirrormereColors.Warning.copy(alpha = 0.14f))
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Filled.CloudOff, null, tint = MirrormereColors.Warning, modifier = Modifier.size(14.dp))
+                    Text(
+                        text = "Offline — browsing cached timeline",
+                        color = MirrormereColors.Warning,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                TextButton(
+                    onClick = { pagingItems.refresh() },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) {
+                    Text("Retry", color = MirrormereColors.Warning, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -439,7 +380,7 @@ fun TimelineScreen(
                 item {
                     FilterChip(
                         selected = true,
-                        onClick = { activeYear = null },
+                        onClick = { viewModel.setActiveYear(null) },
                         label = { Text("$activeYear ×", fontSize = 12.sp) },
                     )
                 }
@@ -448,18 +389,29 @@ fun TimelineScreen(
                 val f = TimelineFilter.entries[idx]
                 FilterChip(
                     selected = filter == f,
-                    onClick = { filter = f },
+                    onClick = { viewModel.setFilter(f) },
                     label = { Text(f.label, fontSize = 12.sp) },
                 )
             }
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (error != null && items.isEmpty()) {
-                Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                    Text(text = error!!, color = MirrormereColors.Danger, fontSize = 13.sp)
+            if (refreshState is LoadState.Error && pagingItems.itemCount == 0) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                ) {
+                    Text(
+                        text = ApiClientFactory.friendlyError(refreshState.error),
+                        color = MirrormereColors.Danger,
+                        fontSize = 13.sp,
+                    )
+                    OutlinedButton(onClick = { pagingItems.refresh() }) {
+                        Text("Retry")
+                    }
                 }
-            } else if (loading && items.isEmpty()) {
+            } else if (refreshState is LoadState.Loading && pagingItems.itemCount == 0) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = MirrormereColors.Accent)
                 }
@@ -478,24 +430,24 @@ fun TimelineScreen(
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     items(
-                        count = rows.size,
-                        key = { idx ->
-                            when (val r = rows[idx]) {
-                                is TimelineGridRow.Header -> r.key
-                                is TimelineGridRow.Photo -> r.asset.id
+                        count = pagingItems.itemCount,
+                        key = pagingItems.itemKey { item ->
+                            when (item) {
+                                is TimelineUiItem.Header -> item.key
+                                is TimelineUiItem.Photo -> item.asset.id
                             }
                         },
                         span = { idx ->
-                            when (rows[idx]) {
-                                is TimelineGridRow.Header -> GridItemSpan(columns)
-                                is TimelineGridRow.Photo -> GridItemSpan(1)
+                            when (pagingItems.peek(idx)) {
+                                is TimelineUiItem.Header -> GridItemSpan(columns)
+                                else -> GridItemSpan(1)
                             }
                         },
                     ) { idx ->
-                        when (val r = rows[idx]) {
-                            is TimelineGridRow.Header -> {
+                        when (val item = pagingItems[idx]) {
+                            is TimelineUiItem.Header -> {
                                 Text(
-                                    text = r.label,
+                                    text = item.label,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MirrormereColors.Fg,
@@ -504,40 +456,48 @@ fun TimelineScreen(
                                         .padding(horizontal = 6.dp, vertical = 8.dp),
                                 )
                             }
-                            is TimelineGridRow.Photo -> {
-                                val isSelected = r.asset.id in selectedIds
+                            is TimelineUiItem.Photo -> {
+                                val asset = item.asset
+                                val isSelected = asset.id in selectedIds
                                 PhotoGridTile(
-                                    asset = r.asset,
+                                    asset = asset,
                                     baseUrl = baseUrl,
                                     selectionMode = selectionMode,
                                     selected = isSelected,
                                     onClick = {
                                         if (selectionMode) {
-                                            selectedIds = if (isSelected) {
-                                                selectedIds - r.asset.id
-                                            } else {
-                                                selectedIds + r.asset.id
-                                            }
+                                            viewModel.toggleSelection(asset.id)
                                         } else {
-                                            onOpenLoupe(items, r.flatIndex)
+                                            val photos = snapshotLoadedPhotos()
+                                            val photoIdx = photos.indexOfFirst { it.id == asset.id }.coerceAtLeast(0)
+                                            onOpenLoupe(photos, photoIdx)
                                         }
                                     },
                                     onLongClick = {
-                                        selectedIds = if (isSelected) {
-                                            selectedIds - r.asset.id
-                                        } else {
-                                            selectedIds + r.asset.id
-                                        }
+                                        viewModel.toggleSelection(asset.id)
                                     },
                                 )
                             }
+                            null -> Unit
                         }
                     }
 
-                    if (loadingMore) {
+                    if (appendState is LoadState.Loading) {
                         item(span = { GridItemSpan(columns) }) {
                             Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                                CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = MirrormereColors.Accent)
+                                CircularProgressIndicator(
+                                    Modifier.size(22.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MirrormereColors.Accent,
+                                )
+                            }
+                        }
+                    } else if (appendState is LoadState.Error) {
+                        item(span = { GridItemSpan(columns) }) {
+                            Box(Modifier.fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) {
+                                TextButton(onClick = { pagingItems.retry() }) {
+                                    Text("Failed to load more — Tap to retry", color = MirrormereColors.Warning, fontSize = 12.sp)
+                                }
                             }
                         }
                     }
@@ -563,7 +523,7 @@ fun TimelineScreen(
                                 color = if (activeYear == null) MirrormereColors.Accent else MirrormereColors.FgMuted,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(4.dp))
-                                    .clickable { activeYear = null }
+                                    .clickable { viewModel.setActiveYear(null) }
                                     .padding(horizontal = 4.dp, vertical = 4.dp),
                             )
                         }
@@ -577,7 +537,7 @@ fun TimelineScreen(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(4.dp))
                                     .background(if (isAct) MirrormereColors.Accent else Color.Transparent)
-                                    .clickable { activeYear = if (isAct) null else yr }
+                                    .clickable { viewModel.setActiveYear(if (isAct) null else yr) }
                                     .padding(horizontal = 5.dp, vertical = 4.dp),
                             )
                         }
@@ -587,7 +547,7 @@ fun TimelineScreen(
         }
     }
 
-    // Bulk Star Rating Dialog
+    // Bulk Star Rating Dialog (powered by Phase 1 PATCH /api/assets/batch!)
     if (showBulkRateDialog) {
         AlertDialog(
             onDismissRequest = { showBulkRateDialog = false },
@@ -601,15 +561,7 @@ fun TimelineScreen(
                         TextButton(
                             onClick = {
                                 showBulkRateDialog = false
-                                val ids = selectedIds.toList()
-                                scope.launch {
-                                    ids.forEach { id ->
-                                        runCatching { api.patchAsset(id, AssetPatchRequest(rating = r)) }
-                                    }
-                                    selectedIds = emptySet()
-                                    toast(if (r == 0) "Cleared ratings" else "Rated ${ids.size} photos $r ★")
-                                    loadPage(null)
-                                }
+                                viewModel.bulkRateSelected(r) { msg -> toast(msg) }
                             },
                         ) {
                             Text(
@@ -645,16 +597,7 @@ fun TimelineScreen(
                                     .border(1.dp, MirrormereColors.Border, RoundedCornerShape(8.dp))
                                     .clickable {
                                         showBulkCollectionDialog = false
-                                        val ids = selectedIds.toList()
-                                        scope.launch {
-                                            try {
-                                                api.addCollectionItems(col.id, AddCollectionItemsRequest(ids))
-                                                selectedIds = emptySet()
-                                                toast("Added ${ids.size} photos to ${col.name}")
-                                            } catch (e: Exception) {
-                                                toast("Failed: ${e.message}")
-                                            }
-                                        }
+                                        viewModel.addSelectedToCollection(col) { msg -> toast(msg) }
                                     }
                                     .padding(12.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -681,43 +624,8 @@ fun TimelineScreen(
                 TextButton(
                     onClick = {
                         confirmBulkTrash = false
-                        val ids = selectedIds.toList()
-                        scope.launch {
-                            val succeededIds = mutableSetOf<Long>()
-                            var failedCount = 0
-                            var firstError: String? = null
-                            for (id in ids) {
-                                try {
-                                    api.deleteAsset(id, DeleteAssetRequest(confirm = true, mode = "trash"))
-                                    succeededIds.add(id)
-                                } catch (e: Exception) {
-                                    failedCount += 1
-                                    if (firstError == null) {
-                                        firstError = ApiClientFactory.friendlyError(e)
-                                    }
-                                }
-                            }
-                            selectedIds = selectedIds - succeededIds
-                            when {
-                                succeededIds.isEmpty() -> {
-                                    toast(
-                                        "Move to Trash failed: ${firstError ?: "Unknown error"}",
-                                        longDuration = true,
-                                    )
-                                }
-                                failedCount > 0 -> {
-                                    toast(
-                                        "Moved ${succeededIds.size} of ${ids.size} items to Trash ($failedCount failed: ${firstError ?: "error"})",
-                                        longDuration = true,
-                                    )
-                                }
-                                else -> {
-                                    toast("Moved ${succeededIds.size} of ${ids.size} items to Trash")
-                                }
-                            }
-                            if (succeededIds.isNotEmpty()) {
-                                loadPage(null)
-                            }
+                        viewModel.bulkTrashSelected { msg, _ ->
+                            toast(msg, longDuration = msg.contains("failed"))
                         }
                     },
                 ) { Text("Move to Trash", color = MirrormereColors.Danger) }
@@ -726,7 +634,7 @@ fun TimelineScreen(
         )
     }
 
-    // Bulk GPS Tag Dialog (full-screen so keyboard & map panning work smoothly)
+    // Bulk GPS Tag Dialog
     if (showBulkGpsSheet) {
         GpsTagDialog(
             assetIds = selectedIds.toList(),
@@ -735,9 +643,9 @@ fun TimelineScreen(
             onDismiss = { showBulkGpsSheet = false },
             onTagged = { label ->
                 toast("GPS tagged ${selectedIds.size} photos -> $label (EXIF queued)")
-                selectedIds = emptySet()
+                viewModel.clearSelection()
                 showBulkGpsSheet = false
-                scope.launch { loadPage(null) }
+                pagingItems.refresh()
             },
         )
     }

@@ -20,22 +20,27 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -44,17 +49,16 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,162 +70,73 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.paging.LoadState
+import androidx.paging.compose.LazyPagingItems
+import androidx.paging.compose.collectAsLazyPagingItems
+import androidx.paging.compose.itemKey
 import app.mirrormere.android.data.api.ApiClientFactory
 import app.mirrormere.android.data.api.MirrormereApi
 import app.mirrormere.android.data.model.AssetSummary
-import app.mirrormere.android.data.model.CollectionOut
-import app.mirrormere.android.data.model.FolderNode
-import app.mirrormere.android.data.model.GeoIgnoreRequest
-import app.mirrormere.android.data.model.GeoTagRequest
-import app.mirrormere.android.data.model.LibraryFolderRoot
-import app.mirrormere.android.data.model.MapClusterOut
-import app.mirrormere.android.data.model.OnThisDayYearGroup
-import app.mirrormere.android.data.model.PersonSummary
 import app.mirrormere.android.data.model.UntaggedGroup
+import app.mirrormere.android.ui.components.FolderPickerSheet
 import app.mirrormere.android.ui.components.InteractiveTileMap
-import app.mirrormere.android.ui.components.MapViewport
 import app.mirrormere.android.ui.components.PhotoGridTile
 import app.mirrormere.android.ui.theme.MirrormereColors
+import app.mirrormere.android.ui.viewmodel.ExploreTab
+import app.mirrormere.android.ui.viewmodel.ExploreViewModel
+import app.mirrormere.android.ui.viewmodel.FolderDrill
 import coil3.compose.AsyncImage
-import kotlinx.coroutines.launch
-
-private enum class ExploreTab(val label: String) {
-    PEOPLE("People"),
-    MAP("Map"),
-    NEEDS_GPS("Needs GPS"),
-    FOLDERS("Folders"),
-    COLLECTIONS("Albums"),
-    MEMORIES("On This Day"),
-}
-
-private data class FolderDrill(
-    val libraryId: Int,
-    val title: String,
-    val path: String,
-    val children: List<FolderNode>,
-)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExploreScreen(
+    viewModel: ExploreViewModel,
     api: MirrormereApi,
     baseUrl: String,
     readOnly: Boolean,
     onOpenLoupe: (List<AssetSummary>, Int) -> Unit,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var tab by rememberSaveable { mutableStateOf(ExploreTab.PEOPLE) }
+    val tab by viewModel.tab.collectAsStateWithLifecycle()
 
-    // Drill-down sub-states
-    var selectedPerson by remember { mutableStateOf<PersonSummary?>(null) }
-    var selectedCollection by remember { mutableStateOf<CollectionOut?>(null) }
-    var folderStack by remember { mutableStateOf<List<FolderDrill>>(emptyList()) }
-    var mapClusterPhotos by remember { mutableStateOf<Pair<String, List<AssetSummary>>?>(null) }
+    val selectedPerson by viewModel.selectedPerson.collectAsStateWithLifecycle()
+    val selectedCollection by viewModel.selectedCollection.collectAsStateWithLifecycle()
+    val folderStack by viewModel.folderStack.collectAsStateWithLifecycle()
+    val selectedFolderAssetIds by viewModel.selectedFolderAssetIds.collectAsStateWithLifecycle()
+    val mapClusterQuery by viewModel.mapClusterQuery.collectAsStateWithLifecycle()
 
-    // Data holders
-    var people by remember { mutableStateOf<List<PersonSummary>>(emptyList()) }
-    var drillAssets by remember { mutableStateOf<List<AssetSummary>>(emptyList()) }
-    var mapClusters by remember { mutableStateOf<List<MapClusterOut>>(emptyList()) }
-    var totalGeotagged by remember { mutableIntStateOf(0) }
-    var untaggedGroups by remember { mutableStateOf<List<UntaggedGroup>>(emptyList()) }
-    var totalUntagged by remember { mutableIntStateOf(0) }
+    val people by viewModel.people.collectAsStateWithLifecycle()
+    val mapClusters by viewModel.mapClusters.collectAsStateWithLifecycle()
+    val totalGeotagged by viewModel.totalGeotagged.collectAsStateWithLifecycle()
+    val untaggedGroups by viewModel.untaggedGroups.collectAsStateWithLifecycle()
+    val totalUntagged by viewModel.totalUntagged.collectAsStateWithLifecycle()
+    val untaggedHasMore by viewModel.untaggedHasMore.collectAsStateWithLifecycle()
+    val loadingMoreUntagged by viewModel.loadingMoreUntagged.collectAsStateWithLifecycle()
+    val folderRoots by viewModel.folderRoots.collectAsStateWithLifecycle()
+    val folderSearchQuery by viewModel.folderSearchQuery.collectAsStateWithLifecycle()
+    val folderSearchHits by viewModel.folderSearchHits.collectAsStateWithLifecycle()
+    val folderSearchUsedSemantic by viewModel.folderSearchUsedSemantic.collectAsStateWithLifecycle()
+    val searchingFolders by viewModel.searchingFolders.collectAsStateWithLifecycle()
+    val collections by viewModel.collections.collectAsStateWithLifecycle()
+    val memories by viewModel.memories.collectAsStateWithLifecycle()
+    val loading by viewModel.loading.collectAsStateWithLifecycle()
+    val error by viewModel.error.collectAsStateWithLifecycle()
+
+    val personPagingItems = viewModel.personPagedAssets.collectAsLazyPagingItems()
+    val collectionPagingItems = viewModel.collectionPagedAssets.collectAsLazyPagingItems()
+    val folderPagingItems = viewModel.folderPagedAssets.collectAsLazyPagingItems()
+    val mapPagingItems = viewModel.mapClusterPagedAssets.collectAsLazyPagingItems()
+
     var gpsSheetGroup by remember { mutableStateOf<UntaggedGroup?>(null) }
-    var folderRoots by remember { mutableStateOf<List<LibraryFolderRoot>>(emptyList()) }
-    var collections by remember { mutableStateOf<List<CollectionOut>>(emptyList()) }
-    var memories by remember { mutableStateOf<List<OnThisDayYearGroup>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var showMoveFolderSheet by remember { mutableStateOf(false) }
 
     val inDrillDown = selectedPerson != null || selectedCollection != null ||
-        folderStack.isNotEmpty() || mapClusterPhotos != null
+        folderStack.isNotEmpty() || mapClusterQuery != null
+    val folderSelectionMode = selectedFolderAssetIds.isNotEmpty()
 
-    BackHandler(enabled = inDrillDown) {
-        when {
-            mapClusterPhotos != null -> mapClusterPhotos = null
-            selectedPerson != null -> selectedPerson = null
-            selectedCollection != null -> selectedCollection = null
-            folderStack.isNotEmpty() -> folderStack = folderStack.dropLast(1)
-        }
-    }
-
-    LaunchedEffect(tab) {
-        error = null
-        loading = true
-        try {
-            when (tab) {
-                ExploreTab.PEOPLE -> people = api.getPeopleOverview().people
-                ExploreTab.MAP -> {
-                    val res = api.getMapClusters(20.0, 55.0, -130.0, -60.0, 4)
-                    mapClusters = res.clusters
-                    totalGeotagged = res.totalGeotagged
-                }
-                ExploreTab.NEEDS_GPS -> {
-                    val res = api.getUntaggedGroups(limit = 25, showIgnored = false)
-                    untaggedGroups = res.groups
-                    totalUntagged = res.totalUntaggedAssets
-                }
-                ExploreTab.FOLDERS -> folderRoots = api.getFolderTree().libraries
-                ExploreTab.COLLECTIONS -> collections = api.getCollections().items
-                ExploreTab.MEMORIES -> memories = api.getOnThisDay().groups
-            }
-        } catch (e: Exception) {
-            error = e.message ?: "Failed to load ${tab.label}"
-        } finally {
-            loading = false
-        }
-    }
-
-    LaunchedEffect(selectedPerson?.id) {
-        val p = selectedPerson ?: return@LaunchedEffect
-        loading = true
-        try {
-            drillAssets = api.getPersonAssets(p.id, limit = 120).items
-        } catch (_: Exception) {
-            drillAssets = emptyList()
-        } finally {
-            loading = false
-        }
-    }
-
-    LaunchedEffect(selectedCollection?.id) {
-        val c = selectedCollection ?: return@LaunchedEffect
-        loading = true
-        try {
-            drillAssets = api.getCollectionAssets(c.id, limit = 120).items
-        } catch (_: Exception) {
-            drillAssets = emptyList()
-        } finally {
-            loading = false
-        }
-    }
-
-    LaunchedEffect(folderStack.lastOrNull()?.path, folderStack.lastOrNull()?.libraryId) {
-        val top = folderStack.lastOrNull() ?: return@LaunchedEffect
-        loading = true
-        try {
-            drillAssets = api.getFolderAssets(
-                libraryId = top.libraryId,
-                folderPath = top.path,
-                includeSubfolders = false,
-                limit = 120,
-            ).items
-        } catch (_: Exception) {
-            drillAssets = emptyList()
-        } finally {
-            loading = false
-        }
-    }
-
-    fun fetchMapViewport(vp: MapViewport) {
-        scope.launch {
-            try {
-                val res = api.getMapClusters(vp.minLat, vp.maxLat, vp.minLon, vp.maxLon, vp.zoom)
-                mapClusters = res.clusters
-                totalGeotagged = res.totalGeotagged
-            } catch (_: Exception) {
-            }
-        }
+    BackHandler(enabled = inDrillDown || folderSelectionMode) {
+        viewModel.popDrillDown()
     }
 
     Column(
@@ -229,10 +144,45 @@ fun ExploreScreen(
             .fillMaxSize()
             .background(MirrormereColors.Bg),
     ) {
-        // Header or Drill-down Bar
-        if (inDrillDown) {
+        // Header: Folder Multi-Select Move Bar, Drill-Down Bar, or Explore Tab Strip
+        if (folderSelectionMode && folderStack.isNotEmpty()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MirrormereColors.Accent.copy(alpha = 0.2f))
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { viewModel.clearFolderAssetSelection() }) {
+                        Icon(Icons.Filled.Close, "Cancel selection", tint = MirrormereColors.Fg)
+                    }
+                    Text(
+                        text = "${selectedFolderAssetIds.size} selected",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MirrormereColors.Fg,
+                    )
+                }
+                if (!readOnly) {
+                    Button(
+                        onClick = { showMoveFolderSheet = true },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MirrormereColors.Accent,
+                            contentColor = Color(0xFF11121A),
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.DriveFileMove, null, Modifier.size(16.dp))
+                        Spacer(Modifier.size(5.dp))
+                        Text("Move to Folder", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    }
+                }
+            }
+        } else if (inDrillDown) {
             val title = when {
-                mapClusterPhotos != null -> mapClusterPhotos!!.first
+                mapClusterQuery != null -> mapClusterQuery!!.label
                 selectedPerson != null -> selectedPerson!!.name
                 selectedCollection != null -> selectedCollection!!.name
                 else -> folderStack.lastOrNull()?.title ?: "Folder"
@@ -244,26 +194,26 @@ fun ExploreScreen(
                     .background(MirrormereColors.BgElevated)
                     .padding(horizontal = 6.dp, vertical = 6.dp),
             ) {
-                IconButton(
-                    onClick = {
-                        when {
-                            mapClusterPhotos != null -> mapClusterPhotos = null
-                            selectedPerson != null -> selectedPerson = null
-                            selectedCollection != null -> selectedCollection = null
-                            folderStack.isNotEmpty() -> folderStack = folderStack.dropLast(1)
-                        }
-                    },
-                ) {
+                IconButton(onClick = { viewModel.popDrillDown() }) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MirrormereColors.Fg)
                 }
-                Text(
-                    text = title,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MirrormereColors.Fg,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MirrormereColors.Fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (folderStack.isNotEmpty() && !readOnly) {
+                        Text(
+                            text = "Long-press photos to Move to Folder",
+                            fontSize = 11.sp,
+                            color = MirrormereColors.FgMuted,
+                        )
+                    }
+                }
             }
         } else {
             LazyRow(
@@ -284,7 +234,7 @@ fun ExploreScreen(
                     }
                     FilterChip(
                         selected = tab == item,
-                        onClick = { tab = item },
+                        onClick = { viewModel.selectTab(item) },
                         label = {
                             val txt = if (item == ExploreTab.NEEDS_GPS && totalUntagged > 0) {
                                 "Needs GPS (%,d)".format(totalUntagged)
@@ -300,37 +250,24 @@ fun ExploreScreen(
         }
 
         // Content Body
-        if (mapClusterPhotos != null) {
-            val photos = mapClusterPhotos!!.second
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
-                contentPadding = PaddingValues(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                itemsIndexed(photos, key = { _, a -> a.id }) { idx, asset ->
-                    PhotoGridTile(asset, baseUrl, onClick = { onOpenLoupe(photos, idx) })
-                }
-            }
-        } else if (selectedPerson != null || selectedCollection != null) {
-            if (loading) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = MirrormereColors.Accent)
-                }
-            } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    contentPadding = PaddingValues(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    itemsIndexed(drillAssets, key = { _, a -> a.id }) { idx, asset ->
-                        PhotoGridTile(asset, baseUrl, onClick = { onOpenLoupe(drillAssets, idx) })
-                    }
-                }
-            }
+        if (mapClusterQuery != null) {
+            PagedAssetGrid(
+                pagingItems = mapPagingItems,
+                baseUrl = baseUrl,
+                onOpenLoupe = onOpenLoupe,
+            )
+        } else if (selectedPerson != null) {
+            PagedAssetGrid(
+                pagingItems = personPagingItems,
+                baseUrl = baseUrl,
+                onOpenLoupe = onOpenLoupe,
+            )
+        } else if (selectedCollection != null) {
+            PagedAssetGrid(
+                pagingItems = collectionPagingItems,
+                baseUrl = baseUrl,
+                onOpenLoupe = onOpenLoupe,
+            )
         } else if (folderStack.isNotEmpty()) {
             val currentFolder = folderStack.last()
             Column(Modifier.fillMaxSize()) {
@@ -348,11 +285,13 @@ fun ExploreScreen(
                                     .background(MirrormereColors.BgElevated)
                                     .border(1.dp, MirrormereColors.Border, RoundedCornerShape(8.dp))
                                     .clickable {
-                                        folderStack = folderStack + FolderDrill(
-                                            currentFolder.libraryId,
-                                            child.name,
-                                            child.path,
-                                            child.children,
+                                        viewModel.pushFolder(
+                                            FolderDrill(
+                                                currentFolder.libraryId,
+                                                child.name,
+                                                child.path,
+                                                child.children,
+                                            ),
                                         )
                                     }
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
@@ -363,23 +302,15 @@ fun ExploreScreen(
                         }
                     }
                 }
-                if (loading) {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = MirrormereColors.Accent)
-                    }
-                } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Fixed(3),
-                        contentPadding = PaddingValues(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        itemsIndexed(drillAssets, key = { _, a -> a.id }) { idx, asset ->
-                            PhotoGridTile(asset, baseUrl, onClick = { onOpenLoupe(drillAssets, idx) })
-                        }
-                    }
-                }
+                PagedAssetGrid(
+                    pagingItems = folderPagingItems,
+                    baseUrl = baseUrl,
+                    selectionMode = folderSelectionMode,
+                    selectedIds = selectedFolderAssetIds,
+                    onToggleSelect = if (!readOnly) { id -> viewModel.toggleFolderAssetSelection(id) } else null,
+                    onOpenLoupe = onOpenLoupe,
+                    modifier = Modifier.weight(1f),
+                )
             }
         } else if (tab == ExploreTab.MAP) {
             Box(Modifier.fillMaxSize()) {
@@ -389,27 +320,18 @@ fun ExploreScreen(
                     initialLon = -79.9959,
                     initialZoom = 5.0,
                     clusters = mapClusters,
-                    onViewportChanged = { fetchMapViewport(it) },
+                    onViewportChanged = { viewModel.onMapViewportChanged(it) },
                     onClusterClick = { cluster ->
-                        if (cluster.bbox.size == 4) {
-                            scope.launch {
-                                try {
-                                    // bbox is [min_lon, min_lat, max_lon, max_lat]
-                                    val bboxParam = cluster.bbox.joinToString(",")
-                                    val res = api.search(bbox = bboxParam, limit = 90)
-                                    if (res.items.isNotEmpty()) {
-                                        mapClusterPhotos = (cluster.placeLabel ?: "${cluster.count} Photos Here") to res.items
-                                    }
-                                } catch (_: Exception) {
-                                }
-                            }
-                        }
+                        viewModel.openMapPin(
+                            cluster = cluster,
+                            onOpenSingleAsset = { single -> onOpenLoupe(listOf(single), 0) },
+                        )
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
                 if (totalGeotagged > 0) {
                     Text(
-                        text = "%,d geotagged photos · tap a cluster to open".format(totalGeotagged),
+                        text = "%,d geotagged photos · tap a cluster to zoom in".format(totalGeotagged),
                         fontSize = 11.sp,
                         color = Color.White,
                         modifier = Modifier
@@ -444,7 +366,7 @@ fun ExploreScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { selectedPerson = person },
+                                    .clickable { viewModel.selectPerson(person) },
                             ) {
                                 val avatarUrl = ApiClientFactory.resolveMediaUrl(baseUrl, person.coverCropUrl)
                                 Box(
@@ -473,7 +395,22 @@ fun ExploreScreen(
                 }
 
                 ExploreTab.NEEDS_GPS -> {
+                    val untaggedListState = rememberLazyListState()
+                    val shouldLoadMoreUntagged by remember(untaggedGroups.size, untaggedHasMore, loadingMoreUntagged) {
+                        derivedStateOf {
+                            val lastVisible = untaggedListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                            untaggedGroups.isNotEmpty() &&
+                                lastVisible >= untaggedGroups.size - 6 &&
+                                untaggedHasMore &&
+                                !loadingMoreUntagged
+                        }
+                    }
+                    LaunchedEffect(shouldLoadMoreUntagged) {
+                        if (shouldLoadMoreUntagged) viewModel.loadMoreUntaggedGroups()
+                    }
+
                     LazyColumn(
+                        state = untaggedListState,
                         contentPadding = PaddingValues(12.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize(),
@@ -531,23 +468,13 @@ fun ExploreScreen(
                                             Spacer(Modifier.height(6.dp))
                                             Button(
                                                 onClick = {
-                                                    scope.launch {
-                                                        try {
-                                                            api.tagAssetsGeo(
-                                                                GeoTagRequest(
-                                                                    assetIds = group.assetIds,
-                                                                    lat = rec.lat,
-                                                                    lon = rec.lon,
-                                                                    placeName = rec.placeName,
-                                                                    writeExif = true,
-                                                                    background = true,
-                                                                )
-                                                            )
-                                                            untaggedGroups = untaggedGroups.filterNot { it.groupKey == group.groupKey }
-                                                            Toast.makeText(context, "Tagged ${group.photoCount} photos (EXIF queued)", Toast.LENGTH_SHORT).show()
-                                                        } catch (e: Exception) {
-                                                            Toast.makeText(context, "Failed: ${e.message}", Toast.LENGTH_SHORT).show()
-                                                        }
+                                                    viewModel.acceptGeoRecommendation(
+                                                        group = group,
+                                                        lat = rec.lat,
+                                                        lon = rec.lon,
+                                                        placeName = rec.placeName,
+                                                    ) { msg ->
+                                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                                     }
                                                 },
                                                 colors = ButtonDefaults.buttonColors(containerColor = MirrormereColors.Success, contentColor = Color(0xFF11121A)),
@@ -570,14 +497,8 @@ fun ExploreScreen(
                                         }
                                         OutlinedButton(
                                             onClick = {
-                                                scope.launch {
-                                                    try {
-                                                        api.ignoreUntagged(GeoIgnoreRequest(group.assetIds))
-                                                        untaggedGroups = untaggedGroups.filterNot { it.groupKey == group.groupKey }
-                                                        Toast.makeText(context, "Ignored group", Toast.LENGTH_SHORT).show()
-                                                    } catch (e: Exception) {
-                                                        Toast.makeText(context, "Ignore failed: ${e.message}", Toast.LENGTH_SHORT).show()
-                                                    }
+                                                viewModel.ignoreUntaggedGroup(group) { msg ->
+                                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                                 }
                                             },
                                         ) {
@@ -589,46 +510,155 @@ fun ExploreScreen(
                                 }
                             }
                         }
+
+                        if (loadingMoreUntagged) {
+                            item(key = "__loading_more_untagged__") {
+                                Box(Modifier.fillMaxWidth().padding(14.dp), contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = MirrormereColors.Accent)
+                                }
+                            }
+                        }
                     }
                 }
 
                 ExploreTab.FOLDERS -> {
-                    LazyColumn(
-                        contentPadding = PaddingValues(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        folderRoots.forEach { lib ->
-                            item(key = "lib:${lib.libraryId}") {
-                                Text(
-                                    text = "${lib.libraryName} (%,d)".format(lib.totalCount),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MirrormereColors.Accent,
-                                    modifier = Modifier.padding(vertical = 4.dp),
-                                )
-                            }
-                            items(lib.children, key = { "${lib.libraryId}:${it.path}" }) { folder ->
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(MirrormereColors.BgElevated)
-                                        .border(1.dp, MirrormereColors.Border, RoundedCornerShape(10.dp))
-                                        .clickable {
-                                            folderStack = listOf(
-                                                FolderDrill(lib.libraryId, folder.name, folder.path, folder.children)
-                                            )
-                                        }
-                                        .padding(12.dp),
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        Icon(Icons.Filled.Folder, null, tint = MirrormereColors.Accent)
-                                        Text(folder.name, color = MirrormereColors.Fg, fontWeight = FontWeight.Medium)
+                    Column(Modifier.fillMaxSize()) {
+                        // Semantic + Fuzzy Folder Search Bar (`GET /api/folders/search?q=...`)
+                        OutlinedTextField(
+                            value = folderSearchQuery,
+                            onValueChange = { viewModel.updateFolderSearchQuery(it) },
+                            singleLine = true,
+                            leadingIcon = { Icon(Icons.Filled.Search, null, tint = MirrormereColors.FgMuted) },
+                            trailingIcon = {
+                                if (searchingFolders) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MirrormereColors.Accent,
+                                    )
+                                } else if (folderSearchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { viewModel.updateFolderSearchQuery("") }) {
+                                        Icon(Icons.Filled.Close, "Clear search", tint = MirrormereColors.FgMuted)
                                     }
-                                    Text("%,d".format(folder.totalCount), color = MirrormereColors.FgMuted, fontSize = 12.sp)
+                                }
+                            },
+                            placeholder = { Text("Search folders (fuzzy & AI semantic…)", fontSize = 13.sp) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+
+                        if (folderSearchQuery.isNotBlank()) {
+                            LazyColumn(
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                if (folderSearchUsedSemantic) {
+                                    item(key = "__folder_semantic_hint__") {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            modifier = Modifier.padding(bottom = 2.dp),
+                                        ) {
+                                            Icon(Icons.Filled.AutoAwesome, null, tint = MirrormereColors.Accent, modifier = Modifier.size(13.dp))
+                                            Text("Fuzzy + AI semantic folder matches", color = MirrormereColors.Accent, fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                                if (folderSearchHits.isEmpty() && !searchingFolders) {
+                                    item(key = "__folder_search_empty__") {
+                                        Text(
+                                            text = "No folders matched \"${folderSearchQuery.trim()}\".",
+                                            color = MirrormereColors.FgMuted,
+                                            fontSize = 13.sp,
+                                            modifier = Modifier.padding(16.dp),
+                                        )
+                                    }
+                                }
+                                items(folderSearchHits, key = { "${it.libraryId}:${it.folderPath}" }) { hit ->
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MirrormereColors.BgElevated)
+                                            .border(1.dp, MirrormereColors.Border, RoundedCornerShape(10.dp))
+                                            .clickable { viewModel.openFolderFromSearchHit(hit) }
+                                            .padding(12.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Icon(Icons.Filled.Folder, null, tint = MirrormereColors.Accent)
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = hit.folderPath.ifBlank { hit.libraryName },
+                                                    color = MirrormereColors.Fg,
+                                                    fontWeight = FontWeight.Medium,
+                                                    fontSize = 13.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    if (hit.libraryName.isNotBlank()) {
+                                                        Text(hit.libraryName, color = MirrormereColors.FgMuted, fontSize = 11.sp)
+                                                    }
+                                                    Text(
+                                                        text = if (hit.matchReason == "semantic") "AI semantic" else hit.matchReason,
+                                                        color = if (hit.matchReason == "semantic") MirrormereColors.Accent else MirrormereColors.Success,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text("%,d".format(hit.assetCount), color = MirrormereColors.FgMuted, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        } else {
+                            LazyColumn(
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                folderRoots.forEach { lib ->
+                                    item(key = "lib:${lib.libraryId}") {
+                                        Text(
+                                            text = "${lib.libraryName} (%,d)".format(lib.totalCount),
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MirrormereColors.Accent,
+                                            modifier = Modifier.padding(vertical = 4.dp),
+                                        )
+                                    }
+                                    items(lib.children, key = { "${lib.libraryId}:${it.path}" }) { folder ->
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(MirrormereColors.BgElevated)
+                                                .border(1.dp, MirrormereColors.Border, RoundedCornerShape(10.dp))
+                                                .clickable {
+                                                    viewModel.pushFolder(
+                                                        FolderDrill(lib.libraryId, folder.name, folder.path, folder.children),
+                                                    )
+                                                }
+                                                .padding(12.dp),
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                Icon(Icons.Filled.Folder, null, tint = MirrormereColors.Accent)
+                                                Text(folder.name, color = MirrormereColors.Fg, fontWeight = FontWeight.Medium)
+                                            }
+                                            Text("%,d".format(folder.totalCount), color = MirrormereColors.FgMuted, fontSize = 12.sp)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -650,7 +680,7 @@ fun ExploreScreen(
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(MirrormereColors.BgElevated)
                                     .border(1.dp, MirrormereColors.Border, RoundedCornerShape(12.dp))
-                                    .clickable { selectedCollection = col },
+                                    .clickable { viewModel.selectCollection(col) },
                             ) {
                                 val cover = ApiClientFactory.resolveMediaUrl(baseUrl, col.coverUrls.firstOrNull())
                                 Box(
@@ -712,6 +742,43 @@ fun ExploreScreen(
         }
     }
 
+    // Move Selected Folder Items Sheet (`POST /api/folders/move-assets`)
+    val activeFolder = folderStack.lastOrNull()
+    if (showMoveFolderSheet && activeFolder != null && selectedFolderAssetIds.isNotEmpty()) {
+        val cachedRoot = folderRoots.firstOrNull { it.libraryId == activeFolder.libraryId }
+        FolderPickerSheet(
+            api = api,
+            targetLibraryId = activeFolder.libraryId,
+            itemCount = selectedFolderAssetIds.size,
+            cachedRoot = cachedRoot,
+            title = "Move to Folder",
+            actionVerb = "Move",
+            showNormalizeToggle = false,
+            onDismiss = { showMoveFolderSheet = false },
+            onConfirm = { targetLibId, targetFolder, _ ->
+                showMoveFolderSheet = false
+                viewModel.moveSelectedFolderAssets(
+                    targetLibraryId = targetLibId,
+                    targetFolderPath = targetFolder,
+                ) { result ->
+                    result.onSuccess { res ->
+                        val msg = buildString {
+                            append("Moved ${res.movedCount} ${if (res.movedCount == 1) "item" else "items"} -> $targetFolder")
+                            if (res.failedCount > 0) append(" (${res.failedCount} failed)")
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            "Move failed: ${ApiClientFactory.friendlyError(err)}",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+            },
+        )
+    }
+
     gpsSheetGroup?.let { group ->
         GpsTagDialog(
             assetIds = group.assetIds,
@@ -719,10 +786,94 @@ fun ExploreScreen(
             baseUrl = baseUrl,
             onDismiss = { gpsSheetGroup = null },
             onTagged = { label ->
-                untaggedGroups = untaggedGroups.filterNot { it.groupKey == group.groupKey }
+                viewModel.markUntaggedGroupTagged(group)
                 gpsSheetGroup = null
                 Toast.makeText(context, "Tagged ${group.photoCount} photos -> $label", Toast.LENGTH_SHORT).show()
             },
         )
+    }
+}
+
+@Composable
+private fun PagedAssetGrid(
+    pagingItems: LazyPagingItems<AssetSummary>,
+    baseUrl: String,
+    onOpenLoupe: (List<AssetSummary>, Int) -> Unit,
+    modifier: Modifier = Modifier,
+    selectionMode: Boolean = false,
+    selectedIds: Set<Long> = emptySet(),
+    onToggleSelect: ((Long) -> Unit)? = null,
+) {
+    val refreshState = pagingItems.loadState.refresh
+    val appendState = pagingItems.loadState.append
+
+    if (refreshState is LoadState.Loading && pagingItems.itemCount == 0) {
+        Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = MirrormereColors.Accent)
+        }
+    } else if (refreshState is LoadState.Error && pagingItems.itemCount == 0) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = modifier.fillMaxSize().padding(24.dp),
+        ) {
+            Text(ApiClientFactory.friendlyError(refreshState.error), color = MirrormereColors.Danger, fontSize = 13.sp)
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(onClick = { pagingItems.retry() }) {
+                Text("Retry")
+            }
+        }
+    } else {
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(3),
+            contentPadding = PaddingValues(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = modifier.fillMaxSize(),
+        ) {
+            items(
+                count = pagingItems.itemCount,
+                key = pagingItems.itemKey { it.id },
+            ) { idx ->
+                val asset = pagingItems[idx] ?: return@items
+                val isSelected = asset.id in selectedIds
+                PhotoGridTile(
+                    asset = asset,
+                    baseUrl = baseUrl,
+                    selectionMode = selectionMode,
+                    selected = isSelected,
+                    onClick = {
+                        if (selectionMode && onToggleSelect != null) {
+                            onToggleSelect(asset.id)
+                        } else {
+                            val loaded = pagingItems.itemSnapshotList.items
+                            val safeIdx = loaded.indexOfFirst { it.id == asset.id }.coerceAtLeast(0)
+                            onOpenLoupe(loaded, safeIdx)
+                        }
+                    },
+                    onLongClick = onToggleSelect?.let { toggle -> { toggle(asset.id) } },
+                )
+            }
+
+            if (appendState is LoadState.Loading) {
+                item(span = { GridItemSpan(3) }) {
+                    Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(
+                            Modifier.size(22.dp),
+                            strokeWidth = 2.dp,
+                            color = MirrormereColors.Accent,
+                        )
+                    }
+                }
+            } else if (appendState is LoadState.Error) {
+                item(span = { GridItemSpan(3) }) {
+                    Box(Modifier.fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) {
+                        TextButton(onClick = { pagingItems.retry() }) {
+                            Text("Failed to load more — Tap to retry", color = MirrormereColors.Warning, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
