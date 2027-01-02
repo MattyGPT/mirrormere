@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
 import sqlite3
+import stat
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+from mirrormere.config import load_bootstrap_config
 from mirrormere.secrets import mask_secret_hint
+
+logger = logging.getLogger(__name__)
+
+_SHARE_COOKIE_SECRET_FILENAME = ".share_cookie_secret"
+_EPHEMERAL_COOKIE_SECRET: bytes = secrets.token_bytes(32)
 
 PBKDF2_ITERATIONS = 200_000
 PBKDF2_SALT_BYTES = 16
@@ -156,14 +166,116 @@ def verify_share_password(password: str, stored_hash: str | None) -> bool:
     return hmac.compare_digest(derived, expected)
 
 
-def make_unlock_cookie_value(token: str, password_hash: str) -> str:
-    """Derive a scoped HMAC token for the HttpOnly unlock cookie (never stores plaintext password)."""
-    digest = hmac.new(
-        password_hash.encode("utf-8"),
-        f"mm-share-unlock:{token}".encode(),
-        hashlib.sha256,
-    ).hexdigest()
-    return digest
+def _derive_cookie_hmac_key(raw_secret: bytes, *, domain: bytes) -> bytes:
+    return hashlib.sha256(domain + raw_secret).digest()
+
+
+def get_share_cookie_secret(
+    *,
+    data_dir: Path | None = None,
+    read_only: bool = False,
+) -> bytes:
+    """Resolve a dedicated server-side HMAC key for public share unlock cookies.
+
+    Precedence:
+      1. ``MIRRORMERE_SHARE_COOKIE_SECRET`` env var (recommended for Homelab <-> OCI failover)
+      2. ``MIRRORMERE_TOTP_KEY`` env var (domain-separated derivation)
+      3. Persistent 0600 ``DATA_DIR/.share_cookie_secret`` file
+      4. Process-ephemeral random 256-bit fallback (when read-only with no configured secret)
+
+    Never derives the HMAC key from ``password_hash``.
+    """
+    env_share = os.environ.get("MIRRORMERE_SHARE_COOKIE_SECRET", "").strip()
+    if env_share:
+        return _derive_cookie_hmac_key(
+            env_share.encode("utf-8"),
+            domain=b"mm-share-cookie-key:v2:env:",
+        )
+
+    env_totp = os.environ.get("MIRRORMERE_TOTP_KEY", "").strip()
+    if env_totp:
+        return _derive_cookie_hmac_key(
+            env_totp.encode("utf-8"),
+            domain=b"mm-share-cookie-key:v2:totp:",
+        )
+
+    resolved_data_dir = (
+        Path(data_dir).expanduser() if data_dir is not None else load_bootstrap_config().data_dir
+    )
+    secret_path = resolved_data_dir / _SHARE_COOKIE_SECRET_FILENAME
+
+    try:
+        if secret_path.is_file():
+            existing = secret_path.read_text(encoding="utf-8").strip()
+            if existing:
+                return _derive_cookie_hmac_key(
+                    existing.encode("utf-8"),
+                    domain=b"mm-share-cookie-key:v2:file:",
+                )
+    except OSError:
+        pass
+
+    if not read_only:
+        try:
+            secret_path.parent.mkdir(parents=True, exist_ok=True)
+            generated = secrets.token_hex(32)
+            try:
+                fd = os.open(
+                    secret_path,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    stat.S_IRUSR | stat.S_IWUSR,
+                )
+                fd_owned = True
+                try:
+                    os.chmod(secret_path, stat.S_IRUSR | stat.S_IWUSR)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fd_owned = False
+                        fh.write(generated + "\n")
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                except Exception:
+                    if fd_owned:
+                        with contextlib.suppress(OSError):
+                            os.close(fd)
+                    raise
+                return _derive_cookie_hmac_key(
+                    generated.encode("utf-8"),
+                    domain=b"mm-share-cookie-key:v2:file:",
+                )
+            except FileExistsError:
+                existing = secret_path.read_text(encoding="utf-8").strip()
+                if existing:
+                    return _derive_cookie_hmac_key(
+                        existing.encode("utf-8"),
+                        domain=b"mm-share-cookie-key:v2:file:",
+                    )
+        except OSError as exc:
+            logger.warning("Unable to persist share cookie secret under %s: %s", secret_path, exc)
+
+    return _derive_cookie_hmac_key(
+        _EPHEMERAL_COOKIE_SECRET,
+        domain=b"mm-share-cookie-key:v2:ephemeral:",
+    )
+
+
+def make_unlock_cookie_value(
+    token: str,
+    password_hash: str,
+    *,
+    secret: str | bytes | None = None,
+    data_dir: Path | None = None,
+    read_only: bool = False,
+) -> str:
+    """Derive a scoped HMAC token using a server-side secret (knowing password_hash cannot forge it)."""
+    if secret is not None:
+        raw_secret = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+        key = _derive_cookie_hmac_key(raw_secret, domain=b"mm-share-cookie-key:v2:explicit:")
+    else:
+        key = get_share_cookie_secret(data_dir=data_dir, read_only=read_only)
+
+    pw_digest = hashlib.sha256(password_hash.encode("utf-8")).hexdigest()
+    msg = f"mm-share-unlock:v2:{token}:{pw_digest}".encode()
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
 def verify_unlock_cookie_value(
@@ -171,11 +283,20 @@ def verify_unlock_cookie_value(
     *,
     token: str,
     password_hash: str | None,
+    secret: str | bytes | None = None,
+    data_dir: Path | None = None,
+    read_only: bool = False,
 ) -> bool:
     """Validate an unlock cookie value in constant time."""
     if not cookie_value or not password_hash:
         return False
-    expected = make_unlock_cookie_value(token, password_hash)
+    expected = make_unlock_cookie_value(
+        token,
+        password_hash,
+        secret=secret,
+        data_dir=data_dir,
+        read_only=read_only,
+    )
     return hmac.compare_digest(cookie_value.strip(), expected)
 
 
@@ -267,6 +388,14 @@ def _hydrate_shared_link_row(
     edge_synced_at = _row_get(row, "edge_synced_at")
     edge_error = _row_get(row, "edge_error")
     bundle_version = _row_get(row, "bundle_version")
+    edge_error_str = str(edge_error) if edge_error is not None else None
+    edge_sync_status = (
+        "pending_revoke"
+        if effective_status == "revoked"
+        and edge_error_str is not None
+        and edge_error_str.startswith("pending_revoke:")
+        else edge_status
+    )
 
     return {
         "id": link_id,
@@ -289,8 +418,9 @@ def _hydrate_shared_link_row(
         "view_count": int(row["view_count"]),
         "favorite_count": fav_count,
         "edge_status": edge_status,
+        "edge_sync_status": edge_sync_status,
         "edge_synced_at": str(edge_synced_at) if edge_synced_at is not None else None,
-        "edge_error": str(edge_error) if edge_error is not None else None,
+        "edge_error": edge_error_str,
         "bundle_version": str(bundle_version) if bundle_version is not None else None,
         "created_at": str(row["created_at"]),
         "revoked_at": str(row["revoked_at"]) if row["revoked_at"] is not None else None,
@@ -474,6 +604,18 @@ def update_shared_link_edge_state(
     updated = conn.execute("SELECT * FROM shared_links WHERE id = ?", (int(link_id),)).fetchone()
     assert updated is not None
     return _hydrate_shared_link_row(conn, updated)
+
+
+def list_pending_revoke_shared_links(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return revoked shared links whose OCI edge invalidation is still pending retry."""
+    rows = conn.execute(
+        """
+        SELECT * FROM shared_links
+        WHERE status = 'revoked' AND edge_error LIKE 'pending_revoke:%'
+        ORDER BY revoked_at ASC, id ASC
+        """
+    ).fetchall()
+    return [_hydrate_shared_link_row(conn, r) for r in rows]
 
 
 def list_shared_links(
