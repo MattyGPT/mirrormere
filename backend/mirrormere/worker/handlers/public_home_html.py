@@ -15,6 +15,7 @@ from mirrormere.worker.handlers.share_gallery_html import (
 )
 
 GITHUB_REPO_URL = "https://github.com/MattyGPT/mirrormere"
+AUTHOR_EMAIL = "mgarland@gmail.com"
 
 _OFFICIAL_LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="28" height="28" fill="none" aria-hidden="true">
   <rect x="8" y="8" width="112" height="112" rx="24" fill="#1a1b26" stroke="#2f3549" stroke-width="4"/>
@@ -35,9 +36,10 @@ def render_public_home_html(
     github_url: str = GITHUB_REPO_URL,
     static_base_url: str = "/s/static",
 ) -> str:
-    """Render the CSP-strict Mirrormere public product homepage HTML shell."""
+    """Render the CSP-strict Mirrormere v5 public product homepage HTML shell."""
     origin = public_origin.rstrip("/")
     safe_github = html.escape(github_url, quote=True)
+    safe_email = html.escape(AUTHOR_EMAIL, quote=True)
     safe_og_url = html.escape(origin, quote=True)
     safe_og_img = html.escape(f"{origin}/site/screenshots/01-timeline-grid.png?v=2", quote=True)
     safe_static = html.escape(_normalize_static_base(static_base_url), quote=True)
@@ -53,10 +55,10 @@ def render_public_home_html(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Mirrormere — Local-First Photo Library, Darkroom &amp; Edge Galleries</title>
-  <meta name="description" content="Open-source, local-first, AI-assisted photo library manager, OKLab non-destructive darkroom, native Android companion, and Cloudflare-cached share galleries.">
-  <meta property="og:title" content="Mirrormere — Local-First Photo Library &amp; Edge Galleries">
-  <meta property="og:description" content="Originals stay read-only on your own disk. Edit in OKLab, search with 0-VRAM local AI, and share editorial galleries at edge speed.">
+  <title>Mirrormere v5 &mdash; Local-First Photo Library, WebGL2 Darkroom, Print Studio &amp; Edge Galleries</title>
+  <meta name="description" content="Open-source, local-first photo library manager with a 120fps WebGL2 32-bit linear darkroom, DeepPRIME-class RAW AI Denoise, Print Studio books &amp; calendars, strict-CSP share galleries, local MCP server, and offline-capable Android companion.">
+  <meta property="og:title" content="Mirrormere v5 &mdash; Local-First Photo Library, WebGL2 Darkroom &amp; Edge Galleries">
+  <meta property="og:description" content="Originals stay read-only on your own disk. Edit at 120fps in WebGL2 linear light, denoise RAWs locally, design books &amp; calendars, and share proofing galleries at edge speed.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="{safe_og_url}">
   <meta property="og:image" content="{safe_og_img}">
@@ -76,7 +78,7 @@ def render_public_home_html(
         <a href="#features">Features</a>
         <a href="#architecture">Hybrid Edge</a>
         <a href="#compare">Why Mirrormere</a>
-        <a href="#open-source">Quickstart</a>
+        <a href="#open-source">Quickstart &amp; CLI</a>
       </div>
       <div class="nav-actions">
         <button id="theme-toggle" class="btn icon-only" type="button" title="Toggle Light / Dark theme" aria-label="Toggle theme">&#9680;</button>
@@ -94,77 +96,77 @@ def render_public_home_html(
       <div class="hero-center">
         <div class="eyebrow">
           <span class="eyebrow-dot"></span>
-          <span>Open Source &middot; Local-First &middot; Zero Subscriptions</span>
+          <span>Mirrormere v5 &middot; Open Source &middot; Local-First &middot; Zero Subscriptions</span>
         </div>
         <h1>
           Your photo library, perfected locally &mdash;
           <span class="grad-text">shared at edge speed.</span>
         </h1>
         <p class="hero-sub">
-          Mirrormere is a privacy-first photo library manager, non-destructive OKLab darkroom,
-          native Android companion, and instant gallery publisher. Browse 130,000+ shots at 60fps
-          while your full-resolution originals stay read-only on your own hardware &mdash; forever.
+          Mirrormere v5 combines a 120fps WebGL2 32-bit linear darkroom, DeepPRIME-class Bayer RAW AI Denoise,
+          SD Card Shoot Importer, Print Studio books &amp; calendars, strict-CSP Guest Proofing galleries,
+          local stdio MCP, and an offline-capable Android app &mdash; while your originals stay read-only on your own drives forever.
         </p>
         <div class="hero-ctas">
           <a href="{safe_github}" target="_blank" rel="noopener noreferrer" class="btn primary lg">
             {_GITHUB_SVG}
             <span>View on GitHub</span>
           </a>
-          <a href="#showcase" class="btn lg">Explore Features &darr;</a>
+          <a href="#showcase" class="btn lg">Explore v5 Features &darr;</a>
           <a href="/app" class="btn lg">Open Library &rarr;</a>
         </div>
 
         <div class="metrics">
           <div class="metric-card">
-            <div class="metric-val mono">130,000+</div>
-            <div class="metric-lbl">Photos at 60fps with &lt;1 ms keyset scroll pagination</div>
+            <div class="metric-val mono">120fps WebGL2</div>
+            <div class="metric-lbl">32-bit linear darkroom, Bayer RAW AI Denoise &amp; 16-bit Linear DNG export</div>
           </div>
           <div class="metric-card">
-            <div class="metric-val mono">0 MiB VRAM</div>
-            <div class="metric-lbl">Local CPU ONNX CLIP, InsightFace, OCR &amp; selective masks</div>
+            <div class="metric-val mono">130k+ &middot; 0 VRAM</div>
+            <div class="metric-lbl">&lt;2 ms float16 hybrid CLIP, bge-small, USearch HNSW faces, OCR &amp; Whisper</div>
           </div>
           <div class="metric-card">
             <div class="metric-val mono">O_RDONLY</div>
-            <div class="metric-lbl">Originals strictly untouched by default; zero lock-in</div>
+            <div class="metric-lbl">Originals strictly untouched by default; zero cloud lock-in or subscriptions</div>
           </div>
           <div class="metric-card">
-            <div class="metric-val mono">&lt;50 ms</div>
-            <div class="metric-lbl">Cloudflare-cached editorial shared albums directly on OCI</div>
+            <div class="metric-val mono">&lt;50 ms &middot; CSP</div>
+            <div class="metric-lbl">Strict script-src &apos;self&apos; editorial galleries with Guest Proofing on OCI CDN</div>
           </div>
         </div>
       </div>
 
       <div id="showcase" class="showcase-wrap">
         <div class="showcase-tabs" role="tablist" aria-label="Mirrormere product screenshots">
-          <button class="showcase-tab active" type="button" role="tab" aria-selected="true" data-slide="0">6K Timeline</button>
-          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="1">Public Share Galleries</button>
+          <button class="showcase-tab active" type="button" role="tab" aria-selected="true" data-slide="0">6K Grid &amp; Batch Develop</button>
+          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="1">Proofing Share Galleries</button>
           <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="2">Share Sheet &amp; QR</button>
-          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="3">OKLab Darkroom</button>
-          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="4">Hybrid AI Search</button>
-          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="5">Interactive Map</button>
-          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="6">Photo Books</button>
-          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="7">Mobile Experience</button>
+          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="3">WebGL2 Darkroom &amp; Denoise</button>
+          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="4">Hybrid Search &amp; Folders</button>
+          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="5">GPX Bridge &amp; Story Trips</button>
+          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="6">Books &amp; Calendars</button>
+          <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-slide="7">Offline Android &amp; PWA</button>
         </div>
 
         <div class="app-window">
           <div class="app-chrome">
             <div class="traffic-dots"><span></span><span></span><span></span></div>
-            <div id="showcase-url" class="mono">mirrormere &mdash; Timeline Grid (6K HiDPI)</div>
-            <div class="mono">SQLite WAL + libvips</div>
+            <div id="showcase-url" class="mono">mirrormere v5 &mdash; 6K Timeline, SD Importer &amp; Batch Develop</div>
+            <div class="mono">WebGL2 + SQLite WAL + libvips</div>
           </div>
           <div class="app-stage" id="showcase-stage" title="Click to inspect full feature details">
-            <img class="active" src="/site/screenshots/01-timeline-grid.png?v=2" alt="Mirrormere 6K virtualized timeline grid with 24 travel photos" decoding="async" fetchpriority="high">
-            <img src="/site/screenshots/05-share-gallery.png?v=2" alt="Mirrormere OCI Edge Public Share Gallery with scrolling hero cover reel and justified grid" loading="lazy" decoding="async">
+            <img class="active" src="/site/screenshots/01-timeline-grid.png?v=2" alt="Mirrormere 6K virtualized timeline grid with Batch Develop and star ratings" decoding="async" fetchpriority="high">
+            <img src="/site/screenshots/05-share-gallery.png?v=2" alt="Mirrormere strict-CSP Public Share Gallery with scrolling hero cover reel and Guest Proofing" loading="lazy" decoding="async">
             <img src="/site/screenshots/06-share-sheet-lightbox.png?v=2" alt="Mirrormere Share Gallery fullscreen lightbox with in-page Share Sheet and scannable QR code" loading="lazy" decoding="async">
-            <img src="/site/screenshots/02-loupe-editor.png?v=2" alt="Mirrormere Loupe OKLab darkroom editor with 64-bin luminance histogram and film looks" loading="lazy" decoding="async">
-            <img src="/site/screenshots/07-hybrid-search.png?v=2" alt="Mirrormere Hybrid AI Search command bar with tags, EXIF filters, and sub-2ms RRF results" loading="lazy" decoding="async">
-            <img src="/site/screenshots/03-world-map.png?v=2" alt="Mirrormere interactive world map with clustered photo pins across continents" loading="lazy" decoding="async">
-            <img src="/site/screenshots/04-photobook-builder.png?v=2" alt="Mirrormere print-ready photo book spread composer with Blurb Print Lab preset" loading="lazy" decoding="async">
-            <img src="/site/screenshots/08-mobile-companion.png?v=2" alt="Mirrormere mobile experience across mobile library, editorial share gallery, and QR share sheet" loading="lazy" decoding="async">
+            <img src="/site/screenshots/02-loupe-editor.png?v=2" alt="Mirrormere WebGL2 32-bit linear darkroom editor with scopes, OKLab film looks, and RAW AI Denoise" loading="lazy" decoding="async">
+            <img src="/site/screenshots/07-hybrid-search.png?v=2" alt="Mirrormere Hybrid AI Search command bar with structured operators and Instant Matching Folders" loading="lazy" decoding="async">
+            <img src="/site/screenshots/03-world-map.png?v=2" alt="Mirrormere interactive world map with Mercator lasso, GPX Bridge, and Multi-Stop Story Trips" loading="lazy" decoding="async">
+            <img src="/site/screenshots/04-photobook-builder.png?v=2" alt="Mirrormere Print Studio Photo Book and Printable Calendar composer with AI Print Curator" loading="lazy" decoding="async">
+            <img src="/site/screenshots/08-mobile-companion.png?v=2" alt="Mirrormere offline-capable Android app, editorial share gallery, and mobile QR share sheet" loading="lazy" decoding="async">
           </div>
           <div class="app-caption">
-            <span id="showcase-caption">Virtualized 60fps timeline with golden star badges, folder browser, Year/Month date scrubber, Compare Selected, and unified Clean Up hub.</span>
-            <span class="mono app-caption-hint">Click any feature card below for full screenshots &amp; details</span>
+            <span id="showcase-caption">Virtualized 60fps 6K timeline with V Justified/Square toggle, SD Card Shoot Importer, Eye-Locked 1:1 Burst Culler, and floating Batch Develop Bar.</span>
+            <span class="mono app-caption-hint">Click any feature card below for full screenshots &amp; v5 deep dive</span>
           </div>
         </div>
       </div>
@@ -174,45 +176,25 @@ def render_public_home_html(
   <section id="features" class="section">
     <div class="container">
       <div class="section-head">
-        <div class="section-kicker">Capabilities</div>
-        <h2>Everything you wish Google Photos &amp; Lightroom did &mdash; without owning your files.</h2>
-        <p>Zero database daemons, zero mandatory cloud uploads, and obsessive attention to visual craft. Click any card below to inspect live screenshots and technical details.</p>
+        <div class="section-kicker">Mirrormere v5 Capabilities</div>
+        <h2>Everything you wish Lightroom, Google Photos &amp; Pixieset did &mdash; without owning your files.</h2>
+        <p>Zero database daemons, zero mandatory cloud uploads, and studio-grade speed across desktop, print, web, MCP, and Android. Click any card for full technical details.</p>
       </div>
 
       <div class="bento">
-        <button type="button" class="card feature-card" data-feature="sharing">
-          <div class="card-thumb">
-            <img src="/site/screenshots/05-share-gallery.png?v=2" alt="Editorial Public Share Gallery preview" loading="lazy" decoding="async">
-          </div>
-          <div class="card-head">
-            <div class="card-ico">&#9889;</div>
-            <h3>Editorial Public Share Galleries</h3>
-          </div>
-          <p>Publish stunning, zero-crop justified &amp; magazine-stream albums with scrolling hero reels, 0ms pre-decoded lightbox, QR &amp; native share sheets, Range-streamed video, Guest Favorites, and 1-click ZIP downloads.</p>
-          <div class="card-tags">
-            <span class="tag">OCI + Cloudflare CDN</span>
-            <span class="tag">Custom /s/ Slugs</span>
-            <span class="tag">QR Share Sheet</span>
-          </div>
-          <div class="card-cta">
-            <span>View 2 screenshots &amp; details</span>
-            <span class="arrow" aria-hidden="true">&rarr;</span>
-          </div>
-        </button>
-
         <button type="button" class="card feature-card" data-feature="darkroom">
           <div class="card-thumb">
-            <img src="/site/screenshots/02-loupe-editor.png?v=2" alt="OKLab Darkroom editor preview" loading="lazy" decoding="async">
+            <img src="/site/screenshots/02-loupe-editor.png?v=2" alt="WebGL2 Linear Darkroom and RAW AI Denoise preview" loading="lazy" decoding="async">
           </div>
           <div class="card-head">
             <div class="card-ico">&#127912;</div>
-            <h3>Non-Destructive OKLab Darkroom</h3>
+            <h3>WebGL2 Linear Darkroom &amp; RAW AI Denoise</h3>
           </div>
-          <p>Develop RAW &amp; JPEG non-destructively with skin-protected 32&sup3; OKLab film looks, .cube LUTs, 64-bin luminance histogram, zero-LLM Auto Enhance, local CPU selective masks, and opt-in 4K Nano Banana 3 cleanup.</p>
+          <p>120fps 32-bit linear editing with Bradford WB, Tone Curve, 8-ch HSL, 3-Way Grading, 32&sup3; OKLab LUTs, Reference Look Transfer, Click-to-Mask, Spot Heal, Virtual Copies, DeepPRIME-class Bayer ONNX / Anscombe BM3D denoising &amp; 16-bit Linear DNG export.</p>
           <div class="card-tags">
-            <span class="tag">OKLab Film Looks</span>
-            <span class="tag">64-Bin Histogram</span>
-            <span class="tag">XMP Sidecars</span>
+            <span class="tag">120fps WebGL2</span>
+            <span class="tag">RAW AI Denoise</span>
+            <span class="tag">16-Bit DNG</span>
           </div>
           <div class="card-cta">
             <span>View 2 screenshots &amp; details</span>
@@ -220,19 +202,19 @@ def render_public_home_html(
           </div>
         </button>
 
-        <button type="button" class="card feature-card" data-feature="ai-search">
+        <button type="button" class="card feature-card" data-feature="sd-batch">
           <div class="card-thumb">
-            <img src="/site/screenshots/07-hybrid-search.png?v=2" alt="Hybrid AI Search command bar preview" loading="lazy" decoding="async">
+            <img src="/site/screenshots/01-timeline-grid.png?v=2" alt="SD Card Shoot Importer and Batch Develop preview" loading="lazy" decoding="async">
           </div>
           <div class="card-head">
-            <div class="card-ico">&#128269;</div>
-            <h3>0-VRAM Private AI Search &amp; People</h3>
+            <div class="card-ico">&#128247;</div>
+            <h3>SD Card Shoot Importer &amp; Batch Develop</h3>
           </div>
-          <p>Reciprocal Rank Fusion combines FTS5 keywords, 384-d text, 512-d CLIP visual embeddings (Find Similar), RapidOCR, Whisper video transcripts, and InsightFace people &amp; pets clustering strictly on local CPU.</p>
+          <p>Auto-detect DCIM cards with pre-copy duplicate skip, date templates, House Style presets, Auto-Horizon Straighten, ISO-gated RAW AI Denoise, Eye-Locked 1:1 Focus-Peaking Burst Culler, and en-masse Batch Develop Bar.</p>
           <div class="card-tags">
-            <span class="tag">CLIP + bge-small</span>
-            <span class="tag">Sub-2ms RRF</span>
-            <span class="tag">100% Offline</span>
+            <span class="tag">DCIM Dedupe</span>
+            <span class="tag">Batch Develop</span>
+            <span class="tag">1:1 Eye Culler</span>
           </div>
           <div class="card-cta">
             <span>View 2 screenshots &amp; details</span>
@@ -240,39 +222,19 @@ def render_public_home_html(
           </div>
         </button>
 
-        <button type="button" class="card feature-card" data-feature="maps">
+        <button type="button" class="card feature-card" data-feature="folders-inbox">
           <div class="card-thumb">
-            <img src="/site/screenshots/03-world-map.png?v=2" alt="Interactive World Photo Map preview" loading="lazy" decoding="async">
+            <img src="/site/screenshots/07-hybrid-search.png?v=2" alt="Smart Semantic Folders and Phone Inbox preview" loading="lazy" decoding="async">
           </div>
           <div class="card-head">
-            <div class="card-ico">&#127758;</div>
-            <h3>AI GPS Studio &amp; Offline Maps</h3>
+            <div class="card-ico">&#128194;</div>
+            <h3>Smart Semantic Folders &amp; Phone Inbox</h3>
           </div>
-          <p>Explore geotagged memories on key-free locally cached Dark, Streets, Satellite, and Terrain maps with R-Tree clustering, Phone Time-Sync, CLIP visual GPS clues, and batched ExifTool metadata writing.</p>
+          <p>Natural multi-token folder search (&ldquo;evie&apos;s birthday&rdquo; &rarr; &ldquo;Evie&apos;s 11th birthday&rdquo;), atomic drag-and-drop moves with 1-click Undo, and Phone Inbox with Immediate Trash toggle &amp; searchable Folder Picker staging.</p>
           <div class="card-tags">
-            <span class="tag">SQLite R-Tree</span>
-            <span class="tag">Offline GeoNames</span>
-            <span class="tag">ExifTool</span>
-          </div>
-          <div class="card-cta">
-            <span>View screenshot &amp; details</span>
-            <span class="arrow" aria-hidden="true">&rarr;</span>
-          </div>
-        </button>
-
-        <button type="button" class="card feature-card" data-feature="mobile">
-          <div class="card-thumb">
-            <img src="/site/screenshots/08-mobile-companion.png?v=2" alt="Mobile Responsive PWA and Native Android preview" loading="lazy" decoding="async">
-          </div>
-          <div class="card-head">
-            <div class="card-ico">&#128241;</div>
-            <h3>Mobile PWA &amp; Native Android App</h3>
-          </div>
-          <p>Browse your private library and shared albums seamlessly on phones with our ~9 MB Kotlin + Compose Android app (ExoPlayer, offline maps, Phone Inbox, opt-in sync) and responsive Passkey-protected mobile web UI.</p>
-          <div class="card-tags">
-            <span class="tag">Android 9&ndash;15</span>
-            <span class="tag">Passkeys + MFA</span>
-            <span class="tag">Touch Lightbox</span>
+            <span class="tag">Semantic Folders</span>
+            <span class="tag">Drag &amp; Drop + Undo</span>
+            <span class="tag">Smart Inbox</span>
           </div>
           <div class="card-cta">
             <span>View 2 screenshots &amp; details</span>
@@ -282,17 +244,117 @@ def render_public_home_html(
 
         <button type="button" class="card feature-card" data-feature="books">
           <div class="card-thumb">
-            <img src="/site/screenshots/04-photobook-builder.png?v=2" alt="Print-Ready Photo Book Builder preview" loading="lazy" decoding="async">
+            <img src="/site/screenshots/04-photobook-builder.png?v=2" alt="Print Studio Photo Books and Printable Calendars preview" loading="lazy" decoding="async">
           </div>
           <div class="card-head">
             <div class="card-ico">&#128214;</div>
-            <h3>Print-Ready Photo Books &amp; Clean Up</h3>
+            <h3>Print Studio: Books, Calendars &amp; AI Curator</h3>
           </div>
-          <p>Compose coffee-table books with 6 physical mm spread templates, Color Harmony palettes, &lt;240 DPI warnings, and Print Lab presets (Blurb, Saal Digital, WhiteWall), alongside a unified blur &amp; duplicate triage hub.</p>
+          <p>Prompt-driven Local &amp; Cloud AI Print Curator (&ldquo;Why this shot?&rdquo; rationales + Runner-Up swaps), physical mm spreads with bleed/trim guides, Blurb/Saal/WhiteWall presets, and Printable 12-Month Calendars with US/Liturgical &amp; auto-age family holidays.</p>
           <div class="card-tags">
-            <span class="tag">300-DPI PDF/JPEG</span>
-            <span class="tag">Blurb / Saal / WhiteWall</span>
-            <span class="tag">Clean Up Hub</span>
+            <span class="tag">AI Print Curator</span>
+            <span class="tag">12-Mo Calendars</span>
+            <span class="tag">300-DPI PDF</span>
+          </div>
+          <div class="card-cta">
+            <span>View 2 screenshots &amp; details</span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </div>
+        </button>
+
+        <button type="button" class="card feature-card" data-feature="sharing">
+          <div class="card-thumb">
+            <img src="/site/screenshots/05-share-gallery.png?v=2" alt="Editorial Public Share Gallery and Guest Proofing preview" loading="lazy" decoding="async">
+          </div>
+          <div class="card-head">
+            <div class="card-ico">&#9889;</div>
+            <h3>Editorial Share Galleries &amp; Guest Proofing</h3>
+          </div>
+          <p>Strict script-src &apos;self&apos; CSP Vite bundles with scrolling hero reels, 0ms lightbox, QR share sheet, Guest Proofing Pick Goals &amp; Notes &rarr; 1-click Create Book/Calendar from Guest Picks, and instant OCI CDN revocation.</p>
+          <div class="card-tags">
+            <span class="tag">Guest Proofing</span>
+            <span class="tag">Strict CSP</span>
+            <span class="tag">OCI + Cloudflare</span>
+          </div>
+          <div class="card-cta">
+            <span>View 2 screenshots &amp; details</span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </div>
+        </button>
+
+        <button type="button" class="card feature-card" data-feature="ai-search">
+          <div class="card-thumb">
+            <img src="/site/screenshots/07-hybrid-search.png?v=2" alt="Hybrid AI Search and People HNSW preview" loading="lazy" decoding="async">
+          </div>
+          <div class="card-head">
+            <div class="card-ico">&#128269;</div>
+            <h3>0-VRAM Hybrid AI Search &amp; People</h3>
+          </div>
+          <p>Sub-2ms float16 BLAS + FTS5 + bge-small + CLIP + RapidOCR + Whisper search with structured tokens (person:, camera:, lens:, rating:4+, iso:, year:), Instant Matching Folders, USearch HNSW people &amp; Smart Combobox batch merge.</p>
+          <div class="card-tags">
+            <span class="tag">float16 + RRF</span>
+            <span class="tag">USearch HNSW</span>
+            <span class="tag">0 MiB VRAM</span>
+          </div>
+          <div class="card-cta">
+            <span>View 2 screenshots &amp; details</span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </div>
+        </button>
+
+        <button type="button" class="card feature-card" data-feature="maps">
+          <div class="card-thumb">
+            <img src="/site/screenshots/03-world-map.png?v=2" alt="GPX Bridge, Story Trips and Offline Maps preview" loading="lazy" decoding="async">
+          </div>
+          <div class="card-head">
+            <div class="card-ico">&#127758;</div>
+            <h3>GPX Bridge, Story Trips &amp; Offline Maps</h3>
+          </div>
+          <p>Camera-to-Phone GPX track syncing, automatic Multi-Stop Story Trips, 5 key-free cached map styles with SQLite R-Tree clustering, Mercator lasso + synchronized filmstrip, CLIP GPS clues, and batched ExifTool writes.</p>
+          <div class="card-tags">
+            <span class="tag">GPX Bridge</span>
+            <span class="tag">Story Trips</span>
+            <span class="tag">Mercator Lasso</span>
+          </div>
+          <div class="card-cta">
+            <span>View screenshot &amp; details</span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </div>
+        </button>
+
+        <button type="button" class="card feature-card" data-feature="mobile">
+          <div class="card-thumb">
+            <img src="/site/screenshots/08-mobile-companion.png?v=2" alt="Native Offline Android App and Mobile PWA preview" loading="lazy" decoding="async">
+          </div>
+          <div class="card-head">
+            <div class="card-ico">&#128241;</div>
+            <h3>Native Offline Android App &amp; Mobile PWA</h3>
+          </div>
+          <p>Kotlin + Jetpack Navigation Compose app with Room + Paging 3 offline cache, resumable chunked multi-GB uploads, Motion Photos &amp; Media3 ExoPlayer video, debounced maps, Biometric lock, and opt-in camera sync.</p>
+          <div class="card-tags">
+            <span class="tag">Room + Paging 3</span>
+            <span class="tag">Chunked Uploads</span>
+            <span class="tag">Passkeys + MFA</span>
+          </div>
+          <div class="card-cta">
+            <span>View 2 screenshots &amp; details</span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </div>
+        </button>
+
+        <button type="button" class="card feature-card" data-feature="mcp-cli">
+          <div class="card-thumb">
+            <img src="/site/screenshots/06-share-sheet-lightbox.png?v=2" alt="Local MCP Server, SHA-256 Model Manager and Headless CLI preview" loading="lazy" decoding="async">
+          </div>
+          <div class="card-head">
+            <div class="card-ico">&#9000;</div>
+            <h3>Local MCP Server, Model Manager &amp; CLI</h3>
+          </div>
+          <p>Zero-port stdio JSON-RPC 2.0 MCP server (mirrormere mcp) for Claude Desktop, Cursor &amp; Antigravity, SHA-256 verified Local AI Model Manager, full .tar.zst backup/restore, and scriptable headless CLI workflows.</p>
+          <div class="card-tags">
+            <span class="tag">Local stdio MCP</span>
+            <span class="tag">SHA-256 Models</span>
+            <span class="tag">Offline Guardrail</span>
           </div>
           <div class="card-cta">
             <span>View 2 screenshots &amp; details</span>
@@ -306,26 +368,26 @@ def render_public_home_html(
   <section id="architecture" class="section">
     <div class="container">
       <div class="section-head">
-        <div class="section-kicker">Hybrid Edge Architecture</div>
-        <h2>Your originals never leave home. Your shared albums load globally in milliseconds.</h2>
-        <p>Zero open firewall ports. Passkeys &amp; TOTP MFA protect your private library while pre-rendered WebP bundles serve public galleries directly at the edge.</p>
+        <div class="section-kicker">Hybrid Edge &amp; Local AI Architecture</div>
+        <h2>Your originals never leave home. Your shared galleries load globally in milliseconds.</h2>
+        <p>Loopback auto-admin locally, hardened Passkeys &amp; TOTP MFA remotely, zero open firewall ports, and strict-CSP Vite bundles cached at the edge.</p>
       </div>
 
       <div class="arch-grid">
         <div class="arch-step">
-          <div class="arch-num mono">01 &middot; Home Vault</div>
+          <div class="arch-num mono">01 &middot; Home Vault &amp; MCP</div>
           <h3>Homelab / Desktop Engine</h3>
-          <p>Single SQLite WAL catalog + libvips/ffmpeg + local CPU ONNX pipelines. Your photo folders stay read-only on your own drives with zero vendor cloud lock-in.</p>
+          <p>Bounded SQLite WAL pool + float16 BLAS + USearch HNSW + 120fps WebGL2 darkroom + SHA-256 local ONNX models + zero-port stdio MCP server. Originals stay O_RDONLY on your drives.</p>
         </div>
         <div class="arch-step">
           <div class="arch-num mono">02 &middot; Zero-Port Mesh</div>
           <h3>Tailscale + Cloudflare Tunnel</h3>
-          <p>Private remote access routes over encrypted WireGuard &amp; Cloudflare Tunnel protected by FIDO2 Passkeys, TOTP MFA, and revocable per-device Bearer tokens.</p>
+          <p>Remote browsers and native Android clients traverse encrypted WireGuard &amp; Cloudflare Tunnel protected by FIDO2 Passkeys, TOTP MFA, and revocable per-device Bearer tokens (mmt_*).</p>
         </div>
         <div class="arch-step">
-          <div class="arch-num mono">03 &middot; Global Edge</div>
-          <h3>OCI Edge + Cloudflare CDN</h3>
-          <p>Shared albums push tiered WebP, faststart MP4, OpenGraph cards, and ZIPs directly to OCI with immutable CDN caching &mdash; 24/7 uptime and instant 410 revocation.</p>
+          <div class="arch-num mono">03 &middot; Global Edge &amp; Standby</div>
+          <h3>OCI Standby + Strict-CSP CDN</h3>
+          <p>Shared albums publish Vite-bundled strict-CSP pages, tiered WebP, faststart MP4 &amp; ZIPs to OCI CDN with instant 410 revocation, while a WebP-only Standby stays online when your PC sleeps.</p>
         </div>
       </div>
     </div>
@@ -335,7 +397,7 @@ def render_public_home_html(
     <div class="container">
       <div class="section-head">
         <div class="section-kicker">Why Mirrormere</div>
-        <h2>Built for photographers and families who care about quality and privacy.</h2>
+        <h2>Built for photographers and families who demand studio craft and true privacy.</h2>
       </div>
 
       <div class="compare-wrap">
@@ -343,9 +405,9 @@ def render_public_home_html(
           <thead>
             <tr>
               <th>Capability</th>
-              <th class="mm-col">Mirrormere</th>
+              <th class="mm-col">Mirrormere v5</th>
               <th>Google Photos</th>
-              <th>SmugMug / Pixieset</th>
+              <th>Lightroom / Pixieset</th>
             </tr>
           </thead>
           <tbody>
@@ -353,35 +415,35 @@ def render_public_home_html(
               <td>Originals stay 100% on your own disk</td>
               <td class="mm-col"><span class="chk">&#10003;</span> Strict O_RDONLY local-first</td>
               <td>Cloud-first storage lock-in</td>
-              <td>Cloud upload required</td>
+              <td>Paid cloud sync / uploads</td>
             </tr>
             <tr>
-              <td>Zero account walls or sign-in nags for guests</td>
-              <td class="mm-col"><span class="chk">&#10003;</span> Clean instant URL + optional password</td>
-              <td>Prompts Google login constantly</td>
-              <td>Varies by tier</td>
+              <td>WebGL2 32-bit linear darkroom &amp; local RAW AI Denoise</td>
+              <td class="mm-col"><span class="chk">&#10003;</span> 120fps WebGL2 + Bayer ONNX / BM3D + 16-bit DNG</td>
+              <td>Basic mobile filters only</td>
+              <td>$10&ndash;$20/mo subscription</td>
             </tr>
             <tr>
-              <td>Image quality &amp; delivery speed</td>
-              <td class="mm-col"><span class="chk">&#10003;</span> Tiered 2560w WebP + Original/4K JPEG on CDN</td>
-              <td>Aggressive recompression</td>
-              <td>Good, paid bandwidth tiers</td>
+              <td>Print Studio: Photo Books, Printable Calendars &amp; AI Curator</td>
+              <td class="mm-col"><span class="chk">&#10003;</span> Books + 12-mo Calendars + 300-DPI Lab PDFs</td>
+              <td>Basic auto-books only</td>
+              <td>Separate paid add-ons</td>
             </tr>
             <tr>
-              <td>GPS &amp; camera EXIF privacy toggle per share</td>
-              <td class="mm-col"><span class="chk">&#10003;</span> Default GPS/EXIF strip ON</td>
-              <td>Limited per-album control</td>
-              <td>Basic metadata toggle</td>
-            </tr>
-            <tr>
-              <td>Guest Favorites, QR share sheet &amp; 1-click ZIP</td>
-              <td class="mm-col"><span class="chk">&#10003;</span> Built-in, zero subscription</td>
-              <td>No guest favorites download</td>
+              <td>Guest Proofing galleries &rarr; 1-click Book / Calendar</td>
+              <td class="mm-col"><span class="chk">&#10003;</span> Pick Goals, Notes, QR, ZIP &amp; Strict CSP</td>
+              <td>Login nags, no proofing loop</td>
               <td>Paid Pro plans ($15&ndash;$40/mo)</td>
             </tr>
             <tr>
-              <td>Open source &amp; self-hostable</td>
-              <td class="mm-col"><span class="chk">&#10003;</span> MIT License</td>
+              <td>GPS &amp; camera EXIF privacy + Global Offline Mode</td>
+              <td class="mm-col"><span class="chk">&#10003;</span> Default EXIF strip + hard Offline guardrail</td>
+              <td>Cloud processing always on</td>
+              <td>Basic share metadata toggle</td>
+            </tr>
+            <tr>
+              <td>Local stdio MCP server &amp; open-source license</td>
+              <td class="mm-col"><span class="chk">&#10003;</span> Built-in mirrormere mcp &middot; MIT License</td>
               <td>Closed</td>
               <td>Closed</td>
             </tr>
@@ -396,8 +458,8 @@ def render_public_home_html(
       <div class="cta-box">
         <div>
           <div class="section-kicker">Open Source &middot; MIT License</div>
-          <h2>Self-host Mirrormere in under two minutes.</h2>
-          <p>Runs natively on Omarchy / Arch Linux, Ubuntu, macOS, and Windows with Python 3.12, SQLite WAL, and zero external database containers.</p>
+          <h2>Self-host Mirrormere v5 in under two minutes.</h2>
+          <p>Runs natively on Omarchy / Arch Linux, Ubuntu, macOS, and Windows with Python 3.12, SQLite WAL, zero external database containers, a verified Local AI Model Manager, and a built-in stdio MCP server.</p>
           <div class="cta-actions">
             <a href="{safe_github}" target="_blank" rel="noopener noreferrer" class="btn primary lg">
               {_GITHUB_SVG}
@@ -409,29 +471,46 @@ def render_public_home_html(
 
         <div class="terminal">
           <div class="term-bar">
-            <span class="mono">bash &mdash; quickstart</span>
+            <span class="mono">bash &mdash; quickstart &amp; v5 cli</span>
             <button id="copy-cmd" class="term-copy" type="button">Copy</button>
           </div>
           <pre id="quickstart-cmd" class="term-body mono"><span class="p">$ </span>git clone {safe_github}.git
 <span class="p">$ </span>cd mirrormere &amp;&amp; uv sync --python 3.12
-<span class="p">$ </span>cd frontend &amp;&amp; pnpm install &amp;&amp; pnpm build &amp;&amp; cd ..
-<span class="p">$ </span>uv run mirrormere open</pre>
+<span class="p">$ </span>cd frontend &amp;&amp; pnpm install --frozen-lockfile &amp;&amp; pnpm build &amp;&amp; cd ..
+<span class="p">$ </span>uv run mirrormere open
+<span class="c"># Optional v5 Studio CLI tools:</span>
+<span class="p">$ </span>uv run mirrormere models list
+<span class="p">$ </span>uv run mirrormere import-card /media/SD/DCIM --library-id 1 --house-style --ai-denoise
+<span class="p">$ </span>uv run mirrormere mcp</pre>
         </div>
       </div>
     </div>
   </section>
 
   <footer class="footer">
-    <div class="container footer-inner">
-      <div class="footer-brand">
-        {_OFFICIAL_LOGO_SVG}
-        <span><strong>Mirrormere</strong> &middot; Local-first photo library &amp; edge galleries &middot; MIT License</span>
+    <div class="container footer-stack">
+      <div class="footer-inner">
+        <div class="footer-brand">
+          {_OFFICIAL_LOGO_SVG}
+          <span><strong>Mirrormere</strong> &middot; &copy; 2026&ndash;2027 Matt Garland &middot; MIT License</span>
+        </div>
+        <div class="footer-links">
+          <a href="{safe_github}" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="mailto:{safe_email}">{safe_email}</a>
+          <a href="#features">Features</a>
+          <a href="#architecture">Hybrid Edge</a>
+          <a href="#compare">Why Mirrormere</a>
+          <a href="/app">Owner Sign In</a>
+        </div>
       </div>
-      <div class="footer-links">
-        <a href="{safe_github}" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a href="#features">Features</a>
-        <a href="#architecture">Hybrid Edge</a>
-        <a href="/app">Owner Sign In</a>
+      <div class="footer-ack">
+        <strong>Acknowledgements:</strong> Inspired by
+        <a href="https://github.com/christianreber/LVLY" target="_blank" rel="noopener noreferrer">LVLY</a> (Christian Reber, MIT),
+        <a href="https://github.com/pch/rawmakase" target="_blank" rel="noopener noreferrer">Rawmakase</a> (MIT) &amp;
+        <a href="https://github.com/trougnouf/nind-denoise" target="_blank" rel="noopener noreferrer">RawNIND UtNet2</a> (CC-BY-4.0),
+        <a href="https://github.com/storytold/lightcraft" target="_blank" rel="noopener noreferrer">LightCraft</a> (MIT/Apache-2.0), and
+        <a href="https://github.com/robbietilton/Compositor" target="_blank" rel="noopener noreferrer">Compositor</a> (MIT).
+        Built with FastAPI, React, Vite, WebGL2, LibRaw (rawpy), libvips, SQLite / sqlite-vec, USearch, ONNX Runtime, OpenCV, ReportLab, Leaflet, Jetpack Compose, and Omarchy Linux.
       </div>
     </div>
   </footer>
@@ -468,7 +547,7 @@ def render_public_home_html(
       </div>
       <div class="fmodal-foot">
         <button id="fmodal-prev" type="button" class="btn">&larr; Previous Feature</button>
-        <span id="fmodal-counter" class="mono fmodal-counter">1 / 6</span>
+        <span id="fmodal-counter" class="mono fmodal-counter">1 / 9</span>
         <button id="fmodal-next" type="button" class="btn">Next Feature &rarr;</button>
       </div>
     </div>
