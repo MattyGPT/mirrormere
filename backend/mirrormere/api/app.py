@@ -41,6 +41,7 @@ from mirrormere.api.routes import (
     search,
     settings,
     sharing,
+    studio,
 )
 from mirrormere.api.routes import auth as auth_routes
 from mirrormere.api.security import (
@@ -250,6 +251,7 @@ def create_app(
     app.include_router(people_faces.router)
     app.include_router(edits_xmp.router)
     app.include_router(cloud.router)
+    app.include_router(studio.router)
     app.include_router(creative_ask.router)
     app.include_router(frontier.router)
     app.include_router(books.router)
