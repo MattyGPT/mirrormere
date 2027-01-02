@@ -112,13 +112,83 @@ function initShareGallery(): void {
 
   if (!grid || !topbar || !lb || !lbStage || !lbWrap || !lbImg || !lbVideo) return;
 
-  if (CFG.beacon_url && typeof navigator.sendBeacon === 'function') {
+  const pageLoadStartedAt = Date.now();
+  const seenLightboxAssets = new Set<number>();
+  let dwellReported = false;
+
+  function detectScreenBucket(): string {
+    const w = window.innerWidth || 0;
+    if (w >= 2560) return '4k+';
+    if (w >= 1024) return 'desktop';
+    if (w >= 640) return 'tablet';
+    return 'mobile';
+  }
+
+  function readUtmParams(): Record<string, string> {
     try {
-      navigator.sendBeacon(CFG.beacon_url);
+      const qs = new URLSearchParams(window.location.search);
+      const out: Record<string, string> = {};
+      const src = qs.get('utm_source');
+      const med = qs.get('utm_medium');
+      const cmp = qs.get('utm_campaign');
+      if (src) out.utm_source = src.slice(0, 64);
+      if (med) out.utm_medium = med.slice(0, 64);
+      if (cmp) out.utm_campaign = cmp.slice(0, 80);
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  function sendGalleryBeacon(eventType: string, extra?: Record<string, unknown>): void {
+    if (!CFG.beacon_url || typeof navigator.sendBeacon !== 'function') return;
+    try {
+      const body = JSON.stringify({
+        event_type: eventType,
+        ...(extra || {}),
+      });
+      navigator.sendBeacon(CFG.beacon_url, new Blob([body], { type: 'application/json' }));
     } catch {
       // Ignore beacon transport failures
     }
   }
+
+  sendGalleryBeacon('page_view', {
+    referrer: document.referrer || '',
+    screen_bucket: detectScreenBucket(),
+    ...readUtmParams(),
+  });
+
+  const flushDwell = (): void => {
+    if (dwellReported) return;
+    const elapsed = Date.now() - pageLoadStartedAt;
+    if (elapsed >= 1500) {
+      dwellReported = true;
+      sendGalleryBeacon('engagement', { duration_ms: elapsed });
+    }
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushDwell();
+  });
+  window.addEventListener('pagehide', flushDwell);
+
+  if (lbDl) {
+    lbDl.addEventListener('click', () => {
+      const cur = ITEMS[currentIndex];
+      if (cur) {
+        sendGalleryBeacon('photo_download', {
+          asset_id: cur.id,
+          meta: { filename: cur.filename },
+        });
+      }
+    });
+  }
+  document.getElementById('btn-download-all')?.addEventListener('click', () => {
+    sendGalleryBeacon('zip_download', { meta: { favorites_only: false } });
+  });
+  document.getElementById('btn-download-favs')?.addEventListener('click', () => {
+    sendGalleryBeacon('zip_download', { meta: { favorites_only: true } });
+  });
 
   const updateTopbar = (): void => {
     topbar.classList.toggle('scrolled', window.scrollY > 56);
@@ -657,8 +727,24 @@ function initShareGallery(): void {
       refreshShareSheetUi();
     });
   }
-  if (sheetCopyBtn) sheetCopyBtn.addEventListener('click', () => void copyShareUrl(sheetCopyBtn));
-  if (sheetCopyAlt) sheetCopyAlt.addEventListener('click', () => void copyShareUrl(sheetCopyAlt));
+  if (sheetCopyBtn) {
+    sheetCopyBtn.addEventListener('click', () => {
+      sendGalleryBeacon('share_click', {
+        asset_id: shareScopeMode === 'photo' && shareTargetItem ? shareTargetItem.id : undefined,
+        meta: { method: 'copy', scope: shareScopeMode },
+      });
+      void copyShareUrl(sheetCopyBtn);
+    });
+  }
+  if (sheetCopyAlt) {
+    sheetCopyAlt.addEventListener('click', () => {
+      sendGalleryBeacon('share_click', {
+        asset_id: shareScopeMode === 'photo' && shareTargetItem ? shareTargetItem.id : undefined,
+        meta: { method: 'copy', scope: shareScopeMode },
+      });
+      void copyShareUrl(sheetCopyAlt);
+    });
+  }
   document.getElementById('sheet-close')?.addEventListener('click', closeShareSheet);
   shareSheet?.addEventListener('click', (ev) => {
     if (ev.target === shareSheet) closeShareSheet();
@@ -916,6 +1002,13 @@ function initShareGallery(): void {
 
     lb.classList.add('open');
     document.body.style.overflow = 'hidden';
+    if (!seenLightboxAssets.has(item.id)) {
+      seenLightboxAssets.add(item.id);
+      sendGalleryBeacon('lightbox_open', {
+        asset_id: item.id,
+        meta: { filename: item.filename },
+      });
+    }
     if (syncHash && typeof history.replaceState === 'function') {
       history.replaceState(null, '', `#photo=${item.id}`);
     }

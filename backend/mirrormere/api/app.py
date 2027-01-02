@@ -18,6 +18,7 @@ from mirrormere import auth as auth_core
 from mirrormere.api.events import EventHub
 from mirrormere.api.events import router as events_router
 from mirrormere.api.routes import (
+    analytics,
     assets,
     books,
     bursts_duplicates,
@@ -122,6 +123,11 @@ def create_app(
 
             with database.write_tx() as conn:
                 auth_core.ensure_auth_tables(conn)
+                from mirrormere.db.queries import analytics as analytics_q
+
+                analytics_q.ensure_analytics_tables(conn)
+                with suppress(Exception):
+                    analytics_q.compact_and_prune_analytics(conn)
             if os.environ.get("MIRRORMERE_TOTP_KEY", "").strip():
                 auth_core.migrate_plaintext_totp_secrets(database)
         event_hub.bind_loop(asyncio.get_running_loop())
@@ -233,6 +239,7 @@ def create_app(
         )
 
     app.include_router(events_router)
+    app.include_router(analytics.router)
     app.include_router(auth_routes.router)
     app.include_router(mobile.router)
     app.include_router(assets.router)

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  BarChart3,
   BookOpen,
   Calendar as CalendarIcon,
   Check,
@@ -8,6 +9,7 @@ import {
   Cloud,
   CloudUpload,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   Heart,
@@ -19,7 +21,12 @@ import {
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  Users,
 } from 'lucide-react';
+import {
+  getSharesAnalyticsSummary,
+  type ShareAnalyticsSummaryItem,
+} from '../api/analytics';
 import {
   printStudioApi,
   type CalendarProjectOut,
@@ -36,6 +43,7 @@ import {
   type ShareLinkFavoriteItem,
 } from '../api/sharing';
 import type { PhotoBookDetailOut } from '../api/types';
+import { MiniSparkline, ShareAnalyticsDrawer } from './AnalyticsView';
 
 export interface SharedLinksViewProps {
   onBack?: () => void;
@@ -43,6 +51,7 @@ export interface SharedLinksViewProps {
   onCreatedBook?: (book: PhotoBookDetailOut) => void;
   onOpenCalendar?: (calendarId: number) => void;
   onCreatedCalendar?: (calendar: CalendarProjectOut) => void;
+  onOpenAnalytics?: (shareLinkId?: number | null) => void;
 }
 
 type ShareLinkWithProofing = ShareLink & {
@@ -118,8 +127,13 @@ export function SharedLinksView({
   onCreatedBook,
   onOpenCalendar,
   onCreatedCalendar,
+  onOpenAnalytics,
 }: SharedLinksViewProps) {
   const [links, setLinks] = useState<ShareLinkWithProofing[]>([]);
+  const [analyticsByLink, setAnalyticsByLink] = useState<
+    Record<number, ShareAnalyticsSummaryItem>
+  >({});
+  const [expandedAnalyticsId, setExpandedAnalyticsId] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<LinkFilter>('all');
@@ -140,8 +154,21 @@ export function SharedLinksView({
     setLoading(true);
     setError(null);
     try {
-      const res = await listShareLinks(signal);
+      const [res, statsRes] = await Promise.all([
+        listShareLinks(signal),
+        getSharesAnalyticsSummary({ range: '30d' }, signal).catch(() => null),
+      ]);
       setLinks((res.links ?? []) as ShareLinkWithProofing[]);
+      if (statsRes?.shares) {
+        const mapped: Record<number, ShareAnalyticsSummaryItem> = {};
+        for (const [key, item] of Object.entries(statsRes.shares)) {
+          const numId = Number(key);
+          if (Number.isFinite(numId)) {
+            mapped[numId] = item;
+          }
+        }
+        setAnalyticsByLink(mapped);
+      }
     } catch (err) {
       if (signal?.aborted) return;
       setError(`Could not load shared links: ${String(err)}`);
@@ -357,6 +384,18 @@ export function SharedLinksView({
             })}
           </div>
 
+          {onOpenAnalytics && (
+            <button
+              type="button"
+              onClick={() => onOpenAnalytics(null)}
+              data-testid="shared-links-open-analytics-btn"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 mm-radius font-medium"
+            >
+              <BarChart3 className="w-3.5 h-3.5" />
+              <span>Analytics</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => void loadLinks()}
@@ -436,6 +475,8 @@ export function SharedLinksView({
                   ? Math.min(100, Math.round((favCount / pickGoalCount) * 100))
                   : 0;
               const isFavsExpanded = expandedFavsId === link.id;
+              const isAnalyticsExpanded = expandedAnalyticsId === link.id;
+              const linkAnalytics = analyticsByLink[link.id];
               const favItems = favsByLink[link.id] ?? [];
               const guestNotes = notesByLink[link.id] ?? [];
               const isCreatingBook = creatingBookLinkId === link.id;
@@ -539,6 +580,33 @@ export function SharedLinksView({
                             {link.view_count} {link.view_count === 1 ? 'view' : 'views'}
                           </span>
                         </span>
+                        {linkAnalytics && (
+                          <>
+                            <span
+                              className="inline-flex items-center gap-1 text-[var(--mm-success)]"
+                              title="Unique visitors over the last 30 days"
+                            >
+                              <Users className="w-3.5 h-3.5" />
+                              <span>{linkAnalytics.unique_visitors} unique (30d)</span>
+                            </span>
+                            {linkAnalytics.total_downloads > 0 && (
+                              <span
+                                className="inline-flex items-center gap-1 text-[var(--mm-warning)]"
+                                title={`${linkAnalytics.zip_downloads} ZIP · ${linkAnalytics.photo_downloads} single photo downloads (30d)`}
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>{linkAnalytics.total_downloads} dl</span>
+                              </span>
+                            )}
+                            <span className="inline-flex items-center" title="14-day view trend">
+                              <MiniSparkline
+                                values={linkAnalytics.sparkline_14d}
+                                width={60}
+                                height={18}
+                              />
+                            </span>
+                          </>
+                        )}
                         {favCount > 0 ? (
                           <button
                             type="button"
@@ -647,6 +715,22 @@ export function SharedLinksView({
 
                     {/* Actions */}
                     <div className="flex items-center gap-2 flex-wrap shrink-0 text-xs">
+                      <button
+                        type="button"
+                        data-testid={`shared-link-analytics-${link.id}`}
+                        onClick={() =>
+                          setExpandedAnalyticsId((prev) => (prev === link.id ? null : link.id))
+                        }
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 border mm-radius font-medium transition-colors ${
+                          isAnalyticsExpanded
+                            ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/16 text-[var(--mm-accent)]'
+                            : 'border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)]'
+                        }`}
+                      >
+                        <BarChart3 className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                        <span>Analytics</span>
+                      </button>
+
                       <button
                         type="button"
                         data-testid={`shared-link-copy-${link.id}`}
@@ -779,6 +863,18 @@ export function SharedLinksView({
                         </button>
                       </div>
                     </div>
+                  )}
+
+                  {/* Expandable Per-Share Analytics Drawer */}
+                  {isAnalyticsExpanded && (
+                    <ShareAnalyticsDrawer
+                      linkId={link.id}
+                      linkTitle={link.title}
+                      onClose={() => setExpandedAnalyticsId(null)}
+                      onOpenFullAnalytics={
+                        onOpenAnalytics ? (sid) => onOpenAnalytics(sid) : undefined
+                      }
+                    />
                   )}
 
                   {/* Expandable Guest Favorites & Proofing Notes Drawer */}

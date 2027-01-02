@@ -324,6 +324,69 @@ function readHomeConfig(): PublicHomeConfig {
 function initPublicHome(): void {
   const cfg = readHomeConfig();
 
+  // Privacy-first, cookie-less first-party analytics beacon
+  const homeStartedAt = Date.now();
+  let homeDwellSent = false;
+  const detectHomeScreen = (): string => {
+    const w = window.innerWidth || 0;
+    if (w >= 2560) return '4k+';
+    if (w >= 1024) return 'desktop';
+    if (w >= 640) return 'tablet';
+    return 'mobile';
+  };
+  const sendPublicBeacon = (eventType: string, extra?: Record<string, unknown>): void => {
+    if (typeof navigator.sendBeacon !== 'function') return;
+    try {
+      const pathname = window.location.pathname || '/about';
+      const body = JSON.stringify({
+        surface: 'about',
+        event_type: eventType,
+        path: pathname === '/' || pathname === '/about' || pathname === '/home' ? pathname : '/about',
+        ...(extra || {}),
+      });
+      navigator.sendBeacon('/api/public/beacon', new Blob([body], { type: 'application/json' }));
+    } catch {
+      // Ignore offline/transport errors
+    }
+  };
+  try {
+    const qs = new URLSearchParams(window.location.search);
+    sendPublicBeacon('page_view', {
+      referrer: document.referrer || '',
+      screen_bucket: detectHomeScreen(),
+      utm_source: qs.get('utm_source') || undefined,
+      utm_medium: qs.get('utm_medium') || undefined,
+      utm_campaign: qs.get('utm_campaign') || undefined,
+    });
+  } catch {
+    sendPublicBeacon('page_view', { referrer: document.referrer || '' });
+  }
+  const flushHomeDwell = (): void => {
+    if (homeDwellSent) return;
+    const elapsed = Date.now() - homeStartedAt;
+    if (elapsed >= 1500) {
+      homeDwellSent = true;
+      sendPublicBeacon('engagement', { duration_ms: elapsed });
+    }
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushHomeDwell();
+  });
+  window.addEventListener('pagehide', flushHomeDwell);
+  document.querySelectorAll<HTMLAnchorElement>('a[href]').forEach((link) => {
+    const href = link.getAttribute('href') || '';
+    if (href.includes('github.com') || href === '/app') {
+      link.addEventListener('click', () => {
+        sendPublicBeacon('outbound_click', {
+          meta: {
+            label: href.includes('github.com') ? 'GitHub' : 'Sign In / Open Library',
+            href: href.slice(0, 120),
+          },
+        });
+      });
+    }
+  });
+
   // Light / Dark theme toggle
   const themeBtn = document.getElementById('theme-toggle');
   try {
@@ -456,6 +519,7 @@ function initPublicHome(): void {
     }
 
     renderShot(feat, shotIdx);
+    sendPublicBeacon('feature_click', { meta: { feature: feat.id, title: feat.title } });
     modal.classList.add('open');
     modal.setAttribute('aria-hidden', 'false');
     document.body.style.overflow = 'hidden';

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   Activity,
+  BarChart3,
   BookOpen,
   CalendarHeart,
   Compass,
@@ -284,6 +285,24 @@ export function LeftNavRail({
                 Shares
               </span>
             </button>
+            <button
+              type="button"
+              onClick={() => onSelectView('analytics')}
+              aria-label="Analytics and Usage"
+              aria-current={activeView === 'analytics' ? 'page' : undefined}
+              title="Analytics & Usage (g a)"
+              data-testid="nav-analytics"
+              className={`w-full py-1.5 flex flex-col items-center justify-center gap-0.5 mm-radius border transition-colors ${
+                activeView === 'analytics'
+                  ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/18 text-[var(--mm-accent)]'
+                  : 'border-transparent text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60'
+              }`}
+            >
+              <BarChart3 className="w-4 h-4 shrink-0" />
+              <span className="text-[0.6875rem] font-medium leading-tight whitespace-nowrap">
+                Analytics
+              </span>
+            </button>
           </div>
         </div>
 
@@ -455,6 +474,23 @@ export function LeftNavRail({
               >
                 <Link2 className="w-4 h-4" />
                 <span>Shares</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="mobile-nav-analytics"
+                onClick={() => {
+                  onSelectView('analytics');
+                  setMobileMoreOpen(false);
+                }}
+                className={`py-2.5 px-2 flex flex-col items-center justify-center gap-1 border mm-radius mm-text-xs ${
+                  activeView === 'analytics'
+                    ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                    : 'border-[var(--mm-border)] bg-[var(--mm-bg)]/60 text-[var(--mm-fg)]'
+                }`}
+              >
+                <BarChart3 className="w-4 h-4" />
+                <span>Analytics</span>
               </button>
 
               {onOpenAsk && (

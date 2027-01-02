@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from mirrormere import auth as auth_core
+from mirrormere.api.routes import analytics as analytics_routes
 from mirrormere.api.security import (
     _parse_host_header,
     extract_request_client_ip,
@@ -436,6 +437,13 @@ def auth_login_endpoint(
         created_ip=ip,
     )
     _set_session_cookie(response, request, raw_sess)
+    analytics_routes.record_request_event(
+        request,
+        surface="app",
+        event_type="login",
+        path="app:/login",
+        meta={"method": "password", "username": str(user["username"])},
+    )
     return {"authenticated": True, "mfa_required": False, "user": user}
 
 

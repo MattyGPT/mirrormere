@@ -35,6 +35,7 @@ from fastapi.responses import (
 from pydantic import BaseModel, Field, model_validator
 from starlette.background import BackgroundTask
 
+from mirrormere.api.routes import analytics as analytics_routes
 from mirrormere.api.routes.media import STREAM_CHUNK_BYTES, _parse_single_range
 from mirrormere.api.security import TEST_HOSTNAMES, _parse_host_header, is_loopback_host
 from mirrormere.config import BootstrapConfig
@@ -1871,8 +1872,18 @@ def public_shared_album_page(
     v_suffix = f"&v={bundle_ver}" if (bundle_ver and not has_pw) else ""
 
     if not read_only and link.get("id") is not None:
-        with contextlib.suppress(Exception), db.write_tx() as wconn:
-            sharing_q.increment_shared_link_views(wconn, int(link["id"]))
+        ev_res = analytics_routes.record_request_event(
+            request,
+            surface="share",
+            event_type="page_view",
+            path=f"/s/{token}",
+            share_link_id=int(link["id"]),
+            share_token=str(link["token"]),
+            dedup_window_sec=4,
+        )
+        if not ev_res.get("is_bot"):
+            with contextlib.suppress(Exception), db.write_tx() as wconn:
+                sharing_q.increment_shared_link_views(wconn, int(link["id"]))
 
     items: list[dict[str, Any]] = []
     date_range: str | None = None
@@ -1983,7 +1994,7 @@ def public_shared_album_page(
         allow_favorites=allow_favs,
         favorites_url=f"/s/{token}/favorites" if allow_favs else None,
         download_all_url=f"/s/{token}/download.zip" if allow_dl else None,
-        beacon_url=f"/s/{token}/beacon" if read_only else None,
+        beacon_url=f"/s/{token}/beacon",
         og_url=og_url,
         og_image_url=og_image_url,
         cover_index=cover_index,
@@ -2067,6 +2078,15 @@ async def public_shared_album_unlock(
         candidate_password,
         str(password_hash),
     ):
+        analytics_routes.record_request_event(
+            request,
+            surface="share",
+            event_type="unlock_fail",
+            path=f"/s/{token}",
+            share_link_id=int(link["id"]) if link.get("id") is not None else None,
+            share_token=canonical_token,
+            status_code=401,
+        )
         if wants_json:
             return JSONResponse(
                 content={"unlocked": False, "detail": "Incorrect password"},
@@ -2086,6 +2106,15 @@ async def public_shared_album_unlock(
         )
 
     limiter.reset_ip_token(client_ip=client_ip, token=canonical_token)
+    analytics_routes.record_request_event(
+        request,
+        surface="share",
+        event_type="unlock_success",
+        path=f"/s/{token}",
+        share_link_id=int(link["id"]) if link.get("id") is not None else None,
+        share_token=canonical_token,
+        status_code=200,
+    )
 
     resp: Response
     if wants_json:
@@ -2262,6 +2291,20 @@ async def public_shared_album_download_zip(
         _raise_for_error(exc)
         raise  # pragma: no cover
 
+    analytics_routes.record_request_event(
+        request,
+        surface="share",
+        event_type="zip_download",
+        path=f"/s/{token}",
+        share_link_id=int(link["id"]) if link.get("id") is not None else None,
+        share_token=str(link["token"]),
+        meta={
+            "favorites_only": selected_filter is not None,
+            "selected_count": len(selected_filter) if selected_filter is not None else None,
+        },
+        dedup_window_sec=5,
+    )
+
     return FileResponse(
         path=zip_tmp_path,
         media_type="application/zip",
@@ -2275,18 +2318,70 @@ async def public_shared_album_download_zip(
 
 
 @public_router.post("/{token}/beacon", status_code=204)
-def public_shared_album_view_beacon(
+async def public_shared_album_view_beacon(
     request: Request,
     token: str,
 ) -> Response:
-    """Non-blocking view count beacon fired by OCI standby pages toward homelab."""
+    """Non-blocking first-party analytics & view count beacon fired by share pages."""
     db: Database = request.app.state.db
     read_only = bool(getattr(request.app.state, "read_only_mode", False))
     if not read_only:
-        with contextlib.suppress(Exception), db.write_tx() as wconn:
-            link = sharing_q.get_shared_link_by_token(wconn, token)
+        payload = await analytics_routes.parse_small_beacon_json(request)
+        raw_event = str(payload.get("event_type") or "page_view").strip().lower()
+        allowed_share_events = (
+            "page_view",
+            "engagement",
+            "lightbox_open",
+            "photo_download",
+            "zip_download",
+            "share_click",
+        )
+        if raw_event not in allowed_share_events:
+            raw_event = "page_view"
+
+        link_id: int | None = None
+        canonical_token = token
+        with contextlib.suppress(Exception), db.read_conn() as rconn:
+            link = sharing_q.get_shared_link_by_token(rconn, token)
             if link is not None and link["status"] == "active":
-                sharing_q.increment_shared_link_views(wconn, int(link["id"]))
+                link_id = int(link["id"])
+                canonical_token = str(link["token"])
+
+        if link_id is not None:
+            raw_asset_id = payload.get("asset_id")
+            asset_id = (
+                int(raw_asset_id) if isinstance(raw_asset_id, int) and raw_asset_id > 0 else None
+            )
+            raw_dur = payload.get("duration_ms")
+            duration_ms = (
+                int(raw_dur) if isinstance(raw_dur, (int, float)) and raw_dur > 0 else None
+            )
+            meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else None
+            dedup_sec = (
+                4
+                if raw_event == "page_view"
+                else (5 if raw_event in ("zip_download", "photo_download") else (10 if raw_event == "lightbox_open" else 0))
+            )
+            ev_res = analytics_routes.record_request_event(
+                request,
+                surface="share",
+                event_type=raw_event,
+                path=f"/s/{canonical_token}",
+                share_link_id=link_id,
+                share_token=canonical_token,
+                asset_id=asset_id,
+                referrer=str(payload.get("referrer") or "").strip() or None,
+                utm_source=str(payload.get("utm_source") or "").strip() or None,
+                utm_medium=str(payload.get("utm_medium") or "").strip() or None,
+                utm_campaign=str(payload.get("utm_campaign") or "").strip() or None,
+                screen_bucket=str(payload.get("screen_bucket") or "").strip() or None,
+                duration_ms=duration_ms,
+                meta=meta,
+                dedup_window_sec=dedup_sec,
+            )
+            if raw_event == "page_view" and ev_res.get("recorded") and not ev_res.get("is_bot"):
+                with contextlib.suppress(Exception), db.write_tx() as wconn:
+                    sharing_q.increment_shared_link_views(wconn, link_id)
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
@@ -2362,6 +2457,16 @@ def public_shared_album_toggle_favorite(
                 (int(link["id"]), int(body.asset_id), clean_guest, clean_note),
             )
 
+    if res.get("favorited"):
+        analytics_routes.record_request_event(
+            request,
+            surface="share",
+            event_type="favorite",
+            path=f"/s/{token}",
+            share_link_id=int(link["id"]),
+            share_token=str(link["token"]),
+            asset_id=int(body.asset_id),
+        )
     resp = JSONResponse(content=res, headers={"Cache-Control": "no-store"})
     if created_cookie:
         resp.set_cookie(
@@ -2445,6 +2550,15 @@ def public_shared_album_create_note(
         note_text=str(row["note_text"]),
         created_at=str(row["created_at"]),
     )
+    analytics_routes.record_request_event(
+        request,
+        surface="share",
+        event_type="note",
+        path=f"/s/{token}",
+        share_link_id=int(link["id"]),
+        share_token=str(link["token"]),
+        asset_id=int(body.asset_id),
+    )
     return JSONResponse(content=payload.model_dump(), headers={"Cache-Control": "no-store"})
 
 
@@ -2472,6 +2586,18 @@ async def public_shared_album_media(
 
     if download and not bool(link.get("allow_download", True)):
         raise HTTPException(status_code=403, detail="Downloads are disabled for this shared album")
+
+    if download:
+        analytics_routes.record_request_event(
+            request,
+            surface="share",
+            event_type="photo_download",
+            path=f"/s/{token}",
+            share_link_id=int(link["id"]) if link.get("id") is not None else None,
+            share_token=str(link["token"]),
+            asset_id=int(asset_id),
+            dedup_window_sec=5,
+        )
 
     has_pw = bool(link.get("has_password"))
     bundle_ver = str(link.get("bundle_version") or "")

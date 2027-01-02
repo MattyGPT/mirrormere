@@ -11,6 +11,7 @@ import React, {
 import { QueryClientContext, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, useInRouterContext, useLocation, useNavigate } from 'react-router';
 import { AlertTriangle, CheckCircle2, Columns2, Loader2, Lock, Sparkles, X } from 'lucide-react';
+import { trackAppEvent } from './api/analytics';
 import { type AuthStatusResponse, getAuthStatus, logoutSession } from './api/auth';
 import { apiClient, CSRF_HEADER, getCsrfToken } from './api/client';
 import { MirrormereEventBus } from './api/events';
@@ -88,6 +89,9 @@ const DuplicatesView = lazy(() =>
 const SharedLinksView = lazy(() =>
   import('./views/SharedLinksView').then((m) => ({ default: m.SharedLinksView })),
 );
+const AnalyticsView = lazy(() =>
+  import('./views/AnalyticsView').then((m) => ({ default: m.AnalyticsView })),
+);
 const TripsView = lazy(() => import('./views/TripsView').then((m) => ({ default: m.TripsView })));
 const OnThisDayView = lazy(() =>
   import('./views/OnThisDayView').then((m) => ({ default: m.OnThisDayView })),
@@ -134,6 +138,7 @@ const VIEW_TO_PATH: Record<NavView, string> = {
   books: '/books',
   duplicates: '/cleanup',
   shared_links: '/shares',
+  analytics: '/analytics',
   help: '/help',
 };
 
@@ -162,6 +167,7 @@ export function parseAppRoute(pathname: string): ParsedAppRoute {
     return { view: 'duplicates', isSettings: false, photoId: null };
   }
   if (clean === '/shares') return { view: 'shared_links', isSettings: false, photoId: null };
+  if (clean === '/analytics') return { view: 'analytics', isSettings: false, photoId: null };
   if (clean === '/help') return { view: 'help', isSettings: false, photoId: null };
   if (clean === '/settings') return { view: null, isSettings: true, photoId: null };
 
@@ -420,17 +426,64 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
   const [batchDeleteTarget, setBatchDeleteTarget] = useState<BatchDeleteTarget | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const [analyticsShareId, setAnalyticsShareId] = useState<number | null>(null);
+  const analyticsViewRef = useRef<{ path: string; startedAt: number } | null>(null);
+
   const assetReqIdRef = useRef(0);
   const timelineScrollTopRef = useRef(0);
   const pendingNanoJobsRef = useRef<PendingNanoJob[]>(pendingNanoJobs);
   pendingNanoJobsRef.current = pendingNanoJobs;
   const nanoInFlightRef = useRef<Set<number>>(new Set());
 
+  useEffect(() => {
+    const appPath = settingsOpen
+      ? 'app:/settings'
+      : loupeIndex !== null
+        ? 'app:/loupe'
+        : `app:${navViewToPath(activeView)}`;
+    const now = Date.now();
+    const prev = analyticsViewRef.current;
+    if (prev && prev.path !== appPath) {
+      const elapsed = now - prev.startedAt;
+      if (elapsed >= 1500) {
+        trackAppEvent({ event_type: 'engagement', path: prev.path, duration_ms: elapsed });
+      }
+    }
+    if (!prev || prev.path !== appPath) {
+      analyticsViewRef.current = { path: appPath, startedAt: now };
+      trackAppEvent({ event_type: 'view_change', path: appPath });
+    }
+  }, [activeView, settingsOpen, loupeIndex]);
+
+  useEffect(() => {
+    const flushAppDwell = () => {
+      const cur = analyticsViewRef.current;
+      if (!cur) return;
+      const elapsed = Date.now() - cur.startedAt;
+      if (elapsed >= 1500) {
+        trackAppEvent({ event_type: 'engagement', path: cur.path, duration_ms: elapsed }, true);
+        cur.startedAt = Date.now();
+      }
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') flushAppDwell();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', flushAppDwell);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pagehide', flushAppDwell);
+    };
+  }, []);
+
   // Unified view navigation helper keeping URL & state synchronized
   const navigateToView = useCallback(
     (view: NavView, options?: { replace?: boolean }) => {
       const targetPath = navViewToPath(view);
       returnPathRef.current = targetPath;
+      if (view !== 'analytics') {
+        setAnalyticsShareId(null);
+      }
       setLoupeIndex(null);
       setLoupeSourceAssets(null);
       setLoupeInitialVariantId(null);
@@ -2368,6 +2421,20 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
                 setInitialCalendarId(calendar.id);
                 navigateToView('books');
               }}
+              onOpenAnalytics={(shareLinkId) => {
+                setAnalyticsShareId(shareLinkId ?? null);
+                navigateToView('analytics');
+              }}
+            />
+          </Suspense>
+        )}
+
+        {activeView === 'analytics' && (
+          <Suspense fallback={<ViewLoadingFallback label="Loading Analytics…" />}>
+            <AnalyticsView
+              initialShareLinkId={analyticsShareId}
+              onBack={() => navigateToView('timeline')}
+              onOpenShares={() => navigateToView('shared_links')}
             />
           </Suspense>
         )}

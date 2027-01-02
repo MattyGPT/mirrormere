@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 import numpy as np
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from mirrormere.api.routes import analytics as analytics_routes
 from mirrormere.api.routes.assets import parse_bbox_param, parse_person_ids_param
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import search as search_q
@@ -168,7 +169,17 @@ async def search_assets_endpoint(
             )
 
     try:
-        return await asyncio.to_thread(_run_search)
+        result = await asyncio.to_thread(_run_search)
+        if (q and q.strip()) or parsed_person_ids or tag:
+            analytics_routes.record_request_event(
+                request,
+                surface="app",
+                event_type="search",
+                path="app:/search",
+                meta={"mode": mode, "has_query": bool(q and q.strip()), "results": len(result.items)},
+                dedup_window_sec=2,
+            )
+        return result
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

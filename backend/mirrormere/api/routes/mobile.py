@@ -18,6 +18,7 @@ from fastapi import APIRouter, Body, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from mirrormere import __version__
+from mirrormere.api.routes import analytics as analytics_routes
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import jobs as jobs_q
 
@@ -247,6 +248,14 @@ def mobile_capabilities_endpoint(request: Request) -> dict[str, Any]:
             inbox_id = int(row["id"])
             inbox_name = str(row["name"])
 
+    analytics_routes.record_request_event(
+        request,
+        surface="mobile",
+        event_type="page_view",
+        path="mobile:/api/mobile/sync",
+        client_kind_override="android",
+        dedup_window_sec=300,
+    )
     return {
         "app": "Mirrormere",
         "version": __version__,
@@ -657,7 +666,17 @@ async def mobile_chunked_upload_complete_endpoint(
                 "sha256": actual_sha,
             }
 
-    return await asyncio.to_thread(_complete)
+    res = await asyncio.to_thread(_complete)
+    if isinstance(res, dict) and res.get("status") == "uploaded":
+        analytics_routes.record_request_event(
+            request,
+            surface="mobile",
+            event_type="mobile_upload",
+            path="mobile:/api/mobile/upload",
+            client_kind_override="android",
+            meta={"byte_size": res.get("byte_size")},
+        )
+    return res
 
 
 @router.delete("/uploads/{session_id}")

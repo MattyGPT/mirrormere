@@ -7,6 +7,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
 
+from mirrormere.api.routes import analytics as analytics_routes
 from mirrormere.resources import get_logo_svg_path, get_site_screenshot_path
 from mirrormere.worker.handlers.public_home_html import render_public_home_html
 from mirrormere.worker.handlers.share_edge import get_oci_edge_config
@@ -57,6 +58,14 @@ def _find_logo_path() -> Path | None:
 
 def render_homepage_response(request: Request) -> HTMLResponse:
     """Build the public Mirrormere homepage HTMLResponse."""
+    req_path = request.url.path or "/about"
+    analytics_routes.record_request_event(
+        request,
+        surface="about",
+        event_type="page_view",
+        path=req_path if req_path in ("/", "/about", "/home") else "/about",
+        dedup_window_sec=4,
+    )
     html_body = render_public_home_html(public_origin=_resolve_origin(request))
     return HTMLResponse(
         content=html_body,

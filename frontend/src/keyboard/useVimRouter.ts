@@ -15,6 +15,7 @@ export type NavView =
   | 'on_this_day'
   | 'duplicates'
   | 'shared_links'
+  | 'analytics'
   | 'help';
 
 export interface VimRouterCallbacks {
@@ -286,6 +287,11 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         if (key === 's') {
           event.preventDefault();
           cb.onNavigateView?.('shared_links');
+          return;
+        }
+        if (key === 'a') {
+          event.preventDefault();
+          cb.onNavigateView?.('analytics');
           return;
         }
         if (key === 'f') {

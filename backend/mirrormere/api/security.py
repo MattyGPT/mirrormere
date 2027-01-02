@@ -39,6 +39,7 @@ _PUBLIC_AUTH_PATHS = frozenset(
     {
         "/api/healthz",
         "/api/theme",
+        "/api/public/beacon",
         "/api/auth/status",
         "/api/auth/setup",
         "/api/auth/login",
@@ -59,6 +60,8 @@ _READ_ONLY_QUERY_POST_PATHS = frozenset(
 
 _READ_ONLY_ALLOWED_MUTATION_PATHS = frozenset(
     {
+        "/api/public/beacon",
+        "/api/analytics/event",
         "/api/auth/login",
         "/api/auth/logout",
         "/api/auth/mfa/verify",
@@ -219,6 +222,8 @@ def _is_admin_only_path(path: str) -> bool:
     if path == "/api/fs" or path.startswith("/api/fs/"):
         return True
     if path == "/api/ops" or path.startswith("/api/ops/"):
+        return True
+    if (path == "/api/analytics" or path.startswith("/api/analytics/")) and path != "/api/analytics/event":
         return True
     if (
         path == "/api/cloud/approve"
@@ -727,7 +732,7 @@ class LocalhostSecurityMiddleware:
                         await _send_json_error(send, 403, "Forbidden Origin header")
                         return
 
-                if path.startswith("/api/"):
+                if path.startswith("/api/") and path != "/api/public/beacon":
                     provided_csrf = headers.get(_CSRF_HEADER_BYTES, b"").decode("latin-1").strip()
                     if not provided_csrf or not hmac.compare_digest(
                         provided_csrf, self.csrf_token
