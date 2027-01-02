@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  BookOpen,
+  Calendar as CalendarIcon,
   Check,
   Clock,
   Cloud,
@@ -12,11 +14,17 @@ import {
   Image as ImageIcon,
   Link2,
   Lock,
+  MessageSquare,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
+import {
+  printStudioApi,
+  type CalendarProjectOut,
+  type ShareGuestNoteOut,
+} from '../api/printStudio';
 import {
   getShareLinkFavorites,
   listShareLinks,
@@ -27,10 +35,19 @@ import {
   type ShareLink,
   type ShareLinkFavoriteItem,
 } from '../api/sharing';
+import type { PhotoBookDetailOut } from '../api/types';
 
 export interface SharedLinksViewProps {
   onBack?: () => void;
+  onOpenBook?: (bookId: number) => void;
+  onCreatedBook?: (book: PhotoBookDetailOut) => void;
+  onOpenCalendar?: (calendarId: number) => void;
+  onCreatedCalendar?: (calendar: CalendarProjectOut) => void;
 }
+
+type ShareLinkWithProofing = ShareLink & {
+  pick_goal_count?: number | null;
+};
 
 type LinkFilter = 'all' | 'active' | 'revoked';
 
@@ -42,6 +59,18 @@ function formatShortDate(iso: string | null): string {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
+  });
+}
+
+function formatNoteTimestamp(iso: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
   });
 }
 
@@ -83,8 +112,14 @@ async function copyUrlToClipboard(url: string): Promise<boolean> {
   return false;
 }
 
-export function SharedLinksView({ onBack }: SharedLinksViewProps) {
-  const [links, setLinks] = useState<ShareLink[]>([]);
+export function SharedLinksView({
+  onBack,
+  onOpenBook,
+  onCreatedBook,
+  onOpenCalendar,
+  onCreatedCalendar,
+}: SharedLinksViewProps) {
+  const [links, setLinks] = useState<ShareLinkWithProofing[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<LinkFilter>('all');
@@ -94,7 +129,11 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
   const [syncingId, setSyncingId] = useState<number | null>(null);
   const [expandedFavsId, setExpandedFavsId] = useState<number | null>(null);
   const [favsByLink, setFavsByLink] = useState<Record<number, ShareLinkFavoriteItem[]>>({});
+  const [notesByLink, setNotesByLink] = useState<Record<number, ShareGuestNoteOut[]>>({});
+  const [pickGoalByLink, setPickGoalByLink] = useState<Record<number, number | null>>({});
   const [favsLoadingId, setFavsLoadingId] = useState<number | null>(null);
+  const [creatingBookLinkId, setCreatingBookLinkId] = useState<number | null>(null);
+  const [creatingCalLinkId, setCreatingCalLinkId] = useState<number | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const loadLinks = useCallback(async (signal?: AbortSignal) => {
@@ -102,7 +141,7 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
     setError(null);
     try {
       const res = await listShareLinks(signal);
-      setLinks(res.links ?? []);
+      setLinks((res.links ?? []) as ShareLinkWithProofing[]);
     } catch (err) {
       if (signal?.aborted) return;
       setError(`Could not load shared links: ${String(err)}`);
@@ -150,7 +189,9 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
     setStatusMessage(null);
     try {
       const updated = await revokeShareLink(link.id);
-      setLinks((prev) => prev.map((item) => (item.id === link.id ? updated : item)));
+      setLinks((prev) =>
+        prev.map((item) => (item.id === link.id ? (updated as ShareLinkWithProofing) : item)),
+      );
       setConfirmingRevokeId(null);
       setStatusMessage(`Revoked "${link.title}". Public access has been disabled.`);
     } catch (err) {
@@ -166,7 +207,9 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
     setStatusMessage(null);
     try {
       const updated = await syncShareLinkEdge(link.id);
-      setLinks((prev) => prev.map((item) => (item.id === link.id ? updated : item)));
+      setLinks((prev) =>
+        prev.map((item) => (item.id === link.id ? (updated as ShareLinkWithProofing) : item)),
+      );
       setStatusMessage(`Synced "${link.title}" directly to OCI Edge.`);
     } catch (err) {
       setError(`Could not sync "${link.title}" to OCI Edge: ${String(err)}`);
@@ -175,7 +218,7 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
     }
   };
 
-  const handleToggleFavoritesDrawer = async (link: ShareLink) => {
+  const handleToggleFavoritesDrawer = async (link: ShareLinkWithProofing) => {
     if (expandedFavsId === link.id) {
       setExpandedFavsId(null);
       return;
@@ -184,12 +227,64 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
     setFavsLoadingId(link.id);
     setError(null);
     try {
-      const res = await getShareLinkFavorites(link.id);
-      setFavsByLink((prev) => ({ ...prev, [link.id]: res.items ?? [] }));
+      const [favsRes, notesRes] = await Promise.all([
+        getShareLinkFavorites(link.id),
+        printStudioApi.getShareNotes(link.id).catch(() => null),
+      ]);
+      setFavsByLink((prev) => ({ ...prev, [link.id]: favsRes.items ?? [] }));
+      if (notesRes) {
+        setNotesByLink((prev) => ({ ...prev, [link.id]: notesRes.notes ?? [] }));
+        if (notesRes.pick_goal_count != null) {
+          setPickGoalByLink((prev) => ({ ...prev, [link.id]: notesRes.pick_goal_count }));
+        }
+      }
     } catch (err) {
       setError(`Could not load guest favorites: ${String(err)}`);
     } finally {
       setFavsLoadingId(null);
+    }
+  };
+
+  const handleCreateBookFromShare = async (link: ShareLinkWithProofing) => {
+    setCreatingBookLinkId(link.id);
+    setError(null);
+    setStatusMessage(null);
+    try {
+      const book = await printStudioApi.createBookFromShare(link.id, {
+        title: `${link.title} — Guest Picks`,
+        include_guest_notes: true,
+      });
+      setStatusMessage(
+        `Created Photo Book "${book.title}" with ${book.slot_count} guest pick(s).`,
+      );
+      onCreatedBook?.(book);
+      onOpenBook?.(book.id);
+    } catch (err) {
+      setError(`Could not create photo book from guest picks: ${String(err)}`);
+    } finally {
+      setCreatingBookLinkId(null);
+    }
+  };
+
+  const handleCreateCalendarFromShare = async (link: ShareLinkWithProofing) => {
+    setCreatingCalLinkId(link.id);
+    setError(null);
+    setStatusMessage(null);
+    try {
+      const now = new Date();
+      const targetYear = now.getMonth() >= 8 ? now.getFullYear() + 1 : now.getFullYear();
+      const cal = await printStudioApi.createCalendarFromShare(link.id, {
+        title: `${link.title} Calendar`,
+        year: targetYear,
+        start_month: 1,
+      });
+      setStatusMessage(`Created Photo Calendar "${cal.title}" (${cal.year}) from guest picks.`);
+      onCreatedCalendar?.(cal);
+      onOpenCalendar?.(cal.id);
+    } catch (err) {
+      setError(`Could not create calendar from guest picks: ${String(err)}`);
+    } finally {
+      setCreatingCalLinkId(null);
     }
   };
 
@@ -315,9 +410,7 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
           >
             <Link2 className="w-8 h-8 mx-auto text-[var(--mm-fg-muted)] opacity-50" />
             <div className="text-sm font-medium text-[var(--mm-fg)]">
-              {links.length === 0
-                ? 'No shared links yet'
-                : `No ${filter} shared links`}
+              {links.length === 0 ? 'No shared links yet' : `No ${filter} shared links`}
             </div>
             <p className="text-xs text-[var(--mm-fg-muted)] max-w-md mx-auto">
               Select photos in Timeline, Folders, or Loupe and open Share to create a private LAN or
@@ -334,8 +427,47 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
               const isSyncing = syncingId === link.id;
               const isCopied = copiedId === link.id;
               const favCount = link.favorite_count ?? 0;
+              const pickGoalCount =
+                pickGoalByLink[link.id] !== undefined
+                  ? pickGoalByLink[link.id]
+                  : (link.pick_goal_count ?? null);
+              const pickProgressPct =
+                pickGoalCount && pickGoalCount > 0
+                  ? Math.min(100, Math.round((favCount / pickGoalCount) * 100))
+                  : 0;
               const isFavsExpanded = expandedFavsId === link.id;
               const favItems = favsByLink[link.id] ?? [];
+              const guestNotes = notesByLink[link.id] ?? [];
+              const isCreatingBook = creatingBookLinkId === link.id;
+              const isCreatingCal = creatingCalLinkId === link.id;
+
+              // Group guest proofing notes by asset_id cleanly
+              const favNameByAsset = new Map<number, string>();
+              for (const fi of favItems) {
+                favNameByAsset.set(fi.asset_id, fi.filename);
+              }
+              const groupedNotes = new Map<
+                number,
+                { assetId: number; filename: string; notes: ShareGuestNoteOut[] }
+              >();
+              for (const note of guestNotes) {
+                const existing = groupedNotes.get(note.asset_id);
+                if (existing) {
+                  existing.notes.push(note);
+                } else {
+                  groupedNotes.set(note.asset_id, {
+                    assetId: note.asset_id,
+                    filename:
+                      note.filename ||
+                      favNameByAsset.get(note.asset_id) ||
+                      `Photo #${note.asset_id}`,
+                    notes: [note],
+                  });
+                }
+              }
+
+              const showProofingPrintActions =
+                favCount > 0 || (pickGoalCount != null && pickGoalCount > 0) || isFavsExpanded;
 
               return (
                 <article
@@ -348,251 +480,408 @@ export function SharedLinksView({ onBack }: SharedLinksViewProps) {
                   }`}
                 >
                   <div className="flex flex-col md:flex-row md:items-center gap-4">
-                  {/* Cover Thumbnail */}
-                  <div className="w-16 h-16 rounded overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg)] shrink-0 flex items-center justify-center">
-                    {link.cover_asset_id !== null ? (
-                      <img
-                        src={shareProxyThumbUrl(link.cover_asset_id)}
-                        alt={link.title}
-                        loading="lazy"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <ImageIcon className="w-6 h-6 text-[var(--mm-fg-muted)] opacity-50" />
-                    )}
-                  </div>
+                    {/* Cover Thumbnail */}
+                    <div className="w-16 h-16 rounded overflow-hidden border border-[var(--mm-border)] bg-[var(--mm-bg)] shrink-0 flex items-center justify-center">
+                      {link.cover_asset_id !== null ? (
+                        <img
+                          src={shareProxyThumbUrl(link.cover_asset_id)}
+                          alt={link.title}
+                          loading="lazy"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <ImageIcon className="w-6 h-6 text-[var(--mm-fg-muted)] opacity-50" />
+                      )}
+                    </div>
 
-                  {/* Metadata & Badges */}
-                  <div className="flex-1 min-w-0 space-y-1.5">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <h2 className="text-sm font-semibold text-[var(--mm-fg)] truncate">
-                        {link.title}
-                      </h2>
-                      <span
-                        data-testid={`shared-link-status-${link.id}`}
-                        className={`inline-flex items-center px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider rounded-full border ${
-                          isActive
-                            ? 'border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]'
-                            : isRevoked
-                              ? 'border-[var(--mm-danger)]/50 bg-[var(--mm-danger)]/15 text-[var(--mm-danger)]'
-                              : 'border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]'
-                        }`}
-                      >
-                        {link.status}
-                      </span>
-                      {link.edge_status === 'synced' && (
+                    {/* Metadata & Badges */}
+                    <div className="flex-1 min-w-0 space-y-1.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h2 className="text-sm font-semibold text-[var(--mm-fg)] truncate">
+                          {link.title}
+                        </h2>
                         <span
-                          data-testid={`shared-link-edge-${link.id}`}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded-full border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)]"
+                          data-testid={`shared-link-status-${link.id}`}
+                          className={`inline-flex items-center px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider rounded-full border ${
+                            isActive
+                              ? 'border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]'
+                              : isRevoked
+                                ? 'border-[var(--mm-danger)]/50 bg-[var(--mm-danger)]/15 text-[var(--mm-danger)]'
+                                : 'border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/15 text-[var(--mm-warning)]'
+                          }`}
                         >
-                          <Cloud className="w-3 h-3" />
-                          <span>OCI Edge</span>
+                          {link.status}
                         </span>
-                      )}
-                      {link.slug && (
-                        <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
-                          /s/{link.slug}
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Counts row */}
-                    <div className="flex items-center gap-3 flex-wrap text-xs text-[var(--mm-fg-muted)] font-mono-tabular">
-                      <span>
-                        {link.asset_count} {link.asset_count === 1 ? 'photo' : 'photos'}
-                      </span>
-                      <span className="inline-flex items-center gap-1">
-                        <Eye className="w-3.5 h-3.5" />
-                        <span>
-                          {link.view_count} {link.view_count === 1 ? 'view' : 'views'}
-                        </span>
-                      </span>
-                      {favCount > 0 && (
-                        <button
-                          type="button"
-                          data-testid={`shared-link-favs-btn-${link.id}`}
-                          onClick={() => void handleToggleFavoritesDrawer(link)}
-                          className="inline-flex items-center gap-1 text-[var(--mm-danger)] hover:underline font-medium"
-                        >
-                          <Heart className="w-3.5 h-3.5 fill-current" />
-                          <span>
-                            {favCount} {favCount === 1 ? 'favorite' : 'favorites'}
+                        {link.edge_status === 'synced' && (
+                          <span
+                            data-testid={`shared-link-edge-${link.id}`}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded-full border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)]"
+                          >
+                            <Cloud className="w-3 h-3" />
+                            <span>OCI Edge</span>
                           </span>
-                        </button>
-                      )}
-                      <span>Created {formatShortDate(link.created_at)}</span>
-                      <span className="px-1.5 py-0.2 rounded bg-[var(--mm-bg)] border border-[var(--mm-border)] text-[10px]">
-                        {formatPresetLabel(link.size_preset)}
-                      </span>
-                      {link.theme && link.theme !== 'obsidian' && (
-                        <span className="px-1.5 py-0.2 rounded bg-[var(--mm-bg)] border border-[var(--mm-border)] text-[10px] capitalize">
-                          {link.theme}
+                        )}
+                        {link.slug && (
+                          <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+                            /s/{link.slug}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Counts row */}
+                      <div className="flex items-center gap-3 flex-wrap text-xs text-[var(--mm-fg-muted)] font-mono-tabular">
+                        <span>
+                          {link.asset_count} {link.asset_count === 1 ? 'photo' : 'photos'}
                         </span>
+                        <span className="inline-flex items-center gap-1">
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>
+                            {link.view_count} {link.view_count === 1 ? 'view' : 'views'}
+                          </span>
+                        </span>
+                        {favCount > 0 ? (
+                          <button
+                            type="button"
+                            data-testid={`shared-link-favs-btn-${link.id}`}
+                            onClick={() => void handleToggleFavoritesDrawer(link)}
+                            className="inline-flex items-center gap-1 text-[var(--mm-danger)] hover:underline font-medium"
+                          >
+                            <Heart className="w-3.5 h-3.5 fill-current" />
+                            <span>
+                              {favCount} {favCount === 1 ? 'favorite' : 'favorites'}
+                            </span>
+                          </button>
+                        ) : (
+                          isActive && (
+                            <button
+                              type="button"
+                              data-testid={`shared-link-notes-btn-${link.id}`}
+                              onClick={() => void handleToggleFavoritesDrawer(link)}
+                              className="inline-flex items-center gap-1 text-[var(--mm-accent)] hover:underline font-sans text-[11px]"
+                            >
+                              <MessageSquare className="w-3 h-3" />
+                              <span>Proofing &amp; Notes</span>
+                            </button>
+                          )
+                        )}
+                        <span>Created {formatShortDate(link.created_at)}</span>
+                        <span className="px-1.5 py-0.2 rounded bg-[var(--mm-bg)] border border-[var(--mm-border)] text-[10px]">
+                          {formatPresetLabel(link.size_preset)}
+                        </span>
+                        {link.theme && link.theme !== 'obsidian' && (
+                          <span className="px-1.5 py-0.2 rounded bg-[var(--mm-bg)] border border-[var(--mm-border)] text-[10px] capitalize">
+                            {link.theme}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Guest Proofing Pick Goal Progress Bar */}
+                      {pickGoalCount != null && pickGoalCount > 0 && (
+                        <div
+                          data-testid={`shared-link-pick-goal-${link.id}`}
+                          className="max-w-md pt-1 space-y-1"
+                        >
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="font-medium text-[var(--mm-fg)]">
+                              Guest Proofing Progress
+                            </span>
+                            <span
+                              className={`font-mono-tabular font-semibold ${
+                                favCount >= pickGoalCount
+                                  ? 'text-[var(--mm-success)]'
+                                  : 'text-[var(--mm-accent)]'
+                              }`}
+                            >
+                              {favCount} / {pickGoalCount} picks selected
+                            </span>
+                          </div>
+                          <div
+                            role="progressbar"
+                            aria-valuenow={favCount}
+                            aria-valuemin={0}
+                            aria-valuemax={pickGoalCount}
+                            aria-label="Guest proofing pick progress"
+                            className="h-1.5 w-full rounded-full bg-[var(--mm-bg)] border border-[var(--mm-border)] overflow-hidden"
+                          >
+                            <div
+                              style={{ width: `${pickProgressPct}%` }}
+                              className={`h-full transition-all duration-300 ${
+                                favCount >= pickGoalCount
+                                  ? 'bg-[var(--mm-success)]'
+                                  : 'bg-[var(--mm-accent)]'
+                              }`}
+                            />
+                          </div>
+                        </div>
                       )}
+
+                      {/* Privacy Badges */}
+                      <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+                        {link.strip_metadata ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--mm-success)]/45 bg-[var(--mm-success)]/12 text-[var(--mm-success)]">
+                            <ShieldCheck className="w-3 h-3" />
+                            <span>GPS Stripped</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--mm-warning)]/45 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)]">
+                            <ShieldAlert className="w-3 h-3" />
+                            <span>EXIF Included</span>
+                          </span>
+                        )}
+
+                        {link.has_password && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)]">
+                            <Lock className="w-3 h-3" />
+                            <span>Password</span>
+                          </span>
+                        )}
+
+                        {link.expires_at && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)]">
+                            <Clock className="w-3 h-3" />
+                            <span>Expires {formatShortDate(link.expires_at)}</span>
+                          </span>
+                        )}
+                      </div>
                     </div>
 
-                    {/* Privacy Badges */}
-                    <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
-                      {link.strip_metadata ? (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--mm-success)]/45 bg-[var(--mm-success)]/12 text-[var(--mm-success)]">
-                          <ShieldCheck className="w-3 h-3" />
-                          <span>GPS Stripped</span>
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--mm-warning)]/45 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)]">
-                          <ShieldAlert className="w-3 h-3" />
-                          <span>EXIF Included</span>
-                        </span>
-                      )}
-
-                      {link.has_password && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)]">
-                          <Lock className="w-3 h-3" />
-                          <span>Password</span>
-                        </span>
-                      )}
-
-                      {link.expires_at && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)]">
-                          <Clock className="w-3 h-3" />
-                          <span>Expires {formatShortDate(link.expires_at)}</span>
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Actions */}
-                  <div className="flex items-center gap-2 flex-wrap shrink-0 text-xs">
-                    <button
-                      type="button"
-                      data-testid={`shared-link-copy-${link.id}`}
-                      onClick={() => void handleCopyUrl(link)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius font-medium"
-                    >
-                      {isCopied ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-[var(--mm-success)]" />
-                          <span className="text-[var(--mm-success)]">Copied!</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5" />
-                          <span>Copy URL</span>
-                        </>
-                      )}
-                    </button>
-
-                    {isActive && (
+                    {/* Actions */}
+                    <div className="flex items-center gap-2 flex-wrap shrink-0 text-xs">
                       <button
                         type="button"
-                        data-testid={`shared-link-sync-${link.id}`}
-                        disabled={isSyncing}
-                        onClick={() => void handleSyncEdge(link)}
-                        title="Rebuild pre-rendered WebP bundle and push directly to OCI Edge"
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] disabled:opacity-50 mm-radius font-medium"
-                      >
-                        <CloudUpload className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-                        <span>{isSyncing ? 'Syncing…' : 'Sync OCI'}</span>
-                      </button>
-                    )}
-
-                    {isActive ? (
-                      <a
-                        href={link.share_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        data-testid={`shared-link-preview-${link.id}`}
+                        data-testid={`shared-link-copy-${link.id}`}
+                        onClick={() => void handleCopyUrl(link)}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius font-medium"
                       >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Open Preview</span>
-                      </a>
-                    ) : (
-                      <span
-                        aria-disabled="true"
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/40 text-[var(--mm-fg-muted)] opacity-50 mm-radius cursor-not-allowed"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Open Preview</span>
-                      </span>
-                    )}
-
-                    {isActive && !isConfirming && (
-                      <button
-                        type="button"
-                        data-testid={`shared-link-revoke-${link.id}`}
-                        onClick={() => setConfirmingRevokeId(link.id)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-danger)]/45 bg-[var(--mm-danger)]/10 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/20 mm-radius font-medium"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Revoke</span>
+                        {isCopied ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-[var(--mm-success)]" />
+                            <span className="text-[var(--mm-success)]">Copied!</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copy URL</span>
+                          </>
+                        )}
                       </button>
-                    )}
 
-                    {isActive && isConfirming && (
-                      <div
-                        data-testid={`shared-link-revoke-confirm-group-${link.id}`}
-                        className="inline-flex items-center gap-1.5 p-1 border border-[var(--mm-danger)]/60 bg-[var(--mm-danger)]/12 mm-radius"
-                      >
+                      {isActive && (
                         <button
                           type="button"
-                          data-testid={`shared-link-confirm-revoke-${link.id}`}
-                          disabled={isRevoking}
-                          onClick={() => void handleConfirmRevoke(link)}
-                          className="px-2.5 py-1 bg-[var(--mm-danger)] text-[#11121a] font-semibold rounded-sm hover:opacity-90 disabled:opacity-50"
+                          data-testid={`shared-link-sync-${link.id}`}
+                          disabled={isSyncing}
+                          onClick={() => void handleSyncEdge(link)}
+                          title="Rebuild pre-rendered WebP bundle and push directly to OCI Edge"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] disabled:opacity-50 mm-radius font-medium"
                         >
-                          {isRevoking ? 'Revoking…' : 'Confirm Revoke'}
+                          <CloudUpload className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                          <span>{isSyncing ? 'Syncing…' : 'Sync OCI'}</span>
                         </button>
+                      )}
+
+                      {isActive ? (
+                        <a
+                          href={link.share_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          data-testid={`shared-link-preview-${link.id}`}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius font-medium"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Open Preview</span>
+                        </a>
+                      ) : (
+                        <span
+                          aria-disabled="true"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/40 text-[var(--mm-fg-muted)] opacity-50 mm-radius cursor-not-allowed"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Open Preview</span>
+                        </span>
+                      )}
+
+                      {isActive && !isConfirming && (
                         <button
                           type="button"
-                          data-testid={`shared-link-cancel-revoke-${link.id}`}
-                          disabled={isRevoking}
-                          onClick={() => setConfirmingRevokeId(null)}
-                          className="px-2 py-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                          data-testid={`shared-link-revoke-${link.id}`}
+                          onClick={() => setConfirmingRevokeId(link.id)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-danger)]/45 bg-[var(--mm-danger)]/10 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/20 mm-radius font-medium"
                         >
-                          Cancel
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Revoke</span>
+                        </button>
+                      )}
+
+                      {isActive && isConfirming && (
+                        <div
+                          data-testid={`shared-link-revoke-confirm-group-${link.id}`}
+                          className="inline-flex items-center gap-1.5 p-1 border border-[var(--mm-danger)]/60 bg-[var(--mm-danger)]/12 mm-radius"
+                        >
+                          <button
+                            type="button"
+                            data-testid={`shared-link-confirm-revoke-${link.id}`}
+                            disabled={isRevoking}
+                            onClick={() => void handleConfirmRevoke(link)}
+                            className="px-2.5 py-1 bg-[var(--mm-danger)] text-[#11121a] font-semibold rounded-sm hover:opacity-90 disabled:opacity-50"
+                          >
+                            {isRevoking ? 'Revoking…' : 'Confirm Revoke'}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`shared-link-cancel-revoke-${link.id}`}
+                            disabled={isRevoking}
+                            onClick={() => setConfirmingRevokeId(null)}
+                            className="px-2 py-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Proofing -> Print Studio 1-Click Actions */}
+                  {showProofingPrintActions && (
+                    <div className="pt-2 border-t border-[var(--mm-border)]/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-[11px] text-[var(--mm-fg-muted)]">
+                        Turn guest favorites &amp; notes directly into a print project:
+                      </span>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                          type="button"
+                          data-testid={`shared-link-create-book-${link.id}`}
+                          disabled={isCreatingBook || isCreatingCal}
+                          onClick={() => void handleCreateBookFromShare(link)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 disabled:opacity-50 mm-radius font-medium"
+                        >
+                          <BookOpen className="w-3.5 h-3.5" />
+                          <span>
+                            {isCreatingBook
+                              ? 'Creating Book…'
+                              : 'Create Photo Book from Guest Picks'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid={`shared-link-create-calendar-${link.id}`}
+                          disabled={isCreatingBook || isCreatingCal}
+                          onClick={() => void handleCreateCalendarFromShare(link)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] disabled:opacity-50 mm-radius font-medium"
+                        >
+                          <CalendarIcon className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                          <span>
+                            {isCreatingCal
+                              ? 'Creating Calendar…'
+                              : 'Create Calendar from Guest Picks'}
+                          </span>
                         </button>
                       </div>
-                    )}
-                  </div>
-                  </div>
+                    </div>
+                  )}
 
-                  {/* Expandable Guest Favorites Drawer */}
+                  {/* Expandable Guest Favorites & Proofing Notes Drawer */}
                   {isFavsExpanded && (
                     <div
                       data-testid={`shared-link-favs-drawer-${link.id}`}
-                      className="pt-3 border-t border-[var(--mm-border)] space-y-2"
+                      className="pt-3 border-t border-[var(--mm-border)] space-y-3"
                     >
-                      <div className="text-[11px] font-semibold text-[var(--mm-fg-muted)] uppercase tracking-wider">
-                        Guest Favorite Picks
-                      </div>
-                      {favsLoadingId === link.id ? (
-                        <div className="text-xs text-[var(--mm-fg-muted)]">Loading picks…</div>
-                      ) : favItems.length === 0 ? (
-                        <div className="text-xs text-[var(--mm-fg-muted)]">No favorites yet.</div>
-                      ) : (
-                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
-                          {favItems.map((fi) => (
-                            <div
-                              key={fi.asset_id}
-                              className="flex items-center gap-2 p-1.5 rounded border border-[var(--mm-border)] bg-[var(--mm-bg)]/70"
-                            >
-                              <img
-                                src={shareProxyThumbUrl(fi.asset_id)}
-                                alt={fi.filename}
-                                loading="lazy"
-                                className="w-10 h-10 object-cover rounded shrink-0"
-                              />
-                              <div className="min-w-0 flex-1">
-                                <div className="text-[11px] font-medium text-[var(--mm-fg)] truncate">
-                                  {fi.filename}
-                                </div>
-                                <div className="text-[10px] text-[var(--mm-danger)] truncate">
-                                  ♥ {fi.count} · {fi.visitors.join(', ')}
+                      <div className="space-y-2">
+                        <div className="text-[11px] font-semibold text-[var(--mm-fg-muted)] uppercase tracking-wider">
+                          Guest Favorite Picks
+                        </div>
+                        {favsLoadingId === link.id ? (
+                          <div className="text-xs text-[var(--mm-fg-muted)]">Loading picks…</div>
+                        ) : favItems.length === 0 ? (
+                          <div className="text-xs text-[var(--mm-fg-muted)]">
+                            No favorites yet.
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
+                            {favItems.map((fi) => (
+                              <div
+                                key={fi.asset_id}
+                                className="flex items-center gap-2 p-1.5 rounded border border-[var(--mm-border)] bg-[var(--mm-bg)]/70"
+                              >
+                                <img
+                                  src={shareProxyThumbUrl(fi.asset_id)}
+                                  alt={fi.filename}
+                                  loading="lazy"
+                                  className="w-10 h-10 object-cover rounded shrink-0"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-[11px] font-medium text-[var(--mm-fg)] truncate">
+                                    {fi.filename}
+                                  </div>
+                                  <div className="text-[10px] text-[var(--mm-danger)] truncate">
+                                    ♥ {fi.count} · {fi.visitors.join(', ')}
+                                  </div>
                                 </div>
                               </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Guest Proofing Notes grouped cleanly per photo */}
+                      {favsLoadingId !== link.id && (
+                        <div
+                          data-testid={`shared-link-notes-section-${link.id}`}
+                          className="pt-2 border-t border-[var(--mm-border)]/70 space-y-2"
+                        >
+                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--mm-fg-muted)] uppercase tracking-wider">
+                            <MessageSquare className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                            <span>Guest Proofing Notes ({guestNotes.length})</span>
+                          </div>
+
+                          {groupedNotes.size === 0 ? (
+                            <div className="text-xs text-[var(--mm-fg-muted)]">
+                              No guest notes yet.
                             </div>
-                          ))}
+                          ) : (
+                            <div className="space-y-2">
+                              {Array.from(groupedNotes.values()).map((group) => (
+                                <div
+                                  key={group.assetId}
+                                  data-testid={`shared-link-note-group-${link.id}-${group.assetId}`}
+                                  className="p-2.5 rounded border border-[var(--mm-border)] bg-[var(--mm-bg)]/75 flex items-start gap-2.5"
+                                >
+                                  <img
+                                    src={shareProxyThumbUrl(group.assetId)}
+                                    alt={group.filename}
+                                    loading="lazy"
+                                    className="w-10 h-10 object-cover rounded shrink-0 border border-[var(--mm-border)]"
+                                  />
+                                  <div className="min-w-0 flex-1 space-y-1.5">
+                                    <div className="text-[11px] font-semibold text-[var(--mm-fg)] truncate">
+                                      {group.filename}
+                                    </div>
+                                    <ul className="space-y-1">
+                                      {group.notes.map((note) => (
+                                        <li
+                                          key={note.id}
+                                          className="text-xs text-[var(--mm-fg)] bg-[var(--mm-bg-elevated)]/70 px-2 py-1 rounded border border-[var(--mm-border)]/60"
+                                        >
+                                          <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--mm-fg-muted)] mb-0.5">
+                                            <span className="font-semibold text-[var(--mm-accent)]">
+                                              {note.guest_name?.trim() || 'Guest'}
+                                            </span>
+                                            <span className="font-mono-tabular">
+                                              {formatNoteTimestamp(note.created_at)}
+                                            </span>
+                                          </div>
+                                          <p className="text-[11px] leading-snug">
+                                            {note.note_text}
+                                          </p>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
