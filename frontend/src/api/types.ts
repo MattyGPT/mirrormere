@@ -2160,3 +2160,66 @@ export interface PointSelectMaskRequest {
   points: PointClickIn[];
   mask_type?: MaskType;
 }
+
+export interface GpuWorkerStatusOut {
+  online: boolean;
+  worker_id: string | null;
+  hostname: string | null;
+  gpu_name: string | null;
+  vram_mb: number | null;
+  cuda_available: boolean;
+  providers: string[];
+  models: string[];
+  active_job_id: number | null;
+  last_seen_ms: number | null;
+  last_seen_ago_sec: number | null;
+}
+
+export type BatchExportDenoiseMode = 'off' | 'recipe' | 'iso_gated' | 'always';
+
+export interface BatchExportToLibraryRequest {
+  asset_ids: number[];
+  target_library_id: number;
+  target_subfolder?: string;
+  folder_template?: string;
+  shoot_name?: string;
+  format?: 'jpeg' | 'png' | 'webp';
+  quality?: number;
+  max_edge?: number | null;
+  denoise_mode?: BatchExportDenoiseMode;
+  min_denoise_iso?: number;
+  denoise_model_id?: string | null;
+  denoise_amount?: number;
+  copy_metadata?: boolean;
+  compute_preference?: 'auto' | 'homelab_cpu';
+}
+
+export interface BatchExportToLibraryResponse {
+  batch_id: string;
+  target_library_id: number;
+  queued_count: number;
+  skipped_count: number;
+  gpu_worker: GpuWorkerStatusOut;
+}
+
+export interface BatchExportErrorOut {
+  asset_id: number | null;
+  filename: string | null;
+  error: string;
+}
+
+export interface BatchExportStatusResponse {
+  batch_id: string;
+  total: number;
+  queued: number;
+  running: number;
+  succeeded: number;
+  failed: number;
+  target_library_id: number | null;
+  target_folder: string;
+  exported_asset_ids: number[];
+  active_worker: string | null;
+  providers_used: string[];
+  errors: BatchExportErrorOut[];
+  gpu_worker: GpuWorkerStatusOut;
+}

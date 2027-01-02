@@ -322,6 +322,44 @@ def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
             )
         return
 
+    if job_type == "batch_export_asset":
+        if asset_id is None:
+            raw_aid = payload.get("asset_id")
+            if raw_aid is None:
+                raise ValueError("batch_export_asset job missing asset_id")
+            asset_id = int(raw_aid)
+        from mirrormere.worker.handlers.edit_renderer import export_asset_to_library
+
+        exp_res = export_asset_to_library(ctx.db, ctx.config, asset_id, payload)
+        with ctx.db.write_tx() as wconn:
+            updated_payload = {**payload, "result": exp_res}
+            wconn.execute(
+                "UPDATE jobs SET payload_json = ? WHERE id = ?",
+                (json.dumps(updated_payload, separators=(",", ":"), ensure_ascii=False), int(job["id"])),
+            )
+            record_journal_event(
+                wconn,
+                "export_progress",
+                {
+                    "batch_id": payload.get("batch_id"),
+                    "asset_id": asset_id,
+                    "exported_asset_id": exp_res.get("exported_asset_id"),
+                    "target_library_id": exp_res.get("target_library_id"),
+                    "target_folder": exp_res.get("target_folder"),
+                    "status": "succeeded",
+                    "provider": exp_res.get("provider", "homelab_cpu"),
+                },
+            )
+            record_journal_event(
+                wconn,
+                "asset_updated",
+                {
+                    "asset_id": exp_res.get("exported_asset_id") or asset_id,
+                    "action": "batch_export_asset",
+                },
+            )
+        return
+
     if job_type == "sd_import":
         if ctx.sd_importer is not None:
             ctx.sd_importer(ctx.db, ctx.config, payload)
@@ -506,6 +544,7 @@ def process_one_job(
     circuit_base_backoff_ms: int = 15_000,
     on_lease_start: Callable[[int, str, int], None] | None = None,
     on_lease_end: Callable[[int], None] | None = None,
+    yield_gpu_jobs: bool = False,
 ) -> dict[str, Any] | None:
     """Atomically claim, execute, and complete/fail a single job in `lane`."""
     lease_ttl_ms = LEASE_TTL_MS_BY_LANE.get(lane, 60_000)
@@ -516,6 +555,7 @@ def process_one_job(
             worker_id=worker_id,
             lease_ttl_ms=lease_ttl_ms,
             now_ms=now_ms,
+            yield_gpu_jobs=yield_gpu_jobs,
         )
     if job is None:
         return None

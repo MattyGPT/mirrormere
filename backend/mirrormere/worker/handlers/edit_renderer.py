@@ -17,6 +17,7 @@ import subprocess
 import threading
 import uuid
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pyvips
@@ -790,7 +791,7 @@ def render_and_save_version(
             proxy_path = ensure_proxy(db, config, int(asset_id), "loupe_2560")
             rgb_lin = decode_image_linear_f32(proxy_path, is_raw=False)
 
-    # Blend cached DeepPRIME/BM3D linear denoise when active in recipe
+    # Blend cached DeepPRIME/BM3D linear denoise when active in recipe (running just-in-time if deferred)
     if recipe is not None and recipe.denoise_ai_amount > 1e-4:
         cached_den = load_cached_denoise_linear(
             db,
@@ -798,6 +799,25 @@ def render_and_save_version(
             int(asset_id),
             model_id=recipe.denoise_ai_model,
         )
+        if cached_den is None and media_type == "photo":
+            with contextlib.suppress(Exception):
+                from mirrormere.imaging.raw_denoise import run_raw_ai_denoise
+
+                run_raw_ai_denoise(
+                    db,
+                    config,
+                    int(asset_id),
+                    model_id=recipe.denoise_ai_model,
+                    device="auto",
+                    amount=float(recipe.denoise_ai_amount),
+                    apply_to_stack=False,
+                )
+                cached_den = load_cached_denoise_linear(
+                    db,
+                    config,
+                    int(asset_id),
+                    model_id=recipe.denoise_ai_model,
+                )
         if cached_den is not None:
             rgb_lin = blend_denoised_luminance(
                 cached_den[0], rgb_lin, float(recipe.denoise_ai_amount)
@@ -986,3 +1006,483 @@ def render_and_save_version(
         software_tag=software_tag,
         backup_path=str(backup_path) if backup_path is not None else None,
     )
+
+
+# ============================================================================
+# Batch Export to Target Library + Deferred RAW AI Denoise on Export
+# ============================================================================
+
+
+def resolve_effective_denoise_amount(
+    denoise_mode: str,
+    *,
+    is_raw: bool,
+    iso: int | None,
+    min_denoise_iso: int = 1600,
+    recipe: ParametricRecipe | None = None,
+    default_amount: float = 75.0,
+) -> float:
+    """Resolve effective luminance denoise blend amount (0..100) for export."""
+    mode = (denoise_mode or "off").strip().lower()
+    recipe_amt = float(recipe.denoise_ai_amount) if recipe is not None else 0.0
+    fallback_amt = max(0.0, min(100.0, float(default_amount)))
+    if mode == "off":
+        return 0.0
+    if mode == "recipe":
+        return recipe_amt if recipe_amt > 1e-4 else 0.0
+    if mode == "always":
+        if recipe_amt > 1e-4:
+            return recipe_amt
+        return fallback_amt if is_raw else 0.0
+    if mode == "iso_gated":
+        if recipe_amt > 1e-4:
+            return recipe_amt
+        if is_raw and (int(min_denoise_iso) <= 0 or (iso is not None and int(iso) >= int(min_denoise_iso))):
+            return fallback_amt
+        return 0.0
+    return 0.0
+
+
+def _resize_u8_max_edge(rgb_u8: np.ndarray, max_edge: int | None) -> np.ndarray:
+    if max_edge is None or int(max_edge) <= 0:
+        return rgb_u8
+    h, w = int(rgb_u8.shape[0]), int(rgb_u8.shape[1])
+    longest = max(h, w)
+    if longest <= int(max_edge):
+        return rgb_u8
+    scale = float(max_edge) / float(longest)
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    im = Image.fromarray(rgb_u8, mode="RGB").resize((new_w, new_h), Image.Resampling.LANCZOS)
+    return np.asarray(im, dtype=np.uint8)
+
+
+def render_local_file_to_encoded_bytes(
+    src_path: Path,
+    *,
+    is_raw: bool,
+    recipe: ParametricRecipe | None = None,
+    fmt: RenderFormat = "jpeg",
+    quality: int = 92,
+    max_edge: int | None = None,
+    denoise_amount: float = 0.0,
+    denoise_model_id: str | None = None,
+    device: str = "auto",
+    data_dir: Path | None = None,
+    append_mirrormere_exif: bool = True,
+) -> tuple[bytes, int, int, str, bool]:
+    """Standalone full-res render (+ optional just-in-time RAW AI Denoise) on a local file.
+
+    Used by the remote ProArt CUDA GPU worker without needing direct access to Homelab's DB.
+    Returns `(final_bytes, width, height, provider_used, denoised)`.
+    """
+    from mirrormere.imaging.raw_denoise import (
+        CLIPPED_RADIUS,
+        DEFAULT_DENOISE_MODEL_ID,
+        _camera_rgb_to_linear_srgb,
+        _extract_raw_bayer_readonly,
+        crop_unpacked_bayer_rgb,
+        denoise_bayer_bm3d,
+        denoise_rgb_bm3d,
+        match_midtone_gain,
+        protect_clipped_highlights,
+        resolve_denoise_model,
+        run_tiled_onnx_denoise,
+    )
+
+    rgb_lin = decode_image_linear_f32(src_path, is_raw=is_raw)
+    provider_used = "cpu"
+    denoised = False
+
+    if denoise_amount > 1e-4:
+        eff_model = (
+            (denoise_model_id or "").strip()
+            or (recipe.denoise_ai_model if recipe and recipe.denoise_ai_model else "")
+            or DEFAULT_DENOISE_MODEL_ID
+        )
+        spec = resolve_denoise_model(eff_model, data_dir)
+        packed = None
+        if is_raw:
+            with contextlib.suppress(Exception):
+                packed = _extract_raw_bayer_readonly(src_path)
+
+        if not spec.is_builtin and spec.onnx_path is not None:
+            if spec.input_layout == "rggb_4ch" and packed is not None:
+                raw_den_padded, provider_used = run_tiled_onnx_denoise(
+                    packed.tensor,
+                    spec,
+                    device=device,
+                )
+                rgb_cam = crop_unpacked_bayer_rgb(raw_den_padded, packed)
+                denoised_raw = _camera_rgb_to_linear_srgb(rgb_cam, packed)
+            else:
+                rgb_nchw = np.transpose(rgb_lin, (2, 0, 1))[None, ...].astype(
+                    np.float32, copy=False
+                )
+                denoised_raw, provider_used = run_tiled_onnx_denoise(
+                    rgb_nchw,
+                    spec,
+                    device=device,
+                )
+        else:
+            provider_used = "cpu"
+            denoised_raw = (
+                denoise_bayer_bm3d(packed) if packed is not None else denoise_rgb_bm3d(rgb_lin)
+            )
+
+        if denoised_raw.shape[:2] != rgb_lin.shape[:2]:
+            import cv2
+
+            denoised_raw = cv2.resize(
+                denoised_raw,
+                (rgb_lin.shape[1], rgb_lin.shape[0]),
+                interpolation=cv2.INTER_LINEAR,
+            )
+        denoised_aligned, _gain = match_midtone_gain(denoised_raw, rgb_lin)
+        clipped_mask = packed.clipped_mask if packed is not None else None
+        denoised_final = protect_clipped_highlights(
+            denoised_aligned,
+            rgb_lin,
+            clipped_mask=clipped_mask,
+            radius=CLIPPED_RADIUS,
+        )
+        rgb_lin = blend_denoised_luminance(denoised_final, rgb_lin, float(denoise_amount))
+        denoised = True
+
+    rendered_u8 = apply_linear_pipeline(rgb_lin, recipe)
+    del rgb_lin
+    rendered_u8 = _resize_u8_max_edge(rendered_u8, max_edge)
+    out_h, out_w = int(rendered_u8.shape[0]), int(rendered_u8.shape[1])
+    encoded_bytes = _encode_rgb_image(rendered_u8, fmt, max(1, min(100, int(quality))))
+    del rendered_u8
+
+    ext = _FORMAT_EXT[fmt]
+    tmp_dir = src_path.parent
+    tmp_out = tmp_dir / f".mm_gpu_export_{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:8]}.{ext}"
+    try:
+        with open(tmp_out, "wb") as fh:
+            fh.write(encoded_bytes)
+            fh.flush()
+        apply_exif_and_software_tag(
+            original_path=src_path,
+            rendered_path=tmp_out,
+            width=out_w,
+            height=out_h,
+            append_mirrormere_exif=append_mirrormere_exif,
+        )
+        final_bytes = _read_bytes_readonly(tmp_out)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp_out.unlink(missing_ok=True)
+
+    return final_bytes, out_w, out_h, provider_used, denoised
+
+
+def _copy_asset_curation_metadata(
+    db: Database,
+    *,
+    source_asset_id: int,
+    dest_asset_id: int,
+) -> None:
+    """Copy rating, flag, user_caption, capture timestamp, and tags from RAW -> exported JPEG."""
+    with db.write_tx() as wconn:
+        src = wconn.execute(
+            """
+            SELECT rating, flag, user_caption, captured_at_utc, captured_tz_offset_min,
+                   date_precision
+            FROM assets
+            WHERE id = ?
+            """,
+            (int(source_asset_id),),
+        ).fetchone()
+        if src is not None:
+            wconn.execute(
+                """
+                UPDATE assets
+                SET rating = ?,
+                    flag = ?,
+                    user_caption = COALESCE(user_caption, ?),
+                    captured_at_utc = COALESCE(?, captured_at_utc),
+                    captured_tz_offset_min = COALESCE(?, captured_tz_offset_min),
+                    date_precision = COALESCE(?, date_precision),
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE id = ?
+                """,
+                (
+                    int(src["rating"] or 0),
+                    str(src["flag"] or "none"),
+                    src["user_caption"],
+                    src["captured_at_utc"],
+                    src["captured_tz_offset_min"],
+                    src["date_precision"],
+                    int(dest_asset_id),
+                ),
+            )
+        wconn.execute(
+            """
+            INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, source, confidence)
+            SELECT ?, tag_id, source, confidence
+            FROM asset_tags
+            WHERE asset_id = ?
+            """,
+            (int(dest_asset_id), int(source_asset_id)),
+        )
+
+
+def finalize_exported_file_into_library(
+    db: Database,
+    config: BootstrapConfig,
+    *,
+    source_asset_id: int,
+    rendered_bytes: bytes,
+    target_library_id: int,
+    target_subfolder: str = "",
+    folder_template: str = "",
+    shoot_name: str = "",
+    fmt: RenderFormat = "jpeg",
+    copy_metadata: bool = True,
+    enqueue_downstream: bool = True,
+) -> dict[str, Any]:
+    """Atomically save rendered JPEG/WebP/PNG bytes into target library, preserve mtime, and ingest."""
+    from datetime import UTC, datetime
+
+    from mirrormere.worker.handlers.scanner import ingest_single_path
+    from mirrormere.worker.handlers.sd_importer import (
+        _allocate_dest_path,
+        resolve_import_destination_folder,
+    )
+
+    with db.read_conn() as rconn:
+        src_row = rconn.execute(
+            """
+            SELECT a.id, a.stem, a.filename, a.rel_path, a.captured_at_utc, a.mtime_ns, l.root_path
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.id = ?
+            """,
+            (int(source_asset_id),),
+        ).fetchone()
+        if src_row is None:
+            raise ValueError(f"Source asset {source_asset_id} not found")
+        lib_row = rconn.execute(
+            "SELECT id, name, root_path FROM libraries WHERE id = ?",
+            (int(target_library_id),),
+        ).fetchone()
+        if lib_row is None:
+            raise ValueError(f"Target library {target_library_id} not found")
+
+    target_root = Path(str(lib_row["root_path"])).expanduser().resolve()
+    if not target_root.is_dir():
+        raise FileNotFoundError(f"Target library directory does not exist: {target_root}")
+
+    src_root = Path(str(src_row["root_path"])).expanduser().resolve()
+    src_path = (src_root / str(src_row["rel_path"])).resolve()
+
+    captured_dt = datetime.now(UTC)
+    raw_cap = str(src_row["captured_at_utc"] or "").strip()
+    if raw_cap:
+        with contextlib.suppress(ValueError):
+            captured_dt = datetime.fromisoformat(raw_cap.replace("Z", "+00:00"))
+            if captured_dt.tzinfo is None:
+                captured_dt = captured_dt.replace(tzinfo=UTC)
+
+    rel_folder = resolve_import_destination_folder(
+        target_subfolder,
+        folder_template,
+        captured_dt=captured_dt,
+        shoot_name=shoot_name,
+    )
+    dest_dir = (target_root / rel_folder).resolve() if rel_folder else target_root
+    if dest_dir != target_root and not dest_dir.is_relative_to(target_root):
+        raise ValueError("Export destination folder escapes target library root")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    ext = _FORMAT_EXT[fmt]
+    safe_stem = sanitize_filename_stem(str(src_row["stem"] or Path(str(src_row["filename"])).stem))
+    dest_path = _allocate_dest_path(dest_dir, f"{safe_stem}.{ext}")
+    if not dest_path.resolve().is_relative_to(target_root):
+        raise ValueError("Export destination file escapes target library root")
+
+    tmp_path = dest_dir / f".mm_export_{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:8]}.{ext}"
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(rendered_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if src_path.is_file():
+            with contextlib.suppress(OSError):
+                st = src_path.stat()
+                os.utime(tmp_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        elif src_row["mtime_ns"]:
+            with contextlib.suppress(OSError):
+                mt = int(src_row["mtime_ns"])
+                os.utime(tmp_path, ns=(mt, mt))
+        os.replace(tmp_path, dest_path)
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink()
+
+    exported_asset_id = ingest_single_path(
+        db,
+        int(target_library_id),
+        dest_path,
+        enqueue_downstream=enqueue_downstream,
+    )
+    if exported_asset_id is None:
+        raise RuntimeError(f"Catalog ingest declined exported file: {dest_path.name}")
+
+    if copy_metadata:
+        _copy_asset_curation_metadata(
+            db,
+            source_asset_id=int(source_asset_id),
+            dest_asset_id=int(exported_asset_id),
+        )
+
+    rel_out = dest_path.relative_to(target_root).as_posix()
+    return {
+        "source_asset_id": int(source_asset_id),
+        "exported_asset_id": int(exported_asset_id),
+        "target_library_id": int(target_library_id),
+        "target_folder": rel_folder,
+        "target_rel_path": rel_out,
+        "filename": dest_path.name,
+        "byte_size": len(rendered_bytes),
+    }
+
+
+def export_asset_to_library(
+    db: Database,
+    config: BootstrapConfig,
+    asset_id: int,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Execute one `batch_export_asset` job on Homelab CPU with optional deferred RAW AI Denoise."""
+    with db.read_conn() as rconn:
+        row = rconn.execute(
+            """
+            SELECT a.id, a.rel_path, a.media_type, a.is_raw, l.root_path, m.iso
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            LEFT JOIN asset_metadata m ON m.asset_id = a.id
+            WHERE a.id = ?
+            """,
+            (int(asset_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Asset {asset_id} not found")
+        active_stack = get_active_edit_stack(rconn, int(asset_id))
+
+    root_path = Path(str(row["root_path"])).expanduser().resolve()
+    orig_path = (root_path / str(row["rel_path"])).resolve()
+    if not orig_path.is_relative_to(root_path) or not orig_path.is_file():
+        raise FileNotFoundError(f"Original file not found for asset {asset_id}")
+
+    recipe = active_stack.recipe if active_stack is not None else None
+    is_raw = bool(row["is_raw"])
+    iso = int(row["iso"]) if row["iso"] is not None else None
+    media_type = str(row["media_type"] or "photo")
+
+    fmt_raw = str(payload.get("format") or "jpeg").lower()
+    fmt: RenderFormat = fmt_raw if fmt_raw in ("jpeg", "png", "webp") else "jpeg"  # type: ignore[assignment]
+    quality = max(1, min(100, int(payload.get("quality", 92))))
+    max_edge_raw = payload.get("max_edge")
+    max_edge = int(max_edge_raw) if max_edge_raw is not None and int(max_edge_raw) > 0 else None
+
+    denoise_mode = str(payload.get("denoise_mode") or "iso_gated")
+    min_denoise_iso = int(payload.get("min_denoise_iso", 1600))
+    denoise_model_id = str(payload.get("denoise_model_id") or "").strip() or None
+    denoise_amount_default = float(payload.get("denoise_amount", 75.0))
+    eff_denoise_amount = resolve_effective_denoise_amount(
+        denoise_mode,
+        is_raw=is_raw,
+        iso=iso,
+        min_denoise_iso=min_denoise_iso,
+        recipe=recipe,
+        default_amount=denoise_amount_default,
+    )
+
+    if media_type != "photo":
+        proxy_path = ensure_proxy(db, config, int(asset_id), "loupe_2560")
+        rgb_lin = decode_image_linear_f32(proxy_path, is_raw=False)
+    else:
+        try:
+            rgb_lin = decode_image_linear_f32(orig_path, is_raw=is_raw)
+        except Exception:
+            proxy_path = ensure_proxy(db, config, int(asset_id), "loupe_2560")
+            rgb_lin = decode_image_linear_f32(proxy_path, is_raw=False)
+
+    denoised = False
+    if eff_denoise_amount > 1e-4 and media_type == "photo":
+        target_model = denoise_model_id or (recipe.denoise_ai_model if recipe else None)
+        cached_den = load_cached_denoise_linear(
+            db,
+            config,
+            int(asset_id),
+            model_id=target_model,
+        )
+        if cached_den is None:
+            from mirrormere.imaging.raw_denoise import run_raw_ai_denoise
+
+            run_raw_ai_denoise(
+                db,
+                config,
+                int(asset_id),
+                model_id=target_model,
+                device="auto",
+                amount=eff_denoise_amount,
+                apply_to_stack=False,
+            )
+            cached_den = load_cached_denoise_linear(
+                db,
+                config,
+                int(asset_id),
+                model_id=target_model,
+            )
+        if cached_den is not None:
+            rgb_lin = blend_denoised_luminance(cached_den[0], rgb_lin, eff_denoise_amount)
+            denoised = True
+
+    rendered_u8 = apply_linear_pipeline(rgb_lin, recipe, asset_id=int(asset_id), config=config)
+    del rgb_lin
+    rendered_u8 = _resize_u8_max_edge(rendered_u8, max_edge)
+    out_h, out_w = int(rendered_u8.shape[0]), int(rendered_u8.shape[1])
+    encoded_bytes = _encode_rgb_image(rendered_u8, fmt, quality)
+    del rendered_u8
+
+    ext = _FORMAT_EXT[fmt]
+    tmp_dir = config.cache_dir / "export_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_out = tmp_dir / f".mm_cpu_export_{int(asset_id)}_{os.getpid()}_{threading.get_ident()}.{ext}"
+    try:
+        with open(tmp_out, "wb") as fh:
+            fh.write(encoded_bytes)
+            fh.flush()
+        apply_exif_and_software_tag(
+            original_path=orig_path,
+            rendered_path=tmp_out,
+            width=out_w,
+            height=out_h,
+            append_mirrormere_exif=True,
+        )
+        final_bytes = _read_bytes_readonly(tmp_out)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp_out.unlink(missing_ok=True)
+
+    result = finalize_exported_file_into_library(
+        db,
+        config,
+        source_asset_id=int(asset_id),
+        rendered_bytes=final_bytes,
+        target_library_id=int(payload["target_library_id"]),
+        target_subfolder=str(payload.get("target_subfolder") or ""),
+        folder_template=str(payload.get("folder_template") or ""),
+        shoot_name=str(payload.get("shoot_name") or ""),
+        fmt=fmt,
+        copy_metadata=bool(payload.get("copy_metadata", True)),
+        enqueue_downstream=bool(payload.get("enqueue_downstream", True)),
+    )
+    result["denoised"] = denoised
+    result["provider"] = "homelab_cpu"
+    return result

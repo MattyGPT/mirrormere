@@ -9,10 +9,14 @@ import type {
   BatchAiDenoiseResponse,
   BatchEditRequest,
   BatchEditResponse,
+  BatchExportStatusResponse,
+  BatchExportToLibraryRequest,
+  BatchExportToLibraryResponse,
   EditPresetCreateRequest,
   EditPresetOut,
   ExportLinearDngRequest,
   ExportLinearDngResponse,
+  GpuWorkerStatusOut,
   LocalDupCheckRequest,
   LocalDupCheckResponse,
   LocalImportFinalizeRequest,
@@ -271,5 +275,25 @@ export const studioApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  // Batch Export to Library (Deferred RAW AI Denoise) & Remote GPU Worker Status
+  async getGpuWorkerStatus(): Promise<GpuWorkerStatusOut> {
+    return apiRequest<GpuWorkerStatusOut>('/api/gpu-worker/status');
+  },
+
+  async batchExportToLibrary(
+    payload: BatchExportToLibraryRequest,
+  ): Promise<BatchExportToLibraryResponse> {
+    return apiRequest<BatchExportToLibraryResponse>('/api/export/batch-to-library', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getBatchExportStatus(batchId: string): Promise<BatchExportStatusResponse> {
+    return apiRequest<BatchExportStatusResponse>(
+      `/api/export/batch/${encodeURIComponent(batchId)}`,
+    );
   },
 };

@@ -13,6 +13,7 @@ import {
   FolderOpen,
   FolderPlus,
   HardDrive,
+  ImageDown,
   Layers,
   Loader2,
   MapPin,
@@ -53,6 +54,7 @@ export interface FoldersViewProps {
   initialFolderPath?: string | null;
   onConsumedInitialFolder?: () => void;
   manualCollections?: CollectionOut[];
+  onBatchExportAssets?: (assets: AssetSummary[]) => void;
   onBulkExportXmp?: (assetIds: number[]) => void;
   onBulkRetag?: (assetIds: number[]) => Promise<void> | void;
   onShareAssets?: (assetIds: number[], title?: string) => void;
@@ -243,6 +245,7 @@ export function FoldersView({
   initialFolderPath = null,
   onConsumedInitialFolder,
   manualCollections = [],
+  onBatchExportAssets,
   onBulkExportXmp,
   onBulkRetag,
   onShareAssets,
@@ -2125,6 +2128,23 @@ export function FoldersView({
               >
                 <Share2 className="w-3 h-3" />
                 <span>Share</span>
+              </button>
+            )}
+
+            {onBatchExportAssets && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="bulk-export-library-btn"
+                onClick={() => {
+                  const chosen = assets.filter((a) => selectedIds.has(a.id));
+                  if (chosen.length > 0) onBatchExportAssets(chosen);
+                }}
+                title="Export edited JPEGs to another library with optional deferred RAW AI Denoise"
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <ImageDown className="w-3 h-3" />
+                <span>Export JPEGs</span>
               </button>
             )}
 

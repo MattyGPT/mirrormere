@@ -55,8 +55,8 @@ server {
         proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;
     }
 
-    # Streaming mobile & browser SD card uploads — never buffer large files in Nginx RAM
-    location ~ ^/api/(mobile/upload(s(/.*)?)?|import/upload-file)$ {
+    # Streaming mobile, browser SD card & remote GPU worker uploads — never buffer large files in Nginx RAM
+    location ~ ^/api/(mobile/upload(s(/.*)?)?|import/upload-file|gpu-worker/jobs/[0-9]+/upload-(export|denoise))$ {
         proxy_pass http://mirrormere_hybrid;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;

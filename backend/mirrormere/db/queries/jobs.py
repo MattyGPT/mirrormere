@@ -27,6 +27,10 @@ WORKER_EFFECTIVE_CONCURRENCY_KEY = "worker_effective_concurrency"
 WORKER_EFFECTIVE_CONCURRENCY_TTL_MS = 60_000
 WORKER_THERMAL_STATUS_KEY = "worker_thermal_status"
 WORKER_THERMAL_STATUS_TTL_MS = 60_000
+GPU_WORKER_STATUS_KEY = "gpu_worker_status"
+GPU_WORKER_HEARTBEAT_TTL_MS = 25_000
+GPU_WORKER_YIELD_MAX_WAIT_SEC = 45
+GPU_ACCELERATED_JOB_TYPES: tuple[str, ...] = ("raw_ai_denoise", "batch_export_asset")
 
 _CLOUD_COVERED_VLM_CACHE_LOCK = threading.Lock()
 _CLOUD_COVERED_VLM_CACHE: dict[tuple[str, int, int, int], tuple[float, int]] = {}
@@ -304,6 +308,137 @@ def enqueue_text_embed_jobs(
     return unique_ids
 
 
+def record_gpu_worker_heartbeat(
+    conn: sqlite3.Connection,
+    *,
+    worker_id: str,
+    hostname: str,
+    gpu_name: str | None = None,
+    vram_mb: int | None = None,
+    cuda_available: bool = False,
+    providers: list[str] | None = None,
+    models: list[str] | None = None,
+    active_job_id: int | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Persist remote GPU accelerator heartbeat in `app_settings` so API & Worker share live status."""
+    now = current_time_ms() if now_ms is None else int(now_ms)
+    payload: dict[str, Any] = {
+        "worker_id": str(worker_id),
+        "hostname": str(hostname),
+        "gpu_name": str(gpu_name) if gpu_name else None,
+        "vram_mb": int(vram_mb) if vram_mb is not None else None,
+        "cuda_available": bool(cuda_available),
+        "providers": list(providers or []),
+        "models": list(models or []),
+        "active_job_id": int(active_job_id) if active_job_id is not None else None,
+        "last_seen_ms": now,
+    }
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    conn.execute(
+        """
+        INSERT INTO app_settings (key, value_json, updated_at)
+        VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value_json = excluded.value_json,
+            updated_at = excluded.updated_at
+        """,
+        (GPU_WORKER_STATUS_KEY, encoded),
+    )
+    return {**payload, "online": True, "last_seen_ago_sec": 0.0}
+
+
+def get_gpu_worker_status(
+    conn: sqlite3.Connection,
+    *,
+    now_ms: int | None = None,
+    ttl_ms: int = GPU_WORKER_HEARTBEAT_TTL_MS,
+) -> dict[str, Any]:
+    """Return live status of any connected external GPU worker (e.g. ProArt RTX 4070)."""
+    now = current_time_ms() if now_ms is None else int(now_ms)
+    raw = get_setting(conn, GPU_WORKER_STATUS_KEY)
+    if not raw:
+        return {
+            "online": False,
+            "worker_id": None,
+            "hostname": None,
+            "gpu_name": None,
+            "vram_mb": None,
+            "cuda_available": False,
+            "providers": [],
+            "models": [],
+            "active_job_id": None,
+            "last_seen_ms": None,
+            "last_seen_ago_sec": None,
+        }
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            parsed = {}
+    except json.JSONDecodeError:
+        parsed = {}
+    last_seen_ms = int(parsed.get("last_seen_ms") or 0)
+    age_ms = max(0, now - last_seen_ms) if last_seen_ms > 0 else ttl_ms + 1
+    online = last_seen_ms > 0 and age_ms <= ttl_ms
+    return {
+        "online": online,
+        "worker_id": parsed.get("worker_id"),
+        "hostname": parsed.get("hostname"),
+        "gpu_name": parsed.get("gpu_name"),
+        "vram_mb": parsed.get("vram_mb"),
+        "cuda_available": bool(parsed.get("cuda_available", False)),
+        "providers": list(parsed.get("providers") or []),
+        "models": list(parsed.get("models") or []),
+        "active_job_id": parsed.get("active_job_id"),
+        "last_seen_ms": last_seen_ms or None,
+        "last_seen_ago_sec": round(age_ms / 1000.0, 1) if last_seen_ms > 0 else None,
+    }
+
+
+def claim_gpu_job(
+    conn: sqlite3.Connection,
+    *,
+    worker_id: str,
+    lease_ttl_ms: int = 300_000,
+    now_ms: int | None = None,
+) -> dict[str, Any] | None:
+    """Atomically claim one queued GPU-accelerated job (`batch_export_asset` or `raw_ai_denoise`)."""
+    now = current_time_ms() if now_ms is None else int(now_ms)
+    placeholders = ",".join("?" for _ in GPU_ACCELERATED_JOB_TYPES)
+    row = conn.execute(
+        f"""
+        UPDATE jobs
+        SET status = 'leased',
+            worker_id = ?,
+            leased_at = ?,
+            heartbeat_at = ?,
+            lease_expires_at = ?,
+            attempts = attempts + 1,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = (
+            SELECT j.id
+            FROM jobs j
+            JOIN pipeline_lanes pl ON pl.lane = j.lane
+            WHERE j.job_type IN ({placeholders})
+              AND j.status = 'queued'
+              AND j.run_after <= ?
+              AND pl.state = 'running'
+              AND pl.circuit_state = 'closed'
+              AND COALESCE(json_extract(j.payload_json, '$.compute_preference'), 'auto') != 'homelab_cpu'
+            ORDER BY j.priority ASC, j.run_after ASC, j.id ASC
+            LIMIT 1
+        )
+        RETURNING *
+        """,
+        (worker_id, now, now, now + lease_ttl_ms, *GPU_ACCELERATED_JOB_TYPES, now),
+    ).fetchone()
+    if row is None:
+        return None
+    result = dict(row)
+    result["is_canary"] = False
+    return result
+
+
 def claim_job(
     conn: sqlite3.Connection,
     *,
@@ -311,13 +446,33 @@ def claim_job(
     worker_id: str,
     lease_ttl_ms: int = 60_000,
     now_ms: int | None = None,
+    yield_gpu_jobs: bool = False,
 ) -> dict[str, Any] | None:
     """Atomically claim one job via Pattern E (normal closed circuit OR single-flight canary)."""
     now = current_time_ms() if now_ms is None else int(now_ms)
 
+    # When an external GPU worker (e.g. ProArt RTX 4070) is online, local CPU worker yields
+    # fresh GPU-accelerated jobs for up to GPU_WORKER_YIELD_MAX_WAIT_SEC before auto-falling back.
+    gpu_yield_clause = ""
+    gpu_yield_params: tuple[Any, ...] = ()
+    if yield_gpu_jobs and get_gpu_worker_status(conn, now_ms=now)["online"]:
+        cutoff_iso = datetime.fromtimestamp(
+            max(0.0, (now / 1000.0) - GPU_WORKER_YIELD_MAX_WAIT_SEC),
+            tz=UTC,
+        ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        gpu_ph = ",".join("?" for _ in GPU_ACCELERATED_JOB_TYPES)
+        gpu_yield_clause = f"""
+              AND NOT (
+                  j.job_type IN ({gpu_ph})
+                  AND COALESCE(json_extract(j.payload_json, '$.compute_preference'), 'auto') != 'homelab_cpu'
+                  AND j.created_at > ?
+              )
+        """
+        gpu_yield_params = (*GPU_ACCELERATED_JOB_TYPES, cutoff_iso)
+
     # 1. Normal atomic single-statement lease (running lane + closed circuit + cloud defense-in-depth)
     row = conn.execute(
-        """
+        f"""
         UPDATE jobs
         SET status = 'leased',
             worker_id = ?,
@@ -335,6 +490,7 @@ def claim_job(
               AND j.run_after <= ?
               AND pl.state = 'running'
               AND pl.circuit_state = 'closed'
+              {gpu_yield_clause}
               AND (j.lane != 'cloud_optin' OR (
                   COALESCE((SELECT value_json FROM app_settings WHERE key = 'offline_mode'), 'false') != 'true'
                   AND EXISTS (
@@ -349,7 +505,7 @@ def claim_job(
         )
         RETURNING *
         """,
-        (worker_id, now, now, now + lease_ttl_ms, lane, now),
+        (worker_id, now, now, now + lease_ttl_ms, lane, now, *gpu_yield_params),
     ).fetchone()
     if row is not None:
         result = dict(row)

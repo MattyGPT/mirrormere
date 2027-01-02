@@ -515,6 +515,7 @@ def _select_onnx_providers(device: str) -> tuple[list[Any], str]:
     if want_cuda:
         cuda_opts = {
             "arena_extend_strategy": "kSameAsRequested",
+            "gpu_mem_limit": str(1536 * 1024 * 1024),
             "cudnn_conv_algo_search": "DEFAULT",
             "do_copy_in_default_stream": True,
         }

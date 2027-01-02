@@ -30,6 +30,7 @@ from mirrormere.api.routes import (
     frontier,
     fs,
     geo,
+    gpu_export,
     inbox,
     libraries,
     map_ocr,
@@ -245,6 +246,7 @@ def create_app(
     app.include_router(edits_xmp.router)
     app.include_router(cloud.router)
     app.include_router(studio.router)
+    app.include_router(gpu_export.router)
     app.include_router(creative_ask.router)
     app.include_router(frontier.router)
     app.include_router(books.router)

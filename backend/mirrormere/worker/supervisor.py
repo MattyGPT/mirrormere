@@ -438,6 +438,7 @@ class _LaneWorkerSlot:
                     worker_id=self.worker_id,
                     on_lease_start=sup._register_lease,
                     on_lease_end=sup._unregister_lease,
+                    yield_gpu_jobs=True,
                 )
             except Exception as exc:
                 logger.exception("Unhandled error in lane %s worker loop: %s", self.lane, exc)

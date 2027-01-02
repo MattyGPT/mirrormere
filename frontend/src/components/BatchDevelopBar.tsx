@@ -9,6 +9,7 @@ import {
   FileCode2,
   Flag,
   FolderPlus,
+  ImageDown,
   MapPin,
   RefreshCw,
   Share2,
@@ -47,6 +48,7 @@ export interface BatchDevelopBarProps {
   onAssetsEdited?: (assetIds: number[]) => void;
   manualCollections?: CollectionOut[];
   onBulkAddToCollection?: (collectionId: number, assetIds: number[]) => Promise<void> | void;
+  onBatchExportAssets?: (assets: AssetSummary[]) => void;
   onBulkExportXmp?: (assetIds: number[]) => void;
   onBulkRetag?: (assetIds: number[]) => Promise<void> | void;
   onShareAssets?: (assetIds: number[], title?: string) => void;
@@ -69,6 +71,7 @@ export function BatchDevelopBar({
   onAssetsEdited,
   manualCollections = [],
   onBulkAddToCollection,
+  onBatchExportAssets,
   onBulkExportXmp,
   onBulkRetag,
   onShareAssets,
@@ -880,6 +883,23 @@ export function BatchDevelopBar({
               ? ` (${totalMatchingCount.toLocaleString()})`
               : ''}
           </span>
+        </button>
+      )}
+
+      {/* Export JPEGs to Library (with optional Deferred RAW AI Denoise) */}
+      {onBatchExportAssets && (
+        <button
+          type="button"
+          disabled={bulkBusy}
+          data-testid="bulk-export-library-btn"
+          onClick={() => {
+            if (selectedAssets.length > 0) onBatchExportAssets(selectedAssets);
+          }}
+          title="Export edited JPEGs to another library with optional deferred RAW AI Denoise"
+          className="inline-flex items-center gap-1 px-2 py-0.5 mm-text-xs font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius disabled:opacity-50 whitespace-nowrap"
+        >
+          <ImageDown className="w-3 h-3" />
+          <span>Export JPEGs</span>
         </button>
       )}
 

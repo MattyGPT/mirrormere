@@ -1913,5 +1913,69 @@ def mcp(
         db.close()
 
 
+@app.command(name="gpu-worker")
+def gpu_worker(
+    server: Annotated[
+        str,
+        typer.Option(
+            "--server",
+            help="Primary Mirrormere server URL (e.g. https://homelab.tail262ce0.ts.net).",
+        ),
+    ],
+    token: Annotated[
+        str | None,
+        typer.Option(
+            "--token",
+            help="Admin device bearer token (or set MIRRORMERE_GPU_TOKEN / --token-file).",
+        ),
+    ] = None,
+    token_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--token-file",
+            help="Path to file containing the admin device bearer token.",
+        ),
+    ] = None,
+    worker_id: Annotated[
+        str | None,
+        typer.Option(
+            "--worker-id",
+            help="Optional custom worker ID reported in status & logs.",
+        ),
+    ] = None,
+    poll_interval: Annotated[
+        float,
+        typer.Option(
+            "--poll-interval",
+            help="Idle poll interval in seconds.",
+        ),
+    ] = 2.0,
+    once: Annotated[
+        bool,
+        typer.Option(
+            "--once",
+            help="Send heartbeat, process at most one pending job, and exit.",
+        ),
+    ] = False,
+) -> None:
+    """Run a remote CUDA/GPU compute worker accelerating a Homelab Mirrormere instance."""
+    import logging
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    from mirrormere.worker.gpu_client import run_gpu_worker_cli
+
+    run_gpu_worker_cli(
+        server_url=server,
+        token=token,
+        token_file=token_file,
+        worker_id=worker_id,
+        poll_interval_s=poll_interval,
+        once=once,
+    )
+
+
 if __name__ == "__main__":
     app()

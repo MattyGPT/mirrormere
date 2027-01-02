@@ -99,6 +99,7 @@ export interface TimelineViewProps {
   ) => Promise<void> | void;
   onAssetsPatched?: (assetIds: number[], patch: { rating?: number; flag?: AssetFlag }) => void;
   onAssetsEdited?: (assetIds: number[]) => void;
+  onBatchExportAssets?: (assets: AssetSummary[]) => void;
   onBulkExportXmp?: (assetIds: number[]) => void;
   onBulkRetag?: (assetIds: number[]) => Promise<void> | void;
   onShareAssets?: (assetIds: number[], title?: string) => void;
@@ -174,6 +175,7 @@ export function TimelineView({
   onBulkPatchAssets,
   onAssetsPatched,
   onAssetsEdited,
+  onBatchExportAssets,
   onBulkExportXmp,
   onBulkRetag,
   onShareAssets,
@@ -1365,6 +1367,7 @@ export function TimelineView({
           onAssetsEdited={onAssetsEdited}
           manualCollections={manualCollections}
           onBulkAddToCollection={onBulkAddToCollection}
+          onBatchExportAssets={onBatchExportAssets}
           onBulkExportXmp={onBulkExportXmp}
           onBulkRetag={onBulkRetag}
           onShareAssets={onShareAssets}

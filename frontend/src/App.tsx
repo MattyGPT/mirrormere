@@ -93,6 +93,9 @@ const AskDrawer = lazy(() =>
 const CardImportModal = lazy(() =>
   import('./components/CardImportModal').then((m) => ({ default: m.CardImportModal })),
 );
+const BatchExportModal = lazy(() =>
+  import('./components/BatchExportModal').then((m) => ({ default: m.BatchExportModal })),
+);
 const DarkroomBriefingPanel = lazy(() =>
   import('./components/DarkroomBriefingPanel').then((m) => ({
     default: m.DarkroomBriefingPanel,
@@ -288,6 +291,7 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
     assets: AssetSummary[];
   } | null>(null);
   const [bulkXmpAssetIds, setBulkXmpAssetIds] = useState<number[] | null>(null);
+  const [batchExportAssets, setBatchExportAssets] = useState<AssetSummary[] | null>(null);
   const [shareModalState, setShareModalState] = useState<{
     open: boolean;
     assetIds: number[];
@@ -1208,6 +1212,7 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
     compareAssets !== null ||
     briefingOpen ||
     bulkXmpAssetIds !== null ||
+    batchExportAssets !== null ||
     geoTagTarget !== null ||
     editDateTarget !== null ||
     cardImportOpen;
@@ -2052,6 +2057,7 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
               onBulkPatchAssets={handleBulkPatchAssets}
               onAssetsPatched={applyAssetsPatchLocal}
               onAssetsEdited={handleAssetsEdited}
+              onBatchExportAssets={(chosen) => setBatchExportAssets(chosen)}
               onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
               onBulkRetag={handleBulkRetag}
               onShareAssets={openShareModal}
@@ -2077,6 +2083,7 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
               initialFolderPath={initialFolderTarget?.folderPath ?? null}
               onConsumedInitialFolder={() => setInitialFolderTarget(null)}
               manualCollections={manualCollections}
+              onBatchExportAssets={(chosen) => setBatchExportAssets(chosen)}
               onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
               onBulkRetag={handleBulkRetag}
               onShareAssets={openShareModal}
@@ -2752,6 +2759,25 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
             onClose={() => setSimilarTargetAsset(null)}
             onOpenAsset={(list, idx) => {
               handleOpenLoupeWithAssets(list, idx);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {batchExportAssets !== null && (
+        <Suspense fallback={null}>
+          <BatchExportModal
+            open={true}
+            assets={batchExportAssets}
+            libraries={libraries}
+            onClose={() => setBatchExportAssets(null)}
+            onExportComplete={() => {
+              setFoldersRefreshSeq((s) => s + 1);
+            }}
+            onOpenExportedFolder={(libraryId, folderPath) => {
+              setBatchExportAssets(null);
+              setInitialFolderTarget({ libraryId, folderPath });
+              navigateToView('folders');
             }}
           />
         </Suspense>
