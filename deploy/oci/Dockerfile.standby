@@ -41,6 +41,8 @@ RUN pip install --no-cache-dir \
       "reportlab>=4.2.0" \
       "numpy>=1.26.0" \
       "zstandard>=0.23.0" \
+      "psutil>=6.0.0" \
+      "send2trash>=1.8.3" \
       "webauthn>=2.5.0" \
       "pyotp>=2.9.0" \
       "segno>=1.6.1"

@@ -55,8 +55,8 @@ server {
         proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;
     }
 
-    # Streaming mobile uploads — never buffer 500MB files in Nginx RAM
-    location = /api/mobile/upload {
+    # Streaming mobile uploads (single-POST & resumable chunked) — never buffer in Nginx RAM
+    location ~ ^/api/mobile/upload(s(/.*)?)?$ {
         proxy_pass http://mirrormere_hybrid;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
@@ -110,8 +110,8 @@ server {
         proxy_next_upstream error timeout invalid_header http_404 http_502 http_503 http_504;
     }
 
-    # Public Share interactive mutations (guest favorites & view beacons -> Homelab SQLite)
-    location ~ ^/s/[^/]+/(favorites|beacon)$ {
+    # Public Share interactive mutations (guest favorites, proofing notes & view beacons -> Homelab SQLite)
+    location ~ ^/s/[^/]+/(favorites|notes|beacon)$ {
         proxy_pass http://mirrormere_hybrid;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
