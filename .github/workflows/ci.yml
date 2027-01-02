@@ -8,7 +8,7 @@ on:
 
 jobs:
   frontend:
-    name: Frontend (TypeScript · Vitest · Vite Build)
+    name: Frontend (Biome · TypeScript · Vitest · Vite & Share Build)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -31,13 +31,22 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck
+      - name: Lint with Biome
+        run: pnpm lint
+
+      - name: Typecheck SPA
         run: pnpm typecheck
+
+      - name: Typecheck Share Templates
+        run: npx tsc --noEmit -p share-templates/tsconfig.json
 
       - name: Unit Tests
         run: pnpm test
 
-      - name: Production Build
+      - name: Build Share Static Bundles
+        run: npx vite build --config vite.share.config.ts
+
+      - name: Production SPA Build
         run: pnpm build
 
       - name: Upload built SPA bundle
@@ -48,7 +57,7 @@ jobs:
           retention-days: 1
 
   backend:
-    name: Backend (Python 3.12 · Ruff · Pytest)
+    name: Backend (Python 3.12 · Ruff · Packaging · Pytest)
     needs: frontend
     runs-on: ubuntu-latest
     steps:
@@ -80,5 +89,51 @@ jobs:
       - name: Lint with Ruff
         run: uv run ruff check backend/ tests/ scripts/
 
+      - name: Verify Wheel Packaging & Resources
+        run: |
+          uv build --wheel -o /tmp/mirrormere-wheel-ci
+          uv run pytest tests/backend/test_packaging_resources.py -v
+          rm -rf /tmp/mirrormere-wheel-ci
+
       - name: Run Backend Pytest Suite
         run: uv run pytest -v
+
+  visual-smoke:
+    name: Visual Smoke (Headless Chromium · CSP · Dark & Light)
+    needs: frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built SPA bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      - name: Install runtime media & Chromium dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvips42
+          if ! command -v chromium >/dev/null 2>&1 && ! command -v google-chrome >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends chromium-browser
+          fi
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync dependencies
+        run: uv sync --python 3.12 --frozen
+
+      - name: Run Headless Browser Visual Smoke & CSP Audit
+        run: uv run python scripts/smoke_e2e_playwright.py --out-dir /tmp/mm-smoke-artifacts
+
+      - name: Upload Visual Smoke Screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-smoke-screenshots
+          path: /tmp/mm-smoke-artifacts
+          retention-days: 7

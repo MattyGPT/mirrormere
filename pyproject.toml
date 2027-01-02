@@ -56,6 +56,14 @@ mirrormere = "mirrormere.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["backend/mirrormere"]
+artifacts = [
+    "backend/mirrormere/static/share/*",
+]
+
+[tool.hatch.build.targets.wheel.force-include]
+"db/migrations" = "mirrormere/data/migrations"
+"share/mirrormere.svg" = "mirrormere/data/mirrormere.svg"
+"share/mirrormere.desktop.in" = "mirrormere/data/mirrormere.desktop.in"
 
 [tool.pytest.ini_options]
 testpaths = ["tests/backend"]

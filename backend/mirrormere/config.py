@@ -14,6 +14,8 @@ from typing import Any
 import tomli_w
 from platformdirs import user_cache_dir, user_config_dir, user_data_dir
 
+from mirrormere.resources import get_migrations_dir as _resolve_migrations_dir
+
 APP_SLUG = "mirrormere"
 DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 8742
@@ -118,11 +120,8 @@ def get_repo_root() -> Path:
 
 
 def get_migrations_dir() -> Path:
-    """Locate SQL migrations directory."""
-    env_dir = os.environ.get("MIRRORMERE_MIGRATIONS_DIR")
-    if env_dir:
-        return Path(env_dir).expanduser().resolve()
-    return get_repo_root() / "db" / "migrations"
+    """Locate SQL migrations directory (env override, packaged wheel data, or dev checkout)."""
+    return _resolve_migrations_dir()
 
 
 def load_bootstrap_config(

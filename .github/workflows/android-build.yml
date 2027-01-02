@@ -5,10 +5,15 @@ on:
     branches: [main]
     paths:
       - 'android/**'
+      - 'backend/mirrormere/models.py'
+      - 'backend/mirrormere/api/routes/mobile.py'
       - '.github/workflows/android-build.yml'
   pull_request:
     paths:
       - 'android/**'
+      - 'backend/mirrormere/models.py'
+      - 'backend/mirrormere/api/routes/mobile.py'
+      - '.github/workflows/android-build.yml'
   workflow_dispatch:
 
 jobs:
@@ -24,8 +29,8 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Run Android unit tests and assemble Debug APK
-        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+      - name: Run Android unit tests, Debug APK, and Release Kotlin compile check
+        run: ./gradlew testDebugUnitTest assembleDebug compileReleaseKotlin --no-daemon
       - name: Upload Mirrormere Debug APK
         uses: actions/upload-artifact@v4
         with:
