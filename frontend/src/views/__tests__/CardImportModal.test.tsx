@@ -276,6 +276,8 @@ describe('CardImportModal', () => {
     fireEvent.change(screen.getByTestId('card-import-preset-select'), {
       target: { value: 'house_style' },
     });
+    expect(screen.getByTestId('card-import-lens-optics')).toBeChecked();
+    fireEvent.click(screen.getByTestId('card-import-auto-enhance'));
     fireEvent.click(screen.getByTestId('card-import-auto-horizon'));
     fireEvent.click(screen.getByTestId('card-import-ai-denoise'));
     fireEvent.change(screen.getByTestId('card-import-denoise-iso'), {
@@ -303,6 +305,8 @@ describe('CardImportModal', () => {
         include_videos: true,
         apply_house_style: true,
         preset_id: null,
+        auto_enhance: true,
+        auto_lens_optics: true,
         auto_horizon: true,
         enqueue_ai_denoise: true,
         min_denoise_iso: 3200,
@@ -574,6 +578,8 @@ describe('CardImportModal', () => {
       asset_ids: [501, 502],
       preset_id: null,
       apply_house_style: true,
+      auto_enhance: false,
+      auto_lens_optics: true,
       auto_horizon: false,
       enqueue_ai_denoise: true,
       min_denoise_iso: 1600,

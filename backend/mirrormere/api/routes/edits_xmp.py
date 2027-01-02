@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import sqlite3
 from pathlib import Path
@@ -12,6 +13,7 @@ import numpy as np
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 from PIL import Image, ImageOps
+from pydantic import BaseModel, Field
 
 from mirrormere.api.events import EventHub
 from mirrormere.config import BootstrapConfig
@@ -49,6 +51,7 @@ from mirrormere.models import (
     XmpExportResult,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["edits-xmp"])
 
 _PRESET_SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -297,10 +300,18 @@ async def batch_edits_endpoint(
                     LIMIT 1
                     """
                 ).fetchone()
-                if prow is None:
-                    raise ValueError("House Style preset not found")
-                preset_name = str(prow["name"])
-                target_preset_recipe = ParametricRecipe.model_validate_json(str(prow["recipe_json"]))
+                if prow is not None:
+                    preset_name = str(prow["name"])
+                    target_preset_recipe = ParametricRecipe.model_validate_json(str(prow["recipe_json"]))
+                else:
+                    from mirrormere.worker.handlers.taste_profile import compute_taste_profile
+
+                    taste = compute_taste_profile(db)
+                    if taste.ready and taste.median_recipe is not None:
+                        preset_name = "My Darkroom Style"
+                        target_preset_recipe = taste.median_recipe
+                    else:
+                        raise ValueError("House Style preset not found")
             elif body.mode == "absolute" and body.recipe is None and not body.adjustments:
                 raise ValueError("recipe or adjustments is required when mode='absolute'")
 
@@ -363,6 +374,172 @@ async def batch_edits_endpoint(
         asset_ids=updated_ids,
         skipped_asset_ids=skipped_ids,
         preset_applied=preset_name,
+    )
+
+
+class BatchAutoEnhanceRequest(BaseModel):
+    asset_ids: list[int] = Field(..., min_length=1, max_length=2000)
+    include_film_look: bool = False
+    auto_optics: bool = False
+
+
+class BatchAutoEnhanceResponse(BaseModel):
+    updated_count: int
+    skipped_count: int
+    asset_ids: list[int]
+
+
+class BatchLensOpticsRequest(BaseModel):
+    asset_ids: list[int] = Field(..., min_length=1, max_length=2000)
+    enable: bool = True
+    apply_recommended_sharpness: bool = True
+
+
+class BatchLensOpticsResponse(BaseModel):
+    updated_count: int
+    matched_profiles_count: int
+    asset_ids: list[int]
+
+
+@router.post("/api/assets/batch-auto-enhance", response_model=BatchAutoEnhanceResponse)
+async def batch_auto_enhance_endpoint(
+    request: Request,
+    body: BatchAutoEnhanceRequest,
+) -> BatchAutoEnhanceResponse:
+    """Run Smart Auto Enhance v2 (DxO Smart Lighting + ClearView Plus + 2-axis WB) en masse."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    hub: EventHub = request.app.state.event_hub
+
+    def _run() -> tuple[list[int], int, dict[int, int]]:
+        from mirrormere.worker.handlers.auto_advisor import suggest_local_auto_develop
+
+        unique_ids = list(dict.fromkeys(int(aid) for aid in body.asset_ids))
+        updated: list[int] = []
+        skipped = 0
+        revs: dict[int, int] = {}
+
+        for aid in unique_ids:
+            try:
+                with db.read_conn() as rconn:
+                    cur_stack = edits_q.get_active_edit_stack(rconn, aid)
+                cur_recipe = cur_stack.recipe if cur_stack is not None else ParametricRecipe()
+                res = suggest_local_auto_develop(
+                    db,
+                    config,
+                    aid,
+                    current_recipe=cur_recipe,
+                    include_film_look=body.include_film_look,
+                    auto_optics=body.auto_optics,
+                )
+                with db.write_tx() as wconn:
+                    edits_q.save_edit_stack(
+                        wconn,
+                        aid,
+                        res.recipe,
+                        source="local_auto",
+                        note=f"Smart Auto Enhance ({res.reason})",
+                    )
+                    revs[aid] = _bump_edit_proxy_and_enqueue(wconn, aid)
+                updated.append(aid)
+            except Exception as exc:
+                logger.debug("Batch Auto Enhance skipped asset %d: %s", aid, exc)
+                skipped += 1
+        return updated, skipped, revs
+
+    updated_ids, skipped_count, revs = await asyncio.to_thread(_run)
+    for aid in updated_ids:
+        await _refresh_shadow_xmp(db, config, aid)
+        hub.publish(
+            "asset_updated",
+            {"id": aid, "asset_id": aid, "edit_proxy_rev": revs.get(aid, 1)},
+        )
+    return BatchAutoEnhanceResponse(
+        updated_count=len(updated_ids),
+        skipped_count=skipped_count,
+        asset_ids=updated_ids,
+    )
+
+
+@router.post("/api/assets/batch-lens-optics", response_model=BatchLensOpticsResponse)
+async def batch_lens_optics_endpoint(
+    request: Request,
+    body: BatchLensOpticsRequest,
+) -> BatchLensOpticsResponse:
+    """Apply calibrated Lensfun / Sony optical distortion, CA, vignetting & DxO Lens Sharpness en masse."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    hub: EventHub = request.app.state.event_hub
+
+    def _run() -> tuple[list[int], int, dict[int, int]]:
+        from mirrormere.imaging.lens_optics import LensMetadata, resolve_lens_optics
+
+        unique_ids = list(dict.fromkeys(int(aid) for aid in body.asset_ids))
+        updated: list[int] = []
+        matched_count = 0
+        revs: dict[int, int] = {}
+
+        with db.write_tx() as conn:
+            for aid in unique_ids:
+                row = conn.execute(
+                    """
+                    SELECT a.id, m.camera_make, m.camera_model, m.lens_model,
+                           m.focal_length_mm, m.aperture_fnumber, m.iso
+                    FROM assets a
+                    LEFT JOIN asset_metadata m ON m.asset_id = a.id
+                    WHERE a.id = ? AND a.status = 'active'
+                    """,
+                    (aid,),
+                ).fetchone()
+                if row is None:
+                    continue
+                cur_stack = edits_q.get_active_edit_stack(conn, aid)
+                base_recipe = cur_stack.recipe if cur_stack is not None else ParametricRecipe()
+                if body.enable:
+                    meta = LensMetadata(
+                        camera_make=str(row["camera_make"]) if row["camera_make"] else None,
+                        camera_model=str(row["camera_model"]) if row["camera_model"] else None,
+                        lens_model=str(row["lens_model"]) if row["lens_model"] else None,
+                        focal_length_mm=float(row["focal_length_mm"]) if row["focal_length_mm"] is not None else None,
+                        aperture=float(row["aperture_fnumber"]) if row["aperture_fnumber"] is not None else None,
+                        iso=int(row["iso"]) if row["iso"] is not None else None,
+                    )
+                    resolved = resolve_lens_optics(meta)
+                    if resolved.matched:
+                        matched_count += 1
+                    updates: dict[str, Any] = {
+                        "lens_correction": True,
+                        "lens_distortion": 100.0,
+                        "lens_vignetting": 100.0,
+                        "lens_ca": True,
+                    }
+                    if body.apply_recommended_sharpness:
+                        updates["lens_sharpness"] = resolved.recommended_sharpness
+                    new_recipe = base_recipe.model_copy(update=updates)
+                    note = f"Lens Optics ({resolved.profile_name or 'Generic'})"
+                else:
+                    new_recipe = base_recipe.model_copy(
+                        update={"lens_correction": False, "lens_sharpness": 0.0}
+                    )
+                    note = "Lens Optics disabled"
+
+                edits_q.save_edit_stack(conn, aid, new_recipe, source="local_auto", note=note)
+                revs[aid] = _bump_edit_proxy_and_enqueue(conn, aid)
+                updated.append(aid)
+
+        return updated, matched_count, revs
+
+    updated_ids, matched_count, revs = await asyncio.to_thread(_run)
+    for aid in updated_ids:
+        await _refresh_shadow_xmp(db, config, aid)
+        hub.publish(
+            "asset_updated",
+            {"id": aid, "asset_id": aid, "edit_proxy_rev": revs.get(aid, 1)},
+        )
+    return BatchLensOpticsResponse(
+        updated_count=len(updated_ids),
+        matched_profiles_count=matched_count,
+        asset_ids=updated_ids,
     )
 
 

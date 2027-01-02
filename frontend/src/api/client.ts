@@ -6,6 +6,7 @@ import type {
   AssetDetail,
   AssetEditsResponse,
   AssetIdsResponse,
+  AssetLensOpticsOut,
   AssetListResponse,
   AssetMaskOut,
   AssetOcrResponse,
@@ -1433,6 +1434,12 @@ export const apiClient = {
         method: 'POST',
         body: JSON.stringify(payload),
       },
+    );
+  },
+
+  async getAssetLensOptics(assetId: number): Promise<AssetLensOpticsOut> {
+    return request<AssetLensOpticsOut>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/lens-optics`,
     );
   },
 

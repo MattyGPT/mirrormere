@@ -79,6 +79,11 @@ class GpuClaimedJobOut(BaseModel):
     is_raw: bool
     media_type: str
     iso: int | None = None
+    camera_make: str | None = None
+    camera_model: str | None = None
+    lens_model: str | None = None
+    focal_length_mm: float | None = None
+    aperture: float | None = None
     captured_at: str | None = None
     original_url: str
     payload: dict[str, Any] = Field(default_factory=dict)
@@ -475,7 +480,8 @@ async def gpu_worker_claim_endpoint(
         with db.read_conn() as rconn:
             row = rconn.execute(
                 """
-                SELECT a.id, a.filename, a.stem, a.is_raw, a.media_type, a.captured_at_utc, m.iso
+                SELECT a.id, a.filename, a.stem, a.is_raw, a.media_type, a.captured_at_utc, m.iso,
+                       m.camera_make, m.camera_model, m.lens_model, m.focal_length_mm, m.aperture_fnumber
                 FROM assets a
                 LEFT JOIN asset_metadata m ON m.asset_id = a.id
                 WHERE a.id = ?
@@ -506,6 +512,11 @@ async def gpu_worker_claim_endpoint(
             is_raw=bool(row["is_raw"]),
             media_type=str(row["media_type"] or "photo"),
             iso=int(row["iso"]) if row["iso"] is not None else None,
+            camera_make=str(row["camera_make"]) if row["camera_make"] else None,
+            camera_model=str(row["camera_model"]) if row["camera_model"] else None,
+            lens_model=str(row["lens_model"]) if row["lens_model"] else None,
+            focal_length_mm=float(row["focal_length_mm"]) if row["focal_length_mm"] is not None else None,
+            aperture=float(row["aperture_fnumber"]) if row["aperture_fnumber"] is not None else None,
             captured_at=str(row["captured_at_utc"]) if row["captured_at_utc"] else None,
             original_url=f"/media/original/{aid}",
             payload=payload,

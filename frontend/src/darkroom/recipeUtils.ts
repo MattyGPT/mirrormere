@@ -236,10 +236,18 @@ export function buildParametricPreviewStyle(
       recipe.highlights * 0.0015 +
       recipe.shadows * 0.002 +
       recipe.whites * 0.0015 +
-      recipe.blacks * 0.0015,
+      recipe.blacks * 0.0015 +
+      (recipe.smart_lighting ?? 0) * 0.0012,
   );
-  let contrast = Math.max(0.2, 1 + (recipe.contrast + (recipe.dehaze ?? 0) * 0.25) / 100);
-  let saturate = Math.max(0, 1 + (recipe.saturation + recipe.vibrance * 0.6) / 100);
+  let contrast = Math.max(
+    0.2,
+    1 +
+      (recipe.contrast + (recipe.dehaze ?? 0) * 0.25 + (recipe.clearview_plus ?? 0) * 0.28) / 100,
+  );
+  let saturate = Math.max(
+    0,
+    1 + (recipe.saturation + recipe.vibrance * 0.6 + (recipe.clearview_plus ?? 0) * 0.12) / 100,
+  );
   let hueDeg = recipe.tint * 0.25 + recipe.temp_shift * 0.12;
   let sepia = recipe.temp_shift > 0 ? Math.min(0.35, recipe.temp_shift / 250) : 0;
   let grayscale = 0;
@@ -439,6 +447,42 @@ export function describeRecipeChange(prev: ParametricRecipe, next: ParametricRec
   }
   if ((prev.denoise_ai_amount ?? 0) !== (next.denoise_ai_amount ?? 0)) {
     return { key: 'denoise', label: `AI Denoise ${Math.round(next.denoise_ai_amount ?? 0)}%` };
+  }
+  if ((prev.smart_lighting ?? 0) !== (next.smart_lighting ?? 0)) {
+    return { key: 'smart_lighting', label: `Smart Lighting ${Math.round(next.smart_lighting ?? 0)}` };
+  }
+  if ((prev.clearview_plus ?? 0) !== (next.clearview_plus ?? 0)) {
+    return { key: 'clearview_plus', label: `ClearView Plus ${Math.round(next.clearview_plus ?? 0)}` };
+  }
+  if (Boolean(prev.lens_correction) !== Boolean(next.lens_correction)) {
+    return {
+      key: 'lens_correction',
+      label: next.lens_correction ? 'Enabled Lens Optics' : 'Disabled Lens Optics',
+    };
+  }
+  if ((prev.lens_distortion ?? 100) !== (next.lens_distortion ?? 100)) {
+    return {
+      key: 'lens_distortion',
+      label: `Lens Distortion ${Math.round(next.lens_distortion ?? 100)}%`,
+    };
+  }
+  if ((prev.lens_vignetting ?? 100) !== (next.lens_vignetting ?? 100)) {
+    return {
+      key: 'lens_vignetting',
+      label: `Lens Vignetting ${Math.round(next.lens_vignetting ?? 100)}%`,
+    };
+  }
+  if ((prev.lens_ca ?? true) !== (next.lens_ca ?? true)) {
+    return {
+      key: 'lens_ca',
+      label: next.lens_ca ? 'Enabled Lateral CA Fix' : 'Disabled Lateral CA Fix',
+    };
+  }
+  if ((prev.lens_sharpness ?? 0) !== (next.lens_sharpness ?? 0)) {
+    return {
+      key: 'lens_sharpness',
+      label: `Lens Sharpness ${Math.round(next.lens_sharpness ?? 0)}`,
+    };
   }
   return { key: 'edit', label: 'Adjustment' };
 }

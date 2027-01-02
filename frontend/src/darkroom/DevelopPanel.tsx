@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Aperture,
   Bookmark,
   Check,
   ChevronDown,
@@ -18,6 +19,7 @@ import {
   FileCode2,
   FlipHorizontal2,
   FlipVertical2,
+  History,
   ImageDown,
   Layers,
   Loader2,
@@ -41,6 +43,7 @@ import { studioApi } from '../api/studio';
 import {
   type ActiveCloudJobOut,
   type AiDenoiseStatus,
+  type AssetLensOpticsOut,
   type AssetSummary,
   type AssetVariantOut,
   type CloudProvider,
@@ -72,7 +75,7 @@ import {
   resolveAspectRatioValue,
 } from './CropStraightenOverlay';
 import { HistogramAndScopes } from './HistogramAndScopes';
-import type { AutoSaveState } from './HistoryPanel';
+import type { AutoSaveState, EditHistoryEntry } from './HistoryPanel';
 import {
   copyRecipeToSession,
   createDefaultColorGrading,
@@ -113,9 +116,12 @@ const LOCKABLE_SLIDER_KEYS = new Set<string>([
   'exposure_ev',
   'contrast',
   'temp_shift',
+  'tint',
   'vibrance',
   'highlights',
   'shadows',
+  'smart_lighting',
+  'clearview_plus',
 ]);
 
 const HSL_SWATCHES: Record<HslChannelKey, { label: string; color: string }> = {
@@ -397,6 +403,11 @@ export interface DevelopPanelProps {
   maskError: string | null;
   overlayMaskType: string | null;
   tasteProfile: TasteProfileResponse | null;
+  lensOptics?: AssetLensOpticsOut | null;
+  historyEntries?: EditHistoryEntry[];
+  historyCursor?: number;
+  onJumpHistory?: (idx: number) => void;
+  onOpenHistoryTab?: () => void;
   lockedSliders: string[];
   applyingStyle: boolean;
   tasteExplanation: string | null;
@@ -474,6 +485,11 @@ export function DevelopPanel({
   maskError,
   overlayMaskType,
   tasteProfile,
+  lensOptics = null,
+  historyEntries = [],
+  historyCursor = 0,
+  onJumpHistory,
+  onOpenHistoryTab,
   lockedSliders,
   applyingStyle,
   tasteExplanation,
@@ -731,7 +747,12 @@ export function DevelopPanel({
         recipe: recipeDraft,
         is_house_style: newPresetHouseStyle,
       });
-      setPresets((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
+      setPresets((prev) => [
+        created,
+        ...prev
+          .filter((p) => p.id !== created.id)
+          .map((p) => (created.is_house_style ? { ...p, is_house_style: false } : p)),
+      ]);
       setNewPresetName('');
       setNewPresetHouseStyle(false);
       onNotify?.(
@@ -743,6 +764,57 @@ export function DevelopPanel({
       setSavingPreset(false);
     }
   };
+
+  const handlePinDarkroomStyleAsHouseStyle = async () => {
+    const recipeToPin = tasteProfile?.median_recipe ?? recipeDraft;
+    if (savingPreset) return;
+    setSavingPreset(true);
+    try {
+      const created = await studioApi.createEditPreset({
+        name: 'My House Style',
+        category: 'house_style',
+        recipe: recipeToPin,
+        is_house_style: true,
+      });
+      setPresets((prev) => [
+        created,
+        ...prev
+          .filter((p) => p.id !== created.id)
+          .map((p) => ({ ...p, is_house_style: false })),
+      ]);
+      onNotify?.('Pinned My Darkroom Style as House Style');
+    } finally {
+      setSavingPreset(false);
+    }
+  };
+
+  const handleAutoOptics = () => {
+    const recSharp = lensOptics?.recommended_sharpness ?? 38;
+    const label = lensOptics?.profile_name
+      ? `Auto Optics (${lensOptics.profile_name})`
+      : 'Auto Optics';
+    onUpdateRecipe(
+      (r) => ({
+        ...r,
+        lens_correction: true,
+        lens_distortion: 100,
+        lens_vignetting: 100,
+        lens_ca: true,
+        lens_sharpness: recSharp,
+      }),
+      label,
+    );
+    onNotify?.(
+      lensOptics?.profile_name
+        ? `Applied ${lensOptics.profile_name} optics & sharpness`
+        : 'Applied optical corrections & lens sharpness',
+    );
+  };
+
+  const houseStylePreset = useMemo(
+    () => presets.find((p) => p.is_house_style) ?? null,
+    [presets],
+  );
 
   const handleApplyPreset = (preset: EditPresetOut) => {
     const normalized = normalizeRecipe(preset.recipe);
@@ -1116,6 +1188,244 @@ export function DevelopPanel({
         </div>
       </AccordionSection>
 
+      {/* 1b. Optics & Lens Corrections (Sony / Lensfun + DxO-style Radial Lens Sharpness) */}
+      <AccordionSection
+        id="lens-optics"
+        title="Optics & Lens Corrections"
+        icon={<Aperture className="w-3.5 h-3.5 text-[var(--mm-accent)]" />}
+        badge={
+          recipeDraft.lens_correction || (recipeDraft.lens_sharpness ?? 0) > 0 ? (
+            <span
+              data-testid="lens-optics-active-badge"
+              className="px-1.5 py-0.5 text-[9px] font-mono-tabular uppercase rounded border border-[var(--mm-success)]/50 bg-[var(--mm-success)]/15 text-[var(--mm-success)]"
+            >
+              Active
+            </span>
+          ) : lensOptics?.matched ? (
+            <span
+              data-testid="lens-optics-matched-badge"
+              className="px-1.5 py-0.5 text-[9px] font-mono-tabular uppercase rounded border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)]"
+            >
+              Profile
+            </span>
+          ) : null
+        }
+      >
+        <div className="space-y-2.5 p-2.5 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius">
+          <div className="space-y-1">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div
+                  data-testid="lens-optics-profile-name"
+                  className="text-[11px] font-medium text-[var(--mm-fg)] truncate"
+                  title={lensOptics?.profile_name ?? lensOptics?.lens_model ?? 'Generic Optical Profile'}
+                >
+                  {lensOptics?.profile_name || lensOptics?.lens_model || 'Generic Optical Profile'}
+                </div>
+                <div className="text-[10px] font-mono-tabular text-[var(--mm-fg-muted)] truncate">
+                  {[
+                    lensOptics?.camera_model,
+                    lensOptics?.focal_length_mm != null
+                      ? `${Math.round(lensOptics.focal_length_mm)}mm`
+                      : null,
+                    lensOptics?.aperture != null ? `f/${lensOptics.aperture.toFixed(1)}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ') || 'No lens EXIF recorded'}
+                </div>
+              </div>
+              {lensOptics && (
+                <span className="px-1.5 py-0.5 text-[9px] font-mono-tabular uppercase rounded border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] shrink-0">
+                  {lensOptics.source === 'lensfun'
+                    ? 'Lensfun'
+                    : lensOptics.source === 'builtin'
+                      ? 'Calibrated'
+                      : 'Generic'}
+                </span>
+              )}
+            </div>
+            {lensOptics?.matched && (
+              <div className="flex flex-wrap gap-1 pt-0.5">
+                {lensOptics.has_distortion && (
+                  <span className="px-1.5 py-0.5 text-[9px] rounded bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] text-[var(--mm-fg-muted)]">
+                    Distortion
+                  </span>
+                )}
+                {lensOptics.has_tca && (
+                  <span className="px-1.5 py-0.5 text-[9px] rounded bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] text-[var(--mm-fg-muted)]">
+                    Lateral CA
+                  </span>
+                )}
+                {lensOptics.has_vignetting && (
+                  <span className="px-1.5 py-0.5 text-[9px] rounded bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] text-[var(--mm-fg-muted)]">
+                    Vignetting
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="auto-optics-btn"
+              onClick={handleAutoOptics}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 mm-radius"
+            >
+              <Aperture className="w-3.5 h-3.5" />
+              <span>Auto Optics</span>
+            </button>
+            {(recipeDraft.lens_correction || (recipeDraft.lens_sharpness ?? 0) > 0) && (
+              <button
+                type="button"
+                data-testid="reset-optics-btn"
+                onClick={() =>
+                  onUpdateRecipe(
+                    (r) => ({
+                      ...r,
+                      lens_correction: false,
+                      lens_sharpness: 0,
+                    }),
+                    'Disabled Lens Optics',
+                  )
+                }
+                className="px-2.5 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-warning)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+              >
+                Off
+              </button>
+            )}
+          </div>
+
+          <label className="flex items-center justify-between gap-2 text-[11px] cursor-pointer select-none pt-0.5">
+            <span className="text-[var(--mm-fg)]">Optical Profile Corrections</span>
+            <input
+              type="checkbox"
+              checked={Boolean(recipeDraft.lens_correction)}
+              data-testid="lens-correction-toggle"
+              onChange={(e) =>
+                onUpdateRecipe((r) => ({ ...r, lens_correction: e.target.checked }))
+              }
+              className="accent-[var(--mm-accent)]"
+            />
+          </label>
+
+          {recipeDraft.lens_correction && (
+            <div className="space-y-2 pl-2 border-l-2 border-[var(--mm-accent)]/35">
+              <label className="block space-y-0.5">
+                <div className="flex justify-between text-[11px]">
+                  <span className="text-[var(--mm-fg-muted)]">Distortion</span>
+                  <span className="font-mono-tabular">
+                    {Math.round(recipeDraft.lens_distortion ?? 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={150}
+                  step={1}
+                  value={Math.round(recipeDraft.lens_distortion ?? 100)}
+                  aria-label="Lens Distortion Correction"
+                  data-testid="lens-distortion-slider"
+                  onChange={(e) =>
+                    onUpdateRecipe((r) => ({
+                      ...r,
+                      lens_distortion: Number(e.target.value),
+                    }))
+                  }
+                  onDoubleClick={() =>
+                    onUpdateRecipe((r) => ({ ...r, lens_distortion: 100 }), 'Reset Lens Distortion')
+                  }
+                  className="w-full accent-[var(--mm-accent)]"
+                />
+              </label>
+
+              <label className="block space-y-0.5">
+                <div className="flex justify-between text-[11px]">
+                  <span className="text-[var(--mm-fg-muted)]">Optical Vignetting</span>
+                  <span className="font-mono-tabular">
+                    {Math.round(recipeDraft.lens_vignetting ?? 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={150}
+                  step={1}
+                  value={Math.round(recipeDraft.lens_vignetting ?? 100)}
+                  aria-label="Lens Vignetting Correction"
+                  data-testid="lens-vignetting-slider"
+                  onChange={(e) =>
+                    onUpdateRecipe((r) => ({
+                      ...r,
+                      lens_vignetting: Number(e.target.value),
+                    }))
+                  }
+                  onDoubleClick={() =>
+                    onUpdateRecipe((r) => ({ ...r, lens_vignetting: 100 }), 'Reset Lens Vignetting')
+                  }
+                  className="w-full accent-[var(--mm-accent)]"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-2 text-[11px] cursor-pointer select-none">
+                <span className="text-[var(--mm-fg-muted)]">Lateral Chromatic Aberration (CA)</span>
+                <input
+                  type="checkbox"
+                  checked={recipeDraft.lens_ca ?? true}
+                  data-testid="lens-ca-checkbox"
+                  onChange={(e) => onUpdateRecipe((r) => ({ ...r, lens_ca: e.target.checked }))}
+                  className="accent-[var(--mm-accent)]"
+                />
+              </label>
+            </div>
+          )}
+
+          <label className="block space-y-0.5 pt-1 border-t border-[var(--mm-border)]/70">
+            <div className="flex items-center justify-between text-[11px]">
+              <span
+                className="text-[var(--mm-fg-muted)] cursor-pointer select-none hover:text-[var(--mm-fg)]"
+                title="DxO-style center-to-corner optical micro-deconvolution with bokeh & shadow noise guard — double-click to reset"
+                onDoubleClick={() =>
+                  onUpdateRecipe((r) => ({ ...r, lens_sharpness: 0 }), 'Reset Lens Sharpness')
+                }
+              >
+                Lens Sharpness
+              </span>
+              <span className="font-mono-tabular">
+                {Math.round(recipeDraft.lens_sharpness ?? 0)}
+                {lensOptics?.recommended_sharpness ? (
+                  <span className="text-[10px] text-[var(--mm-fg-muted)] ml-1">
+                    (rec {Math.round(lensOptics.recommended_sharpness)})
+                  </span>
+                ) : null}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={Math.round(recipeDraft.lens_sharpness ?? 0)}
+              aria-label="Lens Sharpness"
+              data-testid="lens-sharpness-slider"
+              onChange={(e) =>
+                onUpdateRecipe((r) => ({
+                  ...r,
+                  lens_sharpness: Number(e.target.value),
+                }))
+              }
+              onDoubleClick={() =>
+                onUpdateRecipe((r) => ({ ...r, lens_sharpness: 0 }), 'Reset Lens Sharpness')
+              }
+              className="w-full accent-[var(--mm-accent)]"
+            />
+            <p className="text-[10px] text-[var(--mm-fg-muted)] leading-tight">
+              Corner-compensated optical micro-deconvolution with bokeh &amp; shadow protection.
+            </p>
+          </label>
+        </div>
+      </AccordionSection>
+
       {/* 2. Presets & House Style + Copy/Paste Settings */}
       <AccordionSection
         id="presets"
@@ -1209,6 +1519,68 @@ export function DevelopPanel({
         </form>
       </AccordionSection>
 
+      {/* 2b. Inline Collapsible DxO-Style Edit History */}
+      {historyEntries.length > 0 && onJumpHistory && (
+        <AccordionSection
+          id="inline-history"
+          title="Edit History"
+          icon={<History className="w-3.5 h-3.5 text-[var(--mm-accent)]" />}
+          badge={
+            <span
+              data-testid="inline-history-count"
+              className="text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]"
+            >
+              {historyCursor + 1}/{historyEntries.length}
+            </span>
+          }
+        >
+          <div className="space-y-1.5">
+            <div
+              data-testid="inline-history-list"
+              className="max-h-44 overflow-y-auto space-y-1 pr-0.5"
+            >
+              {[...historyEntries]
+                .map((entry, idx) => ({ entry, idx }))
+                .reverse()
+                .map(({ entry, idx }) => {
+                  const isCurrent = idx === historyCursor;
+                  const isFuture = idx > historyCursor;
+                  return (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      data-testid={`inline-history-step-${idx}`}
+                      aria-current={isCurrent ? 'step' : undefined}
+                      onClick={() => onJumpHistory(idx)}
+                      className={`w-full text-left px-2 py-1 text-[11px] border mm-radius transition-colors flex items-center justify-between gap-2 ${
+                        isCurrent
+                          ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-fg)] font-medium'
+                          : isFuture
+                            ? 'border-[var(--mm-border)]/50 bg-[var(--mm-bg)]/40 text-[var(--mm-fg-muted)]/60 hover:text-[var(--mm-fg)]'
+                            : 'border-[var(--mm-border)]/70 bg-[var(--mm-bg)]/80 text-[var(--mm-fg)] hover:border-[var(--mm-accent)]'
+                      }`}
+                    >
+                      <span className="truncate">{entry.label}</span>
+                      <span className="text-[9px] font-mono-tabular text-[var(--mm-fg-muted)] shrink-0">
+                        #{idx + 1}
+                      </span>
+                    </button>
+                  );
+                })}
+            </div>
+            {onOpenHistoryTab && (
+              <button
+                type="button"
+                onClick={onOpenHistoryTab}
+                className="w-full py-1 text-[10px] text-[var(--mm-accent)] hover:underline text-right"
+              >
+                Open full History &amp; Snapshots tab →
+              </button>
+            )}
+          </div>
+        </AccordionSection>
+      )}
+
       {/* 3. Basic Tone (Open by default) */}
       <AccordionSection id="basic-tone" title="Basic Tone" defaultOpen>
         {/* Personal Taste — Apply My Style & Local Auto Enhance */}
@@ -1244,7 +1616,7 @@ export function DevelopPanel({
               data-testid="auto-develop-local-btn"
               disabled={autoDeveloping || applyingStyle}
               onClick={onAutoDevelopLocal}
-              title="Zero-LLM closed-loop local exposure, white balance & film look advisor"
+              title="Smart Auto Enhance: face-aware exposure, Smart Lighting, 2-axis WB & ClearView Plus (zero-LLM, local)"
               className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-bg)] text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/15 disabled:opacity-50 mm-radius"
             >
               <Sparkles className="w-3.5 h-3.5" />
@@ -1268,6 +1640,30 @@ export function DevelopPanel({
                 <Lock className="w-2.5 h-2.5" />
                 <span>{lockedSliders.length} locked</span>
               </span>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-2 pt-0.5 text-[10px] text-[var(--mm-fg-muted)]">
+            <span className="truncate">
+              House Style:{' '}
+              <strong className="text-[var(--mm-fg)]">
+                {houseStylePreset
+                  ? houseStylePreset.name
+                  : tasteProfile?.ready
+                    ? 'My Darkroom Style (auto)'
+                    : 'Not pinned yet'}
+              </strong>
+            </span>
+            {tasteProfile?.ready && tasteProfile.median_recipe && (
+              <button
+                type="button"
+                data-testid="pin-darkroom-house-style-btn"
+                disabled={savingPreset}
+                onClick={() => void handlePinDarkroomStyleAsHouseStyle()}
+                className="shrink-0 text-[10px] font-medium text-[var(--mm-accent)] hover:underline disabled:opacity-50"
+              >
+                {houseStylePreset ? 'Update House Style' : 'Set as House Style'}
+              </button>
             )}
           </div>
 
@@ -1322,22 +1718,65 @@ export function DevelopPanel({
               { key: 'shadows', label: 'Shadows', min: -100, max: 100, step: 1, unit: '' },
               { key: 'whites', label: 'Whites', min: -100, max: 100, step: 1, unit: '' },
               { key: 'blacks', label: 'Blacks', min: -100, max: 100, step: 1, unit: '' },
+              {
+                key: 'smart_lighting',
+                label: 'Smart Lighting',
+                min: 0,
+                max: 100,
+                step: 1,
+                unit: '',
+                hint: 'DxO-style local dynamic-range optimizer in linear light',
+              },
+              {
+                key: 'clearview_plus',
+                label: 'ClearView Plus',
+                min: 0,
+                max: 100,
+                step: 1,
+                unit: '',
+                hint: 'Skin-safe atmospheric haze removal & local micro-contrast',
+              },
               { key: 'temp_shift', label: 'Temperature', min: -100, max: 100, step: 1, unit: '' },
               { key: 'tint', label: 'Tint', min: -100, max: 100, step: 1, unit: '' },
               { key: 'vibrance', label: 'Vibrance', min: -100, max: 100, step: 1, unit: '' },
               { key: 'saturation', label: 'Saturation', min: -100, max: 100, step: 1, unit: '' },
-            ] as const
+            ] as ReadonlyArray<{
+              key:
+                | 'exposure_ev'
+                | 'contrast'
+                | 'highlights'
+                | 'shadows'
+                | 'whites'
+                | 'blacks'
+                | 'smart_lighting'
+                | 'clearview_plus'
+                | 'temp_shift'
+                | 'tint'
+                | 'vibrance'
+                | 'saturation';
+              label: string;
+              min: number;
+              max: number;
+              step: number;
+              unit: string;
+              hint?: string;
+            }>
           ).map((s) => {
             const lockable = LOCKABLE_SLIDER_KEYS.has(s.key);
             const isLocked = lockedSliders.includes(s.key);
             const inputId = `loupe-slider-${s.key}`;
+            const curVal = Number(recipeDraft[s.key] ?? 0);
             return (
               <div key={s.key} className="space-y-0.5">
                 <div className="flex items-center justify-between text-[11px]">
                   <div className="flex items-center gap-1.5">
                     <label
                       htmlFor={inputId}
-                      title={`Double-click to reset ${s.label} to 0`}
+                      title={
+                        s.hint
+                          ? `${s.hint} — double-click to reset to 0`
+                          : `Double-click to reset ${s.label} to 0`
+                      }
                       onDoubleClick={() =>
                         onUpdateRecipe((r) => ({ ...r, [s.key]: 0 }), `Reset ${s.label}`)
                       }
@@ -1367,7 +1806,7 @@ export function DevelopPanel({
                     )}
                   </div>
                   <span className="font-mono-tabular">
-                    {s.step < 1 ? Number(recipeDraft[s.key]).toFixed(1) : recipeDraft[s.key]}
+                    {s.step < 1 ? curVal.toFixed(1) : curVal}
                     {s.unit}
                   </span>
                 </div>
@@ -1377,7 +1816,7 @@ export function DevelopPanel({
                   min={s.min}
                   max={s.max}
                   step={s.step}
-                  value={recipeDraft[s.key]}
+                  value={curVal}
                   onChange={(e) =>
                     onUpdateRecipe((r) => ({ ...r, [s.key]: Number(e.target.value) }))
                   }

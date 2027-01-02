@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import calendar
 import contextlib
+import io
 import json
 import logging
 import math
@@ -20,6 +21,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import subprocess
 import time
 import uuid
 from collections.abc import Sequence
@@ -69,6 +71,9 @@ _TAG_DATETIME = 0x0132
 _TAG_EXIF_IFD = 0x8769
 _TAG_DATETIME_ORIGINAL = 0x9003
 _TAG_ISO = 0x8827
+_TAG_FNUMBER = 0x829D
+_TAG_FOCAL_LENGTH = 0x920A
+_TAG_LENS_MODEL = 0xA434
 
 
 @dataclass(slots=True)
@@ -87,6 +92,8 @@ class SdImportRequest:
     preset_id: int | None = None
     preset_slug: str | None = None
     apply_house_style: bool = False
+    auto_enhance: bool = False
+    auto_lens_optics: bool = False
     auto_horizon: bool = False
     enqueue_ai_denoise: bool = False
     min_denoise_iso: int = 1600
@@ -279,16 +286,36 @@ def detect_horizon_from_rgb(
     )
 
 
-def detect_horizon_for_path(image_path: Path | str) -> HorizonResult:
-    """Load an image strictly O_RDONLY and detect its horizon straighten angle."""
+def detect_horizon_for_path(image_path: Path | str, *, is_raw: bool = False) -> HorizonResult:
+    """Load an image strictly O_RDONLY (supporting RAW via embedded thumb) and detect horizon angle."""
     path = Path(image_path)
     open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(path, open_flags)
     try:
-        with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as im:
-            rgb_u8 = np.asarray(im.convert("RGB"), dtype=np.uint8)
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw_bytes = fh.read()
     finally:
         os.close(fd)
+
+    rgb_u8: np.ndarray | None = None
+    if is_raw:
+        with contextlib.suppress(Exception):
+            import rawpy  # type: ignore[import-not-found]
+
+            with rawpy.imread(io.BytesIO(raw_bytes)) as raw:
+                thumb = raw.extract_thumb()
+                if thumb.format == rawpy.ThumbFormat.JPEG:
+                    with Image.open(io.BytesIO(thumb.data)) as im:
+                        rgb_u8 = np.asarray(im.convert("RGB"), dtype=np.uint8)
+                elif thumb.format == rawpy.ThumbFormat.BITMAP:
+                    rgb_u8 = np.asarray(
+                        Image.fromarray(np.asarray(thumb.data, dtype=np.uint8)).convert("RGB"),
+                        dtype=np.uint8,
+                    )
+
+    if rgb_u8 is None:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            rgb_u8 = np.asarray(im.convert("RGB"), dtype=np.uint8)
     return detect_horizon_from_rgb(rgb_u8)
 
 
@@ -489,6 +516,83 @@ def _fast_probe_exif_readonly(path: Path) -> tuple[datetime | None, str | None, 
         return None, None, None, None
     finally:
         os.close(fd)
+
+
+def _to_float_rational(val: Any) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple)) and len(val) == 2:
+        try:
+            den = float(val[1])
+            return float(val[0]) / den if den != 0 else None
+        except (TypeError, ValueError):
+            return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) and f > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _probe_lens_exif_readonly(path: Path, *, is_raw: bool = False) -> tuple[str | None, float | None, float | None]:
+    """Read (lens_model, focal_length_mm, aperture_fnumber) strictly read-only for import optics."""
+    lens_model: str | None = None
+    focal_mm: float | None = None
+    fnumber: float | None = None
+
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, open_flags)
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as im:
+                exif = im.getexif()
+                if exif:
+                    with contextlib.suppress(Exception):
+                        exif_ifd = exif.get_ifd(_TAG_EXIF_IFD)
+                        if exif_ifd:
+                            raw_lens = exif_ifd.get(_TAG_LENS_MODEL)
+                            if raw_lens:
+                                lens_model = str(raw_lens).strip("\x00 ").strip() or None
+                            focal_mm = _to_float_rational(exif_ifd.get(_TAG_FOCAL_LENGTH))
+                            fnumber = _to_float_rational(exif_ifd.get(_TAG_FNUMBER))
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+    if is_raw and lens_model is None:
+        exiftool_bin = shutil.which("exiftool")
+        if exiftool_bin:
+            with contextlib.suppress(Exception):
+                proc = subprocess.run(
+                    [
+                        exiftool_bin,
+                        "-j",
+                        "-n",
+                        "-LensModel",
+                        "-LensID",
+                        "-FocalLength",
+                        "-FNumber",
+                        str(path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    parsed = json.loads(proc.stdout)
+                    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                        rec = parsed[0]
+                        lm = rec.get("LensModel") or rec.get("LensID")
+                        if lm and str(lm).strip() not in ("", "----"):
+                            lens_model = str(lm).strip()
+                        if focal_mm is None:
+                            focal_mm = _to_float_rational(rec.get("FocalLength"))
+                        if fnumber is None:
+                            fnumber = _to_float_rational(rec.get("FNumber"))
+
+    return lens_model, focal_mm, fnumber
 
 
 def _lookup_existing_duplicates(
@@ -834,6 +938,131 @@ def _resolve_import_preset(
     return str(row["name"]), recipe
 
 
+def _resolve_import_preset_with_taste_fallback(
+    db: Database,
+    *,
+    preset_id: int | None,
+    preset_slug: str | None,
+    apply_house_style: bool,
+) -> tuple[str, ParametricRecipe] | None:
+    """Resolve import preset, falling back to learned My Darkroom Style if House Style isn't pinned yet."""
+    with db.read_conn() as rconn:
+        resolved = _resolve_import_preset(
+            rconn,
+            preset_id=preset_id,
+            preset_slug=preset_slug,
+            apply_house_style=apply_house_style,
+        )
+    if resolved is not None:
+        return resolved
+    if apply_house_style and preset_id is None and not (preset_slug and preset_slug.strip()):
+        with contextlib.suppress(Exception):
+            from mirrormere.worker.handlers.taste_profile import compute_taste_profile
+
+            profile = compute_taste_profile(db)
+            if profile.ready and profile.median_recipe is not None:
+                return "My Darkroom Style", profile.median_recipe
+    return None
+
+
+def _apply_import_develop_to_photo(
+    db: Database,
+    config: BootstrapConfig,
+    *,
+    asset_id: int,
+    file_path: Path,
+    is_raw: bool,
+    resolved_preset: tuple[str, ParametricRecipe] | None,
+    auto_enhance: bool,
+    auto_lens_optics: bool,
+    auto_horizon: bool,
+    camera_make: str | None = None,
+    camera_model: str | None = None,
+    lens_model: str | None = None,
+    focal_length_mm: float | None = None,
+    aperture_fnumber: float | None = None,
+    iso_val: int | None = None,
+) -> tuple[bool, bool, bool, float | None]:
+    """Compose House Style/Preset + Smart Auto Enhance v2 + Lens Optics + Auto-Horizon cleanly."""
+    from mirrormere.imaging.lens_optics import LensMetadata, resolve_lens_optics
+
+    recipe = ParametricRecipe()
+    notes: list[str] = []
+    source = "local_auto"
+    preset_applied = False
+    auto_enhanced = False
+    optics_applied = False
+    horizon_deg: float | None = None
+
+    if resolved_preset is not None:
+        preset_name, preset_recipe = resolved_preset
+        recipe = preset_recipe.model_copy(deep=True)
+        notes.append(f"Preset: {preset_name}")
+        source = "preset"
+        preset_applied = True
+
+    if auto_enhance and file_path.is_file():
+        with contextlib.suppress(Exception):
+            from mirrormere.worker.handlers.auto_advisor import (
+                _load_preview_rgb_384,
+                suggest_recipe_from_rgb,
+            )
+
+            preview_rgb = _load_preview_rgb_384(file_path, is_raw=is_raw)
+            enhanced, reason, _, _ = suggest_recipe_from_rgb(
+                preview_rgb,
+                current_recipe=recipe,
+                include_film_look=False,
+                auto_optics=False,
+            )
+            recipe = enhanced
+            notes.append(f"Smart Auto Enhance ({reason})")
+            auto_enhanced = True
+
+    if auto_lens_optics:
+        lm = LensMetadata(
+            camera_make=camera_make,
+            camera_model=camera_model,
+            lens_model=lens_model,
+            focal_length_mm=focal_length_mm,
+            aperture=aperture_fnumber,
+            iso=iso_val,
+        )
+        resolved_opt = resolve_lens_optics(lm)
+        recipe = recipe.model_copy(
+            update={
+                "lens_correction": True,
+                "lens_distortion": 100.0,
+                "lens_vignetting": 100.0,
+                "lens_ca": True,
+                "lens_sharpness": resolved_opt.recommended_sharpness,
+            }
+        )
+        profile_tag = resolved_opt.profile_name or "Optical Profile"
+        notes.append(f"Lens Optics & Sharpness ({profile_tag})")
+        optics_applied = True
+
+    if auto_horizon and file_path.is_file():
+        with contextlib.suppress(Exception):
+            hres = detect_horizon_for_path(file_path, is_raw=is_raw)
+            if abs(hres.angle_deg) >= 0.25 and hres.confidence >= 0.35:
+                recipe = recipe.model_copy(update={"straighten_deg": hres.angle_deg})
+                notes.append(f"Horizon ({hres.angle_deg:+.2f}°)")
+                horizon_deg = hres.angle_deg
+
+    if preset_applied or auto_enhanced or optics_applied or horizon_deg is not None:
+        with db.write_tx() as wconn:
+            edits_q.save_edit_stack(
+                wconn,
+                int(asset_id),
+                recipe,
+                source=source,
+                note=" · ".join(notes)[:240],
+            )
+
+    return preset_applied, auto_enhanced, optics_applied, horizon_deg
+
+
 def _coerce_request(req: SdImportRequest | dict[str, Any]) -> SdImportRequest:
     if isinstance(req, SdImportRequest):
         return req
@@ -867,12 +1096,12 @@ def execute_card_import(
         ).fetchone()
         if lib_row is None:
             raise ValueError(f"Target library {parsed.target_library_id} not found")
-        resolved_preset = _resolve_import_preset(
-            rconn,
-            preset_id=parsed.preset_id,
-            preset_slug=parsed.preset_slug,
-            apply_house_style=parsed.apply_house_style,
-        )
+    resolved_preset = _resolve_import_preset_with_taste_fallback(
+        db,
+        preset_id=parsed.preset_id,
+        preset_slug=parsed.preset_slug,
+        apply_house_style=parsed.apply_house_style,
+    )
 
     target_root = Path(str(lib_row["root_path"])).expanduser().resolve()
     if not target_root.is_dir():
@@ -932,6 +1161,8 @@ def execute_card_import(
     imported_count = 0
     failed_count = 0
     preset_applied_count = 0
+    auto_enhanced_count = 0
+    optics_applied_count = 0
     horizon_adjusted_count = 0
     denoise_queued_count = 0
     bytes_copied = 0
@@ -994,65 +1225,79 @@ def execute_card_import(
             imported_count += 1
             imported_asset_ids.append(int(asset_id))
 
-            # Seed basic extracted EXIF (camera/ISO) if present so queries see it immediately
+            # Seed extracted EXIF (camera/lens/focal/aperture/ISO) so optics & queries see it immediately
             iso_val = item.get("iso")
             cam_make = item.get("camera_make")
             cam_model = item.get("camera_model")
-            if iso_val is not None or cam_make or cam_model:
+            lens_model, focal_mm, aperture_f = (
+                _probe_lens_exif_readonly(dest_path, is_raw=bool(item["is_raw"]))
+                if item["media_type"] == "photo"
+                else (None, None, None)
+            )
+            if iso_val is not None or cam_make or cam_model or lens_model or focal_mm or aperture_f:
                 with db.write_tx() as wconn:
                     wconn.execute(
                         """
                         INSERT INTO asset_metadata (
-                            asset_id, camera_make, camera_model, iso, raw_exif_json, extractor_version
+                            asset_id, camera_make, camera_model, lens_model,
+                            focal_length_mm, aperture_fnumber, iso, raw_exif_json, extractor_version
                         )
-                        VALUES (?, ?, ?, ?, '{}', 'sd_importer_v1')
+                        VALUES (?, ?, ?, ?, ?, ?, ?, '{}', 'sd_importer_v1')
                         ON CONFLICT(asset_id) DO UPDATE SET
                             camera_make = COALESCE(asset_metadata.camera_make, excluded.camera_make),
                             camera_model = COALESCE(asset_metadata.camera_model, excluded.camera_model),
+                            lens_model = COALESCE(asset_metadata.lens_model, excluded.lens_model),
+                            focal_length_mm = COALESCE(asset_metadata.focal_length_mm, excluded.focal_length_mm),
+                            aperture_fnumber = COALESCE(asset_metadata.aperture_fnumber, excluded.aperture_fnumber),
                             iso = COALESCE(asset_metadata.iso, excluded.iso)
                         """,
-                        (int(asset_id), cam_make, cam_model, int(iso_val) if iso_val is not None else None),
+                        (
+                            int(asset_id),
+                            cam_make,
+                            cam_model,
+                            lens_model,
+                            focal_mm,
+                            aperture_f,
+                            int(iso_val) if iso_val is not None else None,
+                        ),
                     )
 
-            # Optional House Style / Edit Preset recipe
-            applied_recipe: ParametricRecipe | None = None
+            # Optional House Style/Preset + Smart Auto Enhance v2 + Lens Optics & Sharpness + Auto-Horizon
             preset_applied = False
-            if resolved_preset is not None and item["media_type"] == "photo":
-                preset_name, preset_recipe = resolved_preset
-                with db.write_tx() as wconn:
-                    edits_q.save_edit_stack(
-                        wconn,
-                        int(asset_id),
-                        preset_recipe,
-                        source="preset",
-                        note=f"Import preset: {preset_name}",
-                    )
-                applied_recipe = preset_recipe
-                preset_applied = True
-                preset_applied_count += 1
-
-            # Optional Auto-Horizon straightening
+            auto_enhanced = False
+            optics_applied = False
             horizon_deg: float | None = None
-            if parsed.auto_horizon and item["media_type"] == "photo" and not item["is_raw"]:
-                with contextlib.suppress(Exception):
-                    hres = detect_horizon_for_path(dest_path)
-                    if abs(hres.angle_deg) >= 0.25 and hres.confidence >= 0.35:
-                        base_rec = (
-                            applied_recipe.model_copy(deep=True)
-                            if applied_recipe is not None
-                            else ParametricRecipe()
-                        )
-                        merged_rec = base_rec.model_copy(update={"straighten_deg": hres.angle_deg})
-                        with db.write_tx() as wconn:
-                            edits_q.save_edit_stack(
-                                wconn,
-                                int(asset_id),
-                                merged_rec,
-                                source="local_auto",
-                                note=f"Auto-horizon ({hres.angle_deg:+.2f} deg)",
-                            )
-                        horizon_deg = hres.angle_deg
-                        horizon_adjusted_count += 1
+            if item["media_type"] == "photo":
+                (
+                    preset_applied,
+                    auto_enhanced,
+                    optics_applied,
+                    horizon_deg,
+                ) = _apply_import_develop_to_photo(
+                    db,
+                    config,
+                    asset_id=int(asset_id),
+                    file_path=dest_path,
+                    is_raw=bool(item["is_raw"]),
+                    resolved_preset=resolved_preset,
+                    auto_enhance=bool(parsed.auto_enhance),
+                    auto_lens_optics=bool(parsed.auto_lens_optics),
+                    auto_horizon=bool(parsed.auto_horizon),
+                    camera_make=str(cam_make) if cam_make else None,
+                    camera_model=str(cam_model) if cam_model else None,
+                    lens_model=lens_model,
+                    focal_length_mm=focal_mm,
+                    aperture_fnumber=aperture_f,
+                    iso_val=int(iso_val) if iso_val is not None else None,
+                )
+                if preset_applied:
+                    preset_applied_count += 1
+                if auto_enhanced:
+                    auto_enhanced_count += 1
+                if optics_applied:
+                    optics_applied_count += 1
+                if horizon_deg is not None:
+                    horizon_adjusted_count += 1
 
             # Optional high-ISO RAW AI Denoise job enqueue
             denoise_job_id: int | None = None
@@ -1157,6 +1402,8 @@ def execute_card_import(
         "skipped_duplicate_count": skipped_duplicate_count,
         "failed_count": failed_count,
         "preset_applied_count": preset_applied_count,
+        "auto_enhanced_count": auto_enhanced_count,
+        "optics_applied_count": optics_applied_count,
         "horizon_adjusted_count": horizon_adjusted_count,
         "denoise_queued_count": denoise_queued_count,
         "bytes_copied": bytes_copied,
@@ -1285,8 +1532,12 @@ def import_uploaded_card_file(
     camera_make: str | None = None
     camera_model: str | None = None
     iso_val: int | None = None
+    lens_model: str | None = None
+    focal_mm: float | None = None
+    aperture_f: float | None = None
     if media_type == "photo":
         dt_utc, camera_make, camera_model, iso_val = _fast_probe_exif_readonly(tmp_upload_path)
+        lens_model, focal_mm, aperture_f = _probe_lens_exif_readonly(tmp_upload_path, is_raw=is_raw)
 
     if dt_utc is None:
         dt_utc = parse_timestamp_from_filename(safe_orig_name)
@@ -1336,20 +1587,32 @@ def import_uploaded_card_file(
     if asset_id is None:
         raise RuntimeError(f"Catalog ingest declined imported file: {dest_path.name}")
 
-    if iso_val is not None or camera_make or camera_model:
+    if iso_val is not None or camera_make or camera_model or lens_model or focal_mm or aperture_f:
         with db.write_tx() as wconn:
             wconn.execute(
                 """
                 INSERT INTO asset_metadata (
-                    asset_id, camera_make, camera_model, iso, raw_exif_json, extractor_version
+                    asset_id, camera_make, camera_model, lens_model,
+                    focal_length_mm, aperture_fnumber, iso, raw_exif_json, extractor_version
                 )
-                VALUES (?, ?, ?, ?, '{}', 'sd_importer_v1')
+                VALUES (?, ?, ?, ?, ?, ?, ?, '{}', 'sd_importer_v1')
                 ON CONFLICT(asset_id) DO UPDATE SET
                     camera_make = COALESCE(asset_metadata.camera_make, excluded.camera_make),
                     camera_model = COALESCE(asset_metadata.camera_model, excluded.camera_model),
+                    lens_model = COALESCE(asset_metadata.lens_model, excluded.lens_model),
+                    focal_length_mm = COALESCE(asset_metadata.focal_length_mm, excluded.focal_length_mm),
+                    aperture_fnumber = COALESCE(asset_metadata.aperture_fnumber, excluded.aperture_fnumber),
                     iso = COALESCE(asset_metadata.iso, excluded.iso)
                 """,
-                (int(asset_id), camera_make, camera_model, int(iso_val) if iso_val is not None else None),
+                (
+                    int(asset_id),
+                    camera_make,
+                    camera_model,
+                    lens_model,
+                    focal_mm,
+                    aperture_f,
+                    int(iso_val) if iso_val is not None else None,
+                ),
             )
 
     dest_rel = dest_path.relative_to(target_root).as_posix()
@@ -1374,33 +1637,39 @@ def finalize_imported_assets(
     preset_id: int | None = None,
     preset_slug: str | None = None,
     apply_house_style: bool = False,
+    auto_enhance: bool = False,
+    auto_lens_optics: bool = False,
     auto_horizon: bool = False,
     enqueue_ai_denoise: bool = False,
     min_denoise_iso: int = 1600,
     denoise_model_id: str | None = None,
     event_hub: Any | None = None,
 ) -> dict[str, Any]:
-    """Apply post-import Batch Develop (House Style/Preset, Auto-Horizon, RAW AI Denoise) to uploaded assets."""
+    """Apply post-import Batch Develop (House Style, Smart Auto Enhance, Lens Optics, Horizon, Denoise)."""
     clean_ids = sorted({int(aid) for aid in asset_ids if int(aid) > 0})
     if not clean_ids:
         return {
             "preset_applied_count": 0,
+            "auto_enhanced_count": 0,
+            "optics_applied_count": 0,
             "horizon_adjusted_count": 0,
             "denoise_queued_count": 0,
             "processed_count": 0,
         }
 
+    resolved_preset = _resolve_import_preset_with_taste_fallback(
+        db,
+        preset_id=preset_id,
+        preset_slug=preset_slug,
+        apply_house_style=apply_house_style,
+    )
     with db.read_conn() as rconn:
-        resolved_preset = _resolve_import_preset(
-            rconn,
-            preset_id=preset_id,
-            preset_slug=preset_slug,
-            apply_house_style=apply_house_style,
-        )
         ph = ",".join("?" for _ in clean_ids)
         rows = rconn.execute(
             f"""
-            SELECT a.id, a.rel_path, a.filename, a.media_type, l.root_path, m.iso
+            SELECT a.id, a.rel_path, a.filename, a.media_type, l.root_path,
+                   m.camera_make, m.camera_model, m.lens_model,
+                   m.focal_length_mm, m.aperture_fnumber, m.iso
             FROM assets a
             JOIN libraries l ON l.id = a.library_id
             LEFT JOIN asset_metadata m ON m.asset_id = a.id
@@ -1410,6 +1679,8 @@ def finalize_imported_assets(
         ).fetchall()
 
     preset_applied_count = 0
+    auto_enhanced_count = 0
+    optics_applied_count = 0
     horizon_adjusted_count = 0
     denoise_queued_count = 0
 
@@ -1422,39 +1693,32 @@ def finalize_imported_assets(
         iso_val = int(row["iso"]) if row["iso"] is not None else None
         abs_path = Path(str(row["root_path"])).expanduser().resolve() / str(row["rel_path"])
 
-        applied_recipe: ParametricRecipe | None = None
-        if resolved_preset is not None and media_type == "photo":
-            preset_name, preset_recipe = resolved_preset
-            with db.write_tx() as wconn:
-                edits_q.save_edit_stack(
-                    wconn,
-                    aid,
-                    preset_recipe,
-                    source="preset",
-                    note=f"Import preset: {preset_name}",
-                )
-            applied_recipe = preset_recipe
-            preset_applied_count += 1
-
-        if auto_horizon and media_type == "photo" and not is_raw and abs_path.is_file():
-            with contextlib.suppress(Exception):
-                hres = detect_horizon_for_path(abs_path)
-                if abs(hres.angle_deg) >= 0.25 and hres.confidence >= 0.35:
-                    base_rec = (
-                        applied_recipe.model_copy(deep=True)
-                        if applied_recipe is not None
-                        else ParametricRecipe()
-                    )
-                    merged_rec = base_rec.model_copy(update={"straighten_deg": hres.angle_deg})
-                    with db.write_tx() as wconn:
-                        edits_q.save_edit_stack(
-                            wconn,
-                            aid,
-                            merged_rec,
-                            source="local_auto",
-                            note=f"Auto-horizon ({hres.angle_deg:+.2f} deg)",
-                        )
-                    horizon_adjusted_count += 1
+        if media_type == "photo":
+            p_ok, ae_ok, op_ok, h_deg = _apply_import_develop_to_photo(
+                db,
+                config,
+                asset_id=aid,
+                file_path=abs_path,
+                is_raw=is_raw,
+                resolved_preset=resolved_preset,
+                auto_enhance=bool(auto_enhance),
+                auto_lens_optics=bool(auto_lens_optics),
+                auto_horizon=bool(auto_horizon),
+                camera_make=str(row["camera_make"]) if row["camera_make"] else None,
+                camera_model=str(row["camera_model"]) if row["camera_model"] else None,
+                lens_model=str(row["lens_model"]) if row["lens_model"] else None,
+                focal_length_mm=float(row["focal_length_mm"]) if row["focal_length_mm"] is not None else None,
+                aperture_fnumber=float(row["aperture_fnumber"]) if row["aperture_fnumber"] is not None else None,
+                iso_val=iso_val,
+            )
+            if p_ok:
+                preset_applied_count += 1
+            if ae_ok:
+                auto_enhanced_count += 1
+            if op_ok:
+                optics_applied_count += 1
+            if h_deg is not None:
+                horizon_adjusted_count += 1
 
         if enqueue_ai_denoise and is_raw:
             iso_ok = (iso_val is not None and iso_val >= int(min_denoise_iso)) or int(min_denoise_iso) <= 0
@@ -1484,6 +1748,8 @@ def finalize_imported_assets(
             "source": "browser_sd_import",
             "imported_count": len(rows),
             "preset_applied_count": preset_applied_count,
+            "auto_enhanced_count": auto_enhanced_count,
+            "optics_applied_count": optics_applied_count,
             "horizon_adjusted_count": horizon_adjusted_count,
             "denoise_queued_count": denoise_queued_count,
         },
@@ -1491,6 +1757,8 @@ def finalize_imported_assets(
     )
     return {
         "preset_applied_count": preset_applied_count,
+        "auto_enhanced_count": auto_enhanced_count,
+        "optics_applied_count": optics_applied_count,
         "horizon_adjusted_count": horizon_adjusted_count,
         "denoise_queued_count": denoise_queued_count,
         "processed_count": len(rows),

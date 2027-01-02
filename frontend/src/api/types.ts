@@ -911,6 +911,14 @@ export interface ParametricRecipe {
   spot_heals?: SpotHealStroke[];
   denoise_ai_model?: string | null;
   denoise_ai_amount?: number;
+  // DxO-inspired Smart Lighting, ClearView Plus & Calibrated Lens Optics / Sharpness
+  smart_lighting?: number;
+  clearview_plus?: number;
+  lens_correction?: boolean;
+  lens_distortion?: number;
+  lens_vignetting?: number;
+  lens_ca?: boolean;
+  lens_sharpness?: number;
 }
 
 export const DEFAULT_PARAMETRIC_RECIPE: ParametricRecipe = {
@@ -957,6 +965,13 @@ export const DEFAULT_PARAMETRIC_RECIPE: ParametricRecipe = {
   spot_heals: [],
   denoise_ai_model: null,
   denoise_ai_amount: 0,
+  smart_lighting: 0,
+  clearview_plus: 0,
+  lens_correction: false,
+  lens_distortion: 100,
+  lens_vignetting: 100,
+  lens_ca: true,
+  lens_sharpness: 0,
 };
 
 export interface EditStackOut {
@@ -1713,6 +1728,7 @@ export interface AutoDevelopRequest {
   locked_sliders?: string[];
   current_recipe?: ParametricRecipe;
   include_film_look?: boolean;
+  auto_optics?: boolean;
 }
 
 export interface AutoDevelopResponse {
@@ -1721,6 +1737,23 @@ export interface AutoDevelopResponse {
   reason: string;
   ranked_lut_ids: string[];
   metrics: Record<string, number>;
+}
+
+export interface AssetLensOpticsOut {
+  asset_id: number;
+  matched: boolean;
+  profile_name: string | null;
+  source: 'lensfun' | 'builtin' | 'generic_optics' | string;
+  has_distortion: boolean;
+  has_tca: boolean;
+  has_vignetting: boolean;
+  recommended_sharpness: number;
+  focal_length_mm: number | null;
+  aperture: number | null;
+  camera_make: string | null;
+  camera_model: string | null;
+  lens_model: string | null;
+  iso: number | null;
 }
 
 export type CleanupCategory = 'quality' | 'clutter' | 'date_conflicts' | 'dismissed';
@@ -1820,6 +1853,30 @@ export interface BatchEditResponse {
   asset_ids: number[];
   skipped_asset_ids: number[];
   preset_applied: string | null;
+}
+
+export interface BatchAutoEnhanceRequest {
+  asset_ids: number[];
+  include_film_look?: boolean;
+  auto_optics?: boolean;
+}
+
+export interface BatchAutoEnhanceResponse {
+  updated_count: number;
+  skipped_count: number;
+  asset_ids: number[];
+}
+
+export interface BatchLensOpticsRequest {
+  asset_ids: number[];
+  enable?: boolean;
+  apply_recommended_sharpness?: boolean;
+}
+
+export interface BatchLensOpticsResponse {
+  updated_count: number;
+  matched_profiles_count: number;
+  asset_ids: number[];
 }
 
 export interface AutoHorizonRequest {
@@ -2072,6 +2129,8 @@ export interface SdImportExecuteRequest {
   preset_id?: number | null;
   preset_slug?: string | null;
   apply_house_style?: boolean;
+  auto_enhance?: boolean;
+  auto_lens_optics?: boolean;
   auto_horizon?: boolean;
   enqueue_ai_denoise?: boolean;
   min_denoise_iso?: number;
@@ -2127,6 +2186,8 @@ export interface LocalImportFinalizeRequest {
   preset_id?: number | null;
   preset_slug?: string | null;
   apply_house_style?: boolean;
+  auto_enhance?: boolean;
+  auto_lens_optics?: boolean;
   auto_horizon?: boolean;
   enqueue_ai_denoise?: boolean;
   min_denoise_iso?: number;
@@ -2135,6 +2196,8 @@ export interface LocalImportFinalizeRequest {
 
 export interface LocalImportFinalizeResponse {
   preset_applied_count: number;
+  auto_enhanced_count?: number;
+  optics_applied_count?: number;
   horizon_adjusted_count: number;
   denoise_queued_count: number;
   processed_count: number;
@@ -2148,6 +2211,8 @@ export interface SdImportExecuteResponse {
   skipped_duplicate_count: number;
   failed_count: number;
   preset_applied_count: number;
+  auto_enhanced_count?: number;
+  optics_applied_count?: number;
   horizon_adjusted_count: number;
   denoise_queued_count: number;
   bytes_copied: number;

@@ -29,6 +29,7 @@ import {
   type AssetDetail,
   type AssetEditsResponse,
   type AssetFlag,
+  type AssetLensOpticsOut,
   type AssetMaskOut,
   type AssetOcrResponse,
   type AssetSummary,
@@ -395,6 +396,7 @@ export function LoupeView({
   const [activeTranscriptSec, setActiveTranscriptSec] = useState<number | null>(null);
 
   const [tasteProfile, setTasteProfile] = useState<TasteProfileResponse | null>(null);
+  const [lensOptics, setLensOptics] = useState<AssetLensOpticsOut | null>(null);
   const [lockedSliders, setLockedSliders] = useState<string[]>([]);
   const [applyingStyle, setApplyingStyle] = useState(false);
   const [tasteExplanation, setTasteExplanation] = useState<string | null>(null);
@@ -991,6 +993,16 @@ export function LoupeView({
         if (!cancelled) setTasteProfile(res);
       })
       .catch(() => {});
+    if (typeof apiClient.getAssetLensOptics === 'function') {
+      apiClient
+        .getAssetLensOptics(summary.id)
+        .then((res) => {
+          if (!cancelled) setLensOptics(res);
+        })
+        .catch(() => {
+          if (!cancelled) setLensOptics(null);
+        });
+    }
     return () => {
       cancelled = true;
     };
@@ -1352,6 +1364,7 @@ export function LoupeView({
     setAutoDevelopReason(null);
     setRecommendedLutIds([]);
     setHoldCompareOriginal(false);
+    setLensOptics(null);
   }, [summary.id]);
 
   const effectiveGuidedPrompt = useMemo(() => {
@@ -1581,7 +1594,8 @@ export function LoupeView({
       const res = await apiClient.autoDevelopAsset(summary.id, {
         locked_sliders: lockedSliders,
         current_recipe: recipeDraft,
-        include_film_look: true,
+        include_film_look: false,
+        auto_optics: false,
       });
       updateRecipeWithHistory((prev) => {
         const merged: ParametricRecipe = {
@@ -2742,6 +2756,11 @@ export function LoupeView({
               maskError={maskError}
               overlayMaskType={overlayMaskType}
               tasteProfile={tasteProfile}
+              lensOptics={lensOptics}
+              historyEntries={history.entries}
+              historyCursor={history.cursor}
+              onJumpHistory={handleJumpHistory}
+              onOpenHistoryTab={() => handleSelectInspectorTab('history')}
               lockedSliders={lockedSliders}
               applyingStyle={applyingStyle}
               tasteExplanation={tasteExplanation}

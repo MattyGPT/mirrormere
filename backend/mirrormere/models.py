@@ -444,6 +444,14 @@ class ParametricRecipe(BaseModel):
     spot_heals: list[SpotHealStroke] = Field(default_factory=list)
     denoise_ai_model: str | None = None
     denoise_ai_amount: float = Field(default=0.0, ge=0.0, le=100.0)
+    # DxO-inspired Smart Lighting, ClearView Plus & Optical Lens Corrections / Sharpness
+    smart_lighting: float = Field(default=0.0, ge=0.0, le=100.0)
+    clearview_plus: float = Field(default=0.0, ge=0.0, le=100.0)
+    lens_correction: bool = False
+    lens_distortion: float = Field(default=100.0, ge=0.0, le=100.0)
+    lens_vignetting: float = Field(default=100.0, ge=0.0, le=100.0)
+    lens_ca: bool = True
+    lens_sharpness: float = Field(default=0.0, ge=0.0, le=100.0)
 
     @model_validator(mode="after")
     def _validate_crop_bounds(self) -> ParametricRecipe:
@@ -474,6 +482,10 @@ def clamp_ai_parametric_recipe(recipe: ParametricRecipe) -> ParametricRecipe:
             "vibrance": round(_clamp(recipe.vibrance, -35.0, 35.0), 1),
             "saturation": round(_clamp(recipe.saturation, -35.0, 35.0), 1),
             "clarity": round(_clamp(recipe.clarity, -25.0, 25.0), 1),
+            "dehaze": round(_clamp(recipe.dehaze, -25.0, 35.0), 1),
+            "smart_lighting": round(_clamp(recipe.smart_lighting, 0.0, 65.0), 1),
+            "clearview_plus": round(_clamp(recipe.clearview_plus, 0.0, 55.0), 1),
+            "lens_sharpness": round(_clamp(recipe.lens_sharpness, 0.0, 75.0), 1),
         }
     )
 
@@ -1652,7 +1664,8 @@ class DarkroomBriefingResponse(BaseModel):
 class AutoDevelopRequest(BaseModel):
     locked_sliders: list[str] = Field(default_factory=list)
     current_recipe: ParametricRecipe | None = None
-    include_film_look: bool = True
+    include_film_look: bool = False
+    auto_optics: bool = False
 
 
 class AutoDevelopResponse(BaseModel):

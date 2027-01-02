@@ -7,11 +7,15 @@ import type {
   AutoHorizonResponse,
   BatchAiDenoiseRequest,
   BatchAiDenoiseResponse,
+  BatchAutoEnhanceRequest,
+  BatchAutoEnhanceResponse,
   BatchEditRequest,
   BatchEditResponse,
   BatchExportStatusResponse,
   BatchExportToLibraryRequest,
   BatchExportToLibraryResponse,
+  BatchLensOpticsRequest,
+  BatchLensOpticsResponse,
   EditPresetCreateRequest,
   EditPresetOut,
   ExportLinearDngRequest,
@@ -50,6 +54,20 @@ export const studioApi = {
 
   async batchAutoHorizon(payload: AutoHorizonRequest): Promise<AutoHorizonResponse> {
     return apiRequest<AutoHorizonResponse>('/api/assets/batch-auto-horizon', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async batchAutoEnhance(payload: BatchAutoEnhanceRequest): Promise<BatchAutoEnhanceResponse> {
+    return apiRequest<BatchAutoEnhanceResponse>('/api/assets/batch-auto-enhance', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async batchLensOptics(payload: BatchLensOpticsRequest): Promise<BatchLensOpticsResponse> {
+    return apiRequest<BatchLensOpticsResponse>('/api/assets/batch-lens-optics', {
       method: 'POST',
       body: JSON.stringify(payload),
     });

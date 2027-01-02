@@ -146,10 +146,59 @@ async def auto_develop_asset_endpoint(
             locked_sliders=req.locked_sliders,
             current_recipe=req.current_recipe,
             include_film_look=req.include_film_look,
+            auto_optics=req.auto_optics,
         )
     except (ValueError, KeyError) as exc:
         _raise_for_value_error(exc)
         raise  # pragma: no cover
+
+
+@router.get("/api/assets/{asset_id}/lens-optics")
+async def get_asset_lens_optics_endpoint(
+    request: Request,
+    asset_id: int,
+) -> dict[str, Any]:
+    """Return resolved Lensfun / Sony optical profile metadata & recommended DxO Lens Sharpness."""
+    db: Database = request.app.state.db
+    _require_asset(db, asset_id)
+
+    def _resolve() -> dict[str, Any]:
+        from mirrormere.imaging.lens_optics import LensMetadata, resolve_lens_optics
+
+        with db.read_conn() as rconn:
+            row = rconn.execute(
+                """
+                SELECT camera_make, camera_model, lens_model, focal_length_mm, aperture_fnumber, iso
+                FROM asset_metadata
+                WHERE asset_id = ?
+                """,
+                (int(asset_id),),
+            ).fetchone()
+        if row is None:
+            meta = LensMetadata()
+        else:
+            meta = LensMetadata(
+                camera_make=str(row["camera_make"]) if row["camera_make"] else None,
+                camera_model=str(row["camera_model"]) if row["camera_model"] else None,
+                lens_model=str(row["lens_model"]) if row["lens_model"] else None,
+                focal_length_mm=float(row["focal_length_mm"]) if row["focal_length_mm"] is not None else None,
+                aperture=float(row["aperture_fnumber"]) if row["aperture_fnumber"] is not None else None,
+                iso=int(row["iso"]) if row["iso"] is not None else None,
+            )
+        resolved = resolve_lens_optics(meta)
+        info = resolved.to_info_dict()
+        info.update(
+            {
+                "asset_id": int(asset_id),
+                "camera_make": meta.camera_make,
+                "camera_model": meta.camera_model,
+                "lens_model": meta.lens_model,
+                "iso": meta.iso,
+            }
+        )
+        return info
+
+    return await asyncio.to_thread(_resolve)
 
 
 @router.post("/api/assets/{asset_id}/pets/detect", response_model=PetDetectResponse)

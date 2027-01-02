@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  Aperture,
   Calendar,
   Check,
   ClipboardCopy,
@@ -299,6 +300,48 @@ export function BatchDevelopBar({
       setBulkFeedback(`Adjusted ${res.updated_count} photos`);
     } catch (err) {
       setBulkFeedback(`Adjust failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const runBatchAutoEnhance = async () => {
+    if (ids.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    setBulkFeedback(null);
+    try {
+      const res = await studioApi.batchAutoEnhance({
+        asset_ids: ids,
+        include_film_look: false,
+        auto_optics: false,
+      });
+      const changed = res.asset_ids.length > 0 ? res.asset_ids : ids;
+      if (res.updated_count > 0) onAssetsEdited?.(changed);
+      setBulkFeedback(`Smart Auto Enhanced ${res.updated_count} of ${ids.length}`);
+    } catch (err) {
+      setBulkFeedback(`Auto Enhance failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const runBatchLensOptics = async () => {
+    if (ids.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    setBulkFeedback(null);
+    try {
+      const res = await studioApi.batchLensOptics({
+        asset_ids: ids,
+        enable: true,
+        apply_recommended_sharpness: true,
+      });
+      const changed = res.asset_ids.length > 0 ? res.asset_ids : ids;
+      if (res.updated_count > 0) onAssetsEdited?.(changed);
+      setBulkFeedback(
+        `Lens Optics: ${res.updated_count} updated${res.matched_profiles_count > 0 ? ` (${res.matched_profiles_count} matched)` : ''}`,
+      );
+    } catch (err) {
+      setBulkFeedback(`Lens Optics failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBulkBusy(false);
     }
@@ -643,8 +686,30 @@ export function BatchDevelopBar({
               </button>
             </div>
 
-            {/* Auto-Horizon & RAW AI Denoise */}
+            {/* On-Demand Smart Auto Enhance, Lens Optics, Auto-Horizon & RAW AI Denoise */}
             <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-[var(--mm-border)]/70">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="batch-auto-enhance-btn"
+                onClick={() => void runBatchAutoEnhance()}
+                title="Face-aware exposure, Smart Lighting, 2-axis WB & ClearView Plus"
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-40"
+              >
+                <Wand2 className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                <span>Auto Enhance</span>
+              </button>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="batch-lens-optics-btn"
+                onClick={() => void runBatchLensOptics()}
+                title="Apply calibrated Sony / Lensfun distortion, lateral CA, vignetting & radial Lens Sharpness"
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-40"
+              >
+                <Aperture className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                <span>Lens Optics</span>
+              </button>
               <button
                 type="button"
                 disabled={bulkBusy}

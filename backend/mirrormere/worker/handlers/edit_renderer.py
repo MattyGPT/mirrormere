@@ -722,9 +722,11 @@ def render_and_save_version(
         row = rconn.execute(
             """
             SELECT a.id, a.library_id, a.rel_path, a.filename, a.stem, a.media_type, a.is_raw,
-                   l.root_path
+                   l.root_path, m.camera_make, m.camera_model, m.lens_model,
+                   m.focal_length_mm, m.aperture_fnumber, m.iso
             FROM assets a
             JOIN libraries l ON l.id = a.library_id
+            LEFT JOIN asset_metadata m ON m.asset_id = a.id
             WHERE a.id = ?
             """,
             (int(asset_id),),
@@ -823,11 +825,22 @@ def render_and_save_version(
                 cached_den[0], rgb_lin, float(recipe.denoise_ai_amount)
             )
 
+    from mirrormere.imaging.lens_optics import LensMetadata
+
+    lens_meta = LensMetadata(
+        camera_make=str(row["camera_make"]) if row["camera_make"] else None,
+        camera_model=str(row["camera_model"]) if row["camera_model"] else None,
+        lens_model=str(row["lens_model"]) if row["lens_model"] else None,
+        focal_length_mm=float(row["focal_length_mm"]) if row["focal_length_mm"] is not None else None,
+        aperture=float(row["aperture_fnumber"]) if row["aperture_fnumber"] is not None else None,
+        iso=int(row["iso"]) if row["iso"] is not None else None,
+    )
     rendered_u8 = apply_linear_pipeline(
         rgb_lin,
         recipe,
         asset_id=int(asset_id),
         config=config,
+        lens_metadata=lens_meta,
     )
     del rgb_lin
     out_h, out_w = int(rendered_u8.shape[0]), int(rendered_u8.shape[1])
@@ -1068,6 +1081,7 @@ def render_local_file_to_encoded_bytes(
     denoise_amount: float = 0.0,
     denoise_model_id: str | None = None,
     iso: int | None = None,
+    lens_metadata: Any | None = None,
     device: str = "auto",
     data_dir: Path | None = None,
     append_mirrormere_exif: bool = True,
@@ -1152,7 +1166,7 @@ def render_local_file_to_encoded_bytes(
         rgb_lin = blend_denoised_luminance(denoised_final, rgb_lin, float(denoise_amount))
         denoised = True
 
-    rendered_u8 = apply_linear_pipeline(rgb_lin, recipe)
+    rendered_u8 = apply_linear_pipeline(rgb_lin, recipe, lens_metadata=lens_metadata)
     del rgb_lin
     rendered_u8 = _resize_u8_max_edge(rendered_u8, max_edge)
     out_h, out_w = int(rendered_u8.shape[0]), int(rendered_u8.shape[1])
@@ -1364,7 +1378,8 @@ def export_asset_to_library(
     with db.read_conn() as rconn:
         row = rconn.execute(
             """
-            SELECT a.id, a.rel_path, a.media_type, a.is_raw, l.root_path, m.iso
+            SELECT a.id, a.rel_path, a.media_type, a.is_raw, l.root_path, m.iso,
+                   m.camera_make, m.camera_model, m.lens_model, m.focal_length_mm, m.aperture_fnumber
             FROM assets a
             JOIN libraries l ON l.id = a.library_id
             LEFT JOIN asset_metadata m ON m.asset_id = a.id
@@ -1446,7 +1461,19 @@ def export_asset_to_library(
             rgb_lin = blend_denoised_luminance(cached_den[0], rgb_lin, eff_denoise_amount)
             denoised = True
 
-    rendered_u8 = apply_linear_pipeline(rgb_lin, recipe, asset_id=int(asset_id), config=config)
+    from mirrormere.imaging.lens_optics import LensMetadata
+
+    lens_meta = LensMetadata(
+        camera_make=str(row["camera_make"]) if row["camera_make"] else None,
+        camera_model=str(row["camera_model"]) if row["camera_model"] else None,
+        lens_model=str(row["lens_model"]) if row["lens_model"] else None,
+        focal_length_mm=float(row["focal_length_mm"]) if row["focal_length_mm"] is not None else None,
+        aperture=float(row["aperture_fnumber"]) if row["aperture_fnumber"] is not None else None,
+        iso=iso,
+    )
+    rendered_u8 = apply_linear_pipeline(
+        rgb_lin, recipe, asset_id=int(asset_id), config=config, lens_metadata=lens_meta
+    )
     del rgb_lin
     rendered_u8 = _resize_u8_max_edge(rendered_u8, max_edge)
     out_h, out_w = int(rendered_u8.shape[0]), int(rendered_u8.shape[1])

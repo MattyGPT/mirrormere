@@ -181,6 +181,8 @@ class SdImportExecuteRequest(BaseModel):
     preset_id: int | None = None
     preset_slug: str | None = None
     apply_house_style: bool = False
+    auto_enhance: bool = False
+    auto_lens_optics: bool = False
     auto_horizon: bool = False
     enqueue_ai_denoise: bool = False
     min_denoise_iso: int = Field(default=1600, ge=0, le=1_024_000)
@@ -219,6 +221,8 @@ class LocalImportFinalizeRequest(BaseModel):
     preset_id: int | None = None
     preset_slug: str | None = None
     apply_house_style: bool = False
+    auto_enhance: bool = False
+    auto_lens_optics: bool = False
     auto_horizon: bool = False
     enqueue_ai_denoise: bool = False
     min_denoise_iso: int = Field(default=1600, ge=0, le=1_024_000)
@@ -227,6 +231,8 @@ class LocalImportFinalizeRequest(BaseModel):
 
 class LocalImportFinalizeResponse(BaseModel):
     preset_applied_count: int = 0
+    auto_enhanced_count: int = 0
+    optics_applied_count: int = 0
     horizon_adjusted_count: int = 0
     denoise_queued_count: int = 0
     processed_count: int = 0
@@ -240,6 +246,8 @@ class SdImportExecuteResponse(BaseModel):
     skipped_duplicate_count: int = 0
     failed_count: int = 0
     preset_applied_count: int = 0
+    auto_enhanced_count: int = 0
+    optics_applied_count: int = 0
     horizon_adjusted_count: int = 0
     denoise_queued_count: int = 0
     bytes_copied: int = 0
@@ -426,6 +434,8 @@ async def execute_card_import_endpoint(
         preset_id=body.preset_id,
         preset_slug=body.preset_slug,
         apply_house_style=body.apply_house_style,
+        auto_enhance=body.auto_enhance,
+        auto_lens_optics=body.auto_lens_optics,
         auto_horizon=body.auto_horizon,
         enqueue_ai_denoise=body.enqueue_ai_denoise,
         min_denoise_iso=body.min_denoise_iso,
@@ -568,6 +578,8 @@ async def finalize_local_import_endpoint(
             preset_id=body.preset_id,
             preset_slug=body.preset_slug,
             apply_house_style=body.apply_house_style,
+            auto_enhance=body.auto_enhance,
+            auto_lens_optics=body.auto_lens_optics,
             auto_horizon=body.auto_horizon,
             enqueue_ai_denoise=body.enqueue_ai_denoise,
             min_denoise_iso=body.min_denoise_iso,

@@ -877,4 +877,101 @@ describe('V5 Develop Accordions, History Stack, Auto-Commit & Viewport Features'
       });
     });
   });
+
+  it('supports DxO-style Smart Lighting, ClearView Plus, Lens Optics & Sharpness, 1-click House Style pinning, and inline Edit History jump-back', async () => {
+    stubCommonDarkroomApis();
+    vi.spyOn(apiClient, 'getTasteProfile').mockResolvedValue({
+      edit_count: 6,
+      ready: true,
+      min_edits_recommended: 3,
+      median_recipe: {
+        ...DEFAULT_PARAMETRIC_RECIPE,
+        contrast: 8,
+        highlights: -14,
+        shadows: 10,
+      },
+      style_summary: 'Crisp highlights (-14), lifted shadows (+10)',
+      top_luts: [],
+    });
+    vi.spyOn(apiClient, 'getAssetLensOptics').mockResolvedValue({
+      asset_id: 950,
+      matched: true,
+      profile_name: 'Sony FE 70-200mm F2.8 GM OSS II',
+      source: 'builtin',
+      has_distortion: true,
+      has_tca: true,
+      has_vignetting: true,
+      recommended_sharpness: 42,
+      focal_length_mm: 135,
+      aperture: 2.8,
+      camera_make: 'SONY',
+      camera_model: 'ILCE-7CR',
+      lens_model: 'FE 70-200mm F2.8 GM OSS II',
+      iso: 400,
+    });
+    const autoDevSpy = vi.spyOn(apiClient, 'autoDevelopAsset').mockResolvedValue({
+      asset_id: 950,
+      recipe: {
+        ...DEFAULT_PARAMETRIC_RECIPE,
+        exposure_ev: 0.3,
+        smart_lighting: 32,
+        clearview_plus: 18,
+      },
+      reason: 'Smart Lighting + ClearView Plus',
+      ranked_lut_ids: [],
+      metrics: { smart_lighting: 32, clearview_plus: 18 },
+    });
+    const createPresetSpy = vi.spyOn(studioApi, 'createEditPreset').mockResolvedValue({
+      id: 99,
+      slug: 'my_house_style',
+      name: 'My House Style',
+      category: 'house_style',
+      recipe: DEFAULT_PARAMETRIC_RECIPE,
+      is_house_style: true,
+      created_at: '2027-01-02T12:00:00Z',
+      updated_at: '2027-01-02T12:00:00Z',
+    });
+
+    render(<LoupeView {...makeLoupeProps()} />);
+    await screen.findByTestId('lut-card-film_portra_subtle');
+
+    // 1. Smart Auto Enhance calls autoDevelopAsset without forcing a film LUT
+    fireEvent.click(screen.getByTestId('auto-develop-local-btn'));
+    await waitFor(() => {
+      expect(autoDevSpy).toHaveBeenCalledWith(
+        950,
+        expect.objectContaining({ include_film_look: false, auto_optics: false }),
+      );
+    });
+    expect((screen.getByLabelText('Smart Lighting') as HTMLInputElement).value).toBe('32');
+    expect((screen.getByLabelText('ClearView Plus') as HTMLInputElement).value).toBe('18');
+
+    // 2. 1-click "Set as House Style" promotes My Darkroom Style to a pinned House Style preset
+    const pinBtn = await screen.findByTestId('pin-darkroom-house-style-btn');
+    fireEvent.click(pinBtn);
+    await waitFor(() => {
+      expect(createPresetSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'My House Style',
+          is_house_style: true,
+        }),
+      );
+    });
+
+    // 3. Optics & Lens Corrections accordion shows matched Sony profile & Auto Optics enables it
+    fireEvent.click(screen.getByTestId('accordion-toggle-lens-optics'));
+    expect(await screen.findByTestId('lens-optics-profile-name')).toHaveTextContent(
+      'Sony FE 70-200mm F2.8 GM OSS II',
+    );
+    fireEvent.click(screen.getByTestId('auto-optics-btn'));
+    expect(screen.getByTestId('lens-correction-toggle')).toBeChecked();
+    expect((screen.getByTestId('lens-sharpness-slider') as HTMLInputElement).value).toBe('42');
+
+    // 4. Inline collapsible Edit History inside Develop lets user jump back to step 0
+    fireEvent.click(screen.getByTestId('accordion-toggle-inline-history'));
+    expect(screen.getByTestId('inline-history-list')).toHaveTextContent('Auto Optics');
+    fireEvent.click(screen.getByTestId('inline-history-step-0'));
+    expect((screen.getByLabelText('Smart Lighting') as HTMLInputElement).value).toBe('0');
+    expect(screen.getByTestId('lens-correction-toggle')).not.toBeChecked();
+  });
 });

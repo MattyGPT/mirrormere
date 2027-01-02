@@ -423,6 +423,34 @@ describe('VirtualizedPhotoGrid & BatchDevelopBar', () => {
       expect(horizonSpy).toHaveBeenCalledWith({ asset_ids: [401, 402], apply: true });
     });
 
+    // 4b. On-demand Smart Auto Enhance & Lens Optics
+    const autoEnhanceSpy = vi.spyOn(studioApi, 'batchAutoEnhance').mockResolvedValue({
+      updated_count: 2,
+      skipped_count: 0,
+      asset_ids: [401, 402],
+    });
+    const lensOpticsSpy = vi.spyOn(studioApi, 'batchLensOptics').mockResolvedValue({
+      updated_count: 2,
+      matched_profiles_count: 2,
+      asset_ids: [401, 402],
+    });
+    fireEvent.click(screen.getByTestId('batch-auto-enhance-btn'));
+    await waitFor(() => {
+      expect(autoEnhanceSpy).toHaveBeenCalledWith({
+        asset_ids: [401, 402],
+        include_film_look: false,
+        auto_optics: false,
+      });
+    });
+    fireEvent.click(screen.getByTestId('batch-lens-optics-btn'));
+    await waitFor(() => {
+      expect(lensOpticsSpy).toHaveBeenCalledWith({
+        asset_ids: [401, 402],
+        enable: true,
+        apply_recommended_sharpness: true,
+      });
+    });
+
     // 5. Queue RAW AI Denoise
     fireEvent.click(screen.getByTestId('batch-ai-denoise-btn'));
     await waitFor(() => {

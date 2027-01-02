@@ -50,6 +50,11 @@ uniform float u_highlights;
 uniform float u_shadows;
 uniform float u_whites;
 uniform float u_blacks;
+uniform float u_smartLighting;
+uniform float u_clearviewPlus;
+uniform float u_lensSharpness;
+uniform int u_lensCorrection;
+uniform float u_lensVignetting;
 
 // Parametric 4-zone Tone Curve
 uniform vec4 u_toneCurve; // (shadows, darks, lights, highlights)
@@ -330,6 +335,34 @@ void main() {
     lin *= ratio;
   }
 
+  // 1c-bis. DxO-style Smart Lighting (Local Dynamic-Range Optimizer in Linear Light)
+  if (u_smartLighting > 1e-3) {
+    float sl = clamp(u_smartLighting / 100.0, 0.0, 1.0);
+    float ySl = max(luma709(lin), 1e-4);
+    vec2 slStep = u_texelSize * 12.0;
+    float yNbrSl = 0.25 * (
+      luma709(srgbToLinear(texture(u_image, clamp(v_uv + vec2(slStep.x, slStep.y), 0.0, 1.0)).rgb)) +
+      luma709(srgbToLinear(texture(u_image, clamp(v_uv + vec2(-slStep.x, slStep.y), 0.0, 1.0)).rgb)) +
+      luma709(srgbToLinear(texture(u_image, clamp(v_uv + vec2(slStep.x, -slStep.y), 0.0, 1.0)).rgb)) +
+      luma709(srgbToLinear(texture(u_image, clamp(v_uv + vec2(-slStep.x, -slStep.y), 0.0, 1.0)).rgb))
+    ) * clamp(pow(2.0, u_exposureEv), 0.0625, 16.0);
+    float yLocal = max(mix(ySl, yNbrSl, 0.65), 1e-4);
+    float yP = yLocal / (yLocal + 0.26);
+    float shadowLift = (1.0 - smoothstep(0.06, 0.56, yP)) * smoothstep(0.0008, 0.015, yLocal);
+    float hiTame = smoothstep(0.48, 0.90, yP);
+    float slStops = sl * (0.95 * shadowLift - 0.65 * hiTame);
+    lin *= clamp(exp2(slStops), 0.40, 2.45);
+  }
+
+  // 1c-ter. Subtle real-time Optical Vignetting compensation preview in Linear Light
+  if (u_lensCorrection == 1 && u_lensVignetting > 1e-3) {
+    vec2 cp = v_uv * 2.0 - 1.0;
+    float r2 = clamp(dot(cp, cp) * 0.5, 0.0, 1.0);
+    float vigAmt = clamp(u_lensVignetting / 100.0, 0.0, 1.5);
+    float vigGain = 1.0 + vigAmt * (0.16 * r2 + 0.14 * r2 * r2);
+    lin *= vigGain;
+  }
+
   // 1d. Filmic highlight shoulder rolloff
   if (u_exposureEv > 1e-4 || max(max(lin.r, lin.g), lin.b) > 1.0001) {
     lin = filmicShoulder(lin);
@@ -391,6 +424,43 @@ void main() {
       float t = clamp(1.0 - 0.68 * amt * (darkCh / 0.90), 0.22, 1.0);
       col = clamp((col - airlight) / t + airlight, 0.0, 1.0);
     }
+  }
+
+  // 2d-bis. DxO ClearView Plus (Skin-Safe Dark-Channel Haze Removal + Micro-Contrast)
+  if (u_clearviewPlus > 1e-3) {
+    float cv = clamp(u_clearviewPlus / 100.0, 0.0, 1.0);
+    vec3 cvHsv = rgbToHsv(col);
+    // Protect warm portrait skin hues (8°..46°, moderate saturation)
+    float hueDist = min(abs(cvHsv.x - 24.0), 360.0 - abs(cvHsv.x - 24.0));
+    float skinMask = (1.0 - smoothstep(14.0, 26.0, hueDist)) *
+      smoothstep(0.10, 0.24, cvHsv.y) * (1.0 - smoothstep(0.60, 0.80, cvHsv.y));
+    float effCv = cv * (1.0 - 0.68 * skinMask);
+
+    vec2 cvStep = u_texelSize * 6.0;
+    float d0c = min(min(col.r, col.g), col.b);
+    vec3 c1 = texture(u_image, clamp(v_uv + vec2(cvStep.x, 0.0), 0.0, 1.0)).rgb;
+    vec3 c2 = texture(u_image, clamp(v_uv - vec2(cvStep.x, 0.0), 0.0, 1.0)).rgb;
+    vec3 c3 = texture(u_image, clamp(v_uv + vec2(0.0, cvStep.y), 0.0, 1.0)).rgb;
+    vec3 c4 = texture(u_image, clamp(v_uv - vec2(0.0, cvStep.y), 0.0, 1.0)).rgb;
+    float darkCv = min(d0c, min(
+      min(min(c1.r, c1.g), c1.b),
+      min(min(min(c2.r, c2.g), c2.b), min(min(min(c3.r, c3.g), c3.b), min(min(c4.r, c4.g), c4.b)))
+    ));
+    vec3 airCv = vec3(0.92);
+    float tCv = clamp(1.0 - 0.42 * effCv * (darkCv / 0.92), 0.42, 1.0);
+    col = clamp((col - airCv) / tCv + airCv, 0.0, 1.0);
+
+    // Dual-scale local micro-contrast anchored in midtones
+    float yCv = luma709(col);
+    float yBlurCv = 0.25 * (
+      sampleLumaQuick(v_uv + vec2(cvStep.x * 1.4, 0.0)) +
+      sampleLumaQuick(v_uv - vec2(cvStep.x * 1.4, 0.0)) +
+      sampleLumaQuick(v_uv + vec2(0.0, cvStep.y * 1.4)) +
+      sampleLumaQuick(v_uv - vec2(0.0, cvStep.y * 1.4))
+    );
+    float midWeightCv = clamp(4.0 * yCv * (1.0 - yCv), 0.0, 1.0);
+    float yOrigCv = sampleLumaQuick(v_uv);
+    col = clamp(col + (yOrigCv - yBlurCv) * midWeightCv * effCv * 0.42, 0.0, 1.0);
   }
 
   // 2e. 8-Channel HSL Color Mixer
@@ -562,6 +632,27 @@ void main() {
     float detailScale = 0.65 + (u_sharpenDetail / 100.0) * 0.70;
     float gain = (u_sharpenAmount / 100.0) * 0.95 * detailScale;
     col = clamp(col + (yC - yBlur) * gain * weight, 0.0, 1.0);
+  }
+
+  // 2k-bis. DxO-Style Radial Optical Lens Sharpness (Corner-Compensated Micro-Deconvolution)
+  if (u_lensSharpness > 1e-3) {
+    float ls = clamp(u_lensSharpness / 100.0, 0.0, 1.0);
+    float yCenter = sampleLumaQuick(v_uv);
+    vec2 lsStep = u_texelSize * 1.15;
+    float ySoft = (
+      sampleLumaQuick(v_uv + vec2(-lsStep.x, 0.0)) +
+      sampleLumaQuick(v_uv + vec2(lsStep.x, 0.0)) +
+      sampleLumaQuick(v_uv + vec2(0.0, -lsStep.y)) +
+      sampleLumaQuick(v_uv + vec2(0.0, lsStep.y))
+    ) * 0.25;
+    float detail = yCenter - ySoft;
+    // Edge/bokeh mask + shadow noise guard
+    float edgeMaskLs = smoothstep(0.008, 0.055, abs(detail));
+    float shadowGuardLs = smoothstep(0.03, 0.16, luma709(col));
+    vec2 radP = v_uv * 2.0 - 1.0;
+    float r2Ls = clamp(dot(radP, radP) * 0.5, 0.0, 1.0);
+    float radialBoost = 1.0 + 0.65 * r2Ls;
+    col = clamp(col + detail * (ls * 1.35 * radialBoost * edgeMaskLs * shadowGuardLs), 0.0, 1.0);
   }
 
   // 2l. Elliptical Radial Vignette
@@ -775,6 +866,11 @@ export class WebGLDarkroomEngine {
       'u_shadows',
       'u_whites',
       'u_blacks',
+      'u_smartLighting',
+      'u_clearviewPlus',
+      'u_lensSharpness',
+      'u_lensCorrection',
+      'u_lensVignetting',
       'u_toneCurve',
       'u_hsl',
       'u_hasHsl',
@@ -902,6 +998,11 @@ export class WebGLDarkroomEngine {
     gl.uniform1f(uniforms.u_shadows ?? null, recipe.shadows ?? 0);
     gl.uniform1f(uniforms.u_whites ?? null, recipe.whites ?? 0);
     gl.uniform1f(uniforms.u_blacks ?? null, recipe.blacks ?? 0);
+    gl.uniform1f(uniforms.u_smartLighting ?? null, recipe.smart_lighting ?? 0);
+    gl.uniform1f(uniforms.u_clearviewPlus ?? null, recipe.clearview_plus ?? 0);
+    gl.uniform1f(uniforms.u_lensSharpness ?? null, recipe.lens_sharpness ?? 0);
+    gl.uniform1i(uniforms.u_lensCorrection ?? null, recipe.lens_correction ? 1 : 0);
+    gl.uniform1f(uniforms.u_lensVignetting ?? null, recipe.lens_vignetting ?? 100);
 
     // Parametric 4-zone Tone Curve
     const tc = recipe.tone_curve ?? createDefaultToneCurve();

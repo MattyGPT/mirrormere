@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Aperture,
   Camera,
   CheckCircle2,
   ChevronDown,
@@ -18,6 +19,7 @@ import {
   Sparkles,
   Upload,
   Video,
+  Wand2,
   X,
 } from 'lucide-react';
 import { foldersApi, type FolderNode, type LibraryFolderRoot } from '../api/folders';
@@ -314,6 +316,8 @@ export function CardImportModal({
   // Batch Develop on Import
   const [presets, setPresets] = useState<EditPresetOut[]>([]);
   const [presetSelection, setPresetSelection] = useState<string>('none');
+  const [autoLensOptics, setAutoLensOptics] = useState(true);
+  const [autoEnhance, setAutoEnhance] = useState(false);
   const [autoHorizon, setAutoHorizon] = useState(false);
   const [enqueueAiDenoise, setEnqueueAiDenoise] = useState(false);
   const [minDenoiseIso, setMinDenoiseIso] = useState(1600);
@@ -807,12 +811,16 @@ export function CardImportModal({
         }
 
         let presetAppliedCount = 0;
+        let autoEnhancedCount = 0;
+        let opticsAppliedCount = 0;
         let horizonAdjustedCount = 0;
         let denoiseQueuedCount = 0;
 
         const needsBatchDevelop =
           applyHouseStyle ||
           selectedPresetId !== null ||
+          autoEnhance ||
+          autoLensOptics ||
           autoHorizon ||
           enqueueAiDenoise;
 
@@ -828,11 +836,15 @@ export function CardImportModal({
               asset_ids: importedAssetIds,
               preset_id: selectedPresetId,
               apply_house_style: applyHouseStyle,
+              auto_enhance: autoEnhance,
+              auto_lens_optics: autoLensOptics,
               auto_horizon: autoHorizon,
               enqueue_ai_denoise: enqueueAiDenoise,
               min_denoise_iso: enqueueAiDenoise ? minDenoiseIso : undefined,
             });
             presetAppliedCount = fin.preset_applied_count;
+            autoEnhancedCount = fin.auto_enhanced_count ?? 0;
+            opticsAppliedCount = fin.optics_applied_count ?? 0;
             horizonAdjustedCount = fin.horizon_adjusted_count;
             denoiseQueuedCount = fin.denoise_queued_count;
           } catch (err) {
@@ -851,6 +863,8 @@ export function CardImportModal({
           skipped_duplicate_count: skippedDupCount,
           failed_count: errors.length,
           preset_applied_count: presetAppliedCount,
+          auto_enhanced_count: autoEnhancedCount,
+          optics_applied_count: opticsAppliedCount,
           horizon_adjusted_count: horizonAdjustedCount,
           denoise_queued_count: denoiseQueuedCount,
           bytes_copied: bytesCopied,
@@ -873,6 +887,8 @@ export function CardImportModal({
           include_videos: includeVideos,
           apply_house_style: applyHouseStyle,
           preset_id: selectedPresetId,
+          auto_enhance: autoEnhance,
+          auto_lens_optics: autoLensOptics,
           auto_horizon: autoHorizon,
           enqueue_ai_denoise: enqueueAiDenoise,
           min_denoise_iso: enqueueAiDenoise ? minDenoiseIso : undefined,
@@ -986,10 +1002,14 @@ export function CardImportModal({
                 </div>
                 <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius">
                   <div className="text-[10px] uppercase text-[var(--mm-fg-muted)]">
-                    Presets / Horizon
+                    Auto / Optics / Horizon
                   </div>
-                  <div className="text-lg font-semibold font-mono-tabular text-[var(--mm-accent)]">
-                    {importResult.preset_applied_count} / {importResult.horizon_adjusted_count}
+                  <div
+                    data-testid="card-import-summary-develop"
+                    className="text-lg font-semibold font-mono-tabular text-[var(--mm-accent)]"
+                  >
+                    {importResult.auto_enhanced_count ?? importResult.preset_applied_count} /{' '}
+                    {importResult.optics_applied_count ?? 0} / {importResult.horizon_adjusted_count}
                   </div>
                 </div>
                 <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius">
@@ -1663,7 +1683,10 @@ export function CardImportModal({
                     >
                       <option value="none">None (keep camera defaults)</option>
                       <option value="house_style">
-                        House Style{houseStylePreset ? ` (${houseStylePreset.name})` : ''}
+                        House Style
+                        {houseStylePreset
+                          ? ` (${houseStylePreset.name})`
+                          : ' (uses My Darkroom Style)'}
                       </option>
                       {presets.map((preset) => (
                         <option key={preset.id} value={`preset:${preset.id}`}>
@@ -1671,6 +1694,46 @@ export function CardImportModal({
                         </option>
                       ))}
                     </select>
+                  </label>
+
+                  {presetSelection === 'house_style' && !houseStylePreset && (
+                    <p className="text-[10px] text-[var(--mm-fg-muted)] leading-snug -mt-1">
+                      Uses your learned My Darkroom Style automatically, or pin a custom House Style under Develop → Presets.
+                    </p>
+                  )}
+
+                  <label className="flex items-start gap-2 text-xs text-[var(--mm-fg)] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={autoLensOptics}
+                      onChange={(e) => setAutoLensOptics(e.target.checked)}
+                      data-testid="card-import-lens-optics"
+                      className="accent-[var(--mm-accent)] mt-0.5"
+                    />
+                    <Aperture className="w-3.5 h-3.5 text-[var(--mm-accent)] shrink-0 mt-0.5" />
+                    <span className="min-w-0">
+                      <span className="block">Optical Corrections &amp; Lens Sharpness</span>
+                      <span className="block text-[10px] text-[var(--mm-fg-muted)] leading-tight">
+                        Sony / Lensfun distortion, lateral CA, vignetting &amp; corner sharpness
+                      </span>
+                    </span>
+                  </label>
+
+                  <label className="flex items-start gap-2 text-xs text-[var(--mm-fg)] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={autoEnhance}
+                      onChange={(e) => setAutoEnhance(e.target.checked)}
+                      data-testid="card-import-auto-enhance"
+                      className="accent-[var(--mm-accent)] mt-0.5"
+                    />
+                    <Wand2 className="w-3.5 h-3.5 text-[var(--mm-accent)] shrink-0 mt-0.5" />
+                    <span className="min-w-0">
+                      <span className="block">Smart Auto Enhance</span>
+                      <span className="block text-[10px] text-[var(--mm-fg-muted)] leading-tight">
+                        Face-aware exposure, Smart Lighting, 2-axis WB &amp; ClearView Plus
+                      </span>
+                    </span>
                   </label>
 
                   <label className="flex items-center gap-2 text-xs text-[var(--mm-fg)] cursor-pointer select-none">

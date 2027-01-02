@@ -36,6 +36,7 @@ from mirrormere.models import (
 
 if TYPE_CHECKING:
     from mirrormere.config import BootstrapConfig
+    from mirrormere.imaging.lens_optics import LensMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -652,6 +653,146 @@ def _apply_guided_highlights_shadows_linear(
     return (work * ratio[..., None]).astype(np.float32, copy=False)
 
 
+def _apply_smart_lighting_linear(
+    work: np.ndarray,
+    *,
+    strength: float,
+) -> np.ndarray:
+    """DxO Smart Lighting-inspired adaptive local dynamic-range equalizer in linear light.
+
+    Separates wide-scale illumination from fine texture via Guided Filter in log2 luminance,
+    lifts compressed/backlit shadows while rolling hot highlights gently back into gamut,
+    and anchors true deep blacks so punch and local micro-contrast stay crisp without HDR halos.
+    """
+    amt = max(0.0, min(100.0, float(strength))) / 100.0
+    if amt <= 1e-4 or work.shape[0] < 8 or work.shape[1] < 8:
+        return work
+
+    h, w = work.shape[:2]
+    luma = (
+        np.float32(0.2126) * work[..., 0]
+        + np.float32(0.7152) * work[..., 1]
+        + np.float32(0.0722) * work[..., 2]
+    )
+    eps_y = np.float32(1e-4)
+    luma_safe = np.maximum(luma, eps_y)
+    log_y = np.log2(luma_safe).astype(np.float32, copy=False)
+
+    radius = max(6, min(64, int(round(min(h, w) * 0.06))))
+    base = guided_filter_gray(log_y, log_y, radius=radius, eps=0.06)
+    detail = log_y - base
+
+    # Measure scene illumination spread on downsampled grid for O(1) percentile stats
+    step = max(1, min(h, w) // 96)
+    sample_base = base[::step, ::step]
+    p10, p50, p90 = np.percentile(sample_base, [10.0, 50.0, 90.0])
+    dr_stops = float(p90 - p10)
+
+    # Target natural mid-illumination around linear ~0.18 (log2 ~ -2.47)
+    y_base = np.exp2(np.clip(base, np.float32(-14.0), np.float32(8.0)))
+    y_perc = y_base / (y_base + np.float32(0.25))
+
+    # Shadow lift scales up automatically when scene has high DR / dark lower percentiles
+    shadow_need = max(0.35, min(1.35, (-2.8 - float(p10)) * 0.28 + max(0.0, dr_stops - 2.6) * 0.14))
+    sh_w = (np.float32(1.0) - _smoothstep(0.04, 0.56, y_perc)) * _smoothstep(0.0012, 0.014, y_base)
+    delta_sh = np.float32(amt * 1.15 * shadow_need) * sh_w
+
+    # Highlight recovery scales up automatically when highlights approach/exceed 1.0 linear
+    hi_need = max(0.30, min(1.35, (float(p90) + 1.1) * 0.42 + max(0.0, dr_stops - 3.0) * 0.12))
+    hi_w = _smoothstep(0.42, 0.88, y_perc)
+    delta_hi = np.float32(-amt * 1.05 * hi_need) * hi_w
+
+    # Gentle midtone centering when median is strongly under- or over-exposed
+    mid_shift = max(-0.45, min(0.55, (-2.45 - float(p50)) * 0.22)) * amt
+    mid_w = _smoothstep(0.08, 0.30, y_perc) * (np.float32(1.0) - _smoothstep(0.68, 0.92, y_perc))
+
+    delta_stops = delta_sh + delta_hi + np.float32(mid_shift) * mid_w
+    # Preserve 100% local detail + slight adaptive local contrast preservation
+    y_new = np.exp2(np.clip(base + delta_stops + detail * np.float32(1.0 + 0.08 * amt), np.float32(-14.0), np.float32(8.0)))
+    ratio = np.clip(y_new / luma_safe, np.float32(0.12), np.float32(5.5))
+    return (work * ratio[..., None]).astype(np.float32, copy=False)
+
+
+def _apply_clearview_plus_perceptual(work_p: np.ndarray, strength: float) -> np.ndarray:
+    """DxO ClearView Plus-inspired edge-preserving atmospheric clarity & local micro-contrast.
+
+    Combines gentle Guided-Filter Dark Channel atmospheric veil removal, dual-scale halo-free
+    local micro-contrast with warm skin-hue protection, and subtle haze chroma restoration.
+    """
+    amt = max(0.0, min(100.0, float(strength))) / 100.0
+    if amt <= 1e-4 or work_p.shape[0] < 8 or work_p.shape[1] < 8:
+        return work_p
+
+    h, w = work_p.shape[:2]
+
+    # 1. Gentle Guided-Filter Atmospheric Veil Removal (DxO ClearView haze clearing)
+    min_ch = np.minimum(np.minimum(work_p[..., 0], work_p[..., 1]), work_p[..., 2])
+    k = max(3, min(19, int(round(min(h, w) * 0.022)) | 1))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
+    dark = cv2.erode(min_ch, kernel)
+    thresh = float(np.percentile(dark, 99.3))
+    bright_mask = dark >= thresh
+    if np.any(bright_mask):
+        airlight = np.clip(np.mean(work_p[bright_mask], axis=0).astype(np.float32), np.float32(0.70), np.float32(0.97))
+    else:
+        airlight = np.array([0.90, 0.90, 0.90], dtype=np.float32)
+
+    norm_min = np.min(work_p / np.maximum(airlight[None, None, :], np.float32(0.1)), axis=2)
+    dark_norm = cv2.erode(norm_min, kernel)
+    raw_t = np.clip(np.float32(1.0) - np.float32(0.42 * amt) * dark_norm, np.float32(0.36), np.float32(1.0))
+
+    luma0 = (
+        np.float32(0.2126) * work_p[..., 0]
+        + np.float32(0.7152) * work_p[..., 1]
+        + np.float32(0.0722) * work_p[..., 2]
+    )
+    refined_t = np.clip(
+        guided_filter_gray(luma0, raw_t, radius=max(4, min(32, k * 2)), eps=0.012),
+        np.float32(0.36),
+        np.float32(1.0),
+    )
+    # Keep shadows anchored so dehaze never crushes dark details
+    haze_blend = _smoothstep(0.06, 0.24, luma0)
+    t_eff = np.float32(1.0) - (np.float32(1.0) - refined_t) * haze_blend
+    cleared = np.clip((work_p - airlight[None, None, :]) / t_eff[..., None] + airlight[None, None, :], 0.0, 1.0)
+
+    # 2. Dual-Scale Halo-Free Local Micro-Contrast with Warm Skin-Hue Protection
+    luma = (
+        np.float32(0.2126) * cleared[..., 0]
+        + np.float32(0.7152) * cleared[..., 1]
+        + np.float32(0.0722) * cleared[..., 2]
+    )
+    r_med = max(4, min(36, int(round(min(h, w) / 28.0))))
+    r_fine = max(2, min(14, int(round(min(h, w) / 90.0))))
+    base_med = guided_filter_gray(luma, luma, radius=r_med, eps=0.022)
+    base_fine = guided_filter_gray(luma, luma, radius=r_fine, eps=0.015)
+
+    # Smooth skin-hue protection mask in [8 deg .. 42 deg] warm peach hues
+    h_deg, sat, _val = _rgb_to_hsv_f32(cleared)
+    skin_hue = _smoothstep(4.0, 14.0, h_deg) * (np.float32(1.0) - _smoothstep(34.0, 48.0, h_deg))
+    skin_sat = _smoothstep(0.10, 0.22, sat) * (np.float32(1.0) - _smoothstep(0.58, 0.78, sat))
+    skin_guard = np.float32(1.0) - np.float32(0.62) * skin_hue * skin_sat
+
+    mid_w = np.clip(np.float32(4.0) * luma * (np.float32(1.0) - luma), np.float32(0.0), np.float32(1.0))
+    delta_med = (luma - base_med) * np.float32(0.36 * amt) * mid_w * skin_guard
+    delta_fine = (luma - base_fine) * np.float32(0.22 * amt) * mid_w * skin_guard
+    out = np.clip(cleared + (delta_med + delta_fine)[..., None], np.float32(0.0), np.float32(1.0))
+
+    # 3. Subtle chromatic purity restoration on muted hazy regions (gamut-safe)
+    c_max = np.max(out, axis=2, keepdims=True)
+    c_min = np.min(out, axis=2, keepdims=True)
+    c_sat = np.clip(c_max - c_min, np.float32(0.0), np.float32(1.0))
+    luma_out = (
+        np.float32(0.2126) * out[..., 0:1]
+        + np.float32(0.7152) * out[..., 1:2]
+        + np.float32(0.0722) * out[..., 2:3]
+    )
+    vib_boost = np.float32(1.0) + np.float32(0.16 * amt) * (np.float32(1.0) - c_sat) * skin_guard[..., None]
+    return np.clip(luma_out + (out - luma_out) * vib_boost, np.float32(0.0), np.float32(1.0)).astype(
+        np.float32, copy=False
+    )
+
+
 def _eval_monotone_curve(x: np.ndarray, points: list[tuple[float, float]]) -> np.ndarray:
     """Evaluate a Fritsch-Carlson monotone cubic Hermite spline over control points in [0, 1]."""
     if len(points) < 2:
@@ -1146,6 +1287,10 @@ def _recipe_is_identity(recipe: ParametricRecipe) -> bool:
         and abs(recipe.vignette_amount) <= 1e-4
         and recipe.grain_amount <= 1e-4
         and not recipe.spot_heals
+        and recipe.smart_lighting <= 1e-4
+        and recipe.clearview_plus <= 1e-4
+        and not recipe.lens_correction
+        and recipe.lens_sharpness <= 1e-4
     )
 
 
@@ -1155,6 +1300,7 @@ def apply_linear_pipeline(
     *,
     asset_id: int | None = None,
     config: BootstrapConfig | None = None,
+    lens_metadata: LensMetadata | None = None,
     return_linear: bool = False,
 ) -> np.ndarray:
     """Execute the complete darkroom in continuous float32 linear light with a single final sRGB encode.
@@ -1182,6 +1328,27 @@ def apply_linear_pipeline(
     work = work.copy()
     has_local_masks = bool(recipe.masks and asset_id is not None and config is not None)
     has_spot_heals = bool(recipe.spot_heals)
+
+    # Resolve optical lens profile once when optical corrections or DxO Lens Sharpness are active
+    resolved_optics = None
+    if recipe.lens_correction or recipe.lens_sharpness > 1e-4:
+        from mirrormere.imaging.lens_optics import (
+            apply_optical_lens_corrections_linear,
+            resolve_lens_optics,
+        )
+
+        resolved_optics = resolve_lens_optics(lens_metadata)
+
+    # Step -1: Optical Lens Corrections (Vignetting + fused Distortion & Lateral CA) in full sensor frame
+    # Must execute BEFORE crop/straighten so radial center is exact optical sensor center!
+    if recipe.lens_correction and resolved_optics is not None:
+        work = apply_optical_lens_corrections_linear(
+            work,
+            resolved_optics,
+            distortion_strength=float(recipe.lens_distortion),
+            vignetting_strength=float(recipe.lens_vignetting),
+            correct_ca=bool(recipe.lens_ca),
+        )
 
     # Step 0: Local Spot-Heal / Clone in original oriented pixel space (before crop/rotation)
     if has_spot_heals:
@@ -1214,6 +1381,10 @@ def apply_linear_pipeline(
             highlights=float(recipe.highlights),
             shadows=float(recipe.shadows),
         )
+
+    # Step 3b: DxO Smart Lighting-inspired Adaptive Local Dynamic Range Equalizer
+    if recipe.smart_lighting > 1e-4:
+        work = _apply_smart_lighting_linear(work, strength=float(recipe.smart_lighting))
 
     # Step 4: Smooth C1 Filmic Highlight Shoulder Rolloff for >1.0 RAW / lifted highlights
     if has_exposure_lift or float(np.max(work)) > 1.0001:
@@ -1250,9 +1421,12 @@ def apply_linear_pipeline(
         assert recipe.tone_curve is not None
         work_p = _apply_tone_curve_perceptual(work_p, recipe.tone_curve)
 
-    # 5d. Dehaze (Dark Channel Prior + Guided Filter)
+    # 5d. Dehaze (Dark Channel Prior + Guided Filter) & DxO ClearView Plus
     if abs(recipe.dehaze) > 1e-4:
         work_p = _apply_dehaze_perceptual(work_p, float(recipe.dehaze))
+
+    if recipe.clearview_plus > 1e-4:
+        work_p = _apply_clearview_plus_perceptual(work_p, float(recipe.clearview_plus))
 
     # 5e. 8-Channel HSL Color Mixer
     if _has_active_hsl(recipe.hsl_adjustments):
@@ -1323,10 +1497,23 @@ def apply_linear_pipeline(
             clarity=float(recipe.clarity),
         )
 
-    if recipe.defringe > 1e-4:
-        work_p = _apply_defringe_perceptual(work_p, float(recipe.defringe))
+    eff_defringe = float(recipe.defringe)
+    if recipe.lens_correction and recipe.lens_ca and eff_defringe <= 1e-4 and (resolved_optics is None or resolved_optics.tca is None):
+        # Fallback chromatic edge defringe when an uncalibrated lens requests CA correction
+        eff_defringe = 28.0
+    if eff_defringe > 1e-4:
+        work_p = _apply_defringe_perceptual(work_p, eff_defringe)
 
-    # Step 8: Shadow-Tapered Unsharp Mask Sharpening
+    # Step 8: DxO-Style Radial Optical Lens Sharpness + Shadow-Tapered Unsharp Mask Sharpening
+    if recipe.lens_sharpness > 1e-4:
+        from mirrormere.imaging.lens_optics import apply_lens_sharpness_perceptual
+
+        work_p = apply_lens_sharpness_perceptual(
+            work_p,
+            strength=float(recipe.lens_sharpness),
+            optics=resolved_optics,
+        )
+
     if recipe.sharpen_amount > 1e-4:
         work_p = _apply_shadow_tapered_sharpen(
             work_p,
@@ -1381,6 +1568,7 @@ def apply_parametric_recipe_linear(
     *,
     asset_id: int | None = None,
     config: BootstrapConfig | None = None,
+    lens_metadata: LensMetadata | None = None,
     is_linear_input: bool | None = None,
     return_linear: bool = False,
 ) -> np.ndarray:
@@ -1407,5 +1595,6 @@ def apply_parametric_recipe_linear(
         recipe,
         asset_id=asset_id,
         config=config,
+        lens_metadata=lens_metadata,
         return_linear=return_linear,
     )

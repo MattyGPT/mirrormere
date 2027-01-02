@@ -223,6 +223,16 @@ class RemoteGpuWorker:
                 denoise_model or (recipe.denoise_ai_model if recipe else None)
             )
 
+        from mirrormere.imaging.lens_optics import LensMetadata
+
+        lens_meta = LensMetadata(
+            camera_make=str(job["camera_make"]) if job.get("camera_make") else None,
+            camera_model=str(job["camera_model"]) if job.get("camera_model") else None,
+            lens_model=str(job["lens_model"]) if job.get("lens_model") else None,
+            focal_length_mm=float(job["focal_length_mm"]) if job.get("focal_length_mm") is not None else None,
+            aperture=float(job["aperture"]) if job.get("aperture") is not None else None,
+            iso=iso,
+        )
         rendered_bytes, _w, _h, prov, denoised = render_local_file_to_encoded_bytes(
             src_path,
             is_raw=is_raw,
@@ -233,6 +243,7 @@ class RemoteGpuWorker:
             denoise_amount=eff_amount,
             denoise_model_id=denoise_model,
             iso=iso,
+            lens_metadata=lens_meta,
             device="cuda" if self.caps["cuda_available"] else "auto",
             data_dir=self.config.data_dir,
             append_mirrormere_exif=True,
