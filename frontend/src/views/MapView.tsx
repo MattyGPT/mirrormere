@@ -4,6 +4,8 @@ import {
   Calendar,
   Camera,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Cloud,
   Compass,
@@ -13,6 +15,7 @@ import {
   FolderOpen,
   Globe,
   HardDrive,
+  Images,
   Layers,
   Loader2,
   MapPin,
@@ -55,10 +58,12 @@ import { EditDateModal } from '../components/EditDateModal';
 import { GeoTagModal } from '../components/GeoTagModal';
 import {
   LeafletMapCanvas,
+  type LeafletMapCanvasHandle,
   type MapBoundsChange,
   type MapCandidatePin,
   type MapLayerStyle,
   type MapRoutePoint,
+  projectViewportPointMercator,
 } from '../components/LeafletMapCanvas';
 
 export interface MapFocusTarget {
@@ -104,6 +109,144 @@ export function formatBboxQuery(bbox: GeoBbox): string {
   ].join(',');
 }
 
+/**
+ * Project screen-space lasso polygon vertices `[x, y]` into a geographic bounding box
+ * via Leaflet's real Web Mercator `map.containerPointToLatLng(...)`, falling back to
+ * analytical Web Mercator projection ONLY when no live Leaflet map instance exists.
+ */
+export function projectScreenPolygonToBbox(
+  screenPoints: Array<[number, number]>,
+  handle: LeafletMapCanvasHandle | null,
+  fallbackRect: { width: number; height: number } | null,
+  fallbackBounds: GeoBbox,
+): GeoBbox | null {
+  if (screenPoints.length < 2) return null;
+
+  // Primary path: project through live Leaflet map's containerPointToLatLng
+  if (handle) {
+    const projected = handle.projectScreenPolygon(screenPoints);
+    if (projected.length >= 2) {
+      let minLat = Infinity;
+      let maxLat = -Infinity;
+      let minLon = Infinity;
+      let maxLon = -Infinity;
+      for (const [lat, lon] of projected) {
+        if (lat < minLat) minLat = lat;
+        if (lat > maxLat) maxLat = lat;
+        if (lon < minLon) minLon = lon;
+        if (lon > maxLon) maxLon = lon;
+      }
+      if (
+        Number.isFinite(minLat) &&
+        Number.isFinite(maxLat) &&
+        Number.isFinite(minLon) &&
+        Number.isFinite(maxLon) &&
+        maxLat - minLat > 1e-6 &&
+        maxLon - minLon > 1e-6
+      ) {
+        return {
+          min_lat: clamp(minLat, -MAX_MERCATOR_LAT, MAX_MERCATOR_LAT),
+          max_lat: clamp(maxLat, -MAX_MERCATOR_LAT, MAX_MERCATOR_LAT),
+          min_lon: clamp(minLon, -180, 180),
+          max_lon: clamp(maxLon, -180, 180),
+        };
+      }
+    }
+  }
+
+  // Fallback path (non-Leaflet / jsdom mock mode): exact Web Mercator inverse projection
+  const w = fallbackRect && fallbackRect.width > 10 ? fallbackRect.width : 1000;
+  const h = fallbackRect && fallbackRect.height > 10 ? fallbackRect.height : 600;
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  for (const [px, py] of screenPoints) {
+    const pt = projectViewportPointMercator(px, py, w, h, fallbackBounds);
+    if (pt.lat < minLat) minLat = pt.lat;
+    if (pt.lat > maxLat) maxLat = pt.lat;
+    if (pt.lon < minLon) minLon = pt.lon;
+    if (pt.lon > maxLon) maxLon = pt.lon;
+  }
+  return {
+    min_lat: clamp(minLat, -MAX_MERCATOR_LAT, MAX_MERCATOR_LAT),
+    max_lat: clamp(maxLat, -MAX_MERCATOR_LAT, MAX_MERCATOR_LAT),
+    min_lon: clamp(minLon, -180, 180),
+    max_lon: clamp(maxLon, -180, 180),
+  };
+}
+
+function findMatchingClusterIdForAsset(
+  asset: AssetSummary,
+  clusters: MapClusterOut[],
+  activeClusterId: string | null,
+): string | null {
+  if (clusters.length === 0) return activeClusterId;
+
+  // 1. Optional coordinates directly attached to asset summary
+  const maybeGeo = asset as AssetSummary & {
+    gps_lat?: number | null;
+    gps_lon?: number | null;
+    lat?: number | null;
+    lon?: number | null;
+  };
+  const assetLat = maybeGeo.gps_lat ?? maybeGeo.lat ?? null;
+  const assetLon = maybeGeo.gps_lon ?? maybeGeo.lon ?? null;
+  if (
+    typeof assetLat === 'number' &&
+    typeof assetLon === 'number' &&
+    Number.isFinite(assetLat) &&
+    Number.isFinite(assetLon)
+  ) {
+    const inside = clusters.find(
+      (c) =>
+        Array.isArray(c.bbox) &&
+        c.bbox.length === 4 &&
+        assetLat >= c.bbox[0] &&
+        assetLat <= c.bbox[1] &&
+        assetLon >= c.bbox[2] &&
+        assetLon <= c.bbox[3],
+    );
+    if (inside) return inside.id;
+
+    let nearest: MapClusterOut | null = null;
+    let bestDist = Infinity;
+    for (const c of clusters) {
+      const d = Math.hypot(c.lat - assetLat, c.lon - assetLon);
+      if (d < bestDist) {
+        bestDist = d;
+        nearest = c;
+      }
+    }
+    if (nearest) return nearest.id;
+  }
+
+  // 2. Exact single-asset cluster match
+  const byAssetId = clusters.find((c) => c.asset_id === asset.id);
+  if (byAssetId) return byAssetId.id;
+
+  // 3. Exact cover thumbnail match
+  if (asset.micro_url) {
+    const byCover = clusters.find((c) => c.cover_micro_url === asset.micro_url);
+    if (byCover) return byCover.id;
+  }
+
+  // 4. Place label / location_short match
+  const loc = asset.location_short?.trim().toLowerCase();
+  if (loc) {
+    const byPlace = clusters.find((c) => {
+      const lbl = c.place_label?.trim().toLowerCase();
+      return Boolean(lbl && (loc.includes(lbl) || lbl.includes(loc)));
+    });
+    if (byPlace) return byPlace.id;
+  }
+
+  // 5. Active cluster fallback or sole cluster in viewport
+  if (activeClusterId) return activeClusterId;
+  if (clusters.length === 1) return clusters[0]!.id;
+  return null;
+}
+
 function formatSignalChip(sig: string): string {
   switch (sig) {
     case 'temporal_sync':
@@ -134,6 +277,7 @@ export function MapView({
   onConsumedInitialFocus,
 }: MapViewProps) {
   const mapHostRef = useRef<HTMLDivElement | null>(null);
+  const exploreMapHandleRef = useRef<LeafletMapCanvasHandle | null>(null);
 
   // Mode: Explore Map vs Needs GPS Studio
   const [mode, setMode] = useState<'explore' | 'needs_gps'>('explore');
@@ -190,17 +334,22 @@ export function MapView({
   const [selectedTripId, setSelectedTripId] = useState<number | null>(null);
   const [routePoints, setRoutePoints] = useState<MapRoutePoint[]>([]);
 
-  // Cluster data & Filmstrip drawer
+  // Cluster data & Synchronized Bottom Photo Filmstrip
   const [clusterData, setClusterData] = useState<MapClustersResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [clusterRefreshSeq, setClusterRefreshSeq] = useState<number>(0);
-  const [selectedClusterDrawer, setSelectedClusterDrawer] = useState<{
+  const [activeClusterScope, setActiveClusterScope] = useState<{
+    id: string;
     label: string;
     bbox: string;
-    assets: AssetSummary[];
-    loading: boolean;
   } | null>(null);
+  const [filmstripOpen, setFilmstripOpen] = useState<boolean>(true);
+  const [filmstripAssets, setFilmstripAssets] = useState<AssetSummary[]>([]);
+  const [filmstripTotalCount, setFilmstripTotalCount] = useState<number>(0);
+  const [filmstripLoading, setFilmstripLoading] = useState<boolean>(false);
+  const [hoveredFilmstripAssetId, setHoveredFilmstripAssetId] = useState<number | null>(null);
+  const [hoveredMapClusterId, setHoveredMapClusterId] = useState<string | null>(null);
 
   // Lasso state (Shift+Drag or button)
   const [lassoMode, setLassoMode] = useState<boolean>(false);
@@ -430,16 +579,96 @@ export function MapView({
   }, [mode, loadUntaggedGroups]);
 
   const handleBoundsChange = useCallback((b: MapBoundsChange) => {
-    setVisibleBounds({
-      min_lat: b.min_lat,
-      max_lat: b.max_lat,
-      min_lon: b.min_lon,
-      max_lon: b.max_lon,
-    });
+    // Guard against degenerate zero-area bounds emitted in un-laid-out jsdom containers
+    if (b.max_lat - b.min_lat > 1e-6 && b.max_lon - b.min_lon > 1e-6) {
+      setVisibleBounds({
+        min_lat: b.min_lat,
+        max_lat: b.max_lat,
+        min_lon: b.min_lon,
+        max_lon: b.max_lon,
+      });
+    }
     setCenterLat(b.centerLat);
     setCenterLon(b.centerLon);
     setZoom(b.zoom);
   }, []);
+
+  // Active scope driving the synchronized bottom Photo Filmstrip
+  const filmstripScope = useMemo<{
+    kind: 'cluster' | 'lasso' | 'viewport';
+    label: string;
+    bbox: string;
+  }>(() => {
+    if (activeClusterScope) {
+      return {
+        kind: 'cluster',
+        label: activeClusterScope.label,
+        bbox: activeClusterScope.bbox,
+      };
+    }
+    if (selectedBbox) {
+      return {
+        kind: 'lasso',
+        label: 'Selected Map Area',
+        bbox: formatBboxQuery(selectedBbox),
+      };
+    }
+    return {
+      kind: 'viewport',
+      label: 'Photos in Map View',
+      bbox: formatBboxQuery(visibleBounds),
+    };
+  }, [activeClusterScope, selectedBbox, visibleBounds]);
+
+  // Synchronize bottom Photo Filmstrip with current cluster / lasso / viewport
+  useEffect(() => {
+    if (mode !== 'explore') return;
+    if (typeof apiClient.getAssets !== 'function') return;
+    let cancelled = false;
+    setFilmstripLoading(true);
+    apiClient
+      .getAssets({
+        bbox: filmstripScope.bbox,
+        library_id: libraryId,
+        limit: 60,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        const items = Array.isArray(res?.items) ? res.items : [];
+        setFilmstripAssets(items);
+        setFilmstripTotalCount(
+          typeof res?.total_count === 'number' ? res.total_count : items.length,
+        );
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setFilmstripAssets([]);
+        setFilmstripTotalCount(0);
+      })
+      .finally(() => {
+        if (!cancelled) setFilmstripLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, filmstripScope.bbox, libraryId, clusterRefreshSeq]);
+
+  // Resolve hovered filmstrip photo -> highlighted cluster pin on Leaflet map
+  const highlightedClusterId = useMemo<string | null>(() => {
+    const clusters = clusterData?.clusters ?? [];
+    if (hoveredFilmstripAssetId !== null) {
+      const hoveredAsset = filmstripAssets.find((a) => a.id === hoveredFilmstripAssetId);
+      if (hoveredAsset) {
+        return findMatchingClusterIdForAsset(
+          hoveredAsset,
+          clusters,
+          activeClusterScope?.id ?? null,
+        );
+      }
+    }
+    return activeClusterScope?.id ?? null;
+  }, [hoveredFilmstripAssetId, filmstripAssets, clusterData?.clusters, activeClusterScope]);
 
   const handleClusterClick = useCallback(
     async (cluster: MapClusterOut) => {
@@ -462,68 +691,53 @@ export function MapView({
         return;
       }
 
-      // High-zoom cluster click -> open crisp bottom photo filmstrip drawer
+      // High-zoom cluster click -> synchronize bottom photo filmstrip to this cluster
       const delta = Math.max(0.015, 0.4 / Math.pow(2, Math.max(0, zoom - 8)));
+      const hasBbox = Array.isArray(cluster.bbox) && cluster.bbox.length === 4;
       const bboxStr = formatBboxQuery({
-        min_lat: cluster.lat - delta,
-        max_lat: cluster.lat + delta,
-        min_lon: cluster.lon - delta,
-        max_lon: cluster.lon + delta,
+        min_lat: hasBbox ? Math.min(cluster.bbox[0], cluster.lat - delta) : cluster.lat - delta,
+        max_lat: hasBbox ? Math.max(cluster.bbox[1], cluster.lat + delta) : cluster.lat + delta,
+        min_lon: hasBbox ? Math.min(cluster.bbox[2], cluster.lon - delta) : cluster.lon - delta,
+        max_lon: hasBbox ? Math.max(cluster.bbox[3], cluster.lon + delta) : cluster.lon + delta,
       });
-      setSelectedClusterDrawer({
+      setActiveClusterScope({
+        id: cluster.id,
         label: cluster.place_label || `${cluster.count} photos`,
         bbox: bboxStr,
-        assets: [],
-        loading: true,
       });
-      try {
-        const res = await apiClient.getAssets({ bbox: bboxStr, limit: 60 });
-        setSelectedClusterDrawer({
-          label: cluster.place_label || `${res.items.length} photos`,
-          bbox: bboxStr,
-          assets: res.items,
-          loading: false,
-        });
-      } catch {
-        setSelectedClusterDrawer(null);
-      }
+      setFilmstripOpen(true);
     },
     [zoom, onOpenLoupeWithAssets],
   );
 
-  // Convert local pixel coords on mapHostRef into geographic bbox for Shift+Drag lasso
-  const pxToApproxLatLon = useCallback(
-    (px: number, py: number): { lat: number; lon: number } => {
-      const rect = mapHostRef.current?.getBoundingClientRect();
-      const w = rect && rect.width > 10 ? rect.width : 1000;
-      const h = rect && rect.height > 10 ? rect.height : 600;
-      const fracX = clamp(px / w, 0, 1);
-      const fracY = clamp(py / h, 0, 1);
-      const lon = visibleBounds.min_lon + fracX * (visibleBounds.max_lon - visibleBounds.min_lon);
-      const lat = visibleBounds.max_lat - fracY * (visibleBounds.max_lat - visibleBounds.min_lat);
-      return { lat: clamp(lat, -85, 85), lon: clamp(lon, -180, 180) };
-    },
-    [visibleBounds],
-  );
+  const getLocalMapPoint = useCallback((clientX: number, clientY: number): { x: number; y: number } => {
+    const mapRect = exploreMapHandleRef.current?.getContainerRect();
+    const hostRect = mapHostRef.current?.getBoundingClientRect();
+    const rect =
+      mapRect && (mapRect.width > 0 || mapRect.height > 0)
+        ? mapRect
+        : hostRect;
+    return {
+      x: rect ? clientX - rect.left : clientX,
+      y: rect ? clientY - rect.top : clientY,
+    };
+  }, []);
 
   const handleCanvasMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     if (!lassoMode && !e.shiftKey) return;
-    const rect = mapHostRef.current?.getBoundingClientRect();
-    const x = rect ? e.clientX - rect.left : e.clientX;
-    const y = rect ? e.clientY - rect.top : e.clientY;
+    const { x, y } = getLocalMapPoint(e.clientX, e.clientY);
     e.preventDefault();
     e.stopPropagation();
     setLassoDrag({ startX: x, startY: y, curX: x, curY: y });
     setSelectedBbox(null);
+    setActiveClusterScope(null);
     setSmartNotice(null);
   };
 
   const handleCanvasMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!lassoDrag) return;
-    const rect = mapHostRef.current?.getBoundingClientRect();
-    const x = rect ? e.clientX - rect.left : e.clientX;
-    const y = rect ? e.clientY - rect.top : e.clientY;
+    const { x, y } = getLocalMapPoint(e.clientX, e.clientY);
     setLassoDrag((prev) => (prev ? { ...prev, curX: x, curY: y } : null));
   };
 
@@ -532,20 +746,27 @@ export function MapView({
     const dx = Math.abs(lassoDrag.curX - lassoDrag.startX);
     const dy = Math.abs(lassoDrag.curY - lassoDrag.startY);
     if (dx >= 12 && dy >= 12) {
-      const p1 = pxToApproxLatLon(
-        Math.min(lassoDrag.startX, lassoDrag.curX),
-        Math.min(lassoDrag.startY, lassoDrag.curY),
+      const x1 = Math.min(lassoDrag.startX, lassoDrag.curX);
+      const x2 = Math.max(lassoDrag.startX, lassoDrag.curX);
+      const y1 = Math.min(lassoDrag.startY, lassoDrag.curY);
+      const y2 = Math.max(lassoDrag.startY, lassoDrag.curY);
+      const screenPolygon: Array<[number, number]> = [
+        [x1, y1],
+        [x2, y1],
+        [x2, y2],
+        [x1, y2],
+      ];
+      const hostRect = mapHostRef.current?.getBoundingClientRect() ?? null;
+      const bbox = projectScreenPolygonToBbox(
+        screenPolygon,
+        exploreMapHandleRef.current,
+        hostRect,
+        visibleBounds,
       );
-      const p2 = pxToApproxLatLon(
-        Math.max(lassoDrag.startX, lassoDrag.curX),
-        Math.max(lassoDrag.startY, lassoDrag.curY),
-      );
-      setSelectedBbox({
-        min_lat: Math.min(p1.lat, p2.lat),
-        max_lat: Math.max(p1.lat, p2.lat),
-        min_lon: Math.min(p1.lon, p2.lon),
-        max_lon: Math.max(p1.lon, p2.lon),
-      });
+      if (bbox) {
+        setSelectedBbox(bbox);
+        setFilmstripOpen(true);
+      }
     }
     setLassoDrag(null);
     setLassoMode(false);
@@ -1039,252 +1260,359 @@ export function MapView({
       </header>
 
       {/* =================================================================== */}
-      {/* MODE 1: EXPLORE MAP (Upgraded Leaflet Interactive Map)              */}
+      {/* MODE 1: EXPLORE MAP (Upgraded Leaflet Interactive Map + Filmstrip)  */}
       {/* =================================================================== */}
       {mode === 'explore' && (
-        <div
-          ref={mapHostRef}
-          data-testid="map-canvas"
-          onMouseDown={handleCanvasMouseDown}
-          onMouseMove={handleCanvasMouseMove}
-          onMouseUp={handleCanvasMouseUp}
-          className={`flex-1 relative overflow-hidden ${lassoMode ? 'cursor-crosshair' : ''}`}
-        >
-          <LeafletMapCanvas
-            centerLat={centerLat}
-            centerLon={centerLon}
-            zoom={zoom}
-            layerStyle={layerStyle}
-            allowOnlineTiles={showOnlineTiles}
-            interactive={!lassoMode}
-            clusters={clusterData?.clusters ?? []}
-            onClusterClick={(cl) => void handleClusterClick(cl)}
-            selectedPin={
-              focusedPin ? { lat: focusedPin.lat, lon: focusedPin.lon } : null
-            }
-            routePoints={routePoints}
-            onBoundsChange={handleBoundsChange}
-            flyToSeq={flyToSeq}
-            testId="explore-leaflet-map"
-          />
-
-          {/* Layer Switcher Pill */}
-          <div className="absolute top-3 left-3 z-[400] flex items-center gap-0.5 p-0.5 bg-[#0f111a]/92 border border-[var(--mm-border)] mm-radius shadow-lg">
-            {(
-              [
-                { id: 'dark', label: 'Dark' },
-                { id: 'streets', label: 'Streets' },
-                { id: 'satellite', label: 'Satellite' },
-                { id: 'terrain', label: 'Terrain' },
-                { id: 'offline', label: 'Offline' },
-              ] as const
-            ).map((item) => {
-              const disabled = item.id !== 'offline' && !showOnlineTiles;
-              const active = (showOnlineTiles ? layerStyle : 'offline') === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  data-testid={`map-layer-${item.id}`}
-                  disabled={disabled}
-                  onClick={() => setLayerStyle(item.id)}
-                  className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors ${
-                    active
-                      ? 'bg-[var(--mm-accent)] text-[#0f111a]'
-                      : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] disabled:opacity-35'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Active Lasso Drag Rectangle */}
-          {lassoDrag && (
-            <div
-              className="absolute z-[450] border-2 border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 pointer-events-none"
-              style={{
-                left: `${Math.min(lassoDrag.startX, lassoDrag.curX)}px`,
-                top: `${Math.min(lassoDrag.startY, lassoDrag.curY)}px`,
-                width: `${Math.abs(lassoDrag.curX - lassoDrag.startX)}px`,
-                height: `${Math.abs(lassoDrag.curY - lassoDrag.startY)}px`,
-              }}
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <div
+            ref={mapHostRef}
+            data-testid="map-canvas"
+            onMouseDownCapture={handleCanvasMouseDown}
+            onMouseMove={handleCanvasMouseMove}
+            onMouseUp={handleCanvasMouseUp}
+            className={`flex-1 min-h-0 relative overflow-hidden ${lassoMode ? 'cursor-crosshair' : ''}`}
+          >
+            <LeafletMapCanvas
+              centerLat={centerLat}
+              centerLon={centerLon}
+              zoom={zoom}
+              layerStyle={layerStyle}
+              allowOnlineTiles={showOnlineTiles}
+              interactive={!lassoMode}
+              clusters={clusterData?.clusters ?? []}
+              onClusterClick={(cl) => void handleClusterClick(cl)}
+              highlightedClusterId={highlightedClusterId}
+              onClusterHover={(cl) => setHoveredMapClusterId(cl?.id ?? null)}
+              mapHandleRef={exploreMapHandleRef}
+              selectedPin={
+                focusedPin ? { lat: focusedPin.lat, lon: focusedPin.lon } : null
+              }
+              routePoints={routePoints}
+              onBoundsChange={handleBoundsChange}
+              flyToSeq={flyToSeq}
+              testId="explore-leaflet-map"
             />
-          )}
 
-          {/* Zoom & Reset Controls */}
-          <div className="absolute bottom-4 right-4 z-[400] flex flex-col gap-1 bg-[var(--mm-bg-elevated)]/95 border border-[var(--mm-border)] p-1 mm-radius shadow-xl">
-            <button
-              type="button"
-              aria-label="Zoom in"
-              onClick={() => {
-                setZoom((z) => clamp(z + 1, MIN_ZOOM, MAX_ZOOM));
-                setFlyToSeq((s) => s + 1);
-              }}
-              className="p-1.5 hover:bg-[var(--mm-bg)] text-[var(--mm-fg)] rounded"
-            >
-              <Plus className="w-4 h-4" />
-            </button>
-            <div
-              data-testid="map-zoom-level"
-              className="text-[10px] font-mono-tabular text-center text-[var(--mm-fg-muted)] py-0.5"
-            >
-              z{Math.round(zoom)}
+            {/* Layer Switcher Pill */}
+            <div className="absolute top-3 left-3 z-[400] flex items-center gap-0.5 p-0.5 bg-[#0f111a]/92 border border-[var(--mm-border)] mm-radius shadow-lg">
+              {(
+                [
+                  { id: 'dark', label: 'Dark' },
+                  { id: 'streets', label: 'Streets' },
+                  { id: 'satellite', label: 'Satellite' },
+                  { id: 'terrain', label: 'Terrain' },
+                  { id: 'offline', label: 'Offline' },
+                ] as const
+              ).map((item) => {
+                const disabled = item.id !== 'offline' && !showOnlineTiles;
+                const active = (showOnlineTiles ? layerStyle : 'offline') === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    data-testid={`map-layer-${item.id}`}
+                    disabled={disabled}
+                    onClick={() => setLayerStyle(item.id)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors ${
+                      active
+                        ? 'bg-[var(--mm-accent)] text-[#0f111a]'
+                        : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] disabled:opacity-35'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
             </div>
-            <button
-              type="button"
-              aria-label="Zoom out"
-              onClick={() => {
-                setZoom((z) => clamp(z - 1, MIN_ZOOM, MAX_ZOOM));
-                setFlyToSeq((s) => s + 1);
-              }}
-              className="p-1.5 hover:bg-[var(--mm-bg)] text-[var(--mm-fg)] rounded"
-            >
-              <Minus className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              aria-label="Reset map view"
-              title="Reset World View"
-              onClick={() => {
-                setCenterLat(25);
-                setCenterLon(-35);
-                setZoom(2);
-                setFocusedPin(null);
-                setSelectedBbox(null);
-                setSelectedClusterDrawer(null);
-                setFlyToSeq((s) => s + 1);
-              }}
-              className="p-1.5 border-t border-[var(--mm-border)] hover:bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-            </button>
+
+            {/* Active Lasso Drag Rectangle */}
+            {lassoDrag && (
+              <div
+                data-testid="map-lasso-rect"
+                className="absolute z-[450] border-2 border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 pointer-events-none"
+                style={{
+                  left: `${Math.min(lassoDrag.startX, lassoDrag.curX)}px`,
+                  top: `${Math.min(lassoDrag.startY, lassoDrag.curY)}px`,
+                  width: `${Math.abs(lassoDrag.curX - lassoDrag.startX)}px`,
+                  height: `${Math.abs(lassoDrag.curY - lassoDrag.startY)}px`,
+                }}
+              />
+            )}
+
+            {/* Zoom & Reset Controls */}
+            <div className="absolute bottom-4 right-4 z-[400] flex flex-col gap-1 bg-[var(--mm-bg-elevated)]/95 border border-[var(--mm-border)] p-1 mm-radius shadow-xl">
+              <button
+                type="button"
+                aria-label="Zoom in"
+                onClick={() => {
+                  setZoom((z) => clamp(z + 1, MIN_ZOOM, MAX_ZOOM));
+                  setFlyToSeq((s) => s + 1);
+                }}
+                className="p-1.5 hover:bg-[var(--mm-bg)] text-[var(--mm-fg)] rounded"
+              >
+                <Plus className="w-4 h-4" />
+              </button>
+              <div
+                data-testid="map-zoom-level"
+                className="text-[10px] font-mono-tabular text-center text-[var(--mm-fg-muted)] py-0.5"
+              >
+                z{Math.round(zoom)}
+              </div>
+              <button
+                type="button"
+                aria-label="Zoom out"
+                onClick={() => {
+                  setZoom((z) => clamp(z - 1, MIN_ZOOM, MAX_ZOOM));
+                  setFlyToSeq((s) => s + 1);
+                }}
+                className="p-1.5 hover:bg-[var(--mm-bg)] text-[var(--mm-fg)] rounded"
+              >
+                <Minus className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                aria-label="Reset map view"
+                title="Reset World View"
+                onClick={() => {
+                  setCenterLat(25);
+                  setCenterLon(-35);
+                  setZoom(2);
+                  setFocusedPin(null);
+                  setSelectedBbox(null);
+                  setActiveClusterScope(null);
+                  setFlyToSeq((s) => s + 1);
+                }}
+                className="p-1.5 border-t border-[var(--mm-border)] hover:bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Selected Area Lasso Action Bar */}
+            {selectedBbox && (
+              <div
+                data-testid="map-lasso-action-bar"
+                className="absolute top-14 left-1/2 -translate-x-1/2 z-[460] flex flex-wrap items-center gap-2 px-3 py-2 bg-[var(--mm-bg-elevated)]/96 border border-[var(--mm-accent)] shadow-2xl mm-radius"
+              >
+                <span className="text-xs font-medium text-[var(--mm-accent)] inline-flex items-center gap-1">
+                  <Crosshair className="w-3.5 h-3.5" />
+                  Area Selected
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onFilterByBbox(formatBboxQuery(selectedBbox))}
+                  className="px-2.5 py-1 text-xs font-semibold bg-[var(--mm-accent)] text-[#0f111a] mm-radius hover:opacity-90"
+                >
+                  Show Photos in Area
+                </button>
+                <form
+                  onSubmit={(e) => void handleSaveSmartCollection(e)}
+                  className="inline-flex items-center gap-1.5"
+                >
+                  <input
+                    type="text"
+                    aria-label="Map area smart collection name"
+                    value={smartName}
+                    onChange={(e) => setSmartName(e.target.value)}
+                    placeholder="Smart collection name…"
+                    className="px-2 py-1 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius w-40"
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingSmart || !smartName.trim()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius disabled:opacity-45"
+                  >
+                    <BookmarkPlus className="w-3.5 h-3.5" />
+                    <span>Save Area as Smart Collection</span>
+                  </button>
+                </form>
+                {smartNotice && (
+                  <span className="text-xs text-[var(--mm-success)]">{smartNotice}</span>
+                )}
+                <button
+                  type="button"
+                  aria-label="Clear selected area"
+                  onClick={() => setSelectedBbox(null)}
+                  className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {loading && !clusterData && (
+              <div className="absolute top-14 left-3 z-[400] px-2.5 py-1 text-xs bg-[var(--mm-bg-elevated)]/90 border border-[var(--mm-border)] mm-radius inline-flex items-center gap-1.5">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--mm-accent)]" />
+                <span>Loading map pins…</span>
+              </div>
+            )}
+
+            {error && (
+              <div className="absolute top-14 left-3 z-[400] px-3 py-1.5 text-xs bg-[var(--mm-bg-elevated)] border border-[var(--mm-danger)] text-[var(--mm-danger)] mm-radius">
+                {error}
+              </div>
+            )}
           </div>
 
-          {/* Selected Area Lasso Action Bar */}
-          {selectedBbox && (
+          {/* Synchronized Bottom Photo Filmstrip */}
+          <section
+            data-testid="map-photo-filmstrip"
+            aria-label="Map photo filmstrip"
+            className="shrink-0 border-t border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] px-3 py-2 space-y-2"
+          >
             <div
-              data-testid="map-lasso-action-bar"
-              className="absolute top-14 left-1/2 -translate-x-1/2 z-[460] flex flex-wrap items-center gap-2 px-3 py-2 bg-[var(--mm-bg-elevated)]/96 border border-[var(--mm-accent)] shadow-2xl mm-radius"
+              data-testid={filmstripScope.kind === 'cluster' ? 'map-cluster-drawer' : undefined}
+              className="flex items-center justify-between gap-2 flex-wrap"
             >
-              <span className="text-xs font-medium text-[var(--mm-accent)] inline-flex items-center gap-1">
-                <Crosshair className="w-3.5 h-3.5" />
-                Area Selected
-              </span>
-              <button
-                type="button"
-                onClick={() => onFilterByBbox(formatBboxQuery(selectedBbox))}
-                className="px-2.5 py-1 text-xs font-semibold bg-[var(--mm-accent)] text-[#0f111a] mm-radius hover:opacity-90"
-              >
-                Show Photos in Area
-              </button>
-              <form
-                onSubmit={(e) => void handleSaveSmartCollection(e)}
-                className="inline-flex items-center gap-1.5"
-              >
-                <input
-                  type="text"
-                  aria-label="Map area smart collection name"
-                  value={smartName}
-                  onChange={(e) => setSmartName(e.target.value)}
-                  placeholder="Smart collection name…"
-                  className="px-2 py-1 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius w-40"
-                />
-                <button
-                  type="submit"
-                  disabled={savingSmart || !smartName.trim()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius disabled:opacity-45"
-                >
-                  <BookmarkPlus className="w-3.5 h-3.5" />
-                  <span>Save Area as Smart Collection</span>
-                </button>
-              </form>
-              {smartNotice && (
-                <span className="text-xs text-[var(--mm-success)]">{smartNotice}</span>
-              )}
-              <button
-                type="button"
-                aria-label="Clear selected area"
-                onClick={() => setSelectedBbox(null)}
-                className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-
-          {/* Cluster Photo Filmstrip Drawer */}
-          {selectedClusterDrawer && (
-            <div
-              data-testid="map-cluster-drawer"
-              className="absolute bottom-4 left-4 right-20 z-[450] bg-[var(--mm-bg-elevated)]/96 border border-[var(--mm-border)] shadow-2xl mm-radius p-3 space-y-2"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold">
-                  <MapPin className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
-                  <span>{selectedClusterDrawer.label}</span>
-                  <span className="text-[var(--mm-fg-muted)] font-mono-tabular">
-                    ({selectedClusterDrawer.assets.length})
+              <div className="flex items-center gap-2 text-xs min-w-0">
+                {filmstripScope.kind === 'cluster' ? (
+                  <MapPin className="w-3.5 h-3.5 text-[var(--mm-accent)] shrink-0" />
+                ) : filmstripScope.kind === 'lasso' ? (
+                  <Crosshair className="w-3.5 h-3.5 text-[var(--mm-accent)] shrink-0" />
+                ) : (
+                  <Images className="w-3.5 h-3.5 text-[var(--mm-accent)] shrink-0" />
+                )}
+                <span className="font-semibold truncate">{filmstripScope.label}</span>
+                {filmstripScope.kind !== 'viewport' && (
+                  <span
+                    data-testid="map-filmstrip-selection-badge"
+                    className="px-1.5 py-0.5 text-[10px] font-medium rounded-full border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]"
+                  >
+                    {filmstripScope.kind === 'lasso' ? 'Lasso Selection' : 'Cluster Selection'}
                   </span>
-                </div>
-                <div className="flex items-center gap-2">
+                )}
+                <span
+                  data-testid="map-filmstrip-count"
+                  className="text-[11px] font-mono-tabular text-[var(--mm-fg-muted)]"
+                >
+                  {filmstripTotalCount > filmstripAssets.length
+                    ? `Showing ${filmstripAssets.length} of ${filmstripTotalCount.toLocaleString()} photos`
+                    : `${filmstripAssets.length.toLocaleString()} ${filmstripAssets.length === 1 ? 'photo' : 'photos'}`}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {filmstripAssets.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => onFilterByBbox(selectedClusterDrawer.bbox)}
-                    className="px-2 py-0.5 text-[11px] border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] mm-radius"
+                    data-testid="map-filmstrip-open-timeline-btn"
+                    onClick={() => onFilterByBbox(filmstripScope.bbox)}
+                    className="px-2 py-0.5 text-[11px] border border-[var(--mm-accent)]/55 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius transition-colors"
                   >
-                    Open in Timeline
+                    {filmstripScope.kind === 'viewport' ? 'Filter Timeline to View' : 'Open in Timeline'}
                   </button>
+                )}
+                {filmstripScope.kind === 'cluster' && (
                   <button
                     type="button"
                     aria-label="Close cluster strip"
-                    onClick={() => setSelectedClusterDrawer(null)}
-                    className="p-0.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                    onClick={() => setActiveClusterScope(null)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <X className="w-3 h-3" />
+                    <span>All in View</span>
                   </button>
-                </div>
+                )}
+                {filmstripScope.kind === 'lasso' && (
+                  <button
+                    type="button"
+                    aria-label="Clear lasso filmstrip selection"
+                    onClick={() => setSelectedBbox(null)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+                  >
+                    <X className="w-3 h-3" />
+                    <span>Clear Area</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="map-filmstrip-toggle"
+                  aria-expanded={filmstripOpen}
+                  aria-label={filmstripOpen ? 'Collapse photo filmstrip' : 'Expand photo filmstrip'}
+                  onClick={() => setFilmstripOpen((v) => !v)}
+                  className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius"
+                >
+                  {filmstripOpen ? (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  )}
+                </button>
               </div>
-              {selectedClusterDrawer.loading ? (
-                <div className="py-4 flex items-center justify-center gap-2 text-xs text-[var(--mm-fg-muted)]">
-                  <Loader2 className="w-4 h-4 animate-spin text-[var(--mm-accent)]" />
-                  <span>Loading photos at this spot…</span>
+            </div>
+
+            {filmstripOpen && (
+              filmstripLoading && filmstripAssets.length === 0 ? (
+                <div className="py-3 flex items-center justify-center gap-2 text-xs text-[var(--mm-fg-muted)]">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--mm-accent)]" />
+                  <span>Loading photos in map area…</span>
+                </div>
+              ) : filmstripAssets.length === 0 ? (
+                <div
+                  data-testid="map-filmstrip-empty"
+                  className="py-2 text-center text-[11px] text-[var(--mm-fg-muted)]"
+                >
+                  {filmstripScope.kind === 'lasso'
+                    ? 'No geotagged photos inside this selected area.'
+                    : 'Pan, zoom, or click a cluster pin to browse photos in this map view.'}
                 </div>
               ) : (
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-                  {selectedClusterDrawer.assets.map((asset, idx) => (
-                    <button
-                      key={asset.id}
-                      type="button"
-                      onClick={() => onOpenLoupeWithAssets(selectedClusterDrawer.assets, idx)}
-                      className="shrink-0 w-16 h-16 rounded overflow-hidden border border-[var(--mm-border)] hover:border-[var(--mm-accent)] transition-colors bg-black/30"
-                      title={asset.filename}
-                    >
-                      <img
-                        src={asset.micro_url ?? undefined}
-                        alt={asset.filename}
-                        className="w-full h-full object-cover"
-                      />
-                    </button>
-                  ))}
+                <div
+                  data-testid="map-filmstrip-track"
+                  className="flex items-center gap-2 overflow-x-auto pb-1"
+                >
+                  {filmstripAssets.map((asset, idx) => {
+                    const matchedClusterId = findMatchingClusterIdForAsset(
+                      asset,
+                      clusterData?.clusters ?? [],
+                      activeClusterScope?.id ?? null,
+                    );
+                    const isPinHovered =
+                      hoveredMapClusterId !== null && matchedClusterId === hoveredMapClusterId;
+                    const isSelfHovered = hoveredFilmstripAssetId === asset.id;
+                    return (
+                      <button
+                        key={asset.id}
+                        type="button"
+                        data-testid={`map-filmstrip-item-${asset.id}`}
+                        data-pin-hovered={isPinHovered ? 'true' : 'false'}
+                        onMouseEnter={() => setHoveredFilmstripAssetId(asset.id)}
+                        onMouseLeave={() =>
+                          setHoveredFilmstripAssetId((cur) => (cur === asset.id ? null : cur))
+                        }
+                        onFocus={() => setHoveredFilmstripAssetId(asset.id)}
+                        onBlur={() =>
+                          setHoveredFilmstripAssetId((cur) => (cur === asset.id ? null : cur))
+                        }
+                        onClick={() => onOpenLoupeWithAssets(filmstripAssets, idx)}
+                        className={`group relative shrink-0 w-20 h-16 rounded overflow-hidden border transition-all bg-black/35 focus:outline-none ${
+                          isSelfHovered || isPinHovered
+                            ? 'border-[var(--mm-success)] ring-2 ring-[var(--mm-success)]/65 scale-[1.03]'
+                            : 'border-[var(--mm-border)] hover:border-[var(--mm-accent)]'
+                        }`}
+                        title={
+                          asset.location_short
+                            ? `${asset.filename} · ${asset.location_short}`
+                            : asset.filename
+                        }
+                      >
+                        <img
+                          src={asset.micro_url ?? undefined}
+                          alt={asset.filename}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-full h-full object-cover"
+                        />
+                        <span className="pointer-events-none absolute inset-x-0 bottom-0 px-1 py-0.5 text-[9px] truncate bg-gradient-to-t from-black/85 via-black/45 to-transparent text-white/95">
+                          {asset.location_short || asset.filename}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
-              )}
-            </div>
-          )}
-
-          {loading && !clusterData && (
-            <div className="absolute top-14 left-3 z-[400] px-2.5 py-1 text-xs bg-[var(--mm-bg-elevated)]/90 border border-[var(--mm-border)] mm-radius inline-flex items-center gap-1.5">
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--mm-accent)]" />
-              <span>Loading map pins…</span>
-            </div>
-          )}
-
-          {error && (
-            <div className="absolute top-14 left-3 z-[400] px-3 py-1.5 text-xs bg-[var(--mm-bg-elevated)] border border-[var(--mm-danger)] text-[var(--mm-danger)] mm-radius">
-              {error}
-            </div>
-          )}
+              )
+            )}
+          </section>
         </div>
       )}
 

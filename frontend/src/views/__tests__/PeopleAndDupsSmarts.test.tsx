@@ -321,9 +321,13 @@ describe('People & Pets UX Smarts (A3, A6, B4)', () => {
     expect(screen.getByTestId('person-card-1')).toBeInTheDocument();
     expect(screen.getByTestId('person-card-3')).toBeInTheDocument();
 
-    // 2. Searchable existing-person combobox on cluster #10
+    // 2. Unified smart combobox on cluster #10 (single input filters existing people & creates new)
     const clusterCard = screen.getByTestId('cluster-card-10');
-    const combo = within(clusterCard).getByLabelText('Assign cluster 10 to existing person');
+    expect(clusterCard.querySelectorAll('input[type="text"]')).toHaveLength(1);
+    expect(
+      within(clusterCard).queryByLabelText('Assign cluster 10 to existing person'),
+    ).not.toBeInTheDocument();
+    const combo = within(clusterCard).getByLabelText('Name cluster 10');
     fireEvent.focus(combo);
     fireEvent.change(combo, { target: { value: 'za' } });
 
@@ -331,11 +335,8 @@ describe('People & Pets UX Smarts (A3, A6, B4)', () => {
     expect(within(listbox).getByRole('option', { name: /Zachary/i })).toBeInTheDocument();
     expect(within(listbox).queryByRole('option', { name: /Evie/i })).not.toBeInTheDocument();
 
-    // Select Zachary from dropdown and click Assign
+    // Selecting Zachary from the unified combobox immediately assigns cluster #10
     fireEvent.mouseDown(within(listbox).getByRole('option', { name: /Zachary/i }));
-    expect(combo).toHaveValue('Zachary');
-
-    fireEvent.click(within(clusterCard).getByRole('button', { name: /^Assign$/i }));
 
     await waitFor(() => {
       expect(nameClusterSpy).toHaveBeenCalledWith(10, {

@@ -1145,7 +1145,7 @@ describe('Milestone 3 People & Face Management UI', () => {
 
     expect(await screen.findByTestId('cluster-card-52')).toBeInTheDocument();
     expect(screen.getByTestId('person-card-2')).toHaveTextContent('27 photos');
-    expect(screen.getByLabelText('Assign cluster 52 to existing person')).toHaveValue('');
+    expect(screen.getByLabelText('Name cluster 52')).toHaveValue('');
     expect(screen.getByTestId('people-toast')).toHaveTextContent(/Failed to assign group/i);
 
     // 3. Open Hidden Groups and 1-click assign via Maybe Evie button on hidden cluster #809

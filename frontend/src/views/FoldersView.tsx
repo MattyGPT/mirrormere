@@ -9,6 +9,7 @@ import {
   Film,
   Flag,
   Folder,
+  FolderInput,
   FolderOpen,
   FolderPlus,
   HardDrive,
@@ -18,6 +19,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
+  RotateCcw,
   Search,
   Share2,
   Sparkles,
@@ -27,14 +29,19 @@ import {
 import { apiClient } from '../api/client';
 import {
   folderCoverUrl,
+  foldersApi,
+  type FolderMatchReason,
   type FolderNode,
+  type FolderSearchHit,
   type FolderSort,
   getFolderAssets,
   getFolderTree,
   type LibraryFolderRoot,
+  type MoveUndoEntry,
 } from '../api/folders';
 import type { AssetFlag, AssetSummary, CollectionOut } from '../api/types';
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
+import { LibraryFolderPickerModal } from '../components/LibraryFolderPickerModal';
 import { StarRatingBadge } from '../components/StarRatingBadge';
 import { formatCaptureShortDate } from '../utils/captureDate';
 
@@ -67,6 +74,36 @@ interface FilteredTreeResult {
 }
 
 const PAGE_LIMIT = 80;
+
+function folderMatchBadgeStyle(reason: FolderMatchReason): string {
+  switch (reason) {
+    case 'semantic':
+    case 'hybrid':
+      return 'border-purple-500/45 bg-purple-500/15 text-purple-300';
+    case 'fuzzy':
+      return 'border-amber-500/45 bg-amber-500/15 text-amber-300';
+    case 'tokens':
+      return 'border-sky-500/45 bg-sky-500/15 text-sky-300';
+    default:
+      return 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300';
+  }
+}
+
+function isFolderWithinScope(
+  targetLibId: number,
+  targetPath: string,
+  currentSelection: FolderSelection | null,
+  includeSubfolders: boolean,
+): boolean {
+  if (!currentSelection) return false;
+  if (targetLibId !== currentSelection.libraryId) return false;
+  const normTarget = normalizeFolderPath(targetPath);
+  const normCurrent = normalizeFolderPath(currentSelection.folderPath);
+  if (normTarget === normCurrent) return true;
+  if (!includeSubfolders) return false;
+  if (normCurrent === '') return true;
+  return normTarget.startsWith(`${normCurrent}/`);
+}
 
 function nodeKey(libraryId: number, folderPath: string): string {
   return `${libraryId}:${folderPath}`;
@@ -221,8 +258,11 @@ export function FoldersView({
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [treeFilter, setTreeFilter] = useState('');
+  const [folderSearchHits, setFolderSearchHits] = useState<FolderSearchHit[]>([]);
+  const [searchingFolders, setSearchingFolders] = useState(false);
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
   const [selection, setSelection] = useState<FolderSelection | null>(null);
+  const [localRefreshSeq, setLocalRefreshSeq] = useState(0);
 
   const [includeSubfolders, setIncludeSubfolders] = useState(true);
   const [sort, setSort] = useState<FolderSort>('newest');
@@ -243,6 +283,24 @@ export function FoldersView({
   const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
   const [bulkCollectionOpen, setBulkCollectionOpen] = useState(false);
   const [fetchedCollections, setFetchedCollections] = useState<CollectionOut[] | null>(null);
+
+  // Move to Folder modal + HTML5 Drag-and-Drop + 1-click Undo toast
+  const [movePickerAssetIds, setMovePickerAssetIds] = useState<number[] | null>(null);
+  const [movingBusy, setMovingBusy] = useState(false);
+  const [draggedAssetIds, setDraggedAssetIds] = useState<number[]>([]);
+  const draggedAssetIdsRef = useRef<number[]>([]);
+  const [dragOverTarget, setDragOverTarget] = useState<{
+    libraryId: number;
+    folderPath: string;
+    label: string;
+  } | null>(null);
+  const [moveToast, setMoveToast] = useState<{
+    id: number;
+    tone: 'success' | 'warning' | 'error';
+    message: string;
+    undoEntries?: MoveUndoEntry[];
+  } | null>(null);
+  const moveToastTimerRef = useRef<number | null>(null);
 
   const gridRef = useRef<HTMLDivElement | null>(null);
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
@@ -305,7 +363,70 @@ export function FoldersView({
     void loadTree();
   }, [loadTree, refreshSignal]);
 
-  // Fetch first page whenever selection, includeSubfolders, or sort changes
+  useEffect(() => {
+    return () => {
+      if (moveToastTimerRef.current !== null) {
+        window.clearTimeout(moveToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Debounced multi-token + semantic folder search via foldersApi.searchFolders
+  useEffect(() => {
+    const q = treeFilter.trim();
+    if (q.length < 2) {
+      setFolderSearchHits([]);
+      setSearchingFolders(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      setSearchingFolders(true);
+      void foldersApi
+        .searchFolders(q, { limit: 25, signal: controller.signal })
+        .then((res) => {
+          if (!controller.signal.aborted) {
+            setFolderSearchHits(res.items ?? []);
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setFolderSearchHits([]);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setSearchingFolders(false);
+          }
+        });
+    }, 200);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [treeFilter]);
+
+  const showMoveToast = useCallback(
+    (
+      tone: 'success' | 'warning' | 'error',
+      message: string,
+      undoEntries?: MoveUndoEntry[],
+    ) => {
+      setMoveToast({ id: Date.now(), tone, message, undoEntries });
+      if (moveToastTimerRef.current !== null) {
+        window.clearTimeout(moveToastTimerRef.current);
+      }
+      moveToastTimerRef.current = window.setTimeout(() => {
+        setMoveToast(null);
+        moveToastTimerRef.current = null;
+      }, undoEntries && undoEntries.length > 0 ? 12000 : 5000);
+    },
+    [],
+  );
+
+  // Fetch first page whenever selection, includeSubfolders, sort, or refresh changes
   useEffect(() => {
     if (!selection) {
       setAssets([]);
@@ -354,7 +475,7 @@ export function FoldersView({
       });
 
     return () => controller.abort();
-  }, [selection, includeSubfolders, sort, refreshSignal]);
+  }, [selection, includeSubfolders, sort, refreshSignal, localRefreshSeq]);
 
   const handleLoadMore = useCallback(async () => {
     if (!selection || !hasMore || nextOffset === null || loadingMore || loadingAssets) {
@@ -680,6 +801,161 @@ export function FoldersView({
     }
   };
 
+  const executeMoveAssets = useCallback(
+    async (
+      assetIds: number[],
+      targetLibraryId: number,
+      targetFolderPath: string,
+      createFolder: boolean,
+    ) => {
+      if (assetIds.length === 0 || movingBusy) return;
+      const cleanedTarget = normalizeFolderPath(targetFolderPath);
+      setMovingBusy(true);
+      try {
+        const res = await foldersApi.moveAssetsToFolder({
+          asset_ids: assetIds,
+          target_library_id: targetLibraryId,
+          target_folder_path: cleanedTarget,
+          create_folder: createFolder,
+          move_companions: true,
+        });
+
+        const movedPrimaryIds = new Set(
+          (res.moved ?? []).map((m) => m.asset_id),
+        );
+        const staysInView = isFolderWithinScope(
+          targetLibraryId,
+          cleanedTarget,
+          selection,
+          includeSubfolders,
+        );
+
+        if (movedPrimaryIds.size > 0 && !staysInView) {
+          setAssets((prev) => prev.filter((a) => !movedPrimaryIds.has(a.id)));
+          setTotalAssets((prev) => Math.max(0, prev - movedPrimaryIds.size));
+        }
+
+        if (movedPrimaryIds.size > 0) {
+          setSelectedIds((prev) => {
+            const next = new Set(prev);
+            for (const id of movedPrimaryIds) next.delete(id);
+            return next;
+          });
+        }
+
+        void loadTree();
+
+        const targetLibName =
+          libraries.find((l) => l.library_id === targetLibraryId)?.library_name ?? 'Library';
+        const destLabel = cleanedTarget || `${targetLibName} (Root)`;
+
+        if (res.failed_count > 0) {
+          const firstErr = res.errors?.[0]?.error;
+          showMoveToast(
+            'warning',
+            `Moved ${res.moved_count} photo${res.moved_count === 1 ? '' : 's'} to ${destLabel}; ${res.failed_count} failed${firstErr ? ` (${firstErr})` : ''}.`,
+            res.undo && res.undo.length > 0 ? res.undo : undefined,
+          );
+        } else if (res.moved_count > 0) {
+          showMoveToast(
+            'success',
+            `Moved ${res.moved_count} photo${res.moved_count === 1 ? '' : 's'} to ${destLabel}.`,
+            res.undo && res.undo.length > 0 ? res.undo : undefined,
+          );
+        } else {
+          showMoveToast(
+            'warning',
+            res.skipped_count > 0
+              ? `${res.skipped_count} photo${res.skipped_count === 1 ? ' is' : 's are'} already in ${destLabel}.`
+              : 'No photos were moved.',
+          );
+        }
+      } catch (err) {
+        showMoveToast(
+          'error',
+          `Move failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        setMovingBusy(false);
+      }
+    },
+    [includeSubfolders, libraries, loadTree, movingBusy, selection, showMoveToast],
+  );
+
+  const handleUndoMove = useCallback(
+    async (undoEntries: MoveUndoEntry[]) => {
+      if (undoEntries.length === 0 || movingBusy) return;
+      setMovingBusy(true);
+      try {
+        const grouped = new Map<
+          string,
+          { libraryId: number; dirPath: string; assetIds: number[] }
+        >();
+        for (const entry of undoEntries) {
+          const dir = normalizeFolderPath(entry.old_dir_path);
+          const key = `${entry.old_library_id}:${dir}`;
+          const existing = grouped.get(key);
+          if (existing) {
+            existing.assetIds.push(entry.asset_id);
+          } else {
+            grouped.set(key, {
+              libraryId: entry.old_library_id,
+              dirPath: dir,
+              assetIds: [entry.asset_id],
+            });
+          }
+        }
+
+        let restoredTotal = 0;
+        for (const group of grouped.values()) {
+          const res = await foldersApi.moveAssetsToFolder({
+            asset_ids: group.assetIds,
+            target_library_id: group.libraryId,
+            target_folder_path: group.dirPath,
+            create_folder: true,
+            move_companions: true,
+          });
+          restoredTotal += res.moved_count;
+        }
+
+        void loadTree();
+        setLocalRefreshSeq((n) => n + 1);
+        showMoveToast(
+          'success',
+          `Restored ${restoredTotal} photo${restoredTotal === 1 ? '' : 's'} to original folder.`,
+        );
+      } catch (err) {
+        showMoveToast(
+          'error',
+          `Undo move failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        setMovingBusy(false);
+      }
+    },
+    [loadTree, movingBusy, showMoveToast],
+  );
+
+  const parseDroppedAssetIds = useCallback((e: React.DragEvent): number[] => {
+    if (draggedAssetIdsRef.current.length > 0) {
+      return [...draggedAssetIdsRef.current];
+    }
+    try {
+      const raw = e.dataTransfer?.getData('application/x-mirrormere-assets');
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          return parsed
+            .map((v) => Number(v))
+            .filter((n) => Number.isInteger(n) && n > 0);
+        }
+      }
+    } catch {
+      // ignore malformed drop payload
+    }
+    return [];
+  }, []);
+
   const isExpanded = (key: string): boolean =>
     expandedKeys.has(key) || autoExpandedKeys.has(key);
 
@@ -689,57 +965,103 @@ export function FoldersView({
     const expanded = isExpanded(key);
     const active =
       selection?.libraryId === libraryId && selection?.folderPath === node.path;
+    const isDropTarget =
+      dragOverTarget?.libraryId === libraryId && dragOverTarget?.folderPath === node.path;
+    const dragCount = Math.max(1, draggedAssetIds.length || draggedAssetIdsRef.current.length);
 
     return (
       <div key={key} role="treeitem" aria-expanded={hasChildren ? expanded : undefined}>
         <div
+          data-testid={`tree-drop-target-${libraryId}-${node.path}`}
+          data-drag-over={isDropTarget ? 'true' : 'false'}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+            setDragOverTarget((prev) =>
+              prev && prev.libraryId === libraryId && prev.folderPath === node.path
+                ? prev
+                : { libraryId, folderPath: node.path, label: node.name },
+            );
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDragOverTarget((prev) =>
+                prev && prev.libraryId === libraryId && prev.folderPath === node.path
+                  ? null
+                  : prev,
+              );
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            const ids = parseDroppedAssetIds(e);
+            draggedAssetIdsRef.current = [];
+            setDraggedAssetIds([]);
+            setDragOverTarget(null);
+            if (ids.length > 0) {
+              void executeMoveAssets(ids, libraryId, node.path, false);
+            }
+          }}
           style={{ paddingLeft: `${depth * 14 + 6}px` }}
-          className={`group flex items-center gap-1 pr-2 py-1 text-xs mm-radius border transition-colors ${
-            active
-              ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
-              : 'border-transparent text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60'
+          className={`group flex flex-col pr-2 py-1 text-xs mm-radius border transition-colors ${
+            isDropTarget
+              ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-fg)]'
+              : active
+                ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                : 'border-transparent text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60'
           }`}
         >
-          {hasChildren ? (
+          <div className="flex items-center gap-1">
+            {hasChildren ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleExpand(key);
+                }}
+                aria-label={expanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
+                data-testid={`tree-toggle-${libraryId}-${node.path}`}
+                className="w-4 h-4 shrink-0 flex items-center justify-center text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] rounded"
+              >
+                {expanded ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+              </button>
+            ) : (
+              <span className="w-4 h-4 shrink-0" aria-hidden="true" />
+            )}
+
             <button
               type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleExpand(key);
-              }}
-              aria-label={expanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
-              data-testid={`tree-toggle-${libraryId}-${node.path}`}
-              className="w-4 h-4 shrink-0 flex items-center justify-center text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] rounded"
+              onClick={() => navigateToFolder(libraryId, node.path)}
+              aria-current={active ? 'page' : undefined}
+              data-testid={`tree-node-${libraryId}-${node.path}`}
+              title={node.path}
+              className="flex-1 min-w-0 flex items-center gap-1.5 text-left"
             >
-              {expanded ? (
-                <ChevronDown className="w-3.5 h-3.5" />
+              {active || (hasChildren && expanded) ? (
+                <FolderOpen className="w-3.5 h-3.5 shrink-0 text-[var(--mm-accent)]" />
               ) : (
-                <ChevronRight className="w-3.5 h-3.5" />
+                <Folder className="w-3.5 h-3.5 shrink-0 text-[var(--mm-fg-muted)]" />
               )}
+              <span className="truncate">{node.name}</span>
             </button>
-          ) : (
-            <span className="w-4 h-4 shrink-0" aria-hidden="true" />
+
+            <span className="shrink-0 font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
+              {node.total_count.toLocaleString()}
+            </span>
+          </div>
+
+          {isDropTarget && (
+            <div
+              data-testid="folder-drop-indicator"
+              className="mt-1 ml-5 px-1.5 py-0.5 text-[10px] font-medium bg-[var(--mm-accent)] text-[#11121a] rounded truncate"
+            >
+              Drop to move {dragCount} {dragCount === 1 ? 'photo' : 'photos'} into {node.name}
+            </div>
           )}
-
-          <button
-            type="button"
-            onClick={() => navigateToFolder(libraryId, node.path)}
-            aria-current={active ? 'page' : undefined}
-            data-testid={`tree-node-${libraryId}-${node.path}`}
-            title={node.path}
-            className="flex-1 min-w-0 flex items-center gap-1.5 text-left"
-          >
-            {active || (hasChildren && expanded) ? (
-              <FolderOpen className="w-3.5 h-3.5 shrink-0 text-[var(--mm-accent)]" />
-            ) : (
-              <Folder className="w-3.5 h-3.5 shrink-0 text-[var(--mm-fg-muted)]" />
-            )}
-            <span className="truncate">{node.name}</span>
-          </button>
-
-          <span className="shrink-0 font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
-            {node.total_count.toLocaleString()}
-          </span>
         </div>
 
         {hasChildren && expanded && (
@@ -840,6 +1162,80 @@ export function FoldersView({
             aria-label="Library folders"
             className="flex-1 overflow-y-auto overflow-x-hidden p-1.5 space-y-1"
           >
+            {/* Multi-token + Semantic Search Matches */}
+            {treeFilter.trim().length >= 2 && (searchingFolders || folderSearchHits.length > 0) && (
+              <div
+                data-testid="folders-search-results"
+                className="mb-2 pb-2 border-b border-[var(--mm-border)]/70 space-y-1"
+              >
+                <div className="px-1.5 py-0.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+                  <span className="inline-flex items-center gap-1">
+                    <Sparkles className="w-3 h-3 text-[var(--mm-accent)]" />
+                    <span>Matching Folders ({folderSearchHits.length})</span>
+                  </span>
+                  {searchingFolders && (
+                    <Loader2 className="w-3 h-3 animate-spin text-[var(--mm-accent)]" />
+                  )}
+                </div>
+                {folderSearchHits.map((hit) => {
+                  const coverSrc =
+                    hit.cover_url ||
+                    (hit.cover_asset_id !== null ? folderCoverUrl(hit.cover_asset_id) : null);
+                  const active =
+                    selection?.libraryId === hit.library_id &&
+                    selection?.folderPath === normalizeFolderPath(hit.folder_path);
+                  return (
+                    <button
+                      key={`${hit.library_id}:${hit.folder_path}`}
+                      type="button"
+                      data-testid={`folder-search-hit-${hit.library_id}-${hit.folder_path}`}
+                      onClick={() =>
+                        navigateToFolder(hit.library_id, normalizeFolderPath(hit.folder_path))
+                      }
+                      className={`w-full flex items-center justify-between gap-1.5 px-1.5 py-1.5 text-left border transition-colors mm-radius ${
+                        active
+                          ? 'border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15'
+                          : 'border-transparent hover:border-[var(--mm-border)] hover:bg-[var(--mm-bg)]/70'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                        {coverSrc ? (
+                          <img
+                            src={coverSrc}
+                            alt=""
+                            className="w-6 h-6 rounded object-cover shrink-0 border border-[var(--mm-border)]/60"
+                          />
+                        ) : (
+                          <div className="w-6 h-6 rounded bg-[var(--mm-bg)] border border-[var(--mm-border)]/60 flex items-center justify-center shrink-0">
+                            <Folder className="w-3 h-3 text-[var(--mm-accent)]" />
+                          </div>
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-medium text-[var(--mm-fg)] truncate">
+                            {hit.leaf_name || hit.library_name}
+                          </div>
+                          <div className="text-[10px] font-mono-tabular text-[var(--mm-fg-muted)] truncate">
+                            {hit.folder_path || hit.library_name}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex flex-col items-end gap-0.5 shrink-0">
+                        <span
+                          data-testid={`folder-search-badge-${hit.match_reason}`}
+                          className={`px-1 py-0.2 text-[8px] font-semibold uppercase tracking-wide border rounded ${folderMatchBadgeStyle(hit.match_reason)}`}
+                        >
+                          {hit.match_reason}
+                        </span>
+                        <span className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
+                          {hit.asset_count}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {loadingTree && libraries.length === 0 ? (
               <div className="p-3 space-y-2">
                 {Array.from({ length: 6 }).map((_, idx) => (
@@ -860,7 +1256,7 @@ export function FoldersView({
                   Retry
                 </button>
               </div>
-            ) : filteredLibraries.length === 0 ? (
+            ) : filteredLibraries.length === 0 && folderSearchHits.length === 0 && !searchingFolders ? (
               <div
                 data-testid="folders-filter-empty"
                 className="px-3 py-6 text-center text-xs text-[var(--mm-fg-muted)]"
@@ -874,6 +1270,12 @@ export function FoldersView({
                 const expanded = isExpanded(rootKey);
                 const active =
                   selection?.libraryId === lib.library_id && selection?.folderPath === '';
+                const isRootDropTarget =
+                  dragOverTarget?.libraryId === lib.library_id && dragOverTarget?.folderPath === '';
+                const dragCount = Math.max(
+                  1,
+                  draggedAssetIds.length || draggedAssetIdsRef.current.length,
+                );
 
                 return (
                   <div
@@ -882,52 +1284,96 @@ export function FoldersView({
                     aria-expanded={hasChildren ? expanded : undefined}
                   >
                     <div
-                      className={`group flex items-center gap-1 px-1.5 py-1.5 text-xs font-medium mm-radius border transition-colors ${
-                        active
-                          ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
-                          : 'border-transparent text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60'
+                      data-testid={`tree-drop-target-${lib.library_id}-root`}
+                      data-drag-over={isRootDropTarget ? 'true' : 'false'}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+                        setDragOverTarget((prev) =>
+                          prev && prev.libraryId === lib.library_id && prev.folderPath === ''
+                            ? prev
+                            : { libraryId: lib.library_id, folderPath: '', label: lib.library_name },
+                        );
+                      }}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                          setDragOverTarget((prev) =>
+                            prev && prev.libraryId === lib.library_id && prev.folderPath === ''
+                              ? null
+                              : prev,
+                          );
+                        }
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const ids = parseDroppedAssetIds(e);
+                        draggedAssetIdsRef.current = [];
+                        setDraggedAssetIds([]);
+                        setDragOverTarget(null);
+                        if (ids.length > 0) {
+                          void executeMoveAssets(ids, lib.library_id, '', false);
+                        }
+                      }}
+                      className={`group flex flex-col px-1.5 py-1.5 text-xs font-medium mm-radius border transition-colors ${
+                        isRootDropTarget
+                          ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-fg)]'
+                          : active
+                            ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                            : 'border-transparent text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60'
                       }`}
                     >
-                      {hasChildren ? (
+                      <div className="flex items-center gap-1">
+                        {hasChildren ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleExpand(rootKey);
+                            }}
+                            aria-label={
+                              expanded
+                                ? `Collapse ${lib.library_name}`
+                                : `Expand ${lib.library_name}`
+                            }
+                            data-testid={`tree-toggle-${lib.library_id}-root`}
+                            className="w-4 h-4 shrink-0 flex items-center justify-center text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] rounded"
+                          >
+                            {expanded ? (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        ) : (
+                          <span className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        )}
+
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleExpand(rootKey);
-                          }}
-                          aria-label={
-                            expanded
-                              ? `Collapse ${lib.library_name}`
-                              : `Expand ${lib.library_name}`
-                          }
-                          data-testid={`tree-toggle-${lib.library_id}-root`}
-                          className="w-4 h-4 shrink-0 flex items-center justify-center text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] rounded"
+                          onClick={() => navigateToFolder(lib.library_id, '')}
+                          aria-current={active ? 'page' : undefined}
+                          data-testid={`tree-library-${lib.library_id}`}
+                          title={lib.root_path}
+                          className="flex-1 min-w-0 flex items-center gap-1.5 text-left"
                         >
-                          {expanded ? (
-                            <ChevronDown className="w-3.5 h-3.5" />
-                          ) : (
-                            <ChevronRight className="w-3.5 h-3.5" />
-                          )}
+                          <HardDrive className="w-3.5 h-3.5 shrink-0 text-[var(--mm-accent)]" />
+                          <span className="truncate">{lib.library_name}</span>
                         </button>
-                      ) : (
-                        <span className="w-4 h-4 shrink-0" aria-hidden="true" />
+
+                        <span className="shrink-0 font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
+                          {lib.total_count.toLocaleString()}
+                        </span>
+                      </div>
+
+                      {isRootDropTarget && (
+                        <div
+                          data-testid="folder-drop-indicator"
+                          className="mt-1 ml-5 px-1.5 py-0.5 text-[10px] font-medium bg-[var(--mm-accent)] text-[#11121a] rounded truncate"
+                        >
+                          Drop to move {dragCount} {dragCount === 1 ? 'photo' : 'photos'} into{' '}
+                          {lib.library_name}
+                        </div>
                       )}
-
-                      <button
-                        type="button"
-                        onClick={() => navigateToFolder(lib.library_id, '')}
-                        aria-current={active ? 'page' : undefined}
-                        data-testid={`tree-library-${lib.library_id}`}
-                        title={lib.root_path}
-                        className="flex-1 min-w-0 flex items-center gap-1.5 text-left"
-                      >
-                        <HardDrive className="w-3.5 h-3.5 shrink-0 text-[var(--mm-accent)]" />
-                        <span className="truncate">{lib.library_name}</span>
-                      </button>
-
-                      <span className="shrink-0 font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
-                        {lib.total_count.toLocaleString()}
-                      </span>
                     </div>
 
                     {hasChildren && expanded && (
@@ -1059,6 +1505,45 @@ export function FoldersView({
           </div>
         </header>
 
+        {/* Move Confirmation + 1-Click Undo Toast */}
+        {moveToast && (
+          <div
+            role="status"
+            data-testid="folders-move-toast"
+            className={`shrink-0 mx-4 mt-2.5 px-3 py-2 text-xs border flex flex-wrap items-center justify-between gap-2 mm-radius ${
+              moveToast.tone === 'error'
+                ? 'border-[var(--mm-danger)]/45 bg-[var(--mm-danger)]/12 text-[var(--mm-danger)]'
+                : moveToast.tone === 'warning'
+                  ? 'border-[var(--mm-warning)]/45 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)]'
+                  : 'border-emerald-500/45 bg-emerald-500/12 text-emerald-300'
+            }`}
+          >
+            <span>{moveToast.message}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              {moveToast.undoEntries && moveToast.undoEntries.length > 0 && (
+                <button
+                  type="button"
+                  disabled={movingBusy}
+                  data-testid="folders-move-undo-btn"
+                  onClick={() => void handleUndoMove(moveToast.undoEntries!)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold border border-current bg-black/20 hover:bg-black/35 disabled:opacity-45 mm-radius"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Undo</span>
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="Dismiss move notification"
+                onClick={() => setMoveToast(null)}
+                className="opacity-75 hover:opacity-100"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Scrollable Right Pane Body */}
         <div
           style={{ scrollbarGutter: 'stable' }}
@@ -1187,9 +1672,30 @@ export function FoldersView({
                         key={asset.id}
                         role="button"
                         tabIndex={0}
+                        draggable={true}
                         data-testid={`folder-asset-tile-${asset.id}`}
                         data-focused={isFocused ? 'true' : 'false'}
                         data-multi-selected={isMultiSelected ? 'true' : 'false'}
+                        onDragStart={(e) => {
+                          const ids =
+                            selectedIds.has(asset.id) && selectedIds.size > 0
+                              ? Array.from(selectedIds)
+                              : [asset.id];
+                          draggedAssetIdsRef.current = ids;
+                          setDraggedAssetIds(ids);
+                          if (e.dataTransfer) {
+                            e.dataTransfer.effectAllowed = 'move';
+                            e.dataTransfer.setData(
+                              'application/x-mirrormere-assets',
+                              JSON.stringify(ids),
+                            );
+                          }
+                        }}
+                        onDragEnd={() => {
+                          draggedAssetIdsRef.current = [];
+                          setDraggedAssetIds([]);
+                          setDragOverTarget(null);
+                        }}
                         onClick={(e) => {
                           if (e.shiftKey) {
                             e.preventDefault();
@@ -1275,26 +1781,43 @@ export function FoldersView({
                           )}
                         </div>
 
-                        {/* Top-right Pick / Reject badge */}
-                        {asset.flag !== 'none' && (
-                          <div
-                            className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full flex items-center justify-center shadow pointer-events-none"
-                            style={{
-                              backgroundColor:
-                                asset.flag === 'pick'
-                                  ? 'var(--mm-success)'
-                                  : 'var(--mm-danger)',
-                              color: '#11121a',
+                        {/* Top-right Pick / Reject badge + Per-tile Move action */}
+                        <div className="absolute top-1.5 right-1.5 z-20 flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={movingBusy}
+                            data-testid={`folder-tile-move-${asset.id}`}
+                            aria-label={`Move ${asset.filename} to folder`}
+                            title="Move to Folder…"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setMovePickerAssetIds([asset.id]);
                             }}
-                            title={asset.flag === 'pick' ? 'Picked' : 'Rejected'}
+                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded bg-black/75 hover:bg-[var(--mm-accent)] text-white hover:text-[#11121a] border border-white/25 transition-opacity"
                           >
-                            {asset.flag === 'pick' ? (
-                              <Check className="w-3 h-3 stroke-[3]" />
-                            ) : (
-                              <X className="w-3 h-3 stroke-[3]" />
-                            )}
-                          </div>
-                        )}
+                            <FolderInput className="w-3 h-3" />
+                          </button>
+
+                          {asset.flag !== 'none' && (
+                            <div
+                              className="w-5 h-5 rounded-full flex items-center justify-center shadow pointer-events-none"
+                              style={{
+                                backgroundColor:
+                                  asset.flag === 'pick'
+                                    ? 'var(--mm-success)'
+                                    : 'var(--mm-danger)',
+                                color: '#11121a',
+                              }}
+                              title={asset.flag === 'pick' ? 'Picked' : 'Rejected'}
+                            >
+                              {asset.flag === 'pick' ? (
+                                <Check className="w-3 h-3 stroke-[3]" />
+                              ) : (
+                                <X className="w-3 h-3 stroke-[3]" />
+                              )}
+                            </div>
+                          )}
+                        </div>
 
                         {/* Superimposed Star Rating Badge (only shown when rating > 0) */}
                         {asset.rating > 0 && (
@@ -1446,6 +1969,18 @@ export function FoldersView({
             </div>
 
             <span className="h-4 w-px bg-[var(--mm-border)]" aria-hidden="true" />
+
+            <button
+              type="button"
+              disabled={bulkBusy || movingBusy || !selectedLibrary}
+              data-testid="bulk-move-to-folder-btn"
+              onClick={() => setMovePickerAssetIds(Array.from(selectedIds))}
+              title="Move selected photos to another folder"
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold border border-emerald-500/55 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 mm-radius disabled:opacity-50 whitespace-nowrap"
+            >
+              <FolderInput className="w-3 h-3" />
+              <span>Move to Folder…</span>
+            </button>
 
             <div className="relative">
               <button
@@ -1626,6 +2161,38 @@ export function FoldersView({
           </div>
         )}
       </section>
+
+      {/* Move Photos to Folder Modal */}
+      {selectedLibrary && (
+        <LibraryFolderPickerModal
+          isOpen={movePickerAssetIds !== null && movePickerAssetIds.length > 0}
+          libraryId={selectedLibrary.library_id}
+          libraryName={selectedLibrary.library_name}
+          libraryRootPath={selectedLibrary.root_path}
+          libraries={libraries.map((l) => ({
+            id: l.library_id,
+            name: l.library_name,
+            root_path: l.root_path,
+          }))}
+          currentFolder={selection?.folderPath ?? ''}
+          existingFolders={[]}
+          title={
+            movePickerAssetIds && movePickerAssetIds.length === 1
+              ? `Move Photo to Folder`
+              : `Move ${movePickerAssetIds?.length ?? 0} Photos to Folder`
+          }
+          confirmLabel="Move Here"
+          onSelect={() => {}}
+          onSelectWithLibrary={(targetLibId, folderPath, isNewFolder) => {
+            const ids = movePickerAssetIds ?? [];
+            setMovePickerAssetIds(null);
+            if (ids.length > 0) {
+              void executeMoveAssets(ids, targetLibId, folderPath, isNewFolder);
+            }
+          }}
+          onClose={() => setMovePickerAssetIds(null)}
+        />
+      )}
     </div>
   );
 }

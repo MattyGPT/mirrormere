@@ -1,6 +1,9 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient } from '../../api/client';
+import * as authApi from '../../api/auth';
+import { sharingApi } from '../../api/sharing';
+import { studioApi } from '../../api/studio';
 import { ThemeProvider } from '../../theme/ThemeProvider';
 import { SettingsView } from '../SettingsView';
 
@@ -44,9 +47,36 @@ describe('SettingsView', () => {
       place_count: 245120,
       has_landmarks: true,
     });
+
+    vi.spyOn(studioApi, 'listLocalModels').mockResolvedValue({
+      offline_mode: false,
+      models: [
+        {
+          id: 'rawnind-utnet2-bayer',
+          name: 'RawNIND UtNet2 Bayer',
+          category: 'denoise',
+          filename: 'rawnind_utnet2_bayer.onnx',
+          download_url: 'https://example.com/rawnind.onnx',
+          sha256: '5111f19a',
+          size_bytes: 32_505_856,
+          license_name: 'CC-BY-4.0',
+          commercial_ok: true,
+          description: 'RAW AI denoise model.',
+          manifest_spec: null,
+          installed: false,
+          installed_path: null,
+          installed_size_bytes: null,
+          installed_sha256: null,
+          verified: null,
+          manifest_path: null,
+          is_custom: false,
+        },
+      ],
+    });
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -202,5 +232,286 @@ describe('SettingsView', () => {
     expect(screen.getByTestId('local-ai-mode-status')).toHaveTextContent(
       /Overnight preset: qwen\/qwen3\.5-4b/i,
     );
+  });
+
+  it('supports full-route asPage layout, resolves string initialTab, and embeds ModelsManagerPanel in Local AI Models tab', async () => {
+    vi.spyOn(apiClient, 'probeLocalAi').mockResolvedValue({
+      reachable: false,
+      models: [],
+      error: 'Not running',
+    });
+
+    render(
+      <ThemeProvider>
+        <SettingsView
+          asPage
+          initialTab="local_ai"
+          libraries={[]}
+          onLibrariesChanged={vi.fn()}
+          onSettingsChanged={vi.fn()}
+        />
+      </ThemeProvider>,
+    );
+
+    const root = await screen.findByTestId('settings-view');
+    expect(root).toHaveAttribute('data-layout', 'page');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Local AI Models tab is selected and embeds ModelsManagerPanel
+    expect(screen.getByTestId('settings-tab-btn-local-ai')).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(await screen.findByTestId('models-manager-panel')).toBeInTheDocument();
+    expect(await screen.findByText('RawNIND UtNet2 Bayer')).toBeInTheDocument();
+    expect(screen.getByTestId('mcp-setup-card')).toBeInTheDocument();
+  });
+
+  it('displays accurate per-library write-permission badges and copy for Read-Only vs Sidecar Writes (.xmp)', async () => {
+    render(
+      <ThemeProvider>
+        <SettingsView
+          open
+          initialTab={0}
+          libraries={[
+            {
+              id: 1,
+              name: 'Archive RAWs',
+              root_path: '/photos/archive',
+              allow_in_place_xmp: false,
+              is_inbox: false,
+            },
+            {
+              id: 2,
+              name: 'Active Shoot',
+              root_path: '/photos/active',
+              allow_in_place_xmp: true,
+              is_inbox: false,
+            },
+          ]}
+          onClose={vi.fn()}
+          onLibrariesChanged={vi.fn()}
+          onSettingsChanged={vi.fn()}
+        />
+      </ThemeProvider>,
+    );
+
+    await screen.findByTestId('settings-tab-libraries');
+
+    expect(screen.getByTestId('library-permission-badge-1')).toHaveTextContent('Read-Only');
+    expect(screen.getByTestId('library-permission-badge-2')).toHaveTextContent(
+      'Sidecar Writes (.xmp) Enabled',
+    );
+    expect(
+      screen.getByText(/Read-only browsing mode \(default\): this folder stays 100% untouched/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Opt-in folder writes enabled: Mirrormere may write \.xmp edit sidecars/i),
+    ).toBeInTheDocument();
+  });
+
+  it('debounces rapid slider drags into a single PATCH /api/settings call while updating readout immediately', async () => {
+    const patchSpy = vi.spyOn(apiClient, 'patchSettings').mockImplementation(async (updates) => ({
+      settings_version: 5,
+      settings: updates,
+    }));
+
+    render(
+      <ThemeProvider>
+        <SettingsView
+          open
+          initialTab={0}
+          libraries={[]}
+          onClose={vi.fn()}
+          onLibrariesChanged={vi.fn()}
+          onSettingsChanged={vi.fn()}
+        />
+      </ThemeProvider>,
+    );
+
+    await screen.findByTestId('settings-tab-libraries');
+    const slider = screen.getByLabelText('Preview cache limit GiB') as HTMLInputElement;
+    expect(slider.value).toBe('30');
+
+    vi.useFakeTimers();
+
+    fireEvent.change(slider, { target: { value: '45' } });
+    fireEvent.change(slider, { target: { value: '60' } });
+    fireEvent.change(slider, { target: { value: '85' } });
+
+    // Immediate visual feedback without spamming PATCH
+    expect(slider.value).toBe('85');
+    expect(screen.getByText('85 GiB')).toBeInTheDocument();
+    expect(patchSpy).not.toHaveBeenCalled();
+
+    // Advance past 250ms debounce -> commits only final value once
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+    expect(patchSpy).toHaveBeenCalledWith({ proxy_cache_max_gib: '85' });
+  });
+
+  it('manages S3/R2 share destinations CRUD inside Remote & Edge Sync tab', async () => {
+    vi.spyOn(authApi, 'getAuthStatus').mockResolvedValue({
+      is_remote: false,
+      read_only: false,
+      setup_required: false,
+      authenticated: true,
+      mfa_pending: false,
+      passkeys_available: false,
+      user: null,
+      auth_method: 'local',
+      csrf_token: 'tok',
+      public_origin: 'https://mirrormere.app',
+    });
+    vi.spyOn(sharingApi, 'listShareDestinations').mockResolvedValue({
+      destinations: [
+        {
+          id: 7,
+          name: 'Cloudflare R2 Family',
+          provider: 's3_r2',
+          config: {
+            endpoint_url: 'https://r2.example.com',
+            bucket: 'family-albums',
+            public_base_url: 'https://albums.example.com',
+          },
+          created_at: '2026-12-18T08:00:00Z',
+        },
+      ],
+    });
+    vi.spyOn(sharingApi, 'getShareEdgeStatus').mockResolvedValue({
+      public_origin: 'https://mirrormere.app',
+      oci_configured: true,
+      oci_host: 'ubuntu@100.68.150.123',
+      oci_shares_dir: '/opt/mirrormere-edge/shares',
+    });
+    const createDestSpy = vi.spyOn(sharingApi, 'createShareDestination').mockResolvedValue({
+      id: 8,
+      name: 'Backblaze B2',
+      provider: 's3_r2',
+      config: {
+        endpoint_url: 'https://s3.us-west-004.backblazeb2.com',
+        bucket: 'photo-shares',
+      },
+      created_at: '2026-12-23T18:00:00Z',
+    });
+    const deleteDestSpy = vi
+      .spyOn(sharingApi, 'deleteShareDestination')
+      .mockResolvedValue({ deleted: true });
+
+    render(
+      <ThemeProvider>
+        <SettingsView
+          open
+          initialTab="remote_edge_sync"
+          libraries={[]}
+          onClose={vi.fn()}
+          onLibrariesChanged={vi.fn()}
+          onSettingsChanged={vi.fn()}
+        />
+      </ThemeProvider>,
+    );
+
+    expect(await screen.findByTestId('settings-tab-remote-edge')).toBeInTheDocument();
+    expect(await screen.findByTestId('settings-s3-dest-row-7')).toHaveTextContent(
+      'Cloudflare R2 Family',
+    );
+    expect(screen.getByTestId('settings-edge-sync-status')).toHaveTextContent(
+      'https://mirrormere.app',
+    );
+
+    // Add a new S3/R2 destination
+    fireEvent.click(screen.getByTestId('settings-s3-add-toggle-btn'));
+    fireEvent.change(screen.getByTestId('settings-s3-name-input'), {
+      target: { value: 'Backblaze B2' },
+    });
+    fireEvent.change(screen.getByTestId('settings-s3-bucket-input'), {
+      target: { value: 'photo-shares' },
+    });
+    fireEvent.change(screen.getByTestId('settings-s3-endpoint-input'), {
+      target: { value: 'https://s3.us-west-004.backblazeb2.com' },
+    });
+    fireEvent.change(screen.getByTestId('settings-s3-access-key-input'), {
+      target: { value: 'AKIAEXAMPLE' },
+    });
+    fireEvent.change(screen.getByTestId('settings-s3-secret-key-input'), {
+      target: { value: 'SUPER_SECRET_R2_KEY' },
+    });
+    fireEvent.click(screen.getByTestId('settings-s3-save-btn'));
+
+    await waitFor(() => {
+      expect(createDestSpy).toHaveBeenCalledWith({
+        name: 'Backblaze B2',
+        provider: 's3_r2',
+        config: expect.objectContaining({
+          endpoint_url: 'https://s3.us-west-004.backblazeb2.com',
+          bucket: 'photo-shares',
+          access_key_id: 'AKIAEXAMPLE',
+          secret_access_key: 'SUPER_SECRET_R2_KEY',
+        }),
+      });
+    });
+
+    expect(await screen.findByTestId('settings-s3-dest-row-8')).toHaveTextContent('Backblaze B2');
+    expect(document.body.textContent).not.toContain('SUPER_SECRET_R2_KEY');
+
+    // Delete destination
+    fireEvent.click(screen.getByTestId('settings-s3-dest-delete-7'));
+    await waitFor(() => {
+      expect(deleteDestSpy).toHaveBeenCalledWith(7);
+    });
+    expect(screen.queryByTestId('settings-s3-dest-row-7')).not.toBeInTheDocument();
+  });
+
+  it('renders About Mirrormere tab with version, copyright, contact email, links, MIT license, and acknowledgements', async () => {
+    render(
+      <ThemeProvider>
+        <SettingsView
+          open
+          initialTab={0}
+          libraries={[]}
+          onClose={vi.fn()}
+          onLibrariesChanged={vi.fn()}
+          onSettingsChanged={vi.fn()}
+        />
+      </ThemeProvider>,
+    );
+
+    await screen.findByTestId('settings-tab-libraries');
+    fireEvent.click(screen.getByRole('tab', { name: /About/i }));
+
+    const aboutTab = await screen.findByTestId('settings-tab-about');
+    expect(aboutTab).toHaveTextContent('About Mirrormere');
+    expect(screen.getByTestId('about-version-badge')).toHaveTextContent('v5');
+    expect(aboutTab).toHaveTextContent('© 2026–2027 Matt Garland');
+
+    const emailLink = screen.getByTestId('about-email-link');
+    expect(emailLink).toHaveAttribute('href', 'mailto:mgarland@gmail.com');
+    expect(emailLink).toHaveTextContent('mgarland@gmail.com');
+
+    expect(screen.getByTestId('about-github-link')).toHaveAttribute(
+      'href',
+      'https://github.com/MattyGPT/mirrormere',
+    );
+    expect(screen.getByTestId('about-product-link')).toHaveAttribute(
+      'href',
+      'https://mirrormere.app/about',
+    );
+    expect(screen.getByTestId('about-license-card')).toHaveTextContent('MIT License');
+    expect(screen.getByTestId('about-license-link')).toHaveAttribute(
+      'href',
+      'https://github.com/MattyGPT/mirrormere/blob/main/LICENSE',
+    );
+
+    const acks = screen.getByTestId('about-acknowledgements');
+    expect(acks).toHaveTextContent('LVLY');
+    expect(acks).toHaveTextContent('Christian Reber');
+    expect(acks).toHaveTextContent('Rawmakase');
+    expect(acks).toHaveTextContent('RawNIND');
+    expect(acks).toHaveTextContent('LightCraft');
+    expect(acks).toHaveTextContent('Compositor');
+    expect(acks).toHaveTextContent('Omarchy Linux');
   });
 });

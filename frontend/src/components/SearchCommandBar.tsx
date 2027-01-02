@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookmarkPlus,
   Clock,
   EyeOff,
   Filter,
+  Folder,
+  FolderOpen,
+  Loader2,
   MapPin,
   Search,
   Sparkles,
@@ -12,6 +15,11 @@ import {
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
+import {
+  foldersApi,
+  type FolderMatchReason,
+  type FolderSearchHit,
+} from '../api/folders';
 import type {
   MediaType,
   SearchFacetsResponse,
@@ -125,8 +133,16 @@ export function buildSmartAstFromSearch(s: ActiveHybridSearch): SmartQueryAst {
   if (s.bbox) {
     rules.push({ field: 'bbox', op: 'eq', value: s.bbox });
   }
-  for (const pid of s.person_ids) {
-    rules.push({ field: 'person', op: 'eq', value: pid });
+  const seenPersonIds = new Set<number>();
+  for (const rawPid of s.person_ids) {
+    const pid =
+      typeof rawPid === 'number'
+        ? rawPid
+        : Number(String(rawPid).trim());
+    if (Number.isInteger(pid) && pid > 0 && !seenPersonIds.has(pid)) {
+      seenPersonIds.add(pid);
+      rules.push({ field: 'person', op: 'eq', value: pid });
+    }
   }
   return { match: 'all', rules };
 }
@@ -137,8 +153,132 @@ interface SearchCommandBarProps {
   libraryId: number | null;
   onClose: () => void;
   onApplySearch: (next: ActiveHybridSearch, preview?: SearchResponse | null) => void;
+  onOpenFolder?: (libraryId: number, folderPath: string) => void;
   onSavedSmartCollection?: () => void;
   onOpenAsk?: (initialPrompt?: string) => void;
+}
+
+const QUERY_TOKEN_CHIPS: Array<{
+  token: string;
+  label: string;
+  hint: string;
+}> = [
+  { token: 'person:', label: 'person:', hint: 'Filter by person' },
+  { token: 'camera:', label: 'camera:', hint: 'Filter by camera model' },
+  { token: 'lens:', label: 'lens:', hint: 'Filter by lens' },
+  { token: 'rating:4+', label: 'rating:4+', hint: '4+ star photos' },
+  { token: 'iso:', label: 'iso:', hint: 'Filter by ISO' },
+  { token: 'year:', label: 'year:', hint: 'Filter by year' },
+];
+
+const COMMON_ISOS = ['100', '400', '800', '1600', '3200', '6400', '12800'];
+
+function folderMatchBadgeStyle(reason: FolderMatchReason): string {
+  switch (reason) {
+    case 'semantic':
+    case 'hybrid':
+      return 'border-purple-500/45 bg-purple-500/15 text-purple-300';
+    case 'fuzzy':
+      return 'border-amber-500/45 bg-amber-500/15 text-amber-300';
+    case 'tokens':
+      return 'border-sky-500/45 bg-sky-500/15 text-sky-300';
+    default:
+      return 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300';
+  }
+}
+
+interface ActiveTokenMatch {
+  prefix: 'person' | 'camera' | 'lens' | 'rating' | 'iso' | 'year';
+  value: string;
+  fullMatch: string;
+  startIndex: number;
+}
+
+function detectTrailingToken(query: string): ActiveTokenMatch | null {
+  const m = /(?:^|\s)(person|camera|lens|rating|iso|year):([^\s]*)$/i.exec(query);
+  if (!m) return null;
+  const prefix = m[1]!.toLowerCase() as ActiveTokenMatch['prefix'];
+  const value = m[2] ?? '';
+  const tokenText = `${m[1]}:${value}`;
+  const startIndex = query.length - tokenText.length;
+  return { prefix, value, fullMatch: tokenText, startIndex };
+}
+
+function stripStructuredTokens(
+  draft: ActiveHybridSearch,
+  facets: SearchFacetsResponse | null,
+): ActiveHybridSearch {
+  const next: ActiveHybridSearch = {
+    ...draft,
+    person_ids: Array.from(
+      new Set(
+        draft.person_ids
+          .map((id) => (typeof id === 'number' ? id : Number(String(id).trim())))
+          .filter((id) => Number.isInteger(id) && id > 0),
+      ),
+    ),
+  };
+  let remaining = draft.q;
+
+  // Parse rating:4+ / rating:5
+  remaining = remaining.replace(/(?:^|\s)rating:([1-5])\+?(?=\s|$)/gi, (_, digit: string) => {
+    next.min_rating = Number(digit);
+    return ' ';
+  });
+
+  // Parse year:2024
+  remaining = remaining.replace(/(?:^|\s)year:(\d{4})(?=\s|$)/gi, (_, yr: string) => {
+    const num = Number(yr);
+    next.year_min = num;
+    next.year_max = num;
+    return ' ';
+  });
+
+  // Parse person:<id or exact name>
+  remaining = remaining.replace(/(?:^|\s)person:("([^"]+)"|([^\s]+))(?=\s|$)/gi, (full, _g1, quoted: string | undefined, bare: string | undefined) => {
+    const raw = (quoted ?? bare ?? '').trim();
+    if (!raw) return full;
+    if (/^\d+$/.test(raw)) {
+      const pid = Number(raw);
+      if (pid > 0 && !next.person_ids.includes(pid)) {
+        next.person_ids = [...next.person_ids, pid];
+      }
+      return ' ';
+    }
+    const matched = facets?.people?.find(
+      (p) => p.name.toLowerCase() === raw.toLowerCase(),
+    );
+    if (matched) {
+      if (!next.person_ids.includes(matched.id)) {
+        next.person_ids = [...next.person_ids, matched.id];
+      }
+      return ' ';
+    }
+    return full;
+  });
+
+  // Parse camera:"..." or camera:Model
+  remaining = remaining.replace(/(?:^|\s)camera:("([^"]+)"|([^\s]+))(?=\s|$)/gi, (full, _g1, quoted: string | undefined, bare: string | undefined) => {
+    const raw = (quoted ?? bare ?? '').trim();
+    if (!raw) return full;
+    const matched =
+      facets?.cameras?.find((c) => c.toLowerCase() === raw.toLowerCase()) ?? raw;
+    next.camera = matched;
+    return ' ';
+  });
+
+  // Parse lens:"..." or lens:Model
+  remaining = remaining.replace(/(?:^|\s)lens:("([^"]+)"|([^\s]+))(?=\s|$)/gi, (full, _g1, quoted: string | undefined, bare: string | undefined) => {
+    const raw = (quoted ?? bare ?? '').trim();
+    if (!raw) return full;
+    const matched =
+      facets?.lenses?.find((l) => l.toLowerCase() === raw.toLowerCase()) ?? raw;
+    next.lens = matched;
+    return ' ';
+  });
+
+  next.q = remaining.replace(/\s+/g, ' ').trim();
+  return next;
 }
 
 const MODES: Array<{ id: SearchMode; label: string; title: string }> = [
@@ -153,6 +293,7 @@ export function SearchCommandBar({
   libraryId,
   onClose,
   onApplySearch,
+  onOpenFolder,
   onSavedSmartCollection,
   onOpenAsk,
 }: SearchCommandBarProps) {
@@ -160,6 +301,8 @@ export function SearchCommandBar({
   const [facets, setFacets] = useState<SearchFacetsResponse | null>(null);
   const [preview, setPreview] = useState<SearchResponse | null>(null);
   const [searching, setSearching] = useState(false);
+  const [matchingFolders, setMatchingFolders] = useState<FolderSearchHit[]>([]);
+  const [searchingFolders, setSearchingFolders] = useState(false);
   const [peopleFilter, setPeopleFilter] = useState('');
   const [tagFilter, setTagFilter] = useState('');
 
@@ -175,6 +318,8 @@ export function SearchCommandBar({
     setDraft(initialSearch);
     setPeopleFilter('');
     setTagFilter('');
+    setMatchingFolders([]);
+    setSearchingFolders(false);
     setSavingSmart(false);
     setSmartNotice(null);
     setTimeout(() => inputRef.current?.focus(), 0);
@@ -193,6 +338,166 @@ export function SearchCommandBar({
       cancelled = true;
     };
   }, [open, initialSearch, libraryId]);
+
+  // Live debounced folder search alongside photo search
+  useEffect(() => {
+    if (!open) return;
+    const freeQuery = draft.q
+      .replace(/(?:^|\s)(?:person|camera|lens|rating|iso|year):(?:"[^"]*"|[^\s]*)/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (freeQuery.length < 2) {
+      setMatchingFolders([]);
+      setSearchingFolders(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      setSearchingFolders(true);
+      void foldersApi
+        .searchFolders(freeQuery, {
+          libraryId,
+          limit: 6,
+          signal: controller.signal,
+        })
+        .then((res) => {
+          if (!controller.signal.aborted) {
+            setMatchingFolders(res.items ?? []);
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setMatchingFolders([]);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setSearchingFolders(false);
+          }
+        });
+    }, 200);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, draft.q, libraryId]);
+
+  const activeToken = useMemo(() => detectTrailingToken(draft.q), [draft.q]);
+
+  const tokenSuggestions = useMemo<Array<{ label: string; meta?: string; apply: () => void }>>(() => {
+    if (!activeToken) return [];
+    const val = activeToken.value.toLowerCase();
+    const stripTrailing = () =>
+      draft.q.slice(0, activeToken.startIndex).trimEnd();
+
+    if (activeToken.prefix === 'person') {
+      const people = facets?.people ?? [];
+      return people
+        .filter((p) => !val || p.name.toLowerCase().includes(val) || String(p.id) === val)
+        .slice(0, 8)
+        .map((p) => ({
+          label: p.name,
+          meta: `${p.asset_count} photos`,
+          apply: () => {
+            const numericId = Number(p.id);
+            setDraft((prev) => ({
+              ...prev,
+              q: stripTrailing(),
+              person_ids: prev.person_ids.includes(numericId)
+                ? prev.person_ids
+                : [...prev.person_ids, numericId],
+            }));
+            inputRef.current?.focus();
+          },
+        }));
+    }
+
+    if (activeToken.prefix === 'camera') {
+      return (facets?.cameras ?? [])
+        .filter((c) => !val || c.toLowerCase().includes(val))
+        .slice(0, 8)
+        .map((cam) => ({
+          label: cam,
+          apply: () => {
+            setDraft((prev) => ({
+              ...prev,
+              q: stripTrailing(),
+              camera: cam,
+            }));
+            inputRef.current?.focus();
+          },
+        }));
+    }
+
+    if (activeToken.prefix === 'lens') {
+      return (facets?.lenses ?? [])
+        .filter((l) => !val || l.toLowerCase().includes(val))
+        .slice(0, 8)
+        .map((lens) => ({
+          label: lens,
+          apply: () => {
+            setDraft((prev) => ({
+              ...prev,
+              q: stripTrailing(),
+              lens,
+            }));
+            inputRef.current?.focus();
+          },
+        }));
+    }
+
+    if (activeToken.prefix === 'year') {
+      return (facets?.years ?? [])
+        .filter((y) => !val || String(y).includes(val))
+        .slice(0, 8)
+        .map((yr) => ({
+          label: String(yr),
+          apply: () => {
+            setDraft((prev) => ({
+              ...prev,
+              q: stripTrailing(),
+              year_min: yr,
+              year_max: yr,
+            }));
+            inputRef.current?.focus();
+          },
+        }));
+    }
+
+    if (activeToken.prefix === 'rating') {
+      return [5, 4, 3, 2, 1]
+        .filter((r) => !val || `${r}+`.startsWith(val))
+        .map((r) => ({
+          label: `${r}+ stars`,
+          apply: () => {
+            setDraft((prev) => ({
+              ...prev,
+              q: stripTrailing(),
+              min_rating: r,
+            }));
+            inputRef.current?.focus();
+          },
+        }));
+    }
+
+    if (activeToken.prefix === 'iso') {
+      return COMMON_ISOS.filter((iso) => !val || iso.startsWith(val)).map((iso) => ({
+        label: `ISO ${iso}`,
+        apply: () => {
+          const prefixBase = stripTrailing();
+          setDraft((prev) => ({
+            ...prev,
+            q: prefixBase ? `${prefixBase} iso:${iso} ` : `iso:${iso} `,
+          }));
+          inputRef.current?.focus();
+        },
+      }));
+    }
+
+    return [];
+  }, [activeToken, draft.q, facets]);
 
   // Live debounced search preview inside command bar
   useEffect(() => {
@@ -250,7 +555,8 @@ export function SearchCommandBar({
 
   const handleApply = (e?: React.FormEvent) => {
     e?.preventDefault();
-    onApplySearch(draft, preview);
+    const resolved = stripStructuredTokens(draft, facets);
+    onApplySearch(resolved, preview);
     onClose();
   };
 
@@ -258,7 +564,8 @@ export function SearchCommandBar({
     e.preventDefault();
     const name = smartName.trim();
     if (!name) return;
-    const ast = buildSmartAstFromSearch(draft);
+    const resolved = stripStructuredTokens(draft, facets);
+    const ast = buildSmartAstFromSearch(resolved);
     await apiClient.createCollection({
       name,
       kind: 'smart',
@@ -268,6 +575,28 @@ export function SearchCommandBar({
     setSavingSmart(false);
     setSmartNotice(`Saved smart collection "${name}"`);
     onSavedSmartCollection?.();
+  };
+
+  const handleTokenChipClick = (token: string) => {
+    if (token === 'rating:4+') {
+      setDraft((prev) => ({
+        ...prev,
+        min_rating: prev.min_rating === 4 ? null : 4,
+      }));
+      inputRef.current?.focus();
+      return;
+    }
+    setDraft((prev) => {
+      const base = prev.q.trimEnd();
+      const nextQ = base ? `${base} ${token}` : token;
+      return { ...prev, q: nextQ };
+    });
+    inputRef.current?.focus();
+  };
+
+  const handleJumpToFolder = (hit: FolderSearchHit) => {
+    onOpenFolder?.(hit.library_id, hit.folder_path);
+    onClose();
   };
 
   return (
@@ -332,6 +661,134 @@ export function SearchCommandBar({
             <X className="w-4 h-4" />
           </button>
         </form>
+
+        {/* Structured Query-Token Autocomplete Chips */}
+        <div
+          data-testid="search-token-chips"
+          className="px-3.5 py-1.5 border-b border-[var(--mm-border)]/70 bg-[var(--mm-bg)]/45 flex flex-wrap items-center gap-1.5 text-[11px]"
+        >
+          <span className="text-[10px] uppercase tracking-wider text-[var(--mm-fg-muted)] mr-0.5">
+            Tokens:
+          </span>
+          {QUERY_TOKEN_CHIPS.map((chip) => {
+            const isRatingActive = chip.token === 'rating:4+' && draft.min_rating === 4;
+            return (
+              <button
+                key={chip.token}
+                type="button"
+                title={chip.hint}
+                data-testid={`search-token-chip-${chip.token.replace(/[^a-z0-9]/gi, '-')}`}
+                onClick={() => handleTokenChipClick(chip.token)}
+                className={`px-1.5 py-0.5 font-mono-tabular text-[11px] border mm-radius transition-colors ${
+                  isRatingActive
+                    ? 'border-[var(--mm-warning)] bg-[var(--mm-warning)]/20 text-[var(--mm-warning)] font-medium'
+                    : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-accent)]/60'
+                }`}
+              >
+                {chip.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Inline Autocomplete Dropdown for Active Structured Token */}
+        {activeToken && tokenSuggestions.length > 0 && (
+          <div
+            data-testid="search-token-autocomplete"
+            className="px-3.5 py-2 border-b border-[var(--mm-border)] bg-[var(--mm-bg)]/80 space-y-1"
+          >
+            <div className="text-[10px] uppercase tracking-wider text-[var(--mm-fg-muted)]">
+              Suggestions for <code className="text-[var(--mm-accent)]">{activeToken.prefix}:</code>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {tokenSuggestions.map((sug) => (
+                <button
+                  key={sug.label}
+                  type="button"
+                  onClick={sug.apply}
+                  className="inline-flex items-center gap-1.5 px-2 py-1 text-xs border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] hover:border-[var(--mm-accent)] text-[var(--mm-fg)] transition-colors mm-radius"
+                >
+                  <span>{sug.label}</span>
+                  {sug.meta && (
+                    <span className="text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                      {sug.meta}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Instant Matching Folders Section (Multi-token + Semantic) */}
+        {(searchingFolders || matchingFolders.length > 0) && (
+          <div
+            data-testid="search-matching-folders"
+            className="px-3.5 py-2 border-b border-[var(--mm-border)] bg-[var(--mm-bg)]/60 space-y-1.5"
+          >
+            <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+              <span className="inline-flex items-center gap-1.5">
+                <FolderOpen className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                <span>Matching Folders ({matchingFolders.length})</span>
+              </span>
+              {searchingFolders && (
+                <Loader2 className="w-3 h-3 animate-spin text-[var(--mm-accent)]" />
+              )}
+            </div>
+            {matchingFolders.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {matchingFolders.map((hit) => {
+                  const coverSrc =
+                    hit.cover_url ||
+                    (hit.cover_asset_id !== null
+                      ? foldersApi.folderCoverUrl(hit.cover_asset_id)
+                      : null);
+                  return (
+                    <button
+                      key={`${hit.library_id}:${hit.folder_path}`}
+                      type="button"
+                      data-testid={`search-folder-hit-${hit.library_id}-${hit.folder_path}`}
+                      onClick={() => handleJumpToFolder(hit)}
+                      className="flex items-center justify-between gap-2 px-2 py-1.5 text-left border border-[var(--mm-border)]/80 bg-[var(--mm-bg-elevated)] hover:border-[var(--mm-accent)] transition-colors mm-radius"
+                    >
+                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                        {coverSrc ? (
+                          <img
+                            src={coverSrc}
+                            alt=""
+                            className="w-7 h-7 rounded object-cover shrink-0 border border-[var(--mm-border)]/60"
+                          />
+                        ) : (
+                          <div className="w-7 h-7 rounded bg-[var(--mm-bg)] border border-[var(--mm-border)]/60 flex items-center justify-center shrink-0">
+                            <Folder className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                          </div>
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-medium text-[var(--mm-fg)] truncate">
+                            {hit.leaf_name || hit.library_name}
+                          </div>
+                          <div className="text-[10px] font-mono-tabular text-[var(--mm-fg-muted)] truncate">
+                            {hit.folder_path || `${hit.library_name} (Root)`}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span
+                          className={`px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide border mm-radius ${folderMatchBadgeStyle(hit.match_reason)}`}
+                        >
+                          {hit.match_reason}
+                        </span>
+                        <span className="text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                          {hit.asset_count}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Facets Grid */}
         <div className="p-4 space-y-3.5 text-xs max-h-[65vh] overflow-y-auto">
@@ -674,18 +1131,19 @@ export function SearchCommandBar({
                     </span>
                   ) : (
                     visiblePeople.map((person) => {
-                      const selected = draft.person_ids.includes(person.id);
+                      const personId = Number(person.id);
+                      const selected = draft.person_ids.includes(personId);
                       return (
                         <button
-                          key={person.id}
+                          key={personId}
                           type="button"
                           aria-pressed={selected}
                           onClick={() =>
                             setDraft({
                               ...draft,
                               person_ids: selected
-                                ? draft.person_ids.filter((id) => id !== person.id)
-                                : [...draft.person_ids, person.id],
+                                ? draft.person_ids.filter((id) => Number(id) !== personId)
+                                : [...draft.person_ids, personId],
                             })
                           }
                           className={`px-2 py-0.5 text-[11px] border mm-radius transition-colors ${

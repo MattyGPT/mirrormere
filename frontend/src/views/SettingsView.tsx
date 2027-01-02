@@ -5,13 +5,19 @@ import {
   Cpu,
   DatabaseBackup,
   Download,
+  ExternalLink,
   FolderOpen,
   FolderTree,
   Gauge,
   Globe,
+  Heart,
+  Info,
   KeyRound,
+  Mail,
   Palette,
+  Plus,
   RefreshCw,
+  Server,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -23,6 +29,11 @@ import {
   Zap,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
+import {
+  sharingApi,
+  type ShareDestination,
+  type ShareEdgeStatus,
+} from '../api/sharing';
 import type {
   BackupResultOut,
   CloudModelOption,
@@ -36,6 +47,7 @@ import type {
   VerifyHealthOut,
 } from '../api/types';
 import { FolderPickerModal, deriveFolderName } from '../components/FolderPickerModal';
+import { ModelsManagerPanel } from '../components/ModelsManagerPanel';
 import { SecuritySettingsPanel } from '../components/SecuritySettingsPanel';
 import { type ThemeMode, useTheme } from '../theme/ThemeProvider';
 import {
@@ -53,25 +65,99 @@ import {
   formatXmpMode,
 } from '../utils/labels';
 
-interface SettingsViewProps {
-  open: boolean;
-  initialTab?: number;
+export interface SettingsViewProps {
+  open?: boolean;
+  initialTab?: number | string;
   libraries: Library[];
-  onClose: () => void;
+  onClose?: () => void;
   onLibrariesChanged: () => Promise<void> | void;
   onSettingsChanged: (settings: Record<string, string>, version: number) => void;
   onSecretsChanged?: (secrets: SettingsResponse['secrets']) => void;
+  asPage?: boolean;
+  fullRoute?: boolean;
+  appVersion?: string;
 }
 
+const SLIDER_DEBOUNCE_MS = 250;
+
 const TABS = [
-  { id: 0, label: 'Libraries & Storage', icon: FolderOpen },
-  { id: 1, label: 'Local AI', icon: Cpu },
-  { id: 2, label: 'Cloud AI & Privacy', icon: Cloud },
-  { id: 3, label: 'Faces & Location', icon: Globe },
-  { id: 4, label: 'Performance', icon: Gauge },
-  { id: 5, label: 'Appearance & Data', icon: Palette },
-  { id: 6, label: 'Remote & Security', icon: ShieldCheck },
+  { id: 0, slug: 'libraries', label: 'Libraries', srSuffix: ' & Storage', icon: FolderOpen },
+  { id: 1, slug: 'local-ai', label: 'Local AI Models', srSuffix: '', icon: Cpu },
+  { id: 2, slug: 'cloud', label: 'Cloud Providers', srSuffix: ' — Cloud AI & Privacy', icon: Cloud },
+  { id: 3, slug: 'faces', label: 'Faces & Location', srSuffix: '', icon: Globe },
+  { id: 4, slug: 'performance', label: 'Performance & Thermals', srSuffix: '', icon: Gauge },
+  { id: 5, slug: 'privacy-ops', label: 'Privacy & Ops', srSuffix: ' — Appearance & Data', icon: Palette },
+  { id: 6, slug: 'remote-edge', label: 'Remote & Edge Sync', srSuffix: ' — Remote & Security', icon: ShieldCheck },
+  { id: 7, slug: 'about', label: 'About', srSuffix: ' Mirrormere', icon: Info },
 ] as const;
+
+function resolveSettingsTab(tab?: number | string): number {
+  if (typeof tab === 'number' && Number.isInteger(tab) && tab >= 0 && tab < TABS.length) {
+    return tab;
+  }
+  if (typeof tab === 'string') {
+    const normalized = tab
+      .trim()
+      .toLowerCase()
+      .replace(/[\s&-]+/g, '_')
+      .replace(/_+/g, '_');
+    const numeric = Number.parseInt(normalized, 10);
+    if (!Number.isNaN(numeric) && numeric >= 0 && numeric < TABS.length) {
+      return numeric;
+    }
+    switch (normalized) {
+      case 'libraries':
+      case 'storage':
+      case 'libraries_storage':
+        return 0;
+      case 'local_ai':
+      case 'local_ai_models':
+      case 'models':
+      case 'ai_models':
+        return 1;
+      case 'cloud':
+      case 'cloud_providers':
+      case 'cloud_ai':
+      case 'cloud_ai_privacy':
+        return 2;
+      case 'faces':
+      case 'faces_location':
+      case 'location':
+      case 'people':
+        return 3;
+      case 'performance':
+      case 'thermal':
+      case 'thermals':
+      case 'performance_thermals':
+      case 'hardware':
+        return 4;
+      case 'privacy_ops':
+      case 'privacy':
+      case 'ops':
+      case 'appearance':
+      case 'appearance_data':
+      case 'backup':
+        return 5;
+      case 'remote':
+      case 'remote_edge_sync':
+      case 'remote_edge':
+      case 'edge':
+      case 'edge_sync':
+      case 's3':
+      case 'security':
+      case 'remote_security':
+        return 6;
+      case 'about':
+      case 'about_mirrormere':
+      case 'credits':
+      case 'license':
+        return 7;
+      default:
+        return 0;
+    }
+  }
+  return 0;
+}
 
 const REASONING_MODEL_PRESETS = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-3.8-flash'];
 const TAG_MODEL_PRESETS = ['gemini-3.8-flash', 'gemini-4-neon', 'gemini-4-carbon'];
@@ -103,9 +189,19 @@ export function SettingsView({
   onLibrariesChanged,
   onSettingsChanged,
   onSecretsChanged,
+  asPage = false,
+  fullRoute = false,
+  appVersion,
 }: SettingsViewProps) {
+  const isFullPage = Boolean(asPage || fullRoute);
+  const displayVersion = appVersion?.trim()
+    ? appVersion.trim().startsWith('v')
+      ? appVersion.trim()
+      : `v${appVersion.trim()}`
+    : 'v5';
+  const isVisible = isFullPage ? (open ?? true) : Boolean(open);
   const { theme, mode, activeTokens, setThemeMode } = useTheme();
-  const [activeTab, setActiveTab] = useState<number>(initialTab);
+  const [activeTab, setActiveTab] = useState<number>(() => resolveSettingsTab(initialTab));
   const [data, setData] = useState<SettingsResponse | null>(null);
   const [geoStatus, setGeoStatus] = useState<GeoNamesStatusResponse | null>(null);
   const [probeResult, setProbeResult] = useState<LocalAiProbeResponse | null>(null);
@@ -114,6 +210,10 @@ export function SettingsView({
   const [probing, setProbing] = useState(false);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+
+  // Debounced slider local drafts & timers
+  const [sliderDrafts, setSliderDrafts] = useState<Record<string, string>>({});
+  const sliderTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
   // Tab 1: Add library form + visual folder picker + in-place XMP gate
   const [newLibName, setNewLibName] = useState('');
@@ -151,17 +251,41 @@ export function SettingsView({
   const [importJsonDraft, setImportJsonDraft] = useState('');
   const [importPanelOpen, setImportPanelOpen] = useState(false);
 
-  useEffect(() => {
-    if (open) {
-      setActiveTab(initialTab);
-    }
-  }, [open, initialTab]);
+  // Tab 7: Remote & Edge Sync (S3/R2 Share Destinations + OCI Edge status)
+  const [shareDestinations, setShareDestinations] = useState<ShareDestination[]>([]);
+  const [shareDestinationsLoading, setShareDestinationsLoading] = useState(false);
+  const [edgeStatus, setEdgeStatus] = useState<ShareEdgeStatus | null>(null);
+  const [showAddShareDest, setShowAddShareDest] = useState(false);
+  const [destName, setDestName] = useState('');
+  const [destBucket, setDestBucket] = useState('');
+  const [destEndpointUrl, setDestEndpointUrl] = useState('');
+  const [destPublicBaseUrl, setDestPublicBaseUrl] = useState('');
+  const [destRegion, setDestRegion] = useState('auto');
+  const [destAccessKeyId, setDestAccessKeyId] = useState('');
+  const [destSecretKey, setDestSecretKey] = useState('');
+  const [destSaving, setDestSaving] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (isVisible) {
+      setActiveTab(resolveSettingsTab(initialTab));
+    }
+  }, [isVisible, initialTab]);
+
+  useEffect(() => {
+    return () => {
+      for (const timer of Object.values(sliderTimersRef.current)) {
+        clearTimeout(timer);
+      }
+      sliderTimersRef.current = {};
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isVisible) return;
     let cancelled = false;
     setLoading(true);
     setNotice(null);
+    setSliderDrafts({});
 
     Promise.all([
       apiClient.getSettings(),
@@ -203,7 +327,7 @@ export function SettingsView({
     return () => {
       cancelled = true;
     };
-  }, [open]);
+  }, [isVisible]);
 
   // Auto-probe llama-server once when opening the Local AI tab so loaded/selected status appears immediately.
   // Depend on stable primitives (hasSettingsData, loadedLlamaBaseUrl) instead of the `data` object so
@@ -214,7 +338,7 @@ export function SettingsView({
     : '';
 
   useEffect(() => {
-    if (!open) {
+    if (!isVisible) {
       autoProbedLocalAiRef.current = false;
       setAutoProbing(false);
       return;
@@ -241,11 +365,36 @@ export function SettingsView({
     return () => {
       cancelled = true;
     };
-  }, [open, activeTab, hasSettingsData, loadedLlamaBaseUrl]);
+  }, [isVisible, activeTab, hasSettingsData, loadedLlamaBaseUrl]);
 
-  if (!open) return null;
+  // Load S3/R2 share destinations & edge status when Remote & Edge Sync tab is open
+  useEffect(() => {
+    if (!isVisible || activeTab !== 6) return;
+    let cancelled = false;
+    setShareDestinationsLoading(true);
+    Promise.all([
+      sharingApi.listShareDestinations().catch(() => null),
+      sharingApi.getShareEdgeStatus().catch(() => null),
+    ])
+      .then(([destRes, edgeRes]) => {
+        if (cancelled) return;
+        const s3List = (destRes?.destinations ?? []).filter((d) => d.provider === 's3_r2');
+        setShareDestinations(s3List);
+        if (edgeRes && typeof edgeRes.public_origin === 'string') {
+          setEdgeStatus(edgeRes);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setShareDestinationsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isVisible, activeTab]);
 
-  const settings = data?.settings ?? {};
+  if (!isVisible) return null;
+
+  const settings = { ...(data?.settings ?? {}), ...sliderDrafts };
 
   const showNotice = (tone: 'ok' | 'err', text: string) => {
     setNotice({ tone, text });
@@ -268,6 +417,75 @@ export function SettingsView({
       if (successMessage) showNotice('ok', successMessage);
     } catch (err) {
       showNotice('err', `Update failed: ${String(err)}`);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const scheduleSliderPatch = (key: string, value: string, successMessage?: string) => {
+    setSliderDrafts((prev) => ({ ...prev, [key]: value }));
+    const existing = sliderTimersRef.current[key];
+    if (existing !== undefined) {
+      clearTimeout(existing);
+    }
+    sliderTimersRef.current[key] = setTimeout(() => {
+      delete sliderTimersRef.current[key];
+      void patchSettings({ [key]: value }, successMessage).finally(() => {
+        setSliderDrafts((prev) => {
+          if (prev[key] !== value) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      });
+    }, SLIDER_DEBOUNCE_MS);
+  };
+
+  const handleSaveShareDestination = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!destName.trim() || !destEndpointUrl.trim() || !destBucket.trim()) {
+      showNotice('err', 'Destination name, endpoint URL, and bucket are required.');
+      return;
+    }
+    setDestSaving(true);
+    try {
+      const created = await sharingApi.createShareDestination({
+        name: destName.trim(),
+        provider: 's3_r2',
+        config: {
+          endpoint_url: destEndpointUrl.trim(),
+          bucket: destBucket.trim(),
+          region: destRegion.trim() || 'auto',
+          public_base_url: destPublicBaseUrl.trim() || undefined,
+          access_key_id: destAccessKeyId.trim() || undefined,
+          secret_access_key: destSecretKey.trim() || undefined,
+        },
+      });
+      setShareDestinations((prev) => [...prev, created]);
+      setShowAddShareDest(false);
+      setDestName('');
+      setDestBucket('');
+      setDestEndpointUrl('');
+      setDestPublicBaseUrl('');
+      setDestRegion('auto');
+      setDestAccessKeyId('');
+      setDestSecretKey('');
+      showNotice('ok', `Saved S3 / R2 destination "${created.name}"`);
+    } catch (err) {
+      showNotice('err', `Could not save S3 / R2 destination: ${String(err)}`);
+    } finally {
+      setDestSaving(false);
+    }
+  };
+
+  const handleDeleteShareDestination = async (dest: ShareDestination) => {
+    setSavingKey(`del-s3-${dest.id}`);
+    try {
+      await sharingApi.deleteShareDestination(dest.id);
+      setShareDestinations((prev) => prev.filter((d) => d.id !== dest.id));
+      showNotice('ok', `Deleted S3 / R2 destination "${dest.name}"`);
+    } catch (err) {
+      showNotice('err', `Could not delete destination: ${String(err)}`);
     } finally {
       setSavingKey(null);
     }
@@ -555,29 +773,26 @@ export function SettingsView({
   const openaiSecretState = data?.secrets.openai_compat_api_key ?? { configured: false, hint: null };
   const hw = data?.hardware_profile;
 
-  return (
+  const settingsPanelShell = (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Settings"
-      data-testid="settings-view"
-      onClick={onClose}
+      className={
+        isFullPage
+          ? 'w-full h-full flex flex-col bg-[var(--mm-bg-elevated)] overflow-hidden'
+          : 'w-full max-w-4xl h-[min(740px,90vh)] border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius flex flex-col overflow-hidden'
+      }
+      onClick={isFullPage ? undefined : (e) => e.stopPropagation()}
     >
-      <div
-        className="w-full max-w-4xl h-[min(740px,90vh)] border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius flex flex-col overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Top Header */}
-        <div className="shrink-0 px-4 py-3 border-b border-[var(--mm-border)] flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-[var(--mm-fg)]">Settings</h2>
-            {data && (
-              <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
-                v{data.settings_version}
-              </span>
-            )}
-          </div>
+      {/* Top Header */}
+      <div className="shrink-0 px-4 py-3 border-b border-[var(--mm-border)] flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <h2 className="text-sm font-semibold text-[var(--mm-fg)]">Settings</h2>
+          {data && (
+            <span className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)]">
+              v{data.settings_version}
+            </span>
+          )}
+        </div>
+        {onClose && (
           <button
             type="button"
             onClick={onClose}
@@ -586,75 +801,82 @@ export function SettingsView({
           >
             <X className="w-4 h-4" />
           </button>
-        </div>
-
-        {/* Notice Banner */}
-        {notice && (
-          <div
-            className={`shrink-0 px-4 py-2 text-xs border-b flex items-center justify-between ${
-              notice.tone === 'ok'
-                ? 'border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)]'
-                : 'border-[var(--mm-danger)]/40 bg-[var(--mm-danger)]/12 text-[var(--mm-danger)]'
-            }`}
-          >
-            <span>{notice.text}</span>
-            <button type="button" onClick={() => setNotice(null)} className="opacity-70 hover:opacity-100">
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
         )}
+      </div>
 
-        {/* Body: Left Tab Rail + Right Panel */}
-        <div className="flex-1 flex min-h-0">
-          {/* Sidebar Tabs */}
-          <nav
-            aria-label="Settings sections"
-            className="w-52 shrink-0 border-r border-[var(--mm-border)] bg-[var(--mm-bg)]/55 p-2 space-y-1 overflow-y-auto"
-          >
-            {TABS.map((tab) => {
-              const Icon = tab.icon;
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`w-full flex items-center gap-2 px-2.5 py-2 text-xs font-medium mm-radius text-left transition-colors ${
-                    active
-                      ? 'bg-[var(--mm-accent)]/18 text-[var(--mm-accent)] border border-[var(--mm-accent)]/40'
-                      : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg-elevated)]/60 border border-transparent'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">{tab.label}</span>
-                </button>
-              );
-            })}
-          </nav>
+      {/* Notice Banner */}
+      {notice && (
+        <div
+          className={`shrink-0 px-4 py-2 text-xs border-b flex items-center justify-between ${
+            notice.tone === 'ok'
+              ? 'border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)]'
+              : 'border-[var(--mm-danger)]/40 bg-[var(--mm-danger)]/12 text-[var(--mm-danger)]'
+          }`}
+        >
+          <span>{notice.text}</span>
+          <button type="button" onClick={() => setNotice(null)} className="opacity-70 hover:opacity-100">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
-          {/* Tab Panel Content */}
-          <div className="flex-1 overflow-y-auto p-5 text-xs space-y-5">
-            {loading && !data ? (
-              <div className="py-10 text-center text-[var(--mm-fg-muted)] font-mono-tabular">
-                Loading settings…
-              </div>
-            ) : (
-              <>
-                {/* TAB 1: Libraries & Storage */}
-                {activeTab === 0 && (
-                  <div className="space-y-5" data-testid="settings-tab-libraries">
-                    <section className="space-y-3">
-                      <div>
-                        <h3 className="text-sm font-semibold">Photo Folders (Read-Only)</h3>
-                        <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
-                          Pick a photo folder with Browse (or paste a path). Mirrormere opens your
-                          folders read-only and never modifies or deletes your original files —
-                          fast previews, catalog data, and edits are kept separately in Mirrormere&apos;s
-                          own app folder.
-                        </p>
-                      </div>
+      {/* Body: Left Tab Rail + Right Panel */}
+      <div className="flex-1 flex min-h-0">
+        {/* Sidebar Tabs */}
+        <nav
+          role="tablist"
+          aria-label="Settings sections"
+          className="w-56 shrink-0 border-r border-[var(--mm-border)] bg-[var(--mm-bg)]/55 p-2 space-y-1 overflow-y-auto"
+        >
+          {TABS.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`settings-tab-btn-${tab.slug}`}
+                onClick={() => setActiveTab(tab.id)}
+                className={`w-full flex items-center gap-2 px-2.5 py-2 text-xs font-medium mm-radius text-left transition-colors ${
+                  active
+                    ? 'bg-[var(--mm-accent)]/18 text-[var(--mm-accent)] border border-[var(--mm-accent)]/40'
+                    : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg-elevated)]/60 border border-transparent'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  {tab.label}
+                  {tab.srSuffix && <span className="sr-only">{tab.srSuffix}</span>}
+                </span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Tab Panel Content */}
+        <div className="flex-1 overflow-y-auto p-5 text-xs space-y-5">
+          {loading && !data ? (
+            <div className="py-10 text-center text-[var(--mm-fg-muted)] font-mono-tabular">
+              Loading settings…
+            </div>
+          ) : (
+            <>
+              {/* TAB 1: Libraries & Storage */}
+              {activeTab === 0 && (
+                <div className="space-y-5" data-testid="settings-tab-libraries">
+                  <section className="space-y-3">
+                    <div>
+                      <h3 className="text-sm font-semibold">Photo Folders &amp; Write Permissions</h3>
+                      <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
+                        Pick a photo folder with Browse (or paste a path). By default, Mirrormere
+                        opens folders read-only and keeps previews, catalog data, and non-destructive
+                        edits inside Mirrormere&apos;s own app folder. Writing .xmp sidecar files or
+                        moving filed Inbox photos into a library is opt-in per folder below — original
+                        image files are never modified.
+                      </p>
+                    </div>
 
                       <form onSubmit={(e) => void handleAddLibrary(e)} className="space-y-2">
                         <div className="flex flex-wrap items-center gap-2">
@@ -722,9 +944,21 @@ export function SettingsView({
                                   <span className="font-semibold text-[var(--mm-fg)]">
                                     {lib.name}
                                   </span>
-                                  <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)]">
-                                    Read-Only
-                                  </span>
+                                  {lib.allow_in_place_xmp ? (
+                                    <span
+                                      data-testid={`library-permission-badge-${lib.id}`}
+                                      className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-warning)]/50 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)]"
+                                    >
+                                      Sidecar Writes (.xmp) Enabled
+                                    </span>
+                                  ) : (
+                                    <span
+                                      data-testid={`library-permission-badge-${lib.id}`}
+                                      className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-success)]/40 bg-[var(--mm-success)]/12 text-[var(--mm-success)]"
+                                    >
+                                      Read-Only
+                                    </span>
+                                  )}
                                   {lib.role === 'inbox' || lib.is_inbox ? (
                                     <span
                                       data-testid={`library-role-badge-${lib.id}`}
@@ -782,11 +1016,9 @@ export function SettingsView({
                                     <span>Allow saving .xmp edit sidecars next to originals</span>
                                   </label>
                                   <p className="text-[10px] leading-snug text-[var(--mm-fg-muted)] pl-5">
-                                    Off by default so this folder stays 100% untouched. Enable only
-                                    if you want Mirrormere to export .xmp sidecar files (ratings,
-                                    tags, crops &amp; edits for Lightroom, Darktable, or DxO)
-                                    directly alongside your photos—original image files are still
-                                    never modified.
+                                    {lib.allow_in_place_xmp
+                                      ? 'Opt-in folder writes enabled: Mirrormere may write .xmp edit sidecars (ratings, tags, crops & edits for Lightroom, Darktable, or DxO) alongside photos and move filed Inbox photos into this destination. Original image files are still never modified.'
+                                      : 'Read-only browsing mode (default): this folder stays 100% untouched. Turn on only if you want Mirrormere to write .xmp sidecar files next to originals or allow explicit Inbox moves into this folder — original image pixels are never modified.'}
                                   </p>
                                 </div>
                                 <div className="pt-1 space-y-0.5">
@@ -825,7 +1057,8 @@ export function SettingsView({
                                   </label>
                                   <p className="text-[10px] leading-snug text-[var(--mm-fg-muted)] pl-5">
                                     Waits for synced files to finish writing and skips temporary
-                                    sync files.
+                                    sync files. Files stay in place until you explicitly move or
+                                    copy them during Inbox filing.
                                   </p>
                                 </div>
                               </div>
@@ -874,8 +1107,9 @@ export function SettingsView({
                             step={5}
                             value={proxyCapGib}
                             onChange={(e) =>
-                              void patchSettings(
-                                { proxy_cache_max_gib: e.target.value },
+                              scheduleSliderPatch(
+                                'proxy_cache_max_gib',
+                                e.target.value,
                                 `Preview cache limit set to ${e.target.value} GiB`,
                               )
                             }
@@ -1243,6 +1477,10 @@ export function SettingsView({
                           )}
                         </button>
                       </div>
+                    </div>
+
+                    <div className="pt-4 border-t border-[var(--mm-border)]">
+                      <ModelsManagerPanel offlineMode={offlineMode} />
                     </div>
                   </div>
                 )}
@@ -2156,8 +2394,9 @@ export function SettingsView({
                             value={cloudConcurrency}
                             aria-label="Parallel cloud tasks"
                             onChange={(e) =>
-                              void patchSettings(
-                                { cloud_concurrency: e.target.value },
+                              scheduleSliderPatch(
+                                'cloud_concurrency',
+                                e.target.value,
                                 `Parallel cloud tasks set to ${e.target.value}`,
                               )
                             }
@@ -2347,8 +2586,9 @@ export function SettingsView({
                             max={Math.max(4, hw?.cpu_cores ?? 16)}
                             value={faceThreads}
                             onChange={(e) =>
-                              void patchSettings(
-                                { face_cpu_threads: e.target.value },
+                              scheduleSliderPatch(
+                                'face_cpu_threads',
+                                e.target.value,
                                 `Face detection speed set to ${e.target.value} threads`,
                               )
                             }
@@ -2382,8 +2622,9 @@ export function SettingsView({
                             step={0.01}
                             value={faceAutoAssign}
                             onChange={(e) =>
-                              void patchSettings(
-                                { face_auto_assign_threshold: e.target.value },
+                              scheduleSliderPatch(
+                                'face_auto_assign_threshold',
+                                e.target.value,
                                 `Auto-match confidence set to ${Math.round(Number(e.target.value) * 100)}%`,
                               )
                             }
@@ -2412,8 +2653,9 @@ export function SettingsView({
                             step={0.01}
                             value={faceSuggest}
                             onChange={(e) =>
-                              void patchSettings(
-                                { face_suggest_threshold: e.target.value },
+                              scheduleSliderPatch(
+                                'face_suggest_threshold',
+                                e.target.value,
                                 `Suggestion confidence set to ${Math.round(Number(e.target.value) * 100)}%`,
                               )
                             }
@@ -2442,8 +2684,9 @@ export function SettingsView({
                             step={0.01}
                             value={faceMinMargin}
                             onChange={(e) =>
-                              void patchSettings(
-                                { face_min_margin: e.target.value },
+                              scheduleSliderPatch(
+                                'face_min_margin',
+                                e.target.value,
                                 `Lookalike safety margin set to ${Math.round(Number(e.target.value) * 100)}%`,
                               )
                             }
@@ -2471,8 +2714,9 @@ export function SettingsView({
                             step={0.02}
                             value={faceDetMinScore}
                             onChange={(e) =>
-                              void patchSettings(
-                                { face_det_min_score: e.target.value },
+                              scheduleSliderPatch(
+                                'face_det_min_score',
+                                e.target.value,
                                 `Minimum face clarity set to ${Math.round(Number(e.target.value) * 100)}%`,
                               )
                             }
@@ -2827,8 +3071,9 @@ export function SettingsView({
                             value={thermalMaxCpuGpu}
                             disabled={!thermalGuardEnabled}
                             onChange={(e) =>
-                              void patchSettings(
-                                { thermal_max_cpu_gpu_c: e.target.value },
+                              scheduleSliderPatch(
+                                'thermal_max_cpu_gpu_c',
+                                e.target.value,
                                 `CPU / GPU pause temperature set to ${e.target.value}°C`,
                               )
                             }
@@ -2862,8 +3107,9 @@ export function SettingsView({
                             value={thermalMaxNvme}
                             disabled={!thermalGuardEnabled}
                             onChange={(e) =>
-                              void patchSettings(
-                                { thermal_max_nvme_c: e.target.value },
+                              scheduleSliderPatch(
+                                'thermal_max_nvme_c',
+                                e.target.value,
                                 `NVMe SSD pause temperature set to ${e.target.value}°C`,
                               )
                             }
@@ -2897,12 +3143,14 @@ export function SettingsView({
                             max={30}
                             step={0.5}
                             value={vlmCooldownSeconds}
-                            onChange={(e) =>
-                              void patchSettings(
-                                { vlm_cooldown_seconds: Number(e.target.value).toFixed(1) },
-                                `Local AI cool-down pause set to ${Number(e.target.value).toFixed(1)}s`,
-                              )
-                            }
+                            onChange={(e) => {
+                              const formatted = Number(e.target.value).toFixed(1);
+                              scheduleSliderPatch(
+                                'vlm_cooldown_seconds',
+                                formatted,
+                                `Local AI cool-down pause set to ${formatted}s`,
+                              );
+                            }}
                             aria-label="Local AI Cool-Down Pause Between Photos"
                             data-testid="vlm-cooldown-seconds-input"
                             className="w-full accent-[var(--mm-accent)]"
@@ -2913,16 +3161,44 @@ export function SettingsView({
                   </div>
                 )}
 
-                {/* TAB 6: Appearance & Data */}
+                {/* TAB 6: Privacy & Ops (Appearance & Data) */}
                 {activeTab === 5 && (
                   <div className="space-y-4" data-testid="settings-tab-appearance">
                     <div>
-                      <h3 className="text-sm font-semibold">Appearance &amp; Catalog Data</h3>
+                      <h3 className="text-sm font-semibold">Privacy, Ops &amp; Appearance</h3>
                       <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
-                        Customize colors, back up your catalog database, or transfer settings to
-                        another computer.
+                        Control Global Offline Mode, customize colors, back up your catalog
+                        database, or transfer settings to another computer.
                       </p>
                     </div>
+
+                    <label className="flex items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius cursor-pointer">
+                      <div className="flex items-center gap-2.5">
+                        <WifiOff className="w-4 h-4 text-[var(--mm-warning)] shrink-0" />
+                        <div>
+                          <div className="font-medium">Global Offline Mode</div>
+                          <div className="text-[11px] text-[var(--mm-fg-muted)]">
+                            Blocks all Cloud AI requests, online map tiles, and local AI model
+                            downloads so zero network traffic leaves your machine.
+                          </div>
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        aria-label="Global Offline Mode"
+                        data-testid="privacy-offline-mode-toggle"
+                        checked={offlineMode}
+                        onChange={(e) =>
+                          void patchSettings(
+                            { offline_mode: String(e.target.checked) },
+                            e.target.checked
+                              ? 'Global Offline Mode enabled — all external traffic blocked'
+                              : 'Global Offline Mode disabled',
+                          )
+                        }
+                        className="w-4 h-4 accent-[var(--mm-warning)]"
+                      />
+                    </label>
 
                     <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
                       <label className="flex items-center justify-between gap-3 cursor-pointer">
@@ -3227,12 +3503,429 @@ export function SettingsView({
                   </div>
                 )}
 
-                {activeTab === 6 && <SecuritySettingsPanel />}
+                {activeTab === 6 && (
+                  <div className="space-y-5" data-testid="settings-tab-remote-edge">
+                    {/* S3 / Cloudflare R2 / Backblaze B2 Share Destinations */}
+                    <section
+                      data-testid="settings-s3-destinations-card"
+                      className="p-4 border border-[var(--mm-border)] bg-[var(--mm-bg)]/50 mm-radius space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-sm flex items-center gap-2 text-[var(--mm-fg)]">
+                            <Server className="w-4 h-4 text-[var(--mm-accent)]" />
+                            <span>S3 / Cloudflare R2 / Backblaze B2 Destinations</span>
+                          </div>
+                          <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
+                            Manage bucket credentials centrally here. Once saved, pick a
+                            destination directly inside Share → Hosted Server / S3 without entering
+                            keys again.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="settings-s3-add-toggle-btn"
+                          onClick={() => setShowAddShareDest((prev) => !prev)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius shrink-0"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>{showAddShareDest ? 'Close Form' : 'Add Destination'}</span>
+                        </button>
+                      </div>
+
+                      {edgeStatus && (
+                        <div
+                          data-testid="settings-edge-sync-status"
+                          className="px-3 py-2 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/70 mm-radius flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                        >
+                          <div className="flex items-center gap-1.5 text-[var(--mm-fg)]">
+                            <Globe className="w-3.5 h-3.5 text-[var(--mm-accent)] shrink-0" />
+                            <span>Public Share Origin:</span>
+                            <code className="font-mono-tabular text-[var(--mm-accent)]">
+                              {edgeStatus.public_origin}
+                            </code>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 text-[10px] font-medium rounded border ${
+                              edgeStatus.oci_configured
+                                ? 'border-[var(--mm-success)]/50 bg-[var(--mm-success)]/12 text-[var(--mm-success)]'
+                                : 'border-[var(--mm-border)] text-[var(--mm-fg-muted)]'
+                            }`}
+                          >
+                            {edgeStatus.oci_configured
+                              ? `OCI Edge Configured (${edgeStatus.oci_host ?? edgeStatus.oci_shares_dir})`
+                              : 'OCI Edge Not Configured'}
+                          </span>
+                        </div>
+                      )}
+
+                      {showAddShareDest && (
+                        <form
+                          data-testid="settings-s3-add-form"
+                          onSubmit={(e) => void handleSaveShareDestination(e)}
+                          className="p-3 border border-[var(--mm-accent)]/40 bg-[var(--mm-bg)]/80 mm-radius space-y-2.5"
+                        >
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <label className="space-y-1">
+                              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
+                                Destination Name
+                              </span>
+                              <input
+                                type="text"
+                                aria-label="Destination Name"
+                                data-testid="settings-s3-name-input"
+                                value={destName}
+                                onChange={(e) => setDestName(e.target.value)}
+                                placeholder="Cloudflare R2 Family"
+                                className="w-full h-8 px-2 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                              />
+                            </label>
+                            <label className="space-y-1">
+                              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
+                                Bucket
+                              </span>
+                              <input
+                                type="text"
+                                aria-label="S3 Bucket"
+                                data-testid="settings-s3-bucket-input"
+                                spellCheck={false}
+                                value={destBucket}
+                                onChange={(e) => setDestBucket(e.target.value)}
+                                placeholder="shared-albums"
+                                className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                              />
+                            </label>
+                            <label className="space-y-1">
+                              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
+                                Endpoint URL
+                              </span>
+                              <input
+                                type="text"
+                                aria-label="S3 Endpoint URL"
+                                data-testid="settings-s3-endpoint-input"
+                                spellCheck={false}
+                                value={destEndpointUrl}
+                                onChange={(e) => setDestEndpointUrl(e.target.value)}
+                                placeholder="https://account.r2.cloudflarestorage.com"
+                                className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                              />
+                            </label>
+                            <label className="space-y-1">
+                              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
+                                Public Base URL
+                              </span>
+                              <input
+                                type="text"
+                                aria-label="Public Base URL"
+                                data-testid="settings-s3-public-url-input"
+                                spellCheck={false}
+                                value={destPublicBaseUrl}
+                                onChange={(e) => setDestPublicBaseUrl(e.target.value)}
+                                placeholder="https://albums.example.com"
+                                className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                              />
+                            </label>
+                            <label className="space-y-1">
+                              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
+                                Region
+                              </span>
+                              <input
+                                type="text"
+                                aria-label="S3 Region"
+                                data-testid="settings-s3-region-input"
+                                spellCheck={false}
+                                value={destRegion}
+                                onChange={(e) => setDestRegion(e.target.value)}
+                                placeholder="auto"
+                                className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                              />
+                            </label>
+                            <label className="space-y-1">
+                              <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
+                                Access Key ID
+                              </span>
+                              <input
+                                type="text"
+                                aria-label="Access Key ID"
+                                data-testid="settings-s3-access-key-input"
+                                spellCheck={false}
+                                value={destAccessKeyId}
+                                onChange={(e) => setDestAccessKeyId(e.target.value)}
+                                className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                              />
+                            </label>
+                          </div>
+                          <label className="block space-y-1">
+                            <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
+                              Secret Access Key
+                            </span>
+                            <input
+                              type="password"
+                              autoComplete="new-password"
+                              aria-label="Secret Access Key"
+                              data-testid="settings-s3-secret-key-input"
+                              value={destSecretKey}
+                              onChange={(e) => setDestSecretKey(e.target.value)}
+                              className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                            />
+                          </label>
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setShowAddShareDest(false)}
+                              className="px-3 py-1 border border-[var(--mm-border)] mm-radius text-[var(--mm-fg-muted)]"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="submit"
+                              data-testid="settings-s3-save-btn"
+                              disabled={destSaving}
+                              className="px-3 py-1 font-medium bg-[var(--mm-accent)] text-[#11121a] disabled:opacity-40 mm-radius"
+                            >
+                              {destSaving ? 'Saving…' : 'Save Destination'}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      {shareDestinationsLoading ? (
+                        <div className="py-4 text-center text-[var(--mm-fg-muted)] font-mono-tabular">
+                          Loading S3 / R2 destinations…
+                        </div>
+                      ) : shareDestinations.length === 0 ? (
+                        <div
+                          data-testid="settings-s3-empty"
+                          className="py-4 px-3 border border-dashed border-[var(--mm-border)] mm-radius text-center text-[var(--mm-fg-muted)]"
+                        >
+                          No S3 / R2 share destinations saved yet. Click{' '}
+                          <span className="text-[var(--mm-fg)] font-medium">Add Destination</span>{' '}
+                          to connect a Cloudflare R2, AWS S3, or Backblaze B2 bucket.
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {shareDestinations.map((dest) => {
+                            const bucket =
+                              typeof dest.config?.bucket === 'string' ? dest.config.bucket : '';
+                            const endpoint =
+                              typeof dest.config?.endpoint_url === 'string'
+                                ? dest.config.endpoint_url
+                                : '';
+                            const publicBase =
+                              typeof dest.config?.public_base_url === 'string'
+                                ? dest.config.public_base_url
+                                : '';
+                            return (
+                              <div
+                                key={dest.id}
+                                data-testid={`settings-s3-dest-row-${dest.id}`}
+                                className="flex items-center justify-between gap-2 px-3 py-2 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius"
+                              >
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="font-medium text-[var(--mm-fg)] truncate">
+                                    {dest.name}
+                                  </div>
+                                  <div className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)] truncate">
+                                    {bucket}
+                                    {bucket && endpoint ? ' · ' : ''}
+                                    {endpoint}
+                                    {publicBase ? ` → ${publicBase}` : ''}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={savingKey === `del-s3-${dest.id}`}
+                                  aria-label={`Delete ${dest.name}`}
+                                  data-testid={`settings-s3-dest-delete-${dest.id}`}
+                                  onClick={() => void handleDeleteShareDestination(dest)}
+                                  className="p-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-danger)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] mm-radius shrink-0"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </section>
+
+                    <SecuritySettingsPanel />
+                  </div>
+                )}
+
+                {/* TAB 8: About Mirrormere */}
+                {activeTab === 7 && (
+                  <div className="space-y-4" data-testid="settings-tab-about">
+                    {/* Hero Card */}
+                    <section className="p-4 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-8 h-8 rounded-md bg-[var(--mm-accent)]/15 border border-[var(--mm-accent)]/40 flex items-center justify-center shrink-0">
+                            <Sparkles className="w-4 h-4 text-[var(--mm-accent)]" />
+                          </div>
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <h3 className="text-sm font-semibold text-[var(--mm-fg)]">
+                                About Mirrormere
+                              </h3>
+                              <span
+                                data-testid="about-version-badge"
+                                className="px-2 py-0.5 text-[10px] font-mono-tabular font-semibold rounded border border-[var(--mm-accent)]/45 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]"
+                              >
+                                {displayVersion}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[var(--mm-fg-muted)] mt-0.5">
+                              Local-first, privacy-respecting photo library manager &amp;
+                              non-destructive darkroom studio.
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="pt-2 border-t border-[var(--mm-border)]/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="text-[var(--mm-fg)] font-medium">
+                          &copy; 2026–2027 Matt Garland
+                        </span>
+                        <a
+                          href="mailto:mgarland@gmail.com"
+                          data-testid="about-email-link"
+                          className="inline-flex items-center gap-1.5 font-mono-tabular text-[var(--mm-accent)] hover:underline"
+                        >
+                          <Mail className="w-3.5 h-3.5 shrink-0" />
+                          <span>mgarland@gmail.com</span>
+                        </a>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <a
+                          href="https://github.com/MattyGPT/mirrormere"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          data-testid="about-github-link"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius font-medium"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                          <span>GitHub Repository</span>
+                        </a>
+                        <a
+                          href="https://mirrormere.app/about"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          data-testid="about-product-link"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius font-medium"
+                        >
+                          <Globe className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                          <span>Product Page (mirrormere.app/about)</span>
+                        </a>
+                      </div>
+                    </section>
+
+                    {/* License Card */}
+                    <section
+                      data-testid="about-license-card"
+                      className="p-4 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="font-semibold text-[var(--mm-fg)]">MIT License</div>
+                        <a
+                          href="https://github.com/MattyGPT/mirrormere/blob/main/LICENSE"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          data-testid="about-license-link"
+                          className="inline-flex items-center gap-1 text-[11px] text-[var(--mm-accent)] hover:underline font-medium"
+                        >
+                          <span>View LICENSE on GitHub</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                      <p className="text-[11px] text-[var(--mm-fg-muted)] leading-relaxed">
+                        Mirrormere is free and open-source software released under the{' '}
+                        <span className="text-[var(--mm-fg)] font-medium">MIT License</span>. You
+                        are free to use, copy, modify, merge, publish, and distribute it with
+                        attribution.
+                      </p>
+                    </section>
+
+                    {/* Acknowledgements */}
+                    <section
+                      data-testid="about-acknowledgements"
+                      className="p-4 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-3"
+                    >
+                      <div className="flex items-center gap-1.5 font-semibold text-[var(--mm-fg)]">
+                        <Heart className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                        <span>Acknowledgements</span>
+                      </div>
+                      <ul className="space-y-2 text-[11px] text-[var(--mm-fg-muted)] leading-relaxed">
+                        <li>
+                          <span className="font-semibold text-[var(--mm-fg)]">LVLY</span> by
+                          Christian Reber (<span className="font-mono-tabular">MIT</span>) — 32³
+                          OKLab LUTs, Auto Enhance, highlight-rolloff &amp; archival triage
+                          inspiration.
+                        </li>
+                        <li>
+                          <span className="font-semibold text-[var(--mm-fg)]">Rawmakase</span> (
+                          <span className="font-mono-tabular">pch/rawmakase</span>, MIT) &amp;{' '}
+                          <span className="font-semibold text-[var(--mm-fg)]">RawNIND</span> (
+                          <span className="font-mono-tabular">UtNet2</span>, CC-BY-4.0) — linear
+                          RAW pipeline, Bayer AI denoising, highlight feathering &amp; scopes.
+                        </li>
+                        <li>
+                          <span className="font-semibold text-[var(--mm-fg)]">LightCraft</span> (
+                          <span className="font-mono-tabular">storytold/lightcraft</span>,
+                          MIT/Apache-2.0) — guided-filter log-luma tone mapping, Anscombe BM3D
+                          &amp; model manifests.
+                        </li>
+                        <li>
+                          <span className="font-semibold text-[var(--mm-fg)]">Compositor</span> (
+                          <span className="font-mono-tabular">robbietilton/Compositor</span>, MIT)
+                          — spot healing, guided matte refinement &amp; local MCP workflows.
+                        </li>
+                        <li>
+                          <span className="font-semibold text-[var(--mm-fg)]">
+                            Open-Source Core:
+                          </span>{' '}
+                          FastAPI, React, Vite, WebGL2, LibRaw (
+                          <span className="font-mono-tabular">rawpy</span>), libvips (
+                          <span className="font-mono-tabular">pyvips</span>), SQLite /{' '}
+                          <span className="font-mono-tabular">sqlite-vec</span>, USearch, ONNX
+                          Runtime, OpenCV, ReportLab, Leaflet, TanStack, Jetpack Compose, and
+                          Omarchy Linux.
+                        </li>
+                      </ul>
+                    </section>
+                  </div>
+                )}
               </>
             )}
           </div>
         </div>
       </div>
+  );
+
+  return (
+    <>
+      {isFullPage ? (
+        <div
+          className="h-full w-full flex flex-col bg-[var(--mm-bg-elevated)] overflow-hidden"
+          data-testid="settings-view"
+          data-layout="page"
+        >
+          {settingsPanelShell}
+        </div>
+      ) : (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Settings"
+          data-testid="settings-view"
+          data-layout="modal"
+          onClick={onClose}
+        >
+          {settingsPanelShell}
+        </div>
+      )}
 
       <FolderPickerModal
         open={folderPickerOpen}
@@ -3245,6 +3938,6 @@ export function SettingsView({
         }}
         onClose={() => setFolderPickerOpen(false)}
       />
-    </div>
+    </>
   );
 }

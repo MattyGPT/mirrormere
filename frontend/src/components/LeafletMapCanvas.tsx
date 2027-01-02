@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { type MutableRefObject, useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import type { MapClusterOut } from '../api/types';
@@ -30,6 +30,21 @@ export interface MapRoutePoint {
   label?: string;
 }
 
+export interface DeclutteredCluster extends MapClusterOut {
+  mergedCount: number;
+  mergedIds: string[];
+  mergedClusters: MapClusterOut[];
+}
+
+export interface LeafletMapCanvasHandle {
+  containerPointToLatLng: (x: number, y: number) => { lat: number; lon: number } | null;
+  latLngToContainerPoint: (lat: number, lon: number) => { x: number; y: number } | null;
+  projectScreenPolygon: (points: Array<[number, number]>) => Array<[number, number]>;
+  getContainerRect: () => DOMRect | null;
+  getZoom: () => number | null;
+  getMap: () => L.Map | null;
+}
+
 export interface LeafletMapCanvasProps {
   centerLat: number;
   centerLon: number;
@@ -40,6 +55,10 @@ export interface LeafletMapCanvasProps {
   compact?: boolean;
   clusters?: MapClusterOut[];
   onClusterClick?: (cluster: MapClusterOut) => void;
+  highlightedClusterId?: string | null;
+  onClusterHover?: (cluster: MapClusterOut | null) => void;
+  declutterMinDistancePx?: number;
+  mapHandleRef?: MutableRefObject<LeafletMapCanvasHandle | null>;
   selectedPin?: { lat: number; lon: number; label?: string } | null;
   draggablePin?: boolean;
   onPinChange?: (lat: number, lon: number) => void;
@@ -50,6 +69,144 @@ export interface LeafletMapCanvasProps {
   flyToSeq?: number;
   className?: string;
   testId?: string;
+}
+
+const MAX_WEB_MERCATOR_LAT = 85.05112878;
+const DEFAULT_DECLUTTER_MIN_DISTANCE_PX = 54;
+
+/** Convert geographic latitude (degrees) to Web Mercator (EPSG:3857) Y coordinate (radians). */
+export function mercatorYFromLat(lat: number): number {
+  const clamped = Math.max(-MAX_WEB_MERCATOR_LAT, Math.min(MAX_WEB_MERCATOR_LAT, lat));
+  const rad = (clamped * Math.PI) / 180;
+  return Math.log(Math.tan(Math.PI / 4 + rad / 2));
+}
+
+/** Convert Web Mercator (EPSG:3857) Y coordinate (radians) back to geographic latitude (degrees). */
+export function latFromMercatorY(y: number): number {
+  return ((2 * Math.atan(Math.exp(y)) - Math.PI / 2) * 180) / Math.PI;
+}
+
+/**
+ * Fallback Web Mercator projection from viewport container pixels to [lat, lon]
+ * used ONLY when no live Leaflet map instance is available (e.g. offline/jsdom mocks).
+ */
+export function projectViewportPointMercator(
+  px: number,
+  py: number,
+  width: number,
+  height: number,
+  bounds: { min_lat: number; max_lat: number; min_lon: number; max_lon: number },
+): { lat: number; lon: number } {
+  const safeW = width > 10 ? width : 1000;
+  const safeH = height > 10 ? height : 600;
+  const fracX = Math.max(0, Math.min(1, px / safeW));
+  const fracY = Math.max(0, Math.min(1, py / safeH));
+  const lon = bounds.min_lon + fracX * (bounds.max_lon - bounds.min_lon);
+  const yMax = mercatorYFromLat(bounds.max_lat);
+  const yMin = mercatorYFromLat(bounds.min_lat);
+  const mercY = yMax - fracY * (yMax - yMin);
+  const lat = latFromMercatorY(mercY);
+  return {
+    lat: Math.max(-85, Math.min(85, lat)),
+    lon: Math.max(-180, Math.min(180, lon)),
+  };
+}
+
+function mergeClusterBboxes(
+  a: MapClusterOut,
+  b: MapClusterOut,
+): [number, number, number, number] {
+  const aBbox: [number, number, number, number] =
+    Array.isArray(a.bbox) && a.bbox.length === 4 ? a.bbox : [a.lat, a.lat, a.lon, a.lon];
+  const bBbox: [number, number, number, number] =
+    Array.isArray(b.bbox) && b.bbox.length === 4 ? b.bbox : [b.lat, b.lat, b.lon, b.lon];
+  return [
+    Math.min(aBbox[0], bBbox[0], a.lat, b.lat),
+    Math.max(aBbox[1], bBbox[1], a.lat, b.lat),
+    Math.min(aBbox[2], bBbox[2], a.lon, b.lon),
+    Math.max(aBbox[3], bBbox[3], a.lon, b.lon),
+  ];
+}
+
+/**
+ * Screen-space decluttering for cluster pins at the given Web Mercator zoom.
+ * Tightly overlapping pins within `minDistancePx` pixels are cleanly merged into the
+ * highest-count anchor pin so badges never stack unreadably on top of each other.
+ */
+export function declutterClusters(
+  clusters: MapClusterOut[],
+  zoom: number,
+  minDistancePx: number = DEFAULT_DECLUTTER_MIN_DISTANCE_PX,
+): DeclutteredCluster[] {
+  if (clusters.length === 0) return [];
+  if (minDistancePx <= 0 || clusters.length === 1) {
+    return clusters.map((c) => ({
+      ...c,
+      bbox:
+        Array.isArray(c.bbox) && c.bbox.length === 4
+          ? ([...c.bbox] as [number, number, number, number])
+          : [c.lat, c.lat, c.lon, c.lon],
+      mergedCount: 1,
+      mergedIds: [c.id],
+      mergedClusters: [c],
+    }));
+  }
+
+  const safeZoom = Number.isFinite(zoom) ? zoom : 2;
+  const ordered = [...clusters].sort((a, b) => {
+    if (b.count !== a.count) return b.count - a.count;
+    return String(a.id).localeCompare(String(b.id));
+  });
+
+  const placed: Array<{ item: DeclutteredCluster; px: number; py: number }> = [];
+
+  for (const cl of ordered) {
+    const pt = L.CRS.EPSG3857.latLngToPoint(L.latLng(cl.lat, cl.lon), safeZoom);
+    let nearest: { item: DeclutteredCluster; px: number; py: number } | null = null;
+    let nearestDist = Infinity;
+
+    for (const candidate of placed) {
+      const dist = Math.hypot(pt.x - candidate.px, pt.y - candidate.py);
+      if (dist < minDistancePx && dist < nearestDist) {
+        nearest = candidate;
+        nearestDist = dist;
+      }
+    }
+
+    if (nearest) {
+      const target = nearest.item;
+      target.count += cl.count;
+      target.is_cluster = true;
+      target.asset_id = null;
+      target.bbox = mergeClusterBboxes(target, cl);
+      target.mergedCount += 1;
+      target.mergedIds.push(cl.id);
+      target.mergedClusters.push(cl);
+      if (!target.cover_micro_url && cl.cover_micro_url) {
+        target.cover_micro_url = cl.cover_micro_url;
+      }
+      if (!target.place_label && cl.place_label) {
+        target.place_label = cl.place_label;
+      }
+    } else {
+      placed.push({
+        item: {
+          ...cl,
+          bbox:
+            Array.isArray(cl.bbox) && cl.bbox.length === 4
+              ? ([...cl.bbox] as [number, number, number, number])
+              : [cl.lat, cl.lat, cl.lon, cl.lon],
+          mergedCount: 1,
+          mergedIds: [cl.id],
+          mergedClusters: [cl],
+        },
+        px: pt.x,
+        py: pt.y,
+      });
+    }
+  }
+
+  return placed.map((p) => p.item);
 }
 
 interface TileConfig {
@@ -150,7 +307,7 @@ function escapeHtml(text: string | null | undefined): string {
     .replace(/"/g, '&quot;');
 }
 
-function buildClusterIcon(cluster: MapClusterOut): L.DivIcon {
+function buildClusterIcon(cluster: DeclutteredCluster, highlighted = false): L.DivIcon {
   const count = cluster.count;
   const size = count >= 1000 ? 56 : count >= 100 ? 50 : count > 1 ? 44 : 38;
   const clusterId = escapeHtml(
@@ -158,22 +315,47 @@ function buildClusterIcon(cluster: MapClusterOut): L.DivIcon {
       (cluster as unknown as { cluster_id?: string }).cluster_id ??
       `${cluster.lat}_${cluster.lon}`,
   );
-  const label = cluster.place_label ? escapeHtml(cluster.place_label) : '';
+
+  // Build concise label; if distinct named clusters merged, add "+N" suffix and full tooltip
+  const distinctLabels = Array.from(
+    new Set(
+      cluster.mergedClusters
+        .map((c) => c.place_label?.trim())
+        .filter((lbl): lbl is string => Boolean(lbl)),
+    ),
+  );
+  const rawLabel =
+    distinctLabels.length > 1
+      ? `${distinctLabels[0]} +${distinctLabels.length - 1}`
+      : (cluster.place_label ?? '');
+  const label = rawLabel ? escapeHtml(rawLabel) : '';
+  const tooltip =
+    distinctLabels.length > 1
+      ? escapeHtml(`${distinctLabels.join(', ')} (${count} photos)`)
+      : escapeHtml(rawLabel ? `${rawLabel} (${count})` : `${count} photos`);
+
   const thumb = cluster.cover_micro_url
     ? `<img src="${escapeHtml(cluster.cover_micro_url)}" alt="" style="width:100%;height:100%;object-fit:cover;border-radius:9999px;display:block;" />`
     : `<div style="width:100%;height:100%;border-radius:9999px;background:#24283b;"></div>`;
+  const badgeBg = highlighted ? '#9ece6a' : '#7aa2f7';
   const badge =
     count > 1
-      ? `<span style="position:absolute;top:-5px;right:-7px;min-width:20px;height:18px;padding:0 5px;border-radius:9999px;background:#7aa2f7;color:#0f111a;font-size:10px;font-weight:700;display:flex;align-items:center;justify-content:center;border:1.5px solid #0f111a;font-family:ui-monospace,monospace;">${count >= 1000 ? `${(count / 1000).toFixed(1)}k` : count}</span>`
+      ? `<span style="position:absolute;top:-5px;right:-7px;min-width:20px;height:18px;padding:0 5px;border-radius:9999px;background:${badgeBg};color:#0f111a;font-size:10px;font-weight:700;display:flex;align-items:center;justify-content:center;border:1.5px solid #0f111a;font-family:ui-monospace,monospace;">${count >= 1000 ? `${(count / 1000).toFixed(1)}k` : count}</span>`
       : '';
+  const borderColor = highlighted ? '#9ece6a' : '#7aa2f7';
+  const ringShadow = highlighted
+    ? '0 0 0 6px rgba(158,206,106,0.45), 0 6px 20px rgba(0,0,0,0.75)'
+    : '0 4px 14px rgba(0,0,0,0.55)';
+  const scaleTransform = highlighted ? 'translate(-50%,-50%) scale(1.14)' : 'translate(-50%,-50%)';
+  const captionBorder = highlighted ? 'rgba(158,206,106,0.85)' : 'rgba(122,162,247,0.35)';
   const caption = label
-    ? `<div style="margin-top:3px;max-width:130px;padding:1px 6px;border-radius:9999px;background:rgba(15,17,26,0.88);border:1px solid rgba(122,162,247,0.35);color:#e2e8f0;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center;">${label}</div>`
+    ? `<div style="margin-top:3px;max-width:136px;padding:1px 6px;border-radius:9999px;background:rgba(15,17,26,0.92);border:1px solid ${captionBorder};color:${highlighted ? '#ffffff' : '#e2e8f0'};font-size:10px;font-weight:${highlighted ? 600 : 500};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center;">${label}</div>`
     : '';
 
   return L.divIcon({
     className: 'mm-leaflet-cluster-icon',
-    html: `<button type="button" data-testid="map-cluster-${clusterId}" style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);cursor:pointer;background:transparent;border:none;padding:0;">
-      <div style="position:relative;width:${size}px;height:${size}px;border-radius:9999px;border:2px solid #7aa2f7;box-shadow:0 4px 14px rgba(0,0,0,0.55);background:#151722;">
+    html: `<button type="button" data-testid="map-cluster-${clusterId}" data-highlighted="${highlighted ? 'true' : 'false'}" data-decluttered-count="${cluster.mergedCount}" data-merged-ids="${escapeHtml(cluster.mergedIds.join(','))}" title="${tooltip}" style="display:flex;flex-direction:column;align-items:center;transform:${scaleTransform};transition:transform 120ms ease;cursor:pointer;background:transparent;border:none;padding:0;">
+      <div style="position:relative;width:${size}px;height:${size}px;border-radius:9999px;border:2.5px solid ${borderColor};box-shadow:${ringShadow};background:#151722;">
         ${thumb}
         ${badge}
       </div>
@@ -223,6 +405,10 @@ export function LeafletMapCanvas({
   compact = false,
   clusters = [],
   onClusterClick,
+  highlightedClusterId = null,
+  onClusterHover,
+  declutterMinDistancePx = DEFAULT_DECLUTTER_MIN_DISTANCE_PX,
+  mapHandleRef,
   selectedPin = null,
   draggablePin = false,
   onPinChange,
@@ -240,9 +426,11 @@ export function LeafletMapCanvas({
   const labelLayerRef = useRef<L.TileLayer | null>(null);
   const offlineGroupRef = useRef<L.LayerGroup | null>(null);
   const clusterGroupRef = useRef<L.LayerGroup | null>(null);
+  const clusterMarkersRef = useRef<Array<{ marker: L.Marker; cluster: DeclutteredCluster }>>([]);
   const candidateGroupRef = useRef<L.LayerGroup | null>(null);
   const routeGroupRef = useRef<L.LayerGroup | null>(null);
   const selectedMarkerRef = useRef<L.Marker | null>(null);
+  const [liveZoom, setLiveZoom] = useState<number>(zoom);
 
   const onPinChangeRef = useRef(onPinChange);
   onPinChangeRef.current = onPinChange;
@@ -250,8 +438,14 @@ export function LeafletMapCanvas({
   onBoundsChangeRef.current = onBoundsChange;
   const onClusterClickRef = useRef(onClusterClick);
   onClusterClickRef.current = onClusterClick;
+  const onClusterHoverRef = useRef(onClusterHover);
+  onClusterHoverRef.current = onClusterHover;
   const onCandidatePinClickRef = useRef(onCandidatePinClick);
   onCandidatePinClickRef.current = onCandidatePinClick;
+  const highlightedClusterIdRef = useRef(highlightedClusterId);
+  highlightedClusterIdRef.current = highlightedClusterId;
+  const mapHandleRefObj = useRef(mapHandleRef);
+  mapHandleRefObj.current = mapHandleRef;
 
   const lastFlySeqRef = useRef(flyToSeq);
 
@@ -281,12 +475,71 @@ export function LeafletMapCanvas({
     }
 
     mapRef.current = map;
+    setLiveZoom(map.getZoom());
+
+    const containerPointToLatLng = (x: number, y: number): { lat: number; lon: number } | null => {
+      if (typeof map.containerPointToLatLng !== 'function') return null;
+      try {
+        const ll = map.containerPointToLatLng(L.point(x, y));
+        if (!ll || !Number.isFinite(ll.lat) || !Number.isFinite(ll.lng)) return null;
+        return {
+          lat: Math.max(-85, Math.min(85, ll.lat)),
+          lon: Math.max(-180, Math.min(180, ll.lng)),
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const handle: LeafletMapCanvasHandle = {
+      containerPointToLatLng,
+      latLngToContainerPoint: (lat: number, lon: number) => {
+        if (typeof map.latLngToContainerPoint !== 'function') return null;
+        try {
+          const pt = map.latLngToContainerPoint(L.latLng(lat, lon));
+          if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return null;
+          return { x: pt.x, y: pt.y };
+        } catch {
+          return null;
+        }
+      },
+      projectScreenPolygon: (points: Array<[number, number]>) => {
+        const projected: Array<[number, number]> = [];
+        for (const [x, y] of points) {
+          const geo = containerPointToLatLng(x, y);
+          if (geo) projected.push([geo.lat, geo.lon]);
+        }
+        return projected;
+      },
+      getContainerRect: () => {
+        try {
+          return map.getContainer().getBoundingClientRect();
+        } catch {
+          return hostRef.current?.getBoundingClientRect() ?? null;
+        }
+      },
+      getZoom: () => {
+        try {
+          return map.getZoom();
+        } catch {
+          return null;
+        }
+      },
+      getMap: () => map,
+    };
+
+    if (mapHandleRefObj.current) {
+      mapHandleRefObj.current.current = handle;
+    }
+
     offlineGroupRef.current = L.layerGroup().addTo(map);
     routeGroupRef.current = L.layerGroup().addTo(map);
     clusterGroupRef.current = L.layerGroup().addTo(map);
     candidateGroupRef.current = L.layerGroup().addTo(map);
 
     const emitBounds = () => {
+      const z = map.getZoom();
+      setLiveZoom(z);
       const cb = onBoundsChangeRef.current;
       if (!cb) return;
       const b = map.getBounds();
@@ -296,7 +549,7 @@ export function LeafletMapCanvas({
         max_lat: Math.max(-85, Math.min(85, b.getNorth())),
         min_lon: Math.max(-180, Math.min(180, b.getWest())),
         max_lon: Math.max(-180, Math.min(180, b.getEast())),
-        zoom: Math.round(map.getZoom()),
+        zoom: Math.round(z),
         centerLat: c.lat,
         centerLon: c.lng,
       });
@@ -337,6 +590,10 @@ export function LeafletMapCanvas({
     return () => {
       window.clearTimeout(initTimer);
       ro?.disconnect();
+      if (mapHandleRefObj.current) {
+        mapHandleRefObj.current.current = null;
+      }
+      clusterMarkersRef.current = [];
       map.remove();
       mapRef.current = null;
       tileLayerRef.current = null;
@@ -349,6 +606,25 @@ export function LeafletMapCanvas({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Sync interactive dragging/zoom handlers when lassoMode toggles
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    try {
+      if (interactive) {
+        map.dragging?.enable();
+        map.scrollWheelZoom?.enable();
+        map.doubleClickZoom?.enable();
+      } else {
+        map.dragging?.disable();
+        map.scrollWheelZoom?.disable();
+        map.doubleClickZoom?.disable();
+      }
+    } catch {
+      // ignore in minimal mocks
+    }
+  }, [interactive]);
 
   // Sync base layer (local-cached Esri basemaps vs offline vector polygons)
   useEffect(() => {
@@ -413,31 +689,59 @@ export function LeafletMapCanvas({
     if (!map) return;
     if (compact) {
       map.setView([centerLat, centerLon], zoom, { animate: false });
+      setLiveZoom(zoom);
       return;
     }
     if (flyToSeq !== lastFlySeqRef.current) {
       lastFlySeqRef.current = flyToSeq;
       map.setView([centerLat, centerLon], zoom, { animate: true, duration: 0.45 });
+      setLiveZoom(zoom);
     }
   }, [centerLat, centerLon, zoom, flyToSeq, compact]);
 
-  // Render photo clusters
+  // Render screen-space decluttered photo clusters
   useEffect(() => {
     const group = clusterGroupRef.current;
     if (!group) return;
     group.clearLayers();
-    for (const cl of clusters) {
+    clusterMarkersRef.current = [];
+    const effectiveZoom = mapRef.current ? mapRef.current.getZoom() : liveZoom;
+    const decluttered = declutterClusters(clusters, effectiveZoom, declutterMinDistancePx);
+    const activeHighlight = highlightedClusterIdRef.current;
+
+    for (const cl of decluttered) {
+      const isHighlighted =
+        activeHighlight !== null &&
+        (cl.id === activeHighlight || cl.mergedIds.includes(activeHighlight));
       const marker = L.marker([cl.lat, cl.lon], {
-        icon: buildClusterIcon(cl),
-        zIndexOffset: Math.min(500, cl.count),
+        icon: buildClusterIcon(cl, isHighlighted),
+        zIndexOffset: isHighlighted ? 950 : Math.min(500, cl.count),
       });
       marker.on('click', (ev) => {
         L.DomEvent.stopPropagation(ev);
         onClusterClickRef.current?.(cl);
       });
+      marker.on('mouseover', () => {
+        onClusterHoverRef.current?.(cl);
+      });
+      marker.on('mouseout', () => {
+        onClusterHoverRef.current?.(null);
+      });
       marker.addTo(group);
+      clusterMarkersRef.current.push({ marker, cluster: cl });
     }
-  }, [clusters]);
+  }, [clusters, liveZoom, declutterMinDistancePx]);
+
+  // Lightweight in-place highlight update when hovering filmstrip photos
+  useEffect(() => {
+    for (const { marker, cluster } of clusterMarkersRef.current) {
+      const isHighlighted =
+        highlightedClusterId !== null &&
+        (cluster.id === highlightedClusterId || cluster.mergedIds.includes(highlightedClusterId));
+      marker.setIcon(buildClusterIcon(cluster, isHighlighted));
+      marker.setZIndexOffset(isHighlighted ? 950 : Math.min(500, cluster.count));
+    }
+  }, [highlightedClusterId]);
 
   // Render selected/draggable pin
   useEffect(() => {

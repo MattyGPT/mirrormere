@@ -243,81 +243,78 @@ function migrateDraftMap<T>(
   return changed ? next : prev;
 }
 
-interface SearchablePersonPickerProps {
+interface SmartPersonComboboxProps {
   people: PersonSummaryOut[];
   value: string;
   ariaLabel: string;
   placeholder?: string;
   disabled?: boolean;
-  onChange: (personId: string) => void;
-  onSubmitSelected?: (personId: number) => void;
+  testId?: string;
+  submitTestId?: string;
+  submitLabel?: string;
+  entityType?: EntityType;
+  leadingControl?: React.ReactNode;
+  inputClassName?: string;
+  onChange: (nextText: string) => void;
+  onSelectExisting: (person: PersonSummaryOut) => void;
+  onCreateNew: (name: string) => void;
 }
 
-function SearchablePersonPicker({
+function SmartPersonCombobox({
   people,
   value,
   ariaLabel,
-  placeholder = 'Existing person…',
+  placeholder = 'Name new or pick existing…',
   disabled = false,
+  testId,
+  submitTestId,
+  submitLabel,
+  entityType = 'person',
+  leadingControl,
+  inputClassName = '',
   onChange,
-  onSubmitSelected,
-}: SearchablePersonPickerProps) {
+  onSelectExisting,
+  onCreateNew,
+}: SmartPersonComboboxProps) {
   const eligiblePeople = people.filter((p) => p.id > 0);
-  const selectedPerson = value
-    ? eligiblePeople.find((p) => String(p.id) === value) ?? null
-    : null;
-  const [query, setQuery] = useState(selectedPerson?.name ?? '');
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
-  const prevValueRef = useRef(value);
+  const handledByMouseDownRef = useRef(false);
 
-  useEffect(() => {
-    if (value !== prevValueRef.current) {
-      prevValueRef.current = value;
-      if (!value) {
-        setQuery('');
-      } else {
-        const found = people.find((p) => String(p.id) === value);
-        if (found) {
-          setQuery(found.name);
-        }
-      }
-    }
-  }, [value, people]);
-
-  const trimmed = query.trim().toLowerCase();
-  const matches = trimmed
-    ? eligiblePeople.filter((p) => p.name.toLowerCase().includes(trimmed))
+  const trimmed = value.trim();
+  const lower = trimmed.toLowerCase();
+  const matches = lower
+    ? eligiblePeople.filter((p) => p.name.toLowerCase().includes(lower))
     : eligiblePeople;
+  const visibleMatches = matches.slice(0, 50);
+  const exactMatch = lower
+    ? eligiblePeople.find((p) => p.name.toLowerCase() === lower) ?? null
+    : null;
+  const showCreateOption = trimmed.length > 0 && exactMatch === null;
+  const totalOptions = visibleMatches.length + (showCreateOption ? 1 : 0);
 
-  const selectPerson = (person: PersonSummaryOut) => {
-    prevValueRef.current = String(person.id);
-    setQuery(person.name);
-    onChange(String(person.id));
+  const commitExisting = (person: PersonSummaryOut) => {
+    if (disabled) return;
     setOpen(false);
     setActiveIndex(0);
+    onSelectExisting(person);
   };
 
-  const handleInputChange = (nextVal: string) => {
-    setQuery(nextVal);
-    setOpen(true);
+  const commitCreate = (name: string) => {
+    const clean = name.trim();
+    if (!clean || disabled) return;
+    setOpen(false);
     setActiveIndex(0);
-    const clean = nextVal.trim();
-    if (!clean) {
-      prevValueRef.current = '';
-      onChange('');
-      return;
-    }
-    const lower = clean.toLowerCase();
-    const exactMatch =
-      eligiblePeople.find((p) => p.name.toLowerCase() === lower) ??
-      eligiblePeople.find((p) => String(p.id) === clean);
+    onCreateNew(clean);
+  };
+
+  const handleFormSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!trimmed || disabled) return;
     if (exactMatch) {
-      prevValueRef.current = String(exactMatch.id);
-      onChange(String(exactMatch.id));
+      commitExisting(exactMatch);
     } else {
-      prevValueRef.current = '';
-      onChange('');
+      commitCreate(trimmed);
     }
   };
 
@@ -327,89 +324,100 @@ function SearchablePersonPicker({
       if (!open) {
         setOpen(true);
         setActiveIndex(0);
-      } else if (matches.length > 0) {
-        setActiveIndex((idx) => (idx + 1) % matches.length);
+      } else if (totalOptions > 0) {
+        setActiveIndex((idx) => (idx + 1) % totalOptions);
       }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       if (!open) {
         setOpen(true);
-        setActiveIndex(Math.max(0, matches.length - 1));
-      } else if (matches.length > 0) {
-        setActiveIndex((idx) => (idx - 1 + matches.length) % matches.length);
+        setActiveIndex(Math.max(0, totalOptions - 1));
+      } else if (totalOptions > 0) {
+        setActiveIndex((idx) => (idx - 1 + totalOptions) % totalOptions);
       }
     } else if (e.key === 'Enter') {
-      if (open && matches.length > 0) {
+      if (open && totalOptions > 0) {
         e.preventDefault();
-        const chosen = matches[Math.min(activeIndex, matches.length - 1)]!;
-        selectPerson(chosen);
-      } else if (value && onSubmitSelected) {
-        e.preventDefault();
-        const parsed = Number(value);
-        if (Number.isFinite(parsed) && parsed > 0) {
-          onSubmitSelected(parsed);
+        const clampedIdx = Math.min(activeIndex, totalOptions - 1);
+        if (clampedIdx < visibleMatches.length) {
+          commitExisting(visibleMatches[clampedIdx]!);
+        } else if (showCreateOption) {
+          commitCreate(trimmed);
         }
       }
+      // If dropdown is closed, native form submit runs handleFormSubmit
     } else if (e.key === 'Escape' && open) {
       e.preventDefault();
+      e.stopPropagation();
       setOpen(false);
     }
   };
 
-  return (
-    <div className="relative">
-      <div className="relative flex items-center">
-        <input
-          type="text"
-          role="combobox"
-          aria-label={ariaLabel}
-          aria-expanded={open}
-          aria-autocomplete="list"
-          disabled={disabled}
-          value={query}
-          placeholder={placeholder}
-          onFocus={() => {
-            setOpen(true);
-            setActiveIndex(0);
-          }}
-          onBlur={() => setOpen(false)}
-          onChange={(e) => handleInputChange(e.target.value)}
-          onKeyDown={handleKeyDown}
-          className="h-7 w-40 sm:w-44 pl-2 pr-6 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius disabled:opacity-50"
-        />
-        <ChevronDown className="pointer-events-none absolute right-1.5 w-3 h-3 text-[var(--mm-fg-muted)]" />
-      </div>
+  const resolvedSubmitLabel =
+    submitLabel ?? (exactMatch ? 'Assign' : trimmed ? 'Create' : 'Name');
 
-      {open && (
-        <div
-          role="listbox"
-          aria-label={`${ariaLabel} options`}
-          className="absolute right-0 sm:left-0 top-full mt-1 z-30 w-56 max-h-52 overflow-y-auto border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-lg mm-radius py-1"
-        >
-          {matches.length === 0 ? (
-            <div className="px-2.5 py-1.5 text-[11px] text-[var(--mm-fg-muted)]">
-              No matching people
-            </div>
-          ) : (
-            matches.slice(0, 60).map((person, idx) => {
-              const isSelected = String(person.id) === value;
+  return (
+    <form onSubmit={handleFormSubmit} className="flex items-center gap-1.5 flex-1 min-w-[220px]">
+      {leadingControl}
+      <div className="relative flex-1 min-w-0">
+        <div className="relative flex items-center">
+          <input
+            type="text"
+            role="combobox"
+            data-testid={testId}
+            aria-label={ariaLabel}
+            aria-expanded={open}
+            aria-autocomplete="list"
+            disabled={disabled}
+            value={value}
+            placeholder={placeholder}
+            onFocus={() => {
+              setOpen(true);
+              setActiveIndex(0);
+            }}
+            onBlur={() => setOpen(false)}
+            onChange={(e) => {
+              onChange(e.target.value);
+              setOpen(true);
+              setActiveIndex(0);
+            }}
+            onKeyDown={handleKeyDown}
+            className={`w-full h-7 pl-2 pr-6 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius disabled:opacity-50 ${inputClassName}`}
+          />
+          <ChevronDown className="pointer-events-none absolute right-1.5 w-3 h-3 text-[var(--mm-fg-muted)]" />
+        </div>
+
+        {open && (
+          <div
+            role="listbox"
+            aria-label={`${ariaLabel} options`}
+            className="absolute left-0 top-full mt-1 z-30 w-full min-w-[230px] max-h-56 overflow-y-auto border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-xl mm-radius py-1"
+          >
+            {visibleMatches.map((person, idx) => {
               const isHighlighted = idx === activeIndex;
               return (
                 <button
                   key={person.id}
                   type="button"
                   role="option"
-                  aria-selected={isSelected}
+                  data-testid={testId ? `${testId}-option-${person.id}` : undefined}
+                  aria-selected={isHighlighted}
                   onMouseDown={(e) => {
                     e.preventDefault();
-                    selectPerson(person);
+                    handledByMouseDownRef.current = true;
+                    commitExisting(person);
+                  }}
+                  onClick={() => {
+                    if (handledByMouseDownRef.current) {
+                      handledByMouseDownRef.current = false;
+                      return;
+                    }
+                    commitExisting(person);
                   }}
                   className={`w-full px-2.5 py-1.5 text-left text-xs flex items-center justify-between gap-2 transition-colors ${
                     isHighlighted
                       ? 'bg-[var(--mm-accent)]/20 text-[var(--mm-fg)]'
-                      : isSelected
-                        ? 'bg-[var(--mm-accent)]/10 text-[var(--mm-accent)]'
-                        : 'text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]'
+                      : 'text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]'
                   }`}
                 >
                   <span className="flex items-center gap-1.5 min-w-0">
@@ -421,24 +429,85 @@ function SearchablePersonPicker({
                         decoding="async"
                         className="w-4 h-4 rounded-full object-cover shrink-0 border border-[var(--mm-border)]"
                       />
+                    ) : person.entity_type === 'pet' ? (
+                      <PawPrint className="w-3.5 h-3.5 text-[var(--mm-fg-muted)] shrink-0" />
                     ) : (
                       <Users className="w-3.5 h-3.5 text-[var(--mm-fg-muted)] shrink-0" />
                     )}
-                    <span className="truncate">{person.name}</span>
+                    <span className="truncate font-medium">{person.name}</span>
                     {person.is_favorite && (
                       <Star className="w-3 h-3 fill-[var(--mm-warning)] text-[var(--mm-warning)] shrink-0" />
                     )}
                   </span>
-                  <span className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)] shrink-0">
-                    {person.asset_count}
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)]">
+                      {person.asset_count}
+                    </span>
+                    <span className="text-[10px] text-[var(--mm-accent)]">Assign</span>
                   </span>
                 </button>
               );
-            })
-          )}
-        </div>
-      )}
-    </div>
+            })}
+
+            {showCreateOption && (
+              <button
+                type="button"
+                role="option"
+                data-testid={testId ? `${testId}-create-option` : 'combobox-create-option'}
+                aria-selected={activeIndex === visibleMatches.length}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  handledByMouseDownRef.current = true;
+                  commitCreate(trimmed);
+                }}
+                onClick={() => {
+                  if (handledByMouseDownRef.current) {
+                    handledByMouseDownRef.current = false;
+                    return;
+                  }
+                  commitCreate(trimmed);
+                }}
+                className={`w-full px-2.5 py-1.5 text-left text-xs flex items-center gap-1.5 transition-colors ${
+                  visibleMatches.length > 0 ? 'border-t border-[var(--mm-border)]/70 mt-0.5 pt-1.5' : ''
+                } ${
+                  activeIndex === visibleMatches.length
+                    ? 'bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] font-medium'
+                    : 'text-[var(--mm-accent)] hover:bg-[var(--mm-bg)]'
+                }`}
+              >
+                <UserPlus className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  Create &lsquo;{trimmed}&rsquo;
+                  {entityType === 'pet' ? ' (Pet)' : ''}
+                </span>
+              </button>
+            )}
+
+            {visibleMatches.length === 0 && !showCreateOption && (
+              <div className="px-2.5 py-1.5 text-[11px] text-[var(--mm-fg-muted)]">
+                Type a name to create a new {entityType === 'pet' ? 'pet' : 'person'}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <button
+        type="submit"
+        data-testid={submitTestId}
+        disabled={!trimmed || disabled}
+        className="inline-flex items-center gap-1 h-7 px-2.5 font-medium bg-[var(--mm-accent)] text-[#11121a] disabled:opacity-40 mm-radius shrink-0"
+      >
+        {submitLabel ? (
+          <GitMerge className="w-3 h-3" />
+        ) : exactMatch ? (
+          <UserCheck className="w-3 h-3" />
+        ) : (
+          <UserPlus className="w-3 h-3" />
+        )}
+        <span>{resolvedSubmitLabel}</span>
+      </button>
+    </form>
   );
 }
 
@@ -502,11 +571,13 @@ export function PeopleView({
   // Batch multi-select state for Unnamed Face Groups
   const [selectedClusterIds, setSelectedClusterIds] = useState<number[]>([]);
   const lastSelectedClusterIdRef = useRef<number | null>(null);
+  const [batchAssignDraft, setBatchAssignDraft] = useState('');
+  const [batchEntityType, setBatchEntityType] = useState<EntityType>('person');
+  const [batchEntityExplicit, setBatchEntityExplicit] = useState(false);
 
-  // Cluster naming drafts keyed by cluster.id
+  // Cluster naming drafts keyed by cluster.id (powers unified SmartPersonCombobox)
   const [clusterNameDrafts, setClusterNameDrafts] = useState<Record<number, string>>({});
   const [clusterEntityDrafts, setClusterEntityDrafts] = useState<Record<number, EntityType>>({});
-  const [clusterAssignDrafts, setClusterAssignDrafts] = useState<Record<number, string>>({});
 
   // Person Detail sub-view
   const [selectedPersonId, setSelectedPersonId] = useState<number | null>(initialPersonId);
@@ -673,7 +744,6 @@ export function PeopleView({
           const migration = buildClusterMigrationMap(prevClusters, res.clusters ?? []);
           if (migration.size > 0) {
             setClusterNameDrafts((prev) => migrateDraftMap(prev, migration));
-            setClusterAssignDrafts((prev) => migrateDraftMap(prev, migration));
             setClusterEntityDrafts((prev) => migrateDraftMap(prev, migration));
           }
         }
@@ -1087,10 +1157,10 @@ export function PeopleView({
 
   const handleNameCluster = async (
     cluster: FaceClusterOut,
-    options: { fromHidden?: boolean } = {},
+    options: { fromHidden?: boolean; nameOverride?: string } = {},
   ) => {
     const fromHidden = Boolean(options.fromHidden);
-    const name = (clusterNameDrafts[cluster.id] ?? '').trim();
+    const name = (options.nameOverride ?? clusterNameDrafts[cluster.id] ?? '').trim();
     if (!name) return;
     if (pendingClusterIdsRef.current.has(cluster.id)) return;
     const explicitType = clusterEntityDrafts[cluster.id];
@@ -1266,18 +1336,17 @@ export function PeopleView({
 
   const handleAssignClusterToExisting = async (
     cluster: FaceClusterOut,
-    options: { fromHidden?: boolean; targetPersonId?: number } = {},
+    options: { fromHidden?: boolean; targetPersonId?: number; fromCombobox?: boolean } = {},
   ) => {
     const fromHidden = Boolean(options.fromHidden);
-    const hasExplicitTarget = options.targetPersonId !== undefined;
-    const rawId = hasExplicitTarget
-      ? String(options.targetPersonId)
-      : clusterAssignDrafts[cluster.id];
-    if (!rawId) return;
-    const targetPersonId = hasExplicitTarget ? options.targetPersonId! : Number(rawId);
-    if (!Number.isFinite(targetPersonId) || targetPersonId <= 0) return;
+    const fromCombobox = Boolean(options.fromCombobox);
+    const targetPersonId = options.targetPersonId;
+    if (targetPersonId === undefined || !Number.isFinite(targetPersonId) || targetPersonId <= 0) {
+      return;
+    }
     if (pendingClusterIdsRef.current.has(cluster.id)) return;
     const prevTarget = overviewRef.current?.people.find((p) => p.id === targetPersonId) ?? null;
+    const prevDraftText = clusterNameDrafts[cluster.id] ?? '';
     const sampleFaceIds = getClusterSampleFaceIds(cluster);
     const payload: { person_id: number; sample_face_ids?: number[] } = {
       person_id: targetPersonId,
@@ -1287,8 +1356,8 @@ export function PeopleView({
     }
 
     // 0ms optimistic update: immediately hide cluster & bump target person's counts
-    if (!hasExplicitTarget) {
-      setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
+    if (fromCombobox) {
+      setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: '' }));
     }
     markPersonSaving(targetPersonId, true);
     markClusterPending(cluster.id, true);
@@ -1380,8 +1449,8 @@ export function PeopleView({
           void loadHiddenClusters({ silent: true });
         }
       } else {
-        if (!hasExplicitTarget) {
-          setClusterAssignDrafts((prev) => ({ ...prev, [cluster.id]: rawId }));
+        if (fromCombobox && prevDraftText) {
+          setClusterNameDrafts((prev) => ({ ...prev, [cluster.id]: prevDraftText }));
         }
         if (fromHidden) {
           setHiddenClusters((prev) => upsertCluster(prev, cluster));
@@ -1895,6 +1964,417 @@ export function PeopleView({
         }
       }
     } finally {
+      setBusy(null);
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      flushPendingSilentRefresh();
+    }
+  };
+
+  const handleBatchAssignOrMergeClusters = async (
+    target:
+      | { kind: 'existing'; person: PersonSummaryOut }
+      | { kind: 'create'; name: string },
+  ) => {
+    const currentClusters = overviewRef.current?.clusters ?? [];
+    const targetIdSet = new Set(selectedClusterIds);
+    const targets = currentClusters.filter(
+      (c) => targetIdSet.has(c.id) && !pendingClusterIdsRef.current.has(c.id),
+    );
+    if (targets.length === 0) return;
+
+    const totalFaces = targets.reduce((acc, c) => acc + c.face_count, 0);
+    const removedIdSet = new Set(targets.map((c) => c.id));
+    const prevDraft = batchAssignDraft;
+
+    setSelectedClusterIds([]);
+    lastSelectedClusterIdRef.current = null;
+    setBatchAssignDraft('');
+    for (const c of targets) {
+      markClusterPending(c.id, true);
+    }
+    setBusy('batch-assign-clusters');
+    inFlightMutationsRef.current += 1;
+
+    if (target.kind === 'existing') {
+      const targetPersonId = target.person.id;
+      const prevTarget =
+        overviewRef.current?.people.find((p) => p.id === targetPersonId) ?? target.person;
+
+      markPersonSaving(targetPersonId, true);
+      commitOverviewUpdate((prev) => {
+        const nextClusters = prev.clusters.filter((c) => !removedIdSet.has(c.id));
+        const nextPeople = sortPeopleList(
+          prev.people.map((p) =>
+            p.id === targetPersonId
+              ? {
+                  ...p,
+                  face_count: p.face_count + totalFaces,
+                  asset_count: p.asset_count + totalFaces,
+                }
+              : p,
+          ),
+        );
+        return {
+          ...prev,
+          people: nextPeople,
+          clusters: nextClusters,
+          stats: {
+            ...prev.stats,
+            unnamed_clusters: Math.max(0, prev.stats.unnamed_clusters - targets.length),
+            assigned_faces: prev.stats.assigned_faces + totalFaces,
+          },
+        };
+      });
+
+      const failedToRestore: FaceClusterOut[] = [];
+      let succeededCount = 0;
+      let latestPerson: PersonSummaryOut | null = null;
+      let lastBatchUuid: string | null = null;
+      let sawStaleError = false;
+      let lastErrorMessage: string | null = null;
+
+      try {
+        for (const cluster of targets) {
+          const sampleFaceIds = getClusterSampleFaceIds(cluster);
+          const payload: { person_id: number; sample_face_ids?: number[] } = {
+            person_id: targetPersonId,
+          };
+          if (sampleFaceIds.length > 0) {
+            payload.sample_face_ids = sampleFaceIds;
+          }
+          try {
+            const res = await apiClient.nameCluster(cluster.id, payload);
+            succeededCount += 1;
+            latestPerson = res.person;
+            if (res.batch_uuid) lastBatchUuid = res.batch_uuid;
+            const resolvedCid = res.resolved_cluster_id;
+            if (resolvedCid !== undefined && resolvedCid !== null && resolvedCid !== cluster.id) {
+              commitOverviewUpdate((prev) => ({
+                ...prev,
+                clusters: prev.clusters.filter((c) => c.id !== resolvedCid),
+              }));
+            }
+          } catch (err) {
+            const formatted = formatPeopleError(err, 'Failed to assign selected group', {
+              clusterAction: true,
+            });
+            lastErrorMessage = formatted.text;
+            if (formatted.isStaleCluster) {
+              sawStaleError = true;
+            } else {
+              failedToRestore.push(cluster);
+            }
+          } finally {
+            markClusterPending(cluster.id, false);
+          }
+        }
+
+        markPersonSaving(targetPersonId, false);
+
+        if (failedToRestore.length > 0) {
+          const failedFaces = failedToRestore.reduce((acc, c) => acc + c.face_count, 0);
+          commitOverviewUpdate((prev) => {
+            let nextClusters = prev.clusters;
+            for (const c of failedToRestore) {
+              nextClusters = upsertCluster(nextClusters, c);
+            }
+            const nextPeople = latestPerson
+              ? upsertPersonForFilter(prev.people, latestPerson, entityFilter)
+              : sortPeopleList(
+                  prev.people.map((p) => (p.id === targetPersonId ? prevTarget : p)),
+                );
+            return {
+              ...prev,
+              people: nextPeople,
+              clusters: nextClusters,
+              latest_undo_batch_uuid: lastBatchUuid ?? prev.latest_undo_batch_uuid,
+              stats: {
+                ...prev.stats,
+                unnamed_clusters: nextClusters.length,
+                assigned_faces: Math.max(0, prev.stats.assigned_faces - failedFaces),
+              },
+            };
+          });
+          showToast(
+            lastErrorMessage ??
+              `Assigned ${succeededCount} of ${targets.length} groups (${failedToRestore.length} failed)`,
+            'error',
+          );
+        } else {
+          commitOverviewUpdate((prev) => {
+            const nextPeople = latestPerson
+              ? upsertPersonForFilter(prev.people, latestPerson, entityFilter)
+              : prev.people;
+            return {
+              ...prev,
+              people: nextPeople,
+              latest_undo_batch_uuid: lastBatchUuid ?? prev.latest_undo_batch_uuid,
+              stats: {
+                ...prev.stats,
+                named_people: nextPeople.length,
+                unnamed_clusters: prev.clusters.length,
+              },
+            };
+          });
+          if (sawStaleError) {
+            showToast(
+              lastErrorMessage ??
+                'Some face groups changed while assigning. The list has been refreshed.',
+              'error',
+            );
+            void loadOverview({ silent: true });
+          } else {
+            const targetName = latestPerson?.name ?? target.person.name;
+            showToast(
+              `Assigned ${succeededCount} face ${succeededCount === 1 ? 'group' : 'groups'} to "${targetName}" (Ctrl+Z to undo last)`,
+            );
+          }
+        }
+      } finally {
+        markPersonSaving(targetPersonId, false);
+        setBusy(null);
+        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+        flushPendingSilentRefresh();
+      }
+      return;
+    }
+
+    // Create a new named person from the first selected group, then merge remaining groups into them
+    const trimmedName = target.name.trim();
+    if (!trimmedName) {
+      for (const c of targets) markClusterPending(c.id, false);
+      setBusy(null);
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      return;
+    }
+
+    const allSelectedArePets = targets.every((c) => c.entity_type === 'pet');
+    const effectiveType: EntityType = batchEntityExplicit
+      ? batchEntityType
+      : allSelectedArePets
+        ? 'pet'
+        : 'person';
+    const tempId = -(++optimisticIdSeqRef.current);
+    const firstCover = targets.flatMap((c) => c.sample_faces)[0] ?? null;
+    const optimisticPerson: PersonSummaryOut = {
+      id: tempId,
+      name: trimmedName,
+      entity_type: effectiveType,
+      face_count: totalFaces,
+      asset_count: totalFaces,
+      suggestion_count: 0,
+      cover_face_id: firstCover?.id ?? null,
+      cover_crop_url: firstCover?.crop_url ?? null,
+      is_favorite: false,
+      created_at: new Date().toISOString(),
+    };
+
+    markPersonSaving(tempId, true);
+    commitOverviewUpdate((prev) => {
+      const nextPeople = upsertPersonForFilter(prev.people, optimisticPerson, entityFilter);
+      const nextClusters = prev.clusters.filter((c) => !removedIdSet.has(c.id));
+      return {
+        ...prev,
+        people: nextPeople,
+        clusters: nextClusters,
+        stats: {
+          ...prev.stats,
+          named_people: nextPeople.length,
+          unnamed_clusters: Math.max(0, prev.stats.unnamed_clusters - targets.length),
+          assigned_faces: prev.stats.assigned_faces + totalFaces,
+        },
+      };
+    });
+
+    let createdPerson: PersonSummaryOut | null = null;
+    let latestPerson: PersonSummaryOut | null = null;
+    let lastBatchUuid: string | null = null;
+    let succeededCount = 0;
+    const failedToRestore: FaceClusterOut[] = [];
+    let sawStaleError = false;
+    let lastErrorMessage: string | null = null;
+
+    try {
+      const firstCluster = targets[0]!;
+      const firstSampleIds = getClusterSampleFaceIds(firstCluster);
+      const firstPayload: {
+        name: string;
+        entity_type?: EntityType;
+        sample_face_ids?: number[];
+      } =
+        effectiveType === 'pet' || batchEntityExplicit
+          ? { name: trimmedName, entity_type: effectiveType }
+          : { name: trimmedName };
+      if (firstSampleIds.length > 0) {
+        firstPayload.sample_face_ids = firstSampleIds;
+      }
+
+      try {
+        const firstRes = await apiClient.nameCluster(firstCluster.id, firstPayload);
+        createdPerson = firstRes.person;
+        latestPerson = firstRes.person;
+        lastBatchUuid = firstRes.batch_uuid;
+        succeededCount = 1;
+        markPersonSaving(tempId, false);
+        if (targets.length > 1) {
+          markPersonSaving(createdPerson.id, true);
+        }
+        commitOverviewUpdate((prev) => {
+          const withoutTemp = prev.people.filter((p) => p.id !== tempId);
+          const nextPeople = upsertPersonForFilter(
+            withoutTemp,
+            {
+              ...firstRes.person,
+              face_count:
+                targets.length > 1 ? Math.max(firstRes.person.face_count, totalFaces) : firstRes.person.face_count,
+              asset_count:
+                targets.length > 1 ? Math.max(firstRes.person.asset_count, totalFaces) : firstRes.person.asset_count,
+            },
+            entityFilter,
+          );
+          return {
+            ...prev,
+            people: nextPeople,
+            latest_undo_batch_uuid: firstRes.batch_uuid,
+            stats: {
+              ...prev.stats,
+              named_people: nextPeople.length,
+            },
+          };
+        });
+      } catch (err) {
+        markPersonSaving(tempId, false);
+        const formatted = formatPeopleError(err, `Failed to name "${trimmedName}"`, {
+          clusterAction: true,
+        });
+        lastErrorMessage = formatted.text;
+        if (formatted.isStaleCluster) {
+          sawStaleError = true;
+        } else {
+          failedToRestore.push(...targets);
+          setBatchAssignDraft(prevDraft || trimmedName);
+        }
+      } finally {
+        markClusterPending(firstCluster.id, false);
+      }
+
+      if (createdPerson) {
+        for (const cluster of targets.slice(1)) {
+          const sampleFaceIds = getClusterSampleFaceIds(cluster);
+          const payload: { person_id: number; sample_face_ids?: number[] } = {
+            person_id: createdPerson.id,
+          };
+          if (sampleFaceIds.length > 0) {
+            payload.sample_face_ids = sampleFaceIds;
+          }
+          try {
+            const res = await apiClient.nameCluster(cluster.id, payload);
+            succeededCount += 1;
+            latestPerson = res.person;
+            if (res.batch_uuid) lastBatchUuid = res.batch_uuid;
+          } catch (err) {
+            const formatted = formatPeopleError(err, 'Failed to merge selected group', {
+              clusterAction: true,
+            });
+            lastErrorMessage = formatted.text;
+            if (formatted.isStaleCluster) {
+              sawStaleError = true;
+            } else {
+              failedToRestore.push(cluster);
+            }
+          } finally {
+            markClusterPending(cluster.id, false);
+          }
+        }
+        markPersonSaving(createdPerson.id, false);
+      } else {
+        for (const cluster of targets.slice(1)) {
+          markClusterPending(cluster.id, false);
+        }
+      }
+
+      if (!createdPerson) {
+        commitOverviewUpdate((prev) => {
+          const nextPeople = prev.people.filter((p) => p.id !== tempId);
+          let nextClusters = prev.clusters;
+          for (const c of failedToRestore) {
+            nextClusters = upsertCluster(nextClusters, c);
+          }
+          return {
+            ...prev,
+            people: nextPeople,
+            clusters: nextClusters,
+            stats: {
+              ...prev.stats,
+              named_people: nextPeople.length,
+              unnamed_clusters: nextClusters.length,
+              assigned_faces: Math.max(0, prev.stats.assigned_faces - totalFaces),
+            },
+          };
+        });
+        showToast(lastErrorMessage ?? `Failed to create "${trimmedName}"`, 'error');
+        if (sawStaleError) {
+          void loadOverview({ silent: true });
+        }
+      } else if (failedToRestore.length > 0) {
+        const failedFaces = failedToRestore.reduce((acc, c) => acc + c.face_count, 0);
+        commitOverviewUpdate((prev) => {
+          let nextClusters = prev.clusters;
+          for (const c of failedToRestore) {
+            nextClusters = upsertCluster(nextClusters, c);
+          }
+          const nextPeople = latestPerson
+            ? upsertPersonForFilter(prev.people, latestPerson, entityFilter)
+            : prev.people;
+          return {
+            ...prev,
+            people: nextPeople,
+            clusters: nextClusters,
+            latest_undo_batch_uuid: lastBatchUuid ?? prev.latest_undo_batch_uuid,
+            stats: {
+              ...prev.stats,
+              unnamed_clusters: nextClusters.length,
+              assigned_faces: Math.max(0, prev.stats.assigned_faces - failedFaces),
+            },
+          };
+        });
+        showToast(
+          lastErrorMessage ??
+            `Merged ${succeededCount} of ${targets.length} groups into "${createdPerson.name}" (${failedToRestore.length} failed)`,
+          'error',
+        );
+      } else {
+        commitOverviewUpdate((prev) => {
+          const nextPeople = latestPerson
+            ? upsertPersonForFilter(prev.people, latestPerson, entityFilter)
+            : prev.people;
+          return {
+            ...prev,
+            people: nextPeople,
+            latest_undo_batch_uuid: lastBatchUuid ?? prev.latest_undo_batch_uuid,
+            stats: {
+              ...prev.stats,
+              named_people: nextPeople.length,
+              unnamed_clusters: prev.clusters.length,
+            },
+          };
+        });
+        if (sawStaleError) {
+          showToast(
+            lastErrorMessage ??
+              'Some face groups changed while merging. The list has been refreshed.',
+            'error',
+          );
+          void loadOverview({ silent: true });
+        } else {
+          showToast(
+            `Merged ${succeededCount} face ${succeededCount === 1 ? 'group' : 'groups'} into "${(latestPerson ?? createdPerson).name}" (Ctrl+Z to undo last)`,
+          );
+        }
+      }
+    } finally {
+      markPersonSaving(tempId, false);
+      if (createdPerson) markPersonSaving(createdPerson.id, false);
       setBusy(null);
       inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
       flushPendingSilentRefresh();
@@ -4732,99 +5212,61 @@ export function PeopleView({
                             ))}
                           </div>
 
-                          {/* Inline Name New or Assign Existing right from Hidden Groups */}
+                          {/* Unified Smart Combobox: Name New or Assign Existing right from Hidden Groups */}
                           <div className="flex flex-wrap items-center gap-2 text-xs">
-                            <form
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                void handleNameCluster(cluster, { fromHidden: true });
-                              }}
-                              className="flex items-center gap-1.5 flex-1 min-w-[220px]"
-                            >
-                              <select
-                                aria-label={`Type for hidden cluster ${cluster.id}`}
-                                value={clusterEntityDrafts[cluster.id] ?? cluster.entity_type ?? 'person'}
-                                onChange={(e) =>
-                                  setClusterEntityDrafts((prev) => ({
-                                    ...prev,
-                                    [cluster.id]: e.target.value as EntityType,
-                                  }))
-                                }
-                                className="h-7 px-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[11px]"
-                              >
-                                <option value="person">Person</option>
-                                <option value="pet">Pet</option>
-                              </select>
-                              <input
-                                type="text"
-                                value={clusterNameDrafts[cluster.id] ?? ''}
-                                onChange={(e) =>
-                                  setClusterNameDrafts((prev) => ({
-                                    ...prev,
-                                    [cluster.id]: e.target.value,
-                                  }))
-                                }
-                                placeholder={
-                                  (clusterEntityDrafts[cluster.id] ?? cluster.entity_type) === 'pet'
-                                    ? 'Name as pet…'
-                                    : 'Name as new person…'
-                                }
-                                aria-label={`Name hidden cluster ${cluster.id}`}
-                                className="flex-1 h-7 px-2 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
-                              />
-                              <button
-                                type="submit"
-                                disabled={
-                                  !(clusterNameDrafts[cluster.id] ?? '').trim() ||
-                                  busy !== null ||
-                                  pendingClusterIds.includes(cluster.id)
-                                }
-                                className="inline-flex items-center gap-1 h-7 px-2.5 font-medium bg-[var(--mm-accent)] text-[#11121a] disabled:opacity-40 mm-radius"
-                              >
-                                <UserPlus className="w-3 h-3" />
-                                <span>Name</span>
-                              </button>
-                            </form>
-
-                            {people.some((p) => p.id > 0) && (
-                              <div className="flex items-center gap-1.5">
-                                <SearchablePersonPicker
-                                  people={people}
-                                  value={clusterAssignDrafts[cluster.id] ?? ''}
-                                  ariaLabel={`Assign hidden cluster ${cluster.id} to existing person`}
-                                  disabled={busy !== null || pendingClusterIds.includes(cluster.id)}
-                                  onChange={(nextVal) =>
-                                    setClusterAssignDrafts((prev) => ({
+                            <SmartPersonCombobox
+                              people={people}
+                              value={clusterNameDrafts[cluster.id] ?? ''}
+                              ariaLabel={`Name hidden cluster ${cluster.id}`}
+                              testId={`hidden-cluster-combobox-${cluster.id}`}
+                              entityType={
+                                clusterEntityDrafts[cluster.id] ?? cluster.entity_type ?? 'person'
+                              }
+                              placeholder={
+                                (clusterEntityDrafts[cluster.id] ?? cluster.entity_type) === 'pet'
+                                  ? 'Name new or assign existing pet…'
+                                  : 'Name new or assign existing person…'
+                              }
+                              disabled={busy !== null || pendingClusterIds.includes(cluster.id)}
+                              inputClassName="bg-[var(--mm-bg-elevated)]"
+                              leadingControl={
+                                <select
+                                  aria-label={`Type for hidden cluster ${cluster.id}`}
+                                  value={
+                                    clusterEntityDrafts[cluster.id] ?? cluster.entity_type ?? 'person'
+                                  }
+                                  onChange={(e) =>
+                                    setClusterEntityDrafts((prev) => ({
                                       ...prev,
-                                      [cluster.id]: nextVal,
+                                      [cluster.id]: e.target.value as EntityType,
                                     }))
                                   }
-                                  onSubmitSelected={(targetPersonId) =>
-                                    void handleAssignClusterToExisting(cluster, {
-                                      fromHidden: true,
-                                      targetPersonId,
-                                    })
-                                  }
-                                />
-                                <button
-                                  type="button"
-                                  disabled={
-                                    !clusterAssignDrafts[cluster.id] ||
-                                    busy !== null ||
-                                    pendingClusterIds.includes(cluster.id)
-                                  }
-                                  onClick={() =>
-                                    void handleAssignClusterToExisting(cluster, {
-                                      fromHidden: true,
-                                    })
-                                  }
-                                  className="inline-flex items-center gap-1 h-7 px-2 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] disabled:opacity-40 mm-radius"
+                                  className="h-7 px-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[11px] shrink-0"
                                 >
-                                  <UserCheck className="w-3 h-3" />
-                                  <span>Assign</span>
-                                </button>
-                              </div>
-                            )}
+                                  <option value="person">Person</option>
+                                  <option value="pet">Pet</option>
+                                </select>
+                              }
+                              onChange={(nextText) =>
+                                setClusterNameDrafts((prev) => ({
+                                  ...prev,
+                                  [cluster.id]: nextText,
+                                }))
+                              }
+                              onSelectExisting={(person) =>
+                                void handleAssignClusterToExisting(cluster, {
+                                  fromHidden: true,
+                                  targetPersonId: person.id,
+                                  fromCombobox: true,
+                                })
+                              }
+                              onCreateNew={(name) =>
+                                void handleNameCluster(cluster, {
+                                  fromHidden: true,
+                                  nameOverride: name,
+                                })
+                              }
+                            />
                           </div>
                         </div>
                       ))}
@@ -5075,53 +5517,109 @@ export function PeopleView({
                   )}
                 </div>
 
-                {validSelectedClusterIds.length > 0 && (
-                  <div
-                    data-testid="batch-clusters-bar"
-                    className="flex flex-wrap items-center gap-2 px-2.5 py-1 border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/12 mm-radius text-xs"
-                  >
-                    <span className="font-medium font-mono-tabular">
-                      {validSelectedClusterIds.length} selected
-                    </span>
-                    {validSelectedClusterIds.length < visibleClusters.length && (
-                      <button
-                        type="button"
-                        data-testid="select-visible-clusters-btn"
-                        disabled={busy !== null}
-                        onClick={() => {
-                          setSelectedClusterIds(visibleClusters.map((c) => c.id));
-                          lastSelectedClusterIdRef.current =
-                            visibleClusters[visibleClusters.length - 1]?.id ?? null;
-                        }}
-                        className="px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+                {validSelectedClusterIds.length > 0 && (() => {
+                  const selectedIdSet = new Set(validSelectedClusterIds);
+                  const selectedTotalFaces = clusters
+                    .filter((c) => selectedIdSet.has(c.id))
+                    .reduce((acc, c) => acc + c.face_count, 0);
+                  return (
+                    <div
+                      data-testid="batch-clusters-bar"
+                      className="w-full flex flex-wrap items-center justify-between gap-2.5 px-3 py-2 border border-[var(--mm-accent)]/55 bg-[var(--mm-accent)]/12 mm-radius text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold font-mono-tabular text-[var(--mm-accent)]">
+                          {validSelectedClusterIds.length} selected
+                        </span>
+                        <span className="text-[11px] font-mono-tabular text-[var(--mm-fg-muted)]">
+                          ({selectedTotalFaces.toLocaleString()} faces)
+                        </span>
+                        {validSelectedClusterIds.length < visibleClusters.length && (
+                          <button
+                            type="button"
+                            data-testid="select-visible-clusters-btn"
+                            disabled={busy !== null}
+                            onClick={() => {
+                              setSelectedClusterIds(visibleClusters.map((c) => c.id));
+                              lastSelectedClusterIdRef.current =
+                                visibleClusters[visibleClusters.length - 1]?.id ?? null;
+                            }}
+                            className="px-2 py-0.5 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+                          >
+                            {visibleClusters.length === clusters.length
+                              ? `Select All (${visibleClusters.length})`
+                              : `Select Visible (${visibleClusters.length})`}
+                          </button>
+                        )}
+                      </div>
+
+                      <div
+                        data-testid="batch-merge-assign-controls"
+                        className="flex flex-wrap items-center gap-2 flex-1 min-w-[280px] max-w-xl"
                       >
-                        Select Visible ({visibleClusters.length})
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      data-testid="hide-selected-clusters-btn"
-                      disabled={busy !== null}
-                      onClick={() => void handleBatchIgnoreClusters()}
-                      className="inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-medium border border-[var(--mm-danger)]/60 bg-[var(--mm-danger)]/15 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/25 mm-radius disabled:opacity-50"
-                    >
-                      <EyeOff className="w-3 h-3" />
-                      <span>Hide Selected Groups ({validSelectedClusterIds.length})</span>
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="clear-cluster-selection-btn"
-                      disabled={busy !== null}
-                      onClick={() => {
-                        setSelectedClusterIds([]);
-                        lastSelectedClusterIdRef.current = null;
-                      }}
-                      className="px-1.5 py-0.5 text-[11px] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
-                    >
-                      Clear
-                    </button>
-                  </div>
-                )}
+                        <SmartPersonCombobox
+                          people={people}
+                          value={batchAssignDraft}
+                          ariaLabel="Merge or assign selected groups to person"
+                          testId="batch-clusters-combobox"
+                          submitTestId="batch-merge-assign-submit-btn"
+                          submitLabel="Merge / Assign Selected Groups"
+                          entityType={batchEntityType}
+                          placeholder="Assign to existing or type new name…"
+                          disabled={busy !== null}
+                          leadingControl={
+                            <select
+                              aria-label="Type for selected groups"
+                              data-testid="batch-clusters-entity-type"
+                              value={batchEntityType}
+                              onChange={(e) => {
+                                setBatchEntityType(e.target.value as EntityType);
+                                setBatchEntityExplicit(true);
+                              }}
+                              className="h-7 px-1.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[11px] shrink-0"
+                            >
+                              <option value="person">Person</option>
+                              <option value="pet">Pet</option>
+                            </select>
+                          }
+                          onChange={setBatchAssignDraft}
+                          onSelectExisting={(person) =>
+                            void handleBatchAssignOrMergeClusters({ kind: 'existing', person })
+                          }
+                          onCreateNew={(name) =>
+                            void handleBatchAssignOrMergeClusters({ kind: 'create', name })
+                          }
+                        />
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          data-testid="hide-selected-clusters-btn"
+                          disabled={busy !== null}
+                          onClick={() => void handleBatchIgnoreClusters()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-danger)]/60 bg-[var(--mm-danger)]/15 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/25 mm-radius disabled:opacity-50"
+                        >
+                          <EyeOff className="w-3 h-3" />
+                          <span>Hide Selected Groups ({validSelectedClusterIds.length})</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="clear-cluster-selection-btn"
+                          disabled={busy !== null}
+                          onClick={() => {
+                            setSelectedClusterIds([]);
+                            setBatchAssignDraft('');
+                            lastSelectedClusterIdRef.current = null;
+                          }}
+                          className="px-2 py-1 text-[11px] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {clusters.length === 0 ? (
@@ -5148,8 +5646,8 @@ export function PeopleView({
                             <input
                               type="checkbox"
                               data-testid={`select-cluster-checkbox-${cluster.id}`}
-                              aria-label={`Select group ${cluster.id} for batch hide`}
-                              title="Select group for batch hide (Shift+click for range)"
+                              aria-label={`Select group ${cluster.id} for batch actions`}
+                              title="Select group for batch merge, assign, or hide (Shift+click for range)"
                               checked={isClusterSelected}
                               disabled={busy !== null || pendingClusterIds.includes(cluster.id)}
                               onClick={(e) => {
@@ -5220,93 +5718,57 @@ export function PeopleView({
                           ))}
                         </div>
 
-                        {/* Name New or Assign Existing */}
+                        {/* Unified Smart Combobox: Name New or Assign Existing */}
                         <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <form
-                            onSubmit={(e) => {
-                              e.preventDefault();
-                              void handleNameCluster(cluster);
-                            }}
-                            className="flex items-center gap-1.5 flex-1 min-w-[220px]"
-                          >
-                            <select
-                              aria-label={`Type for cluster ${cluster.id}`}
-                              data-testid={`cluster-entity-type-${cluster.id}`}
-                              value={clusterEntityDrafts[cluster.id] ?? cluster.entity_type ?? 'person'}
-                              onChange={(e) =>
-                                setClusterEntityDrafts((prev) => ({
-                                  ...prev,
-                                  [cluster.id]: e.target.value as EntityType,
-                                }))
-                              }
-                              className="h-7 px-1.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[11px]"
-                            >
-                              <option value="person">Person</option>
-                              <option value="pet">Pet</option>
-                            </select>
-                            <input
-                              type="text"
-                              value={clusterNameDrafts[cluster.id] ?? ''}
-                              onChange={(e) =>
-                                setClusterNameDrafts((prev) => ({
-                                  ...prev,
-                                  [cluster.id]: e.target.value,
-                                }))
-                              }
-                              placeholder={
-                                (clusterEntityDrafts[cluster.id] ?? cluster.entity_type) === 'pet'
-                                  ? 'Name as pet…'
-                                  : 'Name as new person…'
-                              }
-                              aria-label={`Name cluster ${cluster.id}`}
-                              className="flex-1 h-7 px-2 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
-                            />
-                            <button
-                              type="submit"
-                              disabled={
-                                !(clusterNameDrafts[cluster.id] ?? '').trim() ||
-                                busy !== null ||
-                                pendingClusterIds.includes(cluster.id)
-                              }
-                              className="inline-flex items-center gap-1 h-7 px-2.5 font-medium bg-[var(--mm-accent)] text-[#11121a] disabled:opacity-40 mm-radius"
-                            >
-                              <UserPlus className="w-3 h-3" />
-                              <span>Name</span>
-                            </button>
-                          </form>
-
-                          {people.some((p) => p.id > 0) && (
-                            <div className="flex items-center gap-1.5">
-                              <SearchablePersonPicker
-                                people={people}
-                                value={clusterAssignDrafts[cluster.id] ?? ''}
-                                ariaLabel={`Assign cluster ${cluster.id} to existing person`}
-                                disabled={busy !== null || pendingClusterIds.includes(cluster.id)}
-                                onChange={(nextVal) =>
-                                  setClusterAssignDrafts((prev) => ({
+                          <SmartPersonCombobox
+                            people={people}
+                            value={clusterNameDrafts[cluster.id] ?? ''}
+                            ariaLabel={`Name cluster ${cluster.id}`}
+                            testId={`cluster-combobox-${cluster.id}`}
+                            entityType={
+                              clusterEntityDrafts[cluster.id] ?? cluster.entity_type ?? 'person'
+                            }
+                            placeholder={
+                              (clusterEntityDrafts[cluster.id] ?? cluster.entity_type) === 'pet'
+                                ? 'Name new or assign existing pet…'
+                                : 'Name new or assign existing person…'
+                            }
+                            disabled={busy !== null || pendingClusterIds.includes(cluster.id)}
+                            leadingControl={
+                              <select
+                                aria-label={`Type for cluster ${cluster.id}`}
+                                data-testid={`cluster-entity-type-${cluster.id}`}
+                                value={
+                                  clusterEntityDrafts[cluster.id] ?? cluster.entity_type ?? 'person'
+                                }
+                                onChange={(e) =>
+                                  setClusterEntityDrafts((prev) => ({
                                     ...prev,
-                                    [cluster.id]: nextVal,
+                                    [cluster.id]: e.target.value as EntityType,
                                   }))
                                 }
-                                onSubmitSelected={(targetPersonId) =>
-                                  void handleAssignClusterToExisting(cluster, { targetPersonId })
-                                }
-                              />
-                              <button
-                                type="button"
-                                disabled={
-                                  !clusterAssignDrafts[cluster.id] ||
-                                  busy !== null ||
-                                  pendingClusterIds.includes(cluster.id)
-                                }
-                                onClick={() => void handleAssignClusterToExisting(cluster)}
-                                className="inline-flex items-center gap-1 h-7 px-2 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] disabled:opacity-40 mm-radius"
+                                className="h-7 px-1.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[11px] shrink-0"
                               >
-                                <UserCheck className="w-3 h-3" />
-                                <span>Assign</span>
-                              </button>
-                            </div>
-                          )}
+                                <option value="person">Person</option>
+                                <option value="pet">Pet</option>
+                              </select>
+                            }
+                            onChange={(nextText) =>
+                              setClusterNameDrafts((prev) => ({
+                                ...prev,
+                                [cluster.id]: nextText,
+                              }))
+                            }
+                            onSelectExisting={(person) =>
+                              void handleAssignClusterToExisting(cluster, {
+                                targetPersonId: person.id,
+                                fromCombobox: true,
+                              })
+                            }
+                            onCreateNew={(name) =>
+                              void handleNameCluster(cluster, { nameOverride: name })
+                            }
+                          />
                         </div>
                       </div>
                       );
