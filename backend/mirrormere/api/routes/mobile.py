@@ -114,7 +114,7 @@ def _find_duplicate_by_sha256(db: Database, sha256_lower: str) -> tuple[int, str
     return int(dup["id"]), str(dup["rel_path"])
 
 
-def _enqueue_upload_scan(db: Database, lib_id: int, trigger_source: str = "mobile_upload") -> None:
+def _enqueue_upload_scan(db: Database, lib_id: int, trigger_source: str = "watcher_reconcile") -> None:
     with db.write_tx() as conn:
         jobs_q.enqueue_job(
             conn,
@@ -386,7 +386,7 @@ async def mobile_upload_endpoint(
         raise HTTPException(status_code=500, detail=f"Upload failed: {exc}") from exc
 
     # Enqueue immediate scan of the Inbox library off the asyncio loop
-    await asyncio.to_thread(_enqueue_upload_scan, db, lib_id, "mobile_upload")
+    await asyncio.to_thread(_enqueue_upload_scan, db, lib_id, "watcher_reconcile")
 
     rel_path = f"{rel_prefix}{dest.name}"
     return {
@@ -645,7 +645,7 @@ async def mobile_chunked_upload_complete_endpoint(
             meta_path.unlink(missing_ok=True)
 
             lib_id = int(meta["library_id"])
-            _enqueue_upload_scan(db, lib_id, "mobile_chunked_upload")
+            _enqueue_upload_scan(db, lib_id, "watcher_reconcile")
             rel_prefix = str(meta.get("rel_prefix") or "")
             return {
                 "status": "uploaded",

@@ -1335,6 +1335,23 @@ def _reattach_moved_asset(
     sync_asset_search_doc(conn, asset_id)
 
 
+_VALID_SCAN_TRIGGER_SOURCES = frozenset({"startup", "manual", "watcher_reconcile", "periodic"})
+
+
+def _normalize_scan_trigger_source(trigger_source: str | None) -> str:
+    """Coerce trigger_source into the scan_runs CHECK constraint set so queued/legacy jobs never fail."""
+    raw = (trigger_source or "").strip().lower()
+    if raw in _VALID_SCAN_TRIGGER_SOURCES:
+        return raw
+    if raw.startswith("periodic"):
+        return "periodic"
+    if "watch" in raw or "upload" in raw or "reconcile" in raw:
+        return "watcher_reconcile"
+    if raw.startswith("start"):
+        return "startup"
+    return "manual"
+
+
 def reconcile_library(
     db: Database,
     library_id: int,
@@ -1345,6 +1362,7 @@ def reconcile_library(
 ) -> ScanSummary:
     """Reconcile a read-only photo library with chunked 500-row commits, 2-pass moves & scan_progress events."""
     chunk_size = max(1, int(commit_chunk_size))
+    safe_trigger_source = _normalize_scan_trigger_source(trigger_source)
     with db.write_tx() as wconn:
         lib_row = wconn.execute(
             """
@@ -1364,7 +1382,7 @@ def reconcile_library(
             VALUES (?, ?, 'running')
             RETURNING id
             """,
-            (library_id, trigger_source),
+            (library_id, safe_trigger_source),
         )
         scan_run_id = int(run_cur.fetchone()["id"])
 

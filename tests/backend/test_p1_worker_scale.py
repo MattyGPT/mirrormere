@@ -799,9 +799,35 @@ def test_chunked_nas_scanner_motion_photos_o1_pairing_and_network_watcher(
                     (f"scan_dir:{nas_lib.id}",),
                 ).fetchone()
                 assert job is not None
-                assert json.loads(job["payload_json"])["trigger_source"] == "periodic_poll"
+                assert json.loads(job["payload_json"])["trigger_source"] == "periodic"
         finally:
             sup._watcher.stop()
+    finally:
+        db.close()
+
+
+def test_reconcile_library_normalizes_trigger_sources(tmp_path: Path) -> None:
+    """Verify canonical and legacy scan trigger_source values never violate scan_runs CHECK constraint."""
+    db, _cfg = _make_env(tmp_path)
+    try:
+        lib_dir = tmp_path / "photos"
+        lib_dir.mkdir()
+        with db.write_tx() as wconn:
+            lib = libs_q.create_library(wconn, LibraryCreate(name="Photos", root_path=str(lib_dir)))
+        for raw_trigger in ("periodic", "periodic_poll", "mobile_upload", "mobile_chunked_upload"):
+            summary = scanner_h.reconcile_library(db, lib.id, trigger_source=raw_trigger)
+            assert summary.library_id == lib.id
+        with db.read_conn() as rconn:
+            rows = rconn.execute(
+                "SELECT trigger_source FROM scan_runs WHERE library_id = ? ORDER BY id ASC",
+                (lib.id,),
+            ).fetchall()
+        assert [str(r["trigger_source"]) for r in rows] == [
+            "periodic",
+            "periodic",
+            "watcher_reconcile",
+            "watcher_reconcile",
+        ]
     finally:
         db.close()
 

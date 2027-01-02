@@ -906,7 +906,7 @@ class WorkerSupervisor:
                     job_type="scan_dir",
                     dedupe_key=f"scan_dir:{lid}",
                     priority=60,
-                    payload={"library_id": lid, "trigger_source": "periodic_poll"},
+                    payload={"library_id": lid, "trigger_source": "periodic"},
                 )
                 if created:
                     enqueued.append(lid)
