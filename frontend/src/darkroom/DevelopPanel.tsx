@@ -2041,7 +2041,7 @@ export function DevelopPanel({
 
         <div className="flex flex-wrap gap-1">
           {CROP_ASPECT_OPTIONS.map((preset) => {
-            const active = (recipeDraft.aspect_ratio ?? 'free') === preset.id;
+            const active = (recipeDraft.aspect_ratio ?? 'original') === preset.id;
             return (
               <button
                 key={preset.id}
@@ -2053,8 +2053,8 @@ export function DevelopPanel({
                   onUpdateRecipe(
                     (r) => ({
                       ...r,
-                      ...box,
-                      aspect_ratio: preset.id === 'free' ? null : preset.id,
+                      ...(preset.id === 'free' ? {} : box),
+                      aspect_ratio: preset.id === 'original' ? null : preset.id,
                     }),
                     `Crop ${preset.label}`,
                   );
@@ -2070,6 +2070,9 @@ export function DevelopPanel({
             );
           })}
         </div>
+        <p className="text-[10px] text-[var(--mm-fg-muted)]">
+          Hold <kbd className="px-1 py-0.5 border border-[var(--mm-border)] rounded bg-[var(--mm-bg)] font-mono-tabular">Ctrl</kbd> or <kbd className="px-1 py-0.5 border border-[var(--mm-border)] rounded bg-[var(--mm-bg)] font-mono-tabular">Alt</kbd> while dragging any crop handle to lock Original ratio.
+        </p>
 
         <label className="block space-y-1">
           <div className="flex justify-between text-[11px]">

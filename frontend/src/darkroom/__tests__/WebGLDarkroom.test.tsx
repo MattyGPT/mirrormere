@@ -9,6 +9,7 @@ import {
   type ParametricRecipe,
 } from '../../api/types';
 import { LoupeView } from '../../views/LoupeView';
+import { CropStraightenOverlay } from '../CropStraightenOverlay';
 import {
   computeRgbHistogram256,
   computeVectorscopePoints,
@@ -1208,5 +1209,105 @@ describe('V5 Develop Accordions, History Stack, Auto-Commit & Viewport Features'
     expect(screen.getByTestId('loupe-pick-btn')).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByTestId('loupe-reject-btn')).toHaveAttribute('aria-pressed', 'false');
     expect(screen.getByTestId('loupe-flag-badge')).toHaveTextContent(/Picked/i);
+  });
+
+  it('defaults interactive crop aspect ratio to Original and constrains edge handle drags to Original when holding Ctrl or Alt in Free mode', () => {
+    const onChangeRecipe = vi.fn();
+    const { rerender } = render(
+      <CropStraightenOverlay
+        assetId={950}
+        imageAspectRatio={1.5}
+        recipe={{ ...DEFAULT_PARAMETRIC_RECIPE }}
+        interactive={true}
+        onChangeRecipe={onChangeRecipe}
+      />,
+    );
+
+    // 1. Default crop aspect ratio is Original (not Free)
+    const select = screen.getByTestId('crop-hud-aspect-select') as HTMLSelectElement;
+    expect(select.value).toBe('original');
+
+    // Mock bounding rect on the overlay parent container
+    const boxEl = screen.getByTestId('loupe-crop-overlay');
+    const containerEl = boxEl.parentElement!;
+    vi.spyOn(containerEl, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      width: 600,
+      height: 400,
+      right: 600,
+      bottom: 400,
+      toJSON: () => ({}),
+    });
+
+    // 2. In default Original mode, dragging east edge handle inward shrinks height proportionally (crop_w === crop_h)
+    const eastHandle = screen.getByTestId('crop-handle-e');
+    fireEvent.pointerDown(eastHandle, { pointerId: 1, clientX: 600, clientY: 200 });
+    fireEvent.pointerMove(containerEl, { pointerId: 1, clientX: 480, clientY: 200 });
+    fireEvent.pointerUp(containerEl, { pointerId: 1 });
+    expect(onChangeRecipe).toHaveBeenLastCalledWith(
+      expect.objectContaining({ crop_w: 0.8, crop_h: 0.8, crop_y: 0.1 }),
+    );
+
+    // 3. Switch to Free mode: dragging east edge handle WITHOUT Ctrl/Alt changes ONLY width
+    onChangeRecipe.mockClear();
+    rerender(
+      <CropStraightenOverlay
+        assetId={950}
+        imageAspectRatio={1.5}
+        recipe={{ ...DEFAULT_PARAMETRIC_RECIPE, aspect_ratio: 'free' }}
+        interactive={true}
+        onChangeRecipe={onChangeRecipe}
+      />,
+    );
+    expect((screen.getByTestId('crop-hud-aspect-select') as HTMLSelectElement).value).toBe('free');
+
+    fireEvent.pointerDown(screen.getByTestId('crop-handle-e'), { pointerId: 2, clientX: 600, clientY: 200 });
+    fireEvent.pointerMove(containerEl, { pointerId: 2, clientX: 480, clientY: 200 });
+    fireEvent.pointerUp(containerEl, { pointerId: 2 });
+    expect(onChangeRecipe).toHaveBeenLastCalledWith(
+      expect.objectContaining({ crop_w: 0.8, crop_h: 1, crop_y: 0 }),
+    );
+
+    // 4. In Free mode, holding Ctrl (or Alt) while dragging east edge handle locks to Original ratio & shows badge!
+    onChangeRecipe.mockClear();
+    fireEvent.pointerDown(screen.getByTestId('crop-handle-e'), {
+      pointerId: 3,
+      clientX: 600,
+      clientY: 200,
+      ctrlKey: true,
+    });
+    fireEvent.pointerMove(containerEl, {
+      pointerId: 3,
+      clientX: 480,
+      clientY: 200,
+      ctrlKey: true,
+    });
+    expect(screen.getByTestId('crop-original-lock-badge')).toBeInTheDocument();
+    expect(onChangeRecipe).toHaveBeenLastCalledWith(
+      expect.objectContaining({ crop_w: 0.8, crop_h: 0.8, crop_y: 0.1 }),
+    );
+    fireEvent.pointerUp(containerEl, { pointerId: 3 });
+
+    // Also verify Alt key works identically
+    onChangeRecipe.mockClear();
+    fireEvent.pointerDown(screen.getByTestId('crop-handle-w'), {
+      pointerId: 4,
+      clientX: 0,
+      clientY: 200,
+      altKey: true,
+    });
+    fireEvent.pointerMove(containerEl, {
+      pointerId: 4,
+      clientX: 120,
+      clientY: 200,
+      altKey: true,
+    });
+    expect(onChangeRecipe).toHaveBeenLastCalledWith(
+      expect.objectContaining({ crop_x: 0.2, crop_w: 0.8, crop_h: 0.8, crop_y: 0.1 }),
+    );
+    fireEvent.pointerUp(containerEl, { pointerId: 4 });
   });
 });

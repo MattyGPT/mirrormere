@@ -10,8 +10,8 @@ export interface CropAspectOption {
 }
 
 export const CROP_ASPECT_OPTIONS: ReadonlyArray<CropAspectOption> = [
-  { id: 'free', label: 'Free', ratio: null },
   { id: 'original', label: 'Original', ratio: -1 },
+  { id: 'free', label: 'Free', ratio: null },
   { id: '1:1', label: '1:1', ratio: 1 },
   { id: '4:3', label: '4:3', ratio: 4 / 3 },
   { id: '3:2', label: '3:2', ratio: 3 / 2 },
@@ -41,11 +41,13 @@ export function resolveAspectRatioValue(
   aspectKey: string | null | undefined,
   imageAspectRatio: number,
 ): number | null {
-  if (!aspectKey || aspectKey === 'free') return null;
-  if (aspectKey === 'original') return imageAspectRatio > 0 ? imageAspectRatio : 1.5;
+  if (aspectKey === 'free') return null;
+  if (!aspectKey || aspectKey === 'original') {
+    return imageAspectRatio > 0 ? imageAspectRatio : 1.5;
+  }
   const found = CROP_ASPECT_OPTIONS.find((o) => o.id === aspectKey || o.label === aspectKey);
   if (!found || found.ratio === null) return null;
-  return found.ratio < 0 ? imageAspectRatio : found.ratio;
+  return found.ratio < 0 ? (imageAspectRatio > 0 ? imageAspectRatio : 1.5) : found.ratio;
 }
 
 export function computeCropBoxForAspect(
@@ -92,8 +94,10 @@ export function CropStraightenOverlay({
 
   const [autoHorizonBusy, setAutoHorizonBusy] = useState(false);
   const [horizonNote, setHorizonNote] = useState<string | null>(null);
+  const [modifierLockActive, setModifierLockActive] = useState(false);
 
-  const lockedRatio = resolveAspectRatioValue(recipe.aspect_ratio, imageAspectRatio);
+  const activeAspectKey = recipe.aspect_ratio ?? 'original';
+  const lockedRatio = resolveAspectRatioValue(activeAspectKey, imageAspectRatio);
   const imgRatio = imageAspectRatio > 0 ? imageAspectRatio : 1.5;
 
   const isCropped =
@@ -124,6 +128,7 @@ export function CropStraightenOverlay({
       initW: recipe.crop_w,
       initH: recipe.crop_h,
     };
+    setModifierLockActive(handle !== 'move' && (e.ctrlKey || e.altKey || e.shiftKey));
   };
 
   const handlePointerMove = (e: React.PointerEvent) => {
@@ -147,6 +152,8 @@ export function CropStraightenOverlay({
     } else {
       const rightEdge = drag.initX + drag.initW;
       const bottomEdge = drag.initY + drag.initH;
+      const midX = drag.initX + drag.initW / 2;
+      const midY = drag.initY + drag.initH / 2;
 
       if (drag.handle.includes('w')) {
         x = clamp(drag.initX + dx, 0, rightEdge - MIN_CROP);
@@ -163,21 +170,47 @@ export function CropStraightenOverlay({
         h = clamp(drag.initH + dy, MIN_CROP, 1 - drag.initY);
       }
 
-      // Enforce aspect ratio lock if selected: (w * imgRatio) / h == lockedRatio
-      if (lockedRatio && lockedRatio > 0) {
-        const normRatio = lockedRatio / imgRatio;
+      // Holding Ctrl, Alt, or Shift while dragging any handle constrains to Original aspect ratio
+      const modifierConstrainOriginal = e.ctrlKey || e.altKey || e.shiftKey;
+      setModifierLockActive(modifierConstrainOriginal);
+      const effectiveLockedRatio = modifierConstrainOriginal ? imgRatio : lockedRatio;
+
+      // Enforce aspect ratio lock: (w * imgRatio) / h == effectiveLockedRatio
+      if (effectiveLockedRatio && effectiveLockedRatio > 0) {
+        const normRatio = effectiveLockedRatio / imgRatio;
         if (drag.handle === 'n' || drag.handle === 's') {
-          w = clamp(h * normRatio, MIN_CROP, 1 - x);
+          const maxH = drag.handle === 'n' ? bottomEdge : 1 - drag.initY;
+          const maxHByWidth = 1 / normRatio;
+          h = clamp(h, MIN_CROP, Math.min(maxH, maxHByWidth));
+          w = clamp(h * normRatio, MIN_CROP, 1);
           h = w / normRatio;
-        } else {
-          h = clamp(w / normRatio, MIN_CROP, 1 - y);
+          x = clamp(midX - w / 2, 0, 1 - w);
+          if (drag.handle === 'n') {
+            y = clamp(bottomEdge - h, 0, 1 - h);
+          }
+        } else if (drag.handle === 'e' || drag.handle === 'w') {
+          const maxW = drag.handle === 'w' ? rightEdge : 1 - drag.initX;
+          const maxWByHeight = normRatio;
+          w = clamp(w, MIN_CROP, Math.min(maxW, maxWByHeight));
+          h = clamp(w / normRatio, MIN_CROP, 1);
           w = h * normRatio;
-        }
-        if (drag.handle.includes('w')) {
-          x = clamp(rightEdge - w, 0, 1 - w);
-        }
-        if (drag.handle.includes('n')) {
-          y = clamp(bottomEdge - h, 0, 1 - h);
+          y = clamp(midY - h / 2, 0, 1 - h);
+          if (drag.handle === 'w') {
+            x = clamp(rightEdge - w, 0, 1 - w);
+          }
+        } else {
+          // Corner handle: keep the opposite corner firmly anchored inside [0, 1]
+          const maxW = drag.handle.includes('w') ? rightEdge : 1 - drag.initX;
+          const maxH = drag.handle.includes('n') ? bottomEdge : 1 - drag.initY;
+          w = clamp(w, MIN_CROP, Math.min(maxW, maxH * normRatio));
+          h = clamp(w / normRatio, MIN_CROP, maxH);
+          w = h * normRatio;
+          if (drag.handle.includes('w')) {
+            x = clamp(rightEdge - w, 0, 1 - w);
+          }
+          if (drag.handle.includes('n')) {
+            y = clamp(bottomEdge - h, 0, 1 - h);
+          }
         }
       }
     }
@@ -192,6 +225,7 @@ export function CropStraightenOverlay({
 
   const endDrag = () => {
     dragRef.current = null;
+    setModifierLockActive(false);
   };
 
   const handleAutoHorizon = async () => {
@@ -272,6 +306,7 @@ export function CropStraightenOverlay({
               type="button"
               data-testid={`crop-handle-${h.id}`}
               aria-label={`Resize crop ${h.id}`}
+              title="Drag to resize · Hold Ctrl or Alt to constrain to Original ratio"
               onPointerDown={(e) => startDrag(h.id, e)}
               className={`absolute w-3.5 h-3.5 rounded-xs bg-[var(--mm-accent)] border border-[#11121a] shadow ${h.cls} ${h.cursor}`}
             />
@@ -289,7 +324,7 @@ export function CropStraightenOverlay({
           <select
             aria-label="Crop aspect ratio"
             data-testid="crop-hud-aspect-select"
-            value={recipe.aspect_ratio ?? 'free'}
+            value={activeAspectKey}
             onChange={(e) => {
               const id = e.target.value;
               const target = resolveAspectRatioValue(id, imageAspectRatio);
@@ -297,8 +332,8 @@ export function CropStraightenOverlay({
               const optLabel = CROP_ASPECT_OPTIONS.find((o) => o.id === id)?.label ?? id;
               onChangeRecipe(
                 {
-                  aspect_ratio: id === 'free' ? null : id,
-                  ...box,
+                  aspect_ratio: id === 'original' ? null : id,
+                  ...(id === 'free' ? {} : box),
                 },
                 `Crop Aspect ${optLabel}`,
               );
@@ -311,6 +346,14 @@ export function CropStraightenOverlay({
               </option>
             ))}
           </select>
+          {modifierLockActive && activeAspectKey !== 'original' && (
+            <span
+              data-testid="crop-original-lock-badge"
+              className="px-1.5 py-0.5 rounded-full bg-[var(--mm-accent)]/20 border border-[var(--mm-accent)]/50 text-[var(--mm-accent)] text-[10px] font-medium"
+            >
+              Original lock
+            </span>
+          )}
           <span className="font-mono-tabular text-[var(--mm-fg-muted)]">
             {recipe.straighten_deg.toFixed(1)}°
           </span>
