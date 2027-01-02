@@ -208,7 +208,7 @@ def test_model_catalog_offline_block_sha256_corrupt_cleanup_and_custom_install(
     }
     assert required_ids.issubset(set(mm.MODEL_CATALOG.keys()))
     rawnind = mm.MODEL_CATALOG["rawnind-utnet2-bayer"]
-    assert rawnind.sha256 == "5111f19a66a9377002e2ff4ca87de8e3303085b33e6dc11746e42ce811bf6cc1"
+    assert rawnind.sha256 == "da27509dab6a2915da67e988acd86cf71f9d5bbc8d1aa0ed32933578a887b901"
     assert rawnind.category == "denoise"
     assert rawnind.license_name == "CC-BY-4.0"
     assert rawnind.commercial_ok is True

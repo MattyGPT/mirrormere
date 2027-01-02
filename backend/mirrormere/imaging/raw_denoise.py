@@ -193,17 +193,27 @@ def _parse_model_manifest(onnx_path: Path, manifest_data: dict[str, Any] | None)
     else:
         cfa_type = "bayer"
 
-    if "input_layout" in meta:
-        input_layout = str(meta["input_layout"]).strip().lower()
+    raw_cfa_layout = str(meta.get("cfa_layout") or "").strip().lower()
+    raw_in_layout = str(meta.get("input_layout") or "").strip().lower()
+    if raw_cfa_layout in ("rggb_4ch", "rgb_3ch"):
+        input_layout = raw_cfa_layout
+    elif raw_in_layout in ("rggb_4ch", "rgb_3ch"):
+        input_layout = raw_in_layout
     elif cfa_type == "bayer":
         input_layout = "rggb_4ch"
     else:
         input_layout = "rgb_3ch"
 
     default_scale = 2 if input_layout == "rggb_4ch" else 1
-    scale = int(meta.get("scale", default_scale))
-    tile_size = max(64, int(meta.get("tile_size", DEFAULT_TILE_SIZE)))
-    overlap = max(8, min(tile_size // 2 - 8, int(meta.get("overlap", DEFAULT_TILE_OVERLAP))))
+    raw_scale = meta.get("scale")
+    if raw_scale is None:
+        raw_scale = meta.get("scale_factor", default_scale)
+    scale = int(raw_scale)
+    tile_size = max(64, int(meta.get("tile_size", meta.get("tile", DEFAULT_TILE_SIZE))))
+    raw_ov = meta.get("overlap")
+    if raw_ov is None:
+        raw_ov = meta.get("tile_overlap", DEFAULT_TILE_OVERLAP)
+    overlap = max(8, min(tile_size // 2 - 8, int(raw_ov)))
     sha256 = str(meta.get("sha256") or "").strip()
 
     return DenoiseModelSpec(
@@ -510,13 +520,18 @@ def _tile_starts(length: int, tile: int, overlap: int) -> list[int]:
 def _select_onnx_providers(device: str) -> tuple[list[Any], str]:
     import onnxruntime as ort  # type: ignore[import-not-found]
 
+    if hasattr(ort, "preload_dlls"):
+        with contextlib.suppress(Exception):
+            ort.preload_dlls()
+
     available = list(ort.get_available_providers())
     want_cuda = device in ("auto", "cuda") and "CUDAExecutionProvider" in available
     if want_cuda:
         cuda_opts = {
             "arena_extend_strategy": "kSameAsRequested",
-            "gpu_mem_limit": str(1536 * 1024 * 1024),
-            "cudnn_conv_algo_search": "DEFAULT",
+            "gpu_mem_limit": str(2048 * 1024 * 1024),
+            "cudnn_conv_algo_search": "HEURISTIC",
+            "cudnn_conv_use_max_workspace": "0",
             "do_copy_in_default_stream": True,
         }
         return [("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"], "cuda"
@@ -607,9 +622,26 @@ def run_tiled_onnx_denoise(
             in_name = model_spec.input_name or ort_session.get_inputs()[0].name
             out_name = model_spec.output_name or ort_session.get_outputs()[0].name
 
+            in_shape = ort_session.get_inputs()[0].shape
+            fixed_h = int(in_shape[2]) if len(in_shape) == 4 and isinstance(in_shape[2], int) and in_shape[2] > 0 else None
+            fixed_w = int(in_shape[3]) if len(in_shape) == 4 and isinstance(in_shape[3], int) and in_shape[3] > 0 else None
+
             def _ort_run(tile_nchw: np.ndarray) -> np.ndarray:
-                res = ort_session.run([out_name], {in_name: np.ascontiguousarray(tile_nchw, dtype=np.float32)})[0]
-                return np.asarray(res, dtype=np.float32)
+                th_in, tw_in = int(tile_nchw.shape[2]), int(tile_nchw.shape[3])
+                pad_b = max(0, (fixed_h - th_in)) if fixed_h is not None else 0
+                pad_r = max(0, (fixed_w - tw_in)) if fixed_w is not None else 0
+                feed = (
+                    np.pad(tile_nchw, ((0, 0), (0, 0), (0, pad_b), (0, pad_r)), mode="reflect")
+                    if (pad_b or pad_r)
+                    else tile_nchw
+                )
+                res = np.asarray(
+                    ort_session.run([out_name], {in_name: np.ascontiguousarray(feed, dtype=np.float32)})[0],
+                    dtype=np.float32,
+                )
+                if pad_b or pad_r:
+                    return res[:, :, : th_in * scale, : tw_in * scale]
+                return res
 
             runner = _ort_run
 

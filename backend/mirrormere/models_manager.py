@@ -107,11 +107,11 @@ _CATALOG_SPECS: tuple[ModelSpec, ...] = (
         category="denoise",
         filename="rawnind_utnet2_bayer.onnx",
         download_url=(
-            "https://huggingface.co/pch/rawmakase-models/resolve/"
-            "ce76dbfa066e6eafb1162048613534ae204346b3/rawnind_utnet2_bayer.onnx"
+            "https://huggingface.co/AyedaOk/rawlab-models/resolve/main/"
+            "models/rawdenoise-nind/1.0/model_bayer.onnx"
         ),
-        sha256="5111f19a66a9377002e2ff4ca87de8e3303085b33e6dc11746e42ce811bf6cc1",
-        size_bytes=32_505_856,
+        sha256="da27509dab6a2915da67e988acd86cf71f9d5bbc8d1aa0ed32933578a887b901",
+        size_bytes=31_056_425,
         license_name="CC-BY-4.0",
         commercial_ok=True,
         description=(

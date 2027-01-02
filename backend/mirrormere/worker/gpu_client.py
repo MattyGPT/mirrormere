@@ -58,6 +58,9 @@ def detect_local_gpu_capabilities(data_dir: Path | None = None) -> dict[str, Any
     with contextlib.suppress(Exception):
         import onnxruntime as ort
 
+        if hasattr(ort, "preload_dlls"):
+            with contextlib.suppress(Exception):
+                ort.preload_dlls()
         providers = list(ort.get_available_providers())
         cuda_available = "CUDAExecutionProvider" in providers
 
