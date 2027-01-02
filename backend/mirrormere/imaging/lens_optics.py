@@ -86,6 +86,7 @@ class LensProfile:
     model: str
     cropfactor: float = 1.0
     source: str = "lensfun"  # "lensfun" | "builtin"
+    aliases: tuple[str, ...] = field(default_factory=tuple)
     distortions: tuple[DistortionSample, ...] = field(default_factory=tuple)
     tcas: tuple[TcaSample, ...] = field(default_factory=tuple)
     vignettings: tuple[VignettingSample, ...] = field(default_factory=tuple)
@@ -352,9 +353,15 @@ def _parse_lensfun_xml_file(xml_path: Path) -> list[LensProfile]:
 
     for lens_el in root.findall("lens"):
         maker = (lens_el.findtext("maker") or "").strip()
-        model = (lens_el.findtext("model") or "").strip()
-        if not model:
+        model_els = [
+            (el.text or "").strip()
+            for el in lens_el.findall("model")
+            if (el.text or "").strip()
+        ]
+        if not model_els:
             continue
+        model = model_els[0]
+        aliases = tuple(dict.fromkeys(m for m in model_els[1:] if m != model))
         cropfactor = max(0.5, _parse_float(lens_el.findtext("cropfactor"), 1.0))
         cal = lens_el.find("calibration")
         if cal is None:
@@ -442,6 +449,7 @@ def _parse_lensfun_xml_file(xml_path: Path) -> list[LensProfile]:
                 model=model,
                 cropfactor=cropfactor,
                 source="lensfun",
+                aliases=aliases,
                 distortions=tuple(distortions),
                 tcas=tuple(tcas),
                 vignettings=tuple(vignettings),
@@ -490,12 +498,15 @@ def load_lensfun_database(extra_dir: str | None = None) -> tuple[LensProfile, ..
 
 
 def _extract_focal_range_tokens(text: str) -> set[str]:
-    """Extract focal numbers like '70-200', '24-70', '14-45', '50', '50-400' for crisp lens discrimination."""
+    """Extract focal numbers like '70-200', '24-70', '14-45', '50', '85' (including Zeiss '1.8/85')."""
     low = text.lower()
     out: set[str] = set()
     for m in re.finditer(r"\b(\d{1,3}-\d{2,4})(?:\s*mm?\b|/|(?=\s|$))", low):
         out.add(m.group(1))
     for m in re.finditer(r"\b(\d{1,3})(?:\s*mm\b|/f)", low):
+        out.add(m.group(1))
+    # Zeiss / Leica aperture/focal notation: e.g. '1.8/85', '2/25', '2.8/18'
+    for m in re.finditer(r"\b\d(?:\.\d)?/(\d{2,3})\b", low):
         out.add(m.group(1))
     return out
 
@@ -506,9 +517,11 @@ def match_lens_profile(
     camera_model: str | None = None,
 ) -> LensProfile | None:
     """Match an EXIF lens_model string against loaded Lensfun + built-in profiles."""
+    raw_query = (lens_model or "").strip()
     query_norm, query_tokens = _norm_tokens(lens_model)
     if not query_norm:
         # Compact cameras (e.g. Sony DSC-RX100M5) sometimes leave lens_model generic like '24-70mm F1.8-2.8'
+        raw_query = (camera_model or "").strip()
         cam_norm, cam_tokens = _norm_tokens(camera_model)
         if not cam_norm:
             return None
@@ -520,15 +533,17 @@ def match_lens_profile(
 
     cam_make_norm = (camera_make or "").strip().lower()
     cam_model_norm = (camera_model or "").strip().lower()
-    query_focals = _extract_focal_range_tokens(query_norm)
+    query_focals = _extract_focal_range_tokens(raw_query) or _extract_focal_range_tokens(query_norm)
     is_sony_cam = "sony" in cam_make_norm or "ilce" in cam_model_norm or "slt-" in cam_model_norm
 
-    # First check for exact normalized model match (preferring richer calibration when duplicated)
+    # First check for exact normalized model (or alias) match
     exact_hits: list[LensProfile] = []
     for prof in profiles:
-        p_norm, _ = _norm_tokens(prof.model)
-        if p_norm == query_norm:
-            exact_hits.append(prof)
+        for cand_name in (prof.model, *prof.aliases):
+            p_norm, _ = _norm_tokens(cand_name)
+            if p_norm == query_norm:
+                exact_hits.append(prof)
+                break
     if exact_hits:
         exact_hits.sort(
             key=lambda p: (
@@ -561,28 +576,35 @@ def match_lens_profile(
             if "rx100" in prof.model.lower() and prof.distortions:
                 return prof
 
-    # Token-overlap + focal-length matching
+    # Token-overlap + focal-length matching (evaluate primary model & all Lensfun aliases)
     best_prof: LensProfile | None = None
     best_score = 0.0
     for prof in profiles:
-        p_norm, p_tokens = _norm_tokens(prof.model)
-        if not p_tokens:
-            continue
-        p_focals = _extract_focal_range_tokens(p_norm)
-        # Hard guard: if both specify focal lengths (e.g. 70-200 vs 24-70), they MUST intersect!
+        combined_raw = " ".join((prof.maker, prof.model, *prof.aliases))
+        p_focals = _extract_focal_range_tokens(combined_raw)
+        # Hard guard: if both specify focal lengths (e.g. 85 vs 25, or 70-200 vs 24-70), they MUST intersect!
         if query_focals and p_focals and not (query_focals & p_focals):
             continue
 
-        # Normalize f/2.8 vs f2.8 token variants
-        q_clean = {t.replace("f/", "f") for t in query_tokens}
-        p_clean = {t.replace("f/", "f") for t in p_tokens}
-        inter = q_clean & p_clean
-        if len(inter) < 2 and not (query_focals and (query_focals & p_focals) and len(inter) >= 1):
+        # Score against each candidate model string (including maker + alias) and take the best
+        cand_best = 0.0
+        for cand_name in (prof.model, *prof.aliases, f"{prof.maker} {prof.model}", *(f"{prof.maker} {a}" for a in prof.aliases)):
+            _, p_tokens = _norm_tokens(cand_name)
+            if not p_tokens:
+                continue
+            q_clean = {t.replace("f/", "f") for t in query_tokens}
+            p_clean = {t.replace("f/", "f") for t in p_tokens}
+            inter = q_clean & p_clean
+            if len(inter) < 2 and not (query_focals and (query_focals & p_focals) and len(inter) >= 1):
+                continue
+            jaccard = len(inter) / float(max(1, len(q_clean | p_clean)))
+            recall = len(inter) / float(max(1, len(q_clean)))
+            cand_score = 0.55 * jaccard + 0.45 * recall
+            if cand_score > cand_best:
+                cand_best = cand_score
+        if cand_best <= 0.0:
             continue
-
-        jaccard = len(inter) / float(max(1, len(q_clean | p_clean)))
-        recall = len(inter) / float(max(1, len(q_clean)))
-        score = 0.55 * jaccard + 0.45 * recall
+        score = cand_best
 
         # Bonus for matching generation markers (ii, gm, art, dg, dn, sam, a067)
         for marker in ("gm", "ii", "art", "dg", "dn", "oss", "sam", "a067", "samyang", "za"):

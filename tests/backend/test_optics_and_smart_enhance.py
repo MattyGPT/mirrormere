@@ -102,6 +102,41 @@ def test_sony_kit_and_mft_lens_profile_matching(
     assert 20.0 <= resolved.recommended_sharpness <= 65.0
 
 
+def test_zeiss_aperture_slash_focal_and_alias_matching(tmp_path: Path) -> None:
+    """Ensure Zeiss '1.8/85' notation matches Batis 85mm (via lang='en' alias) and never Batis 2/25."""
+    from mirrormere.imaging import lens_optics as lo
+
+    xml_path = tmp_path / "mil-zeiss-test.xml"
+    xml_path.write_text(
+        """<lensdatabase version="1">
+          <lens>
+            <maker>Zeiss</maker>
+            <model>ZEISS Batis 2/25</model>
+            <model lang="en">Batis 25mm f/2</model>
+            <cropfactor>1</cropfactor>
+            <calibration>
+              <distortion model="ptlens" focal="25" a="0.01" b="-0.02" c="0.01"/>
+            </calibration>
+          </lens>
+          <lens>
+            <maker>Zeiss</maker>
+            <model>E 85mm F1.8</model>
+            <model lang="en">Batis 85mm f/1.8</model>
+            <cropfactor>1</cropfactor>
+            <calibration>
+              <distortion model="ptlens" focal="85" a="-0.000588" b="-0.00021" c="0.024475"/>
+            </calibration>
+          </lens>
+        </lensdatabase>""",
+        encoding="utf-8",
+    )
+    parsed = lo._parse_lensfun_xml_file(xml_path)
+    assert len(parsed) == 2
+    assert "Batis 85mm f/1.8" in parsed[1].aliases
+    assert lo._extract_focal_range_tokens("ZEISS Batis 1.8/85") == {"85"}
+    assert lo._extract_focal_range_tokens("ZEISS Batis 2/25") == {"25"}
+
+
 def test_lens_optics_linear_vignetting_distortion_and_radial_sharpness() -> None:
     h, w = 160, 240
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
