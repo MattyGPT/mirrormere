@@ -1,7 +1,8 @@
-import { ApiError } from './client';
+import { apiRequest } from './client';
 import type { AssetSummary } from './types';
 
 export type FolderSort = 'newest' | 'oldest' | 'filename';
+export type FolderMatchReason = 'exact' | 'tokens' | 'fuzzy' | 'semantic' | 'hybrid';
 
 export interface FolderNode {
   path: string;
@@ -42,47 +43,80 @@ export interface FolderAssetsQueryParams {
   offset?: number;
 }
 
+export interface FolderSearchHit {
+  library_id: number;
+  library_name: string;
+  folder_path: string;
+  leaf_name: string;
+  asset_count: number;
+  direct_count: number;
+  cover_asset_id: number | null;
+  cover_url: string | null;
+  score: number;
+  match_reason: FolderMatchReason;
+}
+
+export interface FolderSearchResponse {
+  query: string;
+  items: FolderSearchHit[];
+  total: number;
+  used_semantic: boolean;
+}
+
+export interface MoveAssetsRequest {
+  asset_ids: number[];
+  target_library_id: number;
+  target_folder_path: string;
+  create_folder?: boolean;
+  move_companions?: boolean;
+}
+
+export interface MovedAssetRecord {
+  asset_id: number;
+  old_library_id: number;
+  old_rel_path: string;
+  old_dir_path: string;
+  old_filename: string;
+  new_library_id: number;
+  new_rel_path: string;
+  new_dir_path: string;
+  new_filename: string;
+  is_companion: boolean;
+  companion_of_asset_id: number | null;
+  moved_sidecars: Array<Record<string, string>>;
+  used_cross_fs_copy: boolean;
+}
+
+export interface MoveAssetError {
+  asset_id: number;
+  error: string;
+}
+
+export interface MoveUndoEntry {
+  asset_id: number;
+  old_library_id: number;
+  old_dir_path: string;
+  old_rel_path: string;
+  old_filename: string;
+}
+
+export interface MoveAssetsResponse {
+  moved_count: number;
+  skipped_count: number;
+  failed_count: number;
+  target_library_id: number;
+  target_folder_path: string;
+  moved: MovedAssetRecord[];
+  errors: MoveAssetError[];
+  undo: MoveUndoEntry[];
+}
+
 export function folderCoverUrl(coverAssetId: number): string {
   return `/media/proxy/${encodeURIComponent(String(coverAssetId))}/micro_320`;
 }
 
-async function folderRequest<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(path, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-    credentials: 'same-origin',
-    signal,
-  });
-
-  if (!response.ok) {
-    let detail: unknown = null;
-    let message = `HTTP ${response.status}`;
-    try {
-      const text = await response.text();
-      if (text) {
-        try {
-          detail = JSON.parse(text);
-          if (typeof detail === 'object' && detail !== null && 'detail' in detail) {
-            const inner = (detail as { detail: unknown }).detail;
-            message = typeof inner === 'string' ? inner : JSON.stringify(inner);
-          } else {
-            message = text;
-          }
-        } catch {
-          message = text;
-        }
-      }
-    } catch {
-      // ignore body read errors
-    }
-    throw new ApiError(response.status, message, detail);
-  }
-
-  return (await response.json()) as T;
-}
-
 export async function getFolderTree(signal?: AbortSignal): Promise<FolderTreeResponse> {
-  return folderRequest<FolderTreeResponse>('/api/folders/tree', signal);
+  return apiRequest<FolderTreeResponse>('/api/folders/tree', { method: 'GET', signal });
 }
 
 export async function getFolderAssets(
@@ -106,11 +140,43 @@ export async function getFolderAssets(
   if (params.offset !== undefined && params.offset > 0) {
     search.set('offset', String(params.offset));
   }
-  return folderRequest<FolderAssetsResponse>(`/api/folders/assets?${search.toString()}`, signal);
+  return apiRequest<FolderAssetsResponse>(`/api/folders/assets?${search.toString()}`, {
+    method: 'GET',
+    signal,
+  });
+}
+
+export async function searchFolders(
+  query: string,
+  options: { libraryId?: number | null; limit?: number; signal?: AbortSignal } = {},
+): Promise<FolderSearchResponse> {
+  const search = new URLSearchParams();
+  search.set('q', query);
+  if (options.libraryId != null) {
+    search.set('library_id', String(options.libraryId));
+  }
+  if (options.limit != null) {
+    search.set('limit', String(options.limit));
+  }
+  return apiRequest<FolderSearchResponse>(`/api/folders/search?${search.toString()}`, {
+    method: 'GET',
+    signal: options.signal,
+  });
+}
+
+export async function moveAssetsToFolder(
+  payload: MoveAssetsRequest,
+): Promise<MoveAssetsResponse> {
+  return apiRequest<MoveAssetsResponse>('/api/folders/move-assets', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export const foldersApi = {
   getFolderTree,
   getFolderAssets,
+  searchFolders,
+  moveAssetsToFolder,
   folderCoverUrl,
 };

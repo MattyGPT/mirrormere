@@ -84,6 +84,29 @@ export interface AssetSummary {
   date_conflict_year?: number | null;
   quality_issue?: 'too_dark' | 'too_bright' | 'blurry' | 'low_contrast' | null;
   cleanup_dismissed?: boolean;
+  edit_proxy_rev?: number;
+  video_proxy_url?: string | null;
+  has_motion_photo?: boolean;
+  motion_video_url?: string | null;
+}
+
+export interface AssetIdsResponse {
+  asset_ids: number[];
+  total_count: number;
+  truncated: boolean;
+}
+
+export interface BatchAssetPatchRequest {
+  asset_ids: number[];
+  rating?: number;
+  flag?: AssetFlag;
+}
+
+export interface BatchAssetPatchResponse {
+  updated_ids: number[];
+  updated_count: number;
+  rating: number | null;
+  flag: AssetFlag | null;
 }
 
 export interface AssetListResponse {
@@ -790,11 +813,65 @@ export interface FaceMutationResponse {
 // Milestone 4: Dual-Track Edits, XMP Interop & Opt-In Cloud Frontier
 // ============================================================================
 
+export interface ToneCurveParametric {
+  highlights: number;
+  lights: number;
+  darks: number;
+  shadows: number;
+  rgb_points?: Array<[number, number]>;
+  r_points?: Array<[number, number]>;
+  g_points?: Array<[number, number]>;
+  b_points?: Array<[number, number]>;
+}
+
+export interface HslChannelAdjustment {
+  hue: number;
+  saturation: number;
+  luminance: number;
+}
+
+export interface HslAdjustments {
+  red: HslChannelAdjustment;
+  orange: HslChannelAdjustment;
+  yellow: HslChannelAdjustment;
+  green: HslChannelAdjustment;
+  aqua: HslChannelAdjustment;
+  blue: HslChannelAdjustment;
+  purple: HslChannelAdjustment;
+  magenta: HslChannelAdjustment;
+}
+
+export interface ColorWheelGrade {
+  hue: number;
+  saturation: number;
+  luminance: number;
+}
+
+export interface ColorGradingWheels {
+  shadows: ColorWheelGrade;
+  midtones: ColorWheelGrade;
+  highlights: ColorWheelGrade;
+  blending: number;
+  balance: number;
+}
+
+export interface SpotHealStroke {
+  x: number;
+  y: number;
+  radius: number;
+  mode: 'heal' | 'clone';
+  source_x?: number | null;
+  source_y?: number | null;
+  feather?: number;
+  opacity?: number;
+}
+
 export interface ParametricRecipe {
   crop_x: number;
   crop_y: number;
   crop_w: number;
   crop_h: number;
+  aspect_ratio?: string | null;
   straighten_deg: number;
   rotation_90: 0 | 90 | 180 | 270;
   flip_h: boolean;
@@ -810,9 +887,30 @@ export interface ParametricRecipe {
   tint: number;
   vibrance: number;
   saturation: number;
+  clarity?: number;
   lut_id?: string | null;
   lut_strength?: number;
   masks?: LocalMaskAdjustment[];
+  // V5 Extended 32-bit Linear Darkroom controls
+  tone_curve?: ToneCurveParametric | null;
+  hsl_adjustments?: HslAdjustments | null;
+  color_grading?: ColorGradingWheels | null;
+  dehaze?: number;
+  texture?: number;
+  sharpen_amount?: number;
+  sharpen_radius?: number;
+  sharpen_detail?: number;
+  sharpen_masking?: number;
+  defringe?: number;
+  vignette_amount?: number;
+  vignette_midpoint?: number;
+  vignette_feather?: number;
+  grain_amount?: number;
+  grain_size?: number;
+  grain_roughness?: number;
+  spot_heals?: SpotHealStroke[];
+  denoise_ai_model?: string | null;
+  denoise_ai_amount?: number;
 }
 
 export const DEFAULT_PARAMETRIC_RECIPE: ParametricRecipe = {
@@ -820,6 +918,7 @@ export const DEFAULT_PARAMETRIC_RECIPE: ParametricRecipe = {
   crop_y: 0,
   crop_w: 1,
   crop_h: 1,
+  aspect_ratio: null,
   straighten_deg: 0,
   rotation_90: 0,
   flip_h: false,
@@ -835,9 +934,29 @@ export const DEFAULT_PARAMETRIC_RECIPE: ParametricRecipe = {
   tint: 0,
   vibrance: 0,
   saturation: 0,
+  clarity: 0,
   lut_id: null,
   lut_strength: 1,
   masks: [],
+  tone_curve: null,
+  hsl_adjustments: null,
+  color_grading: null,
+  dehaze: 0,
+  texture: 0,
+  sharpen_amount: 0,
+  sharpen_radius: 1.0,
+  sharpen_detail: 25,
+  sharpen_masking: 20,
+  defringe: 0,
+  vignette_amount: 0,
+  vignette_midpoint: 50,
+  vignette_feather: 50,
+  grain_amount: 0,
+  grain_size: 25,
+  grain_roughness: 50,
+  spot_heals: [],
+  denoise_ai_model: null,
+  denoise_ai_amount: 0,
 };
 
 export interface EditStackOut {
@@ -1671,4 +1790,311 @@ export interface StaticGalleryExportResponse {
   asset_count: number;
   encrypted: boolean;
   total_bytes: number;
+}
+
+// ============================================================================
+// V5 Studio: Batch Develop, RAW AI Denoise, Virtual Copies, Presets,
+// Local Model Manager, SD Card Shoot Importer & Point-Select Masks
+// ============================================================================
+
+export type BatchEditMode = 'relative' | 'absolute' | 'preset' | 'house_style';
+
+export interface BatchEditRequest {
+  asset_ids: number[];
+  mode?: BatchEditMode;
+  recipe?: ParametricRecipe | null;
+  adjustments?: Record<string, unknown>;
+  preset_id?: number | null;
+  preset_slug?: string | null;
+  note?: string | null;
+}
+
+export interface BatchEditResponse {
+  updated_count: number;
+  asset_ids: number[];
+  skipped_asset_ids: number[];
+  preset_applied: string | null;
+}
+
+export interface AutoHorizonRequest {
+  asset_ids: number[];
+  apply?: boolean;
+  min_confidence?: number;
+}
+
+export interface AutoHorizonItemOut {
+  asset_id: number;
+  angle_deg: number;
+  confidence: number;
+  applied: boolean;
+}
+
+export interface AutoHorizonResponse {
+  items: AutoHorizonItemOut[];
+  applied_count: number;
+}
+
+export type DenoiseDevice = 'auto' | 'cuda' | 'cpu';
+export type DenoiseStatusState = 'none' | 'queued' | 'running' | 'cached' | 'failed';
+
+export interface AiDenoiseRequest {
+  model_id?: string | null;
+  amount?: number;
+  device?: DenoiseDevice;
+  apply_to_stack?: boolean;
+  sync_execute?: boolean;
+}
+
+export interface BatchAiDenoiseRequest extends AiDenoiseRequest {
+  asset_ids: number[];
+}
+
+export interface AiDenoiseStatus {
+  asset_id: number;
+  status: DenoiseStatusState;
+  model_id: string | null;
+  amount: number;
+  provider: string | null;
+  width: number | null;
+  height: number | null;
+  gain_scale: number | null;
+  elapsed_ms: number | null;
+  job_id: number | null;
+  created_at: string | null;
+}
+
+export interface BatchAiDenoiseResponse {
+  queued_count: number;
+  cached_count: number;
+  items: AiDenoiseStatus[];
+}
+
+export interface ExportLinearDngRequest {
+  model_id?: string | null;
+  amount?: number;
+  output_dir?: string | null;
+  run_denoise_if_missing?: boolean;
+}
+
+export interface ExportLinearDngResponse {
+  asset_id: number;
+  output_path: string;
+  filename: string;
+  width: number;
+  height: number;
+  byte_size: number;
+  model_id: string;
+}
+
+export interface ReferenceMatchLutRequest {
+  source_asset_id?: number | null;
+  reference_asset_id: number;
+  name?: string;
+  strength?: number;
+  apply_to_source?: boolean;
+}
+
+export interface VirtualCopyCreateRequest {
+  label: string;
+  recipe?: ParametricRecipe | null;
+  activate?: boolean;
+}
+
+export interface VirtualCopyOut {
+  id: number;
+  asset_id: number;
+  label: string;
+  recipe: ParametricRecipe;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EditPresetCreateRequest {
+  name: string;
+  category?: string;
+  recipe: ParametricRecipe;
+  is_house_style?: boolean;
+}
+
+export interface EditPresetOut {
+  id: number;
+  slug: string;
+  name: string;
+  category: string;
+  recipe: ParametricRecipe;
+  is_house_style: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LocalModelOut {
+  id: string;
+  name: string;
+  category: string;
+  filename: string;
+  download_url: string;
+  sha256: string | null;
+  size_bytes: number;
+  license_name: string;
+  commercial_ok: boolean;
+  description: string;
+  manifest_spec: Record<string, unknown> | null;
+  installed: boolean;
+  installed_path: string | null;
+  installed_size_bytes: number | null;
+  installed_sha256: string | null;
+  verified: boolean | null;
+  manifest_path: string | null;
+  is_custom: boolean;
+}
+
+export interface ModelsListResponse {
+  offline_mode: boolean;
+  models: LocalModelOut[];
+}
+
+export interface ModelRemoveResponse {
+  id: string;
+  category: string;
+  removed: boolean;
+  freed_bytes: number;
+}
+
+export interface ModelVerifyItemOut {
+  id: string;
+  category: string;
+  path: string;
+  expected_sha256: string | null;
+  actual_sha256: string | null;
+  valid: boolean;
+  status: string;
+}
+
+export interface ModelsVerifyResponse {
+  ok: boolean;
+  checked_count: number;
+  valid_count: number;
+  corrupt_count: number;
+  results: ModelVerifyItemOut[];
+}
+
+export interface RemovableVolumeOut {
+  path: string;
+  label: string;
+  has_dcim: boolean;
+  dcim_path: string | null;
+  camera_folders: string[];
+  media_count_estimate: number;
+  total_bytes: number;
+  used_bytes: number;
+  free_bytes: number;
+  is_removable: boolean;
+}
+
+export interface VolumesListResponse {
+  volumes: RemovableVolumeOut[];
+}
+
+export interface SdImportScanRequest {
+  source_dir: string;
+  include_videos?: boolean;
+}
+
+export interface SdScannedFileOut {
+  rel_path: string;
+  filename: string;
+  stem: string;
+  ext: string;
+  media_type: string;
+  is_raw: boolean;
+  file_size: number;
+  mtime_ns: number;
+  quick_hash_64: number;
+  captured_at_utc: string;
+  shoot_date: string;
+  camera_make: string | null;
+  camera_model: string | null;
+  iso: number | null;
+  already_imported: boolean;
+  existing_asset_id: number | null;
+  existing_rel_path: string | null;
+  pair_rel_path: string | null;
+}
+
+export interface SdDateGroupOut {
+  date: string;
+  file_count: number;
+  new_count: number;
+  duplicate_count: number;
+  total_bytes: number;
+  files: SdScannedFileOut[];
+}
+
+export interface SdRawJpegPairOut {
+  raw_rel_path: string;
+  jpeg_rel_path: string;
+  stem: string;
+}
+
+export interface SdImportScanResponse {
+  source_dir: string;
+  total_files: number;
+  new_files: number;
+  duplicate_files: number;
+  raw_count: number;
+  jpeg_count: number;
+  video_count: number;
+  raw_jpeg_pair_count: number;
+  total_bytes: number;
+  new_bytes: number;
+  date_groups: SdDateGroupOut[];
+  raw_jpeg_pairs: SdRawJpegPairOut[];
+  files: SdScannedFileOut[];
+}
+
+export interface SdImportExecuteRequest {
+  source_dir: string;
+  target_library_id: number;
+  selected_rel_paths?: string[] | null;
+  skip_duplicates?: boolean;
+  folder_template?: string;
+  shoot_name?: string;
+  normalize_filenames?: boolean;
+  include_videos?: boolean;
+  preset_id?: number | null;
+  preset_slug?: string | null;
+  apply_house_style?: boolean;
+  auto_horizon?: boolean;
+  enqueue_ai_denoise?: boolean;
+  min_denoise_iso?: number;
+  denoise_model_id?: string | null;
+  enqueue_downstream?: boolean;
+}
+
+export interface SdImportExecuteResponse {
+  import_id: string;
+  source_dir: string;
+  target_library_id: number;
+  imported_count: number;
+  skipped_duplicate_count: number;
+  failed_count: number;
+  preset_applied_count: number;
+  horizon_adjusted_count: number;
+  denoise_queued_count: number;
+  bytes_copied: number;
+  imported_asset_ids: number[];
+  items: Array<Record<string, unknown>>;
+  errors: Array<Record<string, string>>;
+}
+
+export interface PointClickIn {
+  x: number;
+  y: number;
+  label?: 0 | 1;
+}
+
+export interface PointSelectMaskRequest {
+  points: PointClickIn[];
+  mask_type?: MaskType;
 }

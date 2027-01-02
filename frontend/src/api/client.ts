@@ -5,12 +5,15 @@ import type {
   AskResponse,
   AssetDetail,
   AssetEditsResponse,
+  AssetIdsResponse,
   AssetListResponse,
   AssetMaskOut,
   AssetOcrResponse,
   AssetPatchRequest,
   AssetQueryParams,
   BackupResultOut,
+  BatchAssetPatchRequest,
+  BatchAssetPatchResponse,
   BookExportRequest,
   BookExportResult,
   BootstrapResponse,
@@ -186,6 +189,14 @@ async function refreshCsrfToken(): Promise<string | null> {
     }
   })();
   return csrfRefreshInFlight;
+}
+
+export async function apiRequest<T>(
+  path: string,
+  init: RequestInit = {},
+  isRetry = false,
+): Promise<T> {
+  return request<T>(path, init, isRetry);
 }
 
 async function request<T>(path: string, init: RequestInit = {}, isRetry = false): Promise<T> {
@@ -1471,5 +1482,46 @@ export const apiClient = {
         body: JSON.stringify(payload),
       },
     );
+  },
+
+  async getAssetIds(
+    params: AssetQueryParams & {
+      folder_path?: string | null;
+      include_subfolders?: boolean;
+      collection_id?: number | null;
+      include_hidden?: boolean;
+    } = {},
+  ): Promise<AssetIdsResponse> {
+    const qs = buildQuery({
+      limit: params.limit ?? 10000,
+      library_id: params.library_id,
+      media_type: params.media_type,
+      min_rating: params.min_rating,
+      flag: params.flag,
+      country: params.country,
+      region: params.region,
+      city: params.city,
+      q: params.q,
+      year: params.year,
+      month: params.month,
+      include_hidden: params.include_hidden ? true : undefined,
+      collapse_bursts: params.collapse_bursts ? true : undefined,
+      person_ids: params.person_ids?.length ? params.person_ids.join(',') : undefined,
+      min_aesthetic: params.min_aesthetic,
+      exclude_blinks: params.exclude_blinks ? true : undefined,
+      exclude_clutter: params.exclude_clutter ? true : undefined,
+      bbox: params.bbox,
+      folder_path: params.folder_path ?? undefined,
+      include_subfolders: params.include_subfolders,
+      collection_id: params.collection_id,
+    });
+    return request<AssetIdsResponse>(`/api/assets/ids${qs}`);
+  },
+
+  async batchPatchAssets(payload: BatchAssetPatchRequest): Promise<BatchAssetPatchResponse> {
+    return request<BatchAssetPatchResponse>('/api/assets/batch', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
   },
 };
