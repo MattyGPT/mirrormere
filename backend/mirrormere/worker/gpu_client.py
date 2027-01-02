@@ -67,9 +67,9 @@ def detect_local_gpu_capabilities(data_dir: Path | None = None) -> dict[str, Any
     models: list[str] = ["builtin_bm3d"]
     if data_dir is not None:
         with contextlib.suppress(Exception):
-            from mirrormere.imaging.raw_denoise import list_available_denoise_models
+            from mirrormere.imaging.raw_denoise import discover_denoise_models
 
-            for spec in list_available_denoise_models(data_dir):
+            for spec in discover_denoise_models(data_dir):
                 if spec.model_id not in models:
                     models.append(spec.model_id)
 
