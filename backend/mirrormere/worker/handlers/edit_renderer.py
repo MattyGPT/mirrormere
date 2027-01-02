@@ -16,15 +16,11 @@ import stat
 import subprocess
 import threading
 import uuid
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pyvips
-from PIL import Image, ImageOps
+from PIL import Image, ImageCms, ImageOps
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
@@ -33,14 +29,21 @@ from mirrormere.db.queries.edits_cloud import (
     get_active_edit_stack,
 )
 from mirrormere.db.queries.jobs import enqueue_job
+from mirrormere.imaging.linear_pipeline import (
+    apply_linear_pipeline,
+    apply_parametric_recipe_linear,
+    decode_image_linear_f32,
+)
+from mirrormere.imaging.raw_denoise import (
+    blend_denoised_luminance,
+    load_cached_denoise_linear,
+)
 from mirrormere.models import (
     ParametricRecipe,
     RenderFormat,
     RenderVersionRequest,
     RenderVersionResponse,
 )
-from mirrormere.worker.handlers.luts import apply_lut_to_rgb
-from mirrormere.worker.handlers.masking import apply_local_masks_to_rgb
 from mirrormere.worker.handlers.proxies import (
     _RAW_SEMAPHORE,
     PROXY_TIERS,
@@ -49,6 +52,20 @@ from mirrormere.worker.handlers.proxies import (
 )
 
 logger = logging.getLogger(__name__)
+
+_SRGB_ICC_BYTES: bytes | None = None
+_SRGB_ICC_LOCK = threading.Lock()
+
+
+def _get_srgb_icc_bytes() -> bytes:
+    """Return a valid sRGB IEC61966-2.1 ICC profile payload (cached in memory)."""
+    global _SRGB_ICC_BYTES
+    with _SRGB_ICC_LOCK:
+        if _SRGB_ICC_BYTES is not None:
+            return _SRGB_ICC_BYTES
+        prof = ImageCms.createProfile("sRGB")
+        _SRGB_ICC_BYTES = bytes(ImageCms.ImageCmsProfile(prof).tobytes())
+        return _SRGB_ICC_BYTES
 
 _FORMAT_EXT: dict[RenderFormat, str] = {
     "jpeg": "jpg",
@@ -239,506 +256,66 @@ def _largest_rotated_inscribed_rect(w: int, h: int, angle_rad: float) -> tuple[i
     return max(1, min(w, int(math.floor(wr)))), max(1, min(h, int(math.floor(hr))))
 
 
-_STRIP_TARGET_PIXELS = 1_250_000  # ~15 MiB float32 RGB per horizontal strip (L2/L3 cache friendly)
-_STRIP_MIN_ROWS = 64
-_STRIP_MAX_ROWS = 512
-_PARALLEL_MIN_PIXELS = 1_000_000
-
-
-@dataclass(frozen=True, slots=True)
-class _ToneColorParams:
-    has_exposure: bool
-    exp_gain: np.float32
-    has_wb: bool
-    r_gain: np.float32
-    g_gain: np.float32
-    b_gain: np.float32
-    has_highlights: bool
-    hi_scale: np.float32
-    has_shadows: bool
-    sh_scale: np.float32
-    has_whites_blacks: bool
-    black_pt: np.float32
-    span: np.float32
-    has_contrast: bool
-    c_factor: np.float32
-    has_vibrance: bool
-    v_amt: np.float32
-    has_saturation: bool
-    s_factor: np.float32
-    has_any: bool
-
-
-def _build_tone_color_params(recipe: ParametricRecipe) -> _ToneColorParams:
-    has_exposure = abs(recipe.exposure_ev) > 1e-4
-    exp_gain = np.float32(max(0.0625, min(16.0, 2.0 ** float(recipe.exposure_ev))))
-
-    warm_shift = float(recipe.temp_shift) / 100.0
-    if abs(warm_shift) < 1e-4 and recipe.temperature_k is not None:
-        warm_shift = max(-1.0, min(1.0, (float(recipe.temperature_k) - 5500.0) / 4500.0))
-    tint_shift = float(recipe.tint) / 100.0
-    has_wb = abs(warm_shift) > 1e-4 or abs(tint_shift) > 1e-4
-    r_gain = np.float32(max(0.5, 1.0 + 0.16 * warm_shift + 0.07 * tint_shift))
-    g_gain = np.float32(max(0.5, 1.0 + 0.02 * warm_shift - 0.14 * tint_shift))
-    b_gain = np.float32(max(0.5, 1.0 - 0.16 * warm_shift + 0.07 * tint_shift))
-
-    has_highlights = abs(recipe.highlights) > 1e-3
-    hi_scale = np.float32((float(recipe.highlights) / 100.0) * 0.28)
-    has_shadows = abs(recipe.shadows) > 1e-3
-    sh_scale = np.float32((float(recipe.shadows) / 100.0) * 0.28)
-
-    has_whites_blacks = abs(recipe.whites) > 1e-3 or abs(recipe.blacks) > 1e-3
-    black_pt = np.float32(-(float(recipe.blacks) / 100.0) * 0.12)
-    white_pt = np.float32(1.0 - (float(recipe.whites) / 100.0) * 0.12)
-    span = np.float32(max(0.15, float(white_pt - black_pt)))
-
-    has_contrast = abs(recipe.contrast) > 1e-3
-    # Midtone cubic contrast coefficient: positive contrast stays smooth without clipping endpoints.
-    c_raw = max(-1.0, min(1.0, float(recipe.contrast) / 100.0))
-    c_factor = np.float32(c_raw * (0.48 if c_raw > 0.0 else 0.88))
-
-    has_vibrance = abs(recipe.vibrance) > 1e-3
-    v_amt = np.float32(float(recipe.vibrance) / 100.0)
-
-    has_saturation = abs(recipe.saturation) > 1e-3
-    s_factor = np.float32(max(0.0, 1.0 + float(recipe.saturation) / 100.0))
-
-    has_any = (
-        has_exposure
-        or has_wb
-        or has_highlights
-        or has_shadows
-        or has_whites_blacks
-        or has_contrast
-        or has_vibrance
-        or has_saturation
-    )
-    return _ToneColorParams(
-        has_exposure=has_exposure,
-        exp_gain=exp_gain,
-        has_wb=has_wb,
-        r_gain=r_gain,
-        g_gain=g_gain,
-        b_gain=b_gain,
-        has_highlights=has_highlights,
-        hi_scale=hi_scale,
-        has_shadows=has_shadows,
-        sh_scale=sh_scale,
-        has_whites_blacks=has_whites_blacks,
-        black_pt=black_pt,
-        span=span,
-        has_contrast=has_contrast,
-        c_factor=c_factor,
-        has_vibrance=has_vibrance,
-        v_amt=v_amt,
-        has_saturation=has_saturation,
-        s_factor=s_factor,
-        has_any=has_any,
-    )
-
-
-def _strip_slices(h: int, w: int) -> list[tuple[int, int]]:
-    strip_rows = max(_STRIP_MIN_ROWS, min(_STRIP_MAX_ROWS, _STRIP_TARGET_PIXELS // max(w, 1)))
-    return [(y, min(y + strip_rows, h)) for y in range(0, h, strip_rows)]
-
-
-def _run_strips(
-    h: int,
-    w: int,
-    worker_fn: Callable[[int, int], None],
-    *,
-    max_workers: int = 4,
-) -> None:
-    slices = _strip_slices(h, w)
-    if h * w < _PARALLEL_MIN_PIXELS or len(slices) <= 1:
-        for y0, y1 in slices:
-            worker_fn(y0, y1)
-        return
-    workers = min(max_workers, os.cpu_count() or 1, len(slices))
-    if workers <= 1:
-        for y0, y1 in slices:
-            worker_fn(y0, y1)
-        return
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [pool.submit(worker_fn, y0, y1) for y0, y1 in slices]
-        for fut in futs:
-            fut.result()
-
-
-def _apply_geometry_u8(rgb_u8: np.ndarray, recipe: ParametricRecipe) -> np.ndarray:
-    """Apply 90-degree rotation, flips, straighten with inscribed crop, and normalized crop on uint8."""
-    work = rgb_u8
-
-    if recipe.rotation_90 == 90:
-        work = cv2.rotate(work, cv2.ROTATE_90_CLOCKWISE)
-    elif recipe.rotation_90 == 180:
-        work = cv2.rotate(work, cv2.ROTATE_180)
-    elif recipe.rotation_90 == 270:
-        work = cv2.rotate(work, cv2.ROTATE_90_COUNTERCLOCKWISE)
-
-    if recipe.flip_h and recipe.flip_v:
-        work = cv2.flip(work, -1)
-    elif recipe.flip_h:
-        work = cv2.flip(work, 1)
-    elif recipe.flip_v:
-        work = cv2.flip(work, 0)
-
-    if abs(recipe.straighten_deg) > 1e-3:
-        h, w = work.shape[:2]
-        center = (w * 0.5, h * 0.5)
-        # OpenCV positive angle is CCW; Mirrormere straighten_deg is CW -> negate angle
-        mat = cv2.getRotationMatrix2D(center, -float(recipe.straighten_deg), 1.0)
-        inscribed_w, inscribed_h = _largest_rotated_inscribed_rect(
-            w, h, math.radians(float(recipe.straighten_deg))
-        )
-        x0 = max(0, (w - inscribed_w) // 2)
-        y0 = max(0, (h - inscribed_h) // 2)
-        mat[0, 2] -= x0
-        mat[1, 2] -= y0
-        work = cv2.warpAffine(
-            work,
-            mat,
-            (inscribed_w, inscribed_h),
-            flags=cv2.INTER_CUBIC,
-            borderMode=cv2.BORDER_REFLECT_101,
-        )
-
-    if (
-        recipe.crop_x > 1e-5
-        or recipe.crop_y > 1e-5
-        or recipe.crop_w < (1.0 - 1e-5)
-        or recipe.crop_h < (1.0 - 1e-5)
-    ):
-        h, w = work.shape[:2]
-        x1 = max(0, min(w - 1, int(round(float(recipe.crop_x) * w))))
-        y1 = max(0, min(h - 1, int(round(float(recipe.crop_y) * h))))
-        x2 = max(x1 + 1, min(w, int(round(float(recipe.crop_x + recipe.crop_w) * w))))
-        y2 = max(y1 + 1, min(h, int(round(float(recipe.crop_y + recipe.crop_h) * h))))
-        work = work[y1:y2, x1:x2, :]
-
-    return work
-
-
-def _apply_tone_color_strip(
-    src_u8: np.ndarray,
-    dst_u8: np.ndarray,
-    params: _ToneColorParams,
-) -> None:
-    """Apply pixel-wise Light & Color in-place inside an L2-cache-friendly horizontal strip."""
-    sh, w = int(src_u8.shape[0]), int(src_u8.shape[1])
-    zero = np.float32(0.0)
-    one = np.float32(1.0)
-    work = np.empty((sh, w, 3), dtype=np.float32)
-    np.multiply(src_u8, np.float32(1.0 / 255.0), out=work, casting="unsafe")
-
-    # 1. Exposure (EV stops) with smooth highlight shoulder rolloff above 0.62 when lifting EV
-    if params.has_exposure:
-        work *= params.exp_gain
-        if float(params.exp_gain) > 1.0:
-            knee = np.float32(0.62)
-            headroom = np.float32(0.38)
-            gain_minus_knee = np.float32(max(float(params.exp_gain) - 0.62, 1e-5))
-            gain_minus_one = np.float32(float(params.exp_gain) - 1.0)
-            above = work > knee
-            if np.any(above):
-                excess = np.maximum(work - knee, zero)
-                u = excess / gain_minus_knee
-                rolled = knee + excess / (one + (gain_minus_one * u) / headroom)
-                work = np.where(above, rolled, work)
-        np.clip(work, zero, one, out=work)
-
-    # 2. White Balance (temperature_k / temp_shift) & Tint
-    if params.has_wb:
-        work[..., 0] *= params.r_gain
-        work[..., 1] *= params.g_gain
-        work[..., 2] *= params.b_gain
-        np.clip(work, zero, one, out=work)
-
-    luma: np.ndarray | None = None
-    tmp1: np.ndarray | None = None
-    tmp2: np.ndarray | None = None
-
-    # 3. Highlights & Shadows recovery/lift (BT.709 sRGB luminance)
-    if params.has_highlights or params.has_shadows:
-        luma = np.empty((sh, w), dtype=np.float32)
-        tmp1 = np.empty((sh, w), dtype=np.float32)
-        tmp2 = np.empty((sh, w), dtype=np.float32)
-        np.multiply(work[..., 0], np.float32(0.2126), out=luma)
-        np.multiply(work[..., 1], np.float32(0.7152), out=tmp1)
-        luma += tmp1
-        np.multiply(work[..., 2], np.float32(0.0722), out=tmp1)
-        luma += tmp1
-
-        if params.has_highlights:
-            # hi_mask = smoothstep(0.45, 1.0, luma)
-            np.subtract(luma, np.float32(0.45), out=tmp1)
-            tmp1 /= np.float32(0.55)
-            np.clip(tmp1, zero, one, out=tmp1)
-            np.multiply(tmp1, np.float32(-2.0), out=tmp2)
-            tmp2 += np.float32(3.0)
-            tmp1 *= tmp1
-            tmp1 *= tmp2
-            # delta_hi = hi_scale * hi_mask
-            tmp1 *= params.hi_scale
-            # work + delta_hi * (1.0 - 0.35 * work) == work * (1.0 - 0.35 * delta_hi) + delta_hi
-            np.multiply(tmp1, np.float32(-0.35), out=tmp2)
-            tmp2 += one
-            work *= tmp2[..., None]
-            work += tmp1[..., None]
-            np.clip(work, zero, one, out=work)
-
-        if params.has_shadows:
-            # sh_mask = 1.0 - smoothstep(0.0, 0.55, luma)
-            np.divide(luma, np.float32(0.55), out=tmp1)
-            np.clip(tmp1, zero, one, out=tmp1)
-            np.multiply(tmp1, np.float32(-2.0), out=tmp2)
-            tmp2 += np.float32(3.0)
-            tmp1 *= tmp1
-            tmp1 *= tmp2
-            np.subtract(one, tmp1, out=tmp1)
-            tmp1 *= params.sh_scale
-            # delta_sh * (0.25 + 0.75 * (1.0 - luma)) == delta_sh * (1.0 - 0.75 * luma)
-            np.multiply(luma, np.float32(-0.75), out=tmp2)
-            tmp2 += one
-            tmp1 *= tmp2
-            work += tmp1[..., None]
-            np.clip(work, zero, one, out=work)
-
-    # 4. Whites & Blacks endpoints
-    if params.has_whites_blacks:
-        work -= params.black_pt
-        work /= params.span
-        np.clip(work, zero, one, out=work)
-
-    # 5. Midtone-anchored Contrast: x + c * 4 * x * (1 - x) * (x - 0.5)
-    # Varies midtone slope without crushing blacks (0) or clipping highlights (1).
-    if params.has_contrast:
-        half = np.float32(0.5)
-        four_c = np.float32(4.0 * float(params.c_factor))
-        delta_c = work * (one - work) * (work - half) * four_c
-        work += delta_c
-        np.clip(work, zero, one, out=work)
-
-    # 6. Vibrance & Saturation (BT.709 luminance + unit-gamut saturation clamping)
-    if params.has_vibrance:
-        if luma is None:
-            luma = np.empty((sh, w), dtype=np.float32)
-            tmp1 = np.empty((sh, w), dtype=np.float32)
-            tmp2 = np.empty((sh, w), dtype=np.float32)
-        assert tmp1 is not None and tmp2 is not None
-        np.maximum(work[..., 0], work[..., 1], out=tmp1)
-        np.maximum(tmp1, work[..., 2], out=tmp1)
-        np.minimum(work[..., 0], work[..., 1], out=tmp2)
-        np.minimum(tmp2, work[..., 2], out=tmp2)
-        c_max = tmp1.copy()
-        c_min = tmp2.copy()
-        tmp1 -= tmp2  # sat = c_max - c_min
-        np.clip(tmp1, zero, one, out=tmp1)
-        np.subtract(one, tmp1, out=tmp1)
-        tmp1 *= params.v_amt
-        tmp1 += one  # boost in tmp1
-
-        np.multiply(work[..., 0], np.float32(0.2126), out=luma)
-        np.multiply(work[..., 1], np.float32(0.7152), out=tmp2)
-        luma += tmp2
-        np.multiply(work[..., 2], np.float32(0.0722), out=tmp2)
-        luma += tmp2
-
-        # Gamut-safe clamp on vibrance boost so channels stay inside [0, 1] without hue twist
-        if float(params.v_amt) > 0.0:
-            hi_diff = c_max - luma
-            lo_diff = luma - c_min
-            hi_cap = np.where(hi_diff > np.float32(1e-5), (one - luma) / np.maximum(hi_diff, np.float32(1e-5)), tmp1)
-            lo_cap = np.where(lo_diff > np.float32(1e-5), luma / np.maximum(lo_diff, np.float32(1e-5)), tmp1)
-            np.minimum(tmp1, np.minimum(hi_cap, lo_cap), out=tmp1)
-            np.maximum(tmp1, one, out=tmp1)
-
-        luma3 = luma[..., None]
-        work -= luma3
-        work *= tmp1[..., None]
-        work += luma3
-        np.clip(work, zero, one, out=work)
-
-    if params.has_saturation:
-        if luma is None:
-            luma = np.empty((sh, w), dtype=np.float32)
-            tmp1 = np.empty((sh, w), dtype=np.float32)
-        assert tmp1 is not None
-        np.multiply(work[..., 0], np.float32(0.2126), out=luma)
-        np.multiply(work[..., 1], np.float32(0.7152), out=tmp1)
-        luma += tmp1
-        np.multiply(work[..., 2], np.float32(0.0722), out=tmp1)
-        luma += tmp1
-
-        luma3 = luma[..., None]
-        if float(params.s_factor) > 1.0:
-            # Clamp per-pixel saturation gain as a unit to keep saturated colors in gamut without hue shift
-            c_max = np.maximum(np.maximum(work[..., 0], work[..., 1]), work[..., 2])
-            c_min = np.minimum(np.minimum(work[..., 0], work[..., 1]), work[..., 2])
-            sat_map = np.full((sh, w), params.s_factor, dtype=np.float32)
-            hi_diff = c_max - luma
-            lo_diff = luma - c_min
-            hi_cap = np.where(hi_diff > np.float32(1e-5), (one - luma) / np.maximum(hi_diff, np.float32(1e-5)), sat_map)
-            lo_cap = np.where(lo_diff > np.float32(1e-5), luma / np.maximum(lo_diff, np.float32(1e-5)), sat_map)
-            np.minimum(sat_map, np.minimum(hi_cap, lo_cap), out=sat_map)
-            np.maximum(sat_map, one, out=sat_map)
-            work -= luma3
-            work *= sat_map[..., None]
-            work += luma3
-        else:
-            work -= luma3
-            work *= params.s_factor
-            work += luma3
-        np.clip(work, zero, one, out=work)
-
-    work *= np.float32(255.0)
-    np.rint(work, out=work)
-    np.clip(work, zero, np.float32(255.0), out=work)
-    np.copyto(dst_u8, work, casting="unsafe")
-
-
-def _apply_tone_color_strips(src_u8: np.ndarray, params: _ToneColorParams) -> np.ndarray:
-    """Process full image through pixel-wise Light & Color in horizontal strips into a fresh uint8 array."""
-    h, w = int(src_u8.shape[0]), int(src_u8.shape[1])
-    out_u8 = np.empty((h, w, 3), dtype=np.uint8)
-    _run_strips(
-        h,
-        w,
-        lambda y0, y1: _apply_tone_color_strip(src_u8[y0:y1], out_u8[y0:y1], params),
-        max_workers=4,
-    )
-    return out_u8
-
-
-def _apply_clarity_inplace_u8(img_u8: np.ndarray, clarity: float) -> None:
-    """Apply midtone local micro-contrast in-place on a contiguous uint8 image using fast blur + strips."""
-    h, w = int(img_u8.shape[0]), int(img_u8.shape[1])
-    sigma = max(2.0, min(h, w) / 40.0)
-
-    # Large-sigma Gaussian is strictly low-frequency; area-downscale + blur + linear-upscale
-    # matches exact float32 GaussianBlur to < 0.7/255 while running ~50x faster on 61MP images.
-    if sigma > 12.0 and (h * w) > 2_000_000:
-        scale = max(1, int(sigma // 8.0))
-        small_w = max(1, w // scale)
-        small_h = max(1, h // scale)
-        down = cv2.resize(img_u8, (small_w, small_h), interpolation=cv2.INTER_AREA)
-        blur_down = cv2.GaussianBlur(down, (0, 0), sigmaX=sigma / float(scale))
-        blurred_u8 = cv2.resize(blur_down, (w, h), interpolation=cv2.INTER_LINEAR)
-    else:
-        blurred_u8 = cv2.GaussianBlur(img_u8, (0, 0), sigmaX=sigma)
-
-    c_amt = np.float32((clarity / 100.0) * 0.45)
-    inv_255 = np.float32(1.0 / 255.0)
-    zero = np.float32(0.0)
-    one = np.float32(1.0)
-    four = np.float32(4.0)
-
-    def _clarity_strip(y0: int, y1: int) -> None:
-        sh = y1 - y0
-        work = np.empty((sh, w, 3), dtype=np.float32)
-        blur = np.empty((sh, w, 3), dtype=np.float32)
-        np.multiply(img_u8[y0:y1], inv_255, out=work, casting="unsafe")
-        np.multiply(blurred_u8[y0:y1], inv_255, out=blur, casting="unsafe")
-
-        luma = np.empty((sh, w), dtype=np.float32)
-        tmp = np.empty((sh, w), dtype=np.float32)
-        np.multiply(work[..., 0], np.float32(0.299), out=luma)
-        np.multiply(work[..., 1], np.float32(0.587), out=tmp)
-        luma += tmp
-        np.multiply(work[..., 2], np.float32(0.114), out=tmp)
-        luma += tmp
-
-        # mid_weight = clip(4 * luma * (1 - luma), 0, 1) * c_amt
-        np.subtract(one, luma, out=tmp)
-        tmp *= luma
-        tmp *= four
-        np.clip(tmp, zero, one, out=tmp)
-        tmp *= c_amt
-
-        # work = clip(work + (work - blur) * mid_weight * c_amt, 0, 1)
-        np.subtract(work, blur, out=blur)
-        blur *= tmp[..., None]
-        work += blur
-        np.clip(work, zero, one, out=work)
-
-        work *= np.float32(255.0)
-        np.rint(work, out=work)
-        np.clip(work, zero, np.float32(255.0), out=work)
-        np.copyto(img_u8[y0:y1], work, casting="unsafe")
-
-    _run_strips(h, w, _clarity_strip, max_workers=4)
-
-
 def apply_parametric_recipe_fullres(
     rgb_u8: np.ndarray,
     recipe: ParametricRecipe | None,
     *,
     asset_id: int | None = None,
     config: BootstrapConfig | None = None,
+    db: Database | None = None,
 ) -> np.ndarray:
-    """Apply full-resolution CPU-only ParametricRecipe (tone, color, masks, geometry, clarity, LUT)."""
+    """Apply full-resolution CPU-only ParametricRecipe via the canonical 32-bit float linear darkroom."""
     if recipe is None:
         return np.ascontiguousarray(rgb_u8, dtype=np.uint8)
 
-    params = _build_tone_color_params(recipe)
-    has_local_masks = bool(recipe.masks and asset_id is not None and config is not None)
-    has_clarity = abs(recipe.clarity) > 1e-4
-    has_lut = bool(recipe.lut_id and recipe.lut_strength > 1e-4)
-
-    if has_local_masks:
-        # Preserve exact mask coordinate order: Tone & Color -> Local Masks in oriented original space -> Geometry
-        assert asset_id is not None and config is not None
-        work_u8 = _apply_tone_color_strips(rgb_u8, params) if params.has_any else rgb_u8
-        try:
-            work_u8 = apply_local_masks_to_rgb(work_u8, recipe.masks, asset_id, config.cache_dir)
-        except Exception as exc:
-            logger.warning("Local mask compositing skipped for asset %d: %s", asset_id, exc)
-        work_u8 = _apply_geometry_u8(work_u8, recipe)
-        out_u8 = (
-            np.ascontiguousarray(work_u8, dtype=np.uint8).copy()
-            if np.shares_memory(work_u8, rgb_u8)
-            else np.ascontiguousarray(work_u8, dtype=np.uint8)
+    if (
+        db is not None
+        and asset_id is not None
+        and config is not None
+        and recipe.denoise_ai_amount > 1e-4
+    ):
+        cached = load_cached_denoise_linear(
+            db,
+            config,
+            int(asset_id),
+            model_id=recipe.denoise_ai_model,
         )
-    else:
-        # Fast path (no local masks): Geometry FIRST on uint8 -> Tone & Color in L2-friendly strips!
-        geom_u8 = _apply_geometry_u8(rgb_u8, recipe)
-        if params.has_any:
-            out_u8 = _apply_tone_color_strips(geom_u8, params)
-        elif has_clarity or has_lut:
-            out_u8 = (
-                np.ascontiguousarray(geom_u8, dtype=np.uint8).copy()
-                if np.shares_memory(geom_u8, rgb_u8)
-                else np.ascontiguousarray(geom_u8, dtype=np.uint8)
+        if cached is not None:
+            denoised_lin, _mid = cached
+            from mirrormere.imaging.linear_pipeline import srgb_to_linear
+
+            std_lin = (
+                np.ascontiguousarray(rgb_u8, dtype=np.float32)
+                if rgb_u8.dtype == np.float32
+                else srgb_to_linear(rgb_u8)
             )
-        else:
-            return np.ascontiguousarray(geom_u8, dtype=np.uint8)
-
-    # Clarity (midtone local micro-contrast after crop; skipped completely when abs(clarity) <= 1e-4)
-    if has_clarity:
-        _apply_clarity_inplace_u8(out_u8, float(recipe.clarity))
-
-    # Film 3D LUT (.cube) in cache-friendly strips writing straight back into out_u8
-    if has_lut:
-        try:
-            out_u8 = apply_lut_to_rgb(
-                out_u8,
-                recipe.lut_id,
-                recipe.lut_strength,
-                config.data_dir if config is not None else None,
-                inplace_u8=True,
+            blended_lin = blend_denoised_luminance(
+                denoised_lin, std_lin, float(recipe.denoise_ai_amount)
             )
-        except Exception as exc:
-            logger.warning("LUT %r skipped during render for asset %s: %s", recipe.lut_id, asset_id, exc)
+            return apply_linear_pipeline(
+                blended_lin,
+                recipe,
+                asset_id=asset_id,
+                config=config,
+            )
 
-    return np.ascontiguousarray(out_u8, dtype=np.uint8)
+    return apply_parametric_recipe_linear(
+        rgb_u8,
+        recipe,
+        asset_id=asset_id,
+        config=config,
+    )
 
 
 def _encode_rgb_image(rgb_u8: np.ndarray, fmt: RenderFormat, quality: int) -> bytes:
-    """Encode (H, W, 3) uint8 sRGB array to JPEG, PNG, or WebP bytes via pyvips."""
+    """Encode (H, W, 3) uint8 sRGB array to JPEG, PNG, or WebP bytes via pyvips with true sRGB ICC."""
     arr = np.ascontiguousarray(rgb_u8, dtype=np.uint8)
     h, w = int(arr.shape[0]), int(arr.shape[1])
     q = max(60, min(100, int(quality)))
     vimg = pyvips.Image.new_from_memory(arr.data, w, h, 3, "uchar")
+    with contextlib.suppress(Exception):
+        vimg = vimg.copy(interpretation="srgb")
+        vimg.set_type(pyvips.GValue.blob_type, "icc-profile-data", _get_srgb_icc_bytes())
 
     if fmt == "jpeg":
         subsample = (
@@ -819,40 +396,51 @@ def apply_exif_and_software_tag(
 
     orig_software, orig_creator_tool = _read_original_software_tags(orig_resolved, exiftool_bin)
 
-    cmd = [
-        exiftool_bin,
-        "-m",
-        "-overwrite_original",
-        "-TagsFromFile",
-        str(orig_resolved),
-        "-all:all",
-        "-icc_profile",
-        "--ThumbnailImage",
-        "-Orientation#=1",
-        f"-ExifImageWidth={int(width)}",
-        f"-ExifImageHeight={int(height)}",
-    ]
+    # Write a clean temporary sRGB ICC file so Display P3 / AdobeRGB originals converted to sRGB
+    # NEVER leak their original wide-gamut ICC profile onto sRGB-encoded pixels!
+    srgb_icc_tmp = out_resolved.parent / f".tmp.srgb.{uuid.uuid4().hex[:8]}.{os.getpid()}.icc"
+    try:
+        srgb_icc_tmp.write_bytes(_get_srgb_icc_bytes())
+        cmd = [
+            exiftool_bin,
+            "-m",
+            "-overwrite_original",
+            "-TagsFromFile",
+            str(orig_resolved),
+            "-all:all",
+            "--icc_profile",
+            "--ThumbnailImage",
+            f"-ICC_Profile<={srgb_icc_tmp}",
+            "-ColorSpace#=1",
+            "-Orientation#=1",
+            f"-ExifImageWidth={int(width)}",
+            f"-ExifImageHeight={int(height)}",
+        ]
 
-    result_software_tag: str | None
-    if append_mirrormere_exif:
-        new_software = append_mirrormere_software(orig_software or orig_creator_tool)
-        new_creator_tool = append_mirrormere_software(orig_creator_tool or orig_software)
-        cmd.append(f"-EXIF:Software={new_software}")
-        cmd.append(f"-XMP:CreatorTool={new_creator_tool}")
-        result_software_tag = new_software
-    else:
-        result_software_tag = orig_software or orig_creator_tool
+        result_software_tag: str | None
+        if append_mirrormere_exif:
+            new_software = append_mirrormere_software(orig_software or orig_creator_tool)
+            new_creator_tool = append_mirrormere_software(orig_creator_tool or orig_software)
+            cmd.append(f"-EXIF:Software={new_software}")
+            cmd.append(f"-XMP:CreatorTool={new_creator_tool}")
+            result_software_tag = new_software
+        else:
+            result_software_tag = orig_software or orig_creator_tool
 
-    cmd.append(str(out_resolved))
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30.0, check=False)
-    if proc.returncode != 0:
-        logger.warning(
-            "exiftool metadata copy exited with code %d for %s: %s",
-            proc.returncode,
-            rendered_path.name,
-            proc.stderr.strip()[:300],
-        )
-    return result_software_tag
+        cmd.append(str(out_resolved))
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30.0, check=False)
+        if proc.returncode != 0:
+            logger.warning(
+                "exiftool metadata copy exited with code %d for %s: %s",
+                proc.returncode,
+                rendered_path.name,
+                proc.stderr.strip()[:300],
+            )
+        return result_software_tag
+    finally:
+        if srgb_icc_tmp.exists():
+            with contextlib.suppress(OSError):
+                srgb_icc_tmp.unlink()
 
 
 def _write_non_colliding_copy(
@@ -1190,23 +778,38 @@ def render_and_save_version(
         # Always match output format strictly to the original file extension
         effective_format = _REPLACEABLE_EXT_FORMAT[orig_ext_lower]
 
-    # 1. Decode full-res strictly read-only & apply saved parametric recipe
-    rgb_u8 = _load_fullres_rgb_readonly(
-        db,
-        config,
-        asset_id=int(asset_id),
-        src_path=orig_path,
-        media_type=media_type,
-        is_raw=is_raw,
-    )
+    # 1. Decode full-res strictly read-only into 32-bit float linear light & apply saved recipe
     recipe = active_stack.recipe if active_stack is not None else None
-    rendered_u8 = apply_parametric_recipe_fullres(
-        rgb_u8,
+    if media_type != "photo":
+        proxy_path = ensure_proxy(db, config, int(asset_id), "loupe_2560")
+        rgb_lin = decode_image_linear_f32(proxy_path, is_raw=False)
+    else:
+        try:
+            rgb_lin = decode_image_linear_f32(orig_path, is_raw=is_raw)
+        except Exception:
+            proxy_path = ensure_proxy(db, config, int(asset_id), "loupe_2560")
+            rgb_lin = decode_image_linear_f32(proxy_path, is_raw=False)
+
+    # Blend cached DeepPRIME/BM3D linear denoise when active in recipe
+    if recipe is not None and recipe.denoise_ai_amount > 1e-4:
+        cached_den = load_cached_denoise_linear(
+            db,
+            config,
+            int(asset_id),
+            model_id=recipe.denoise_ai_model,
+        )
+        if cached_den is not None:
+            rgb_lin = blend_denoised_luminance(
+                cached_den[0], rgb_lin, float(recipe.denoise_ai_amount)
+            )
+
+    rendered_u8 = apply_linear_pipeline(
+        rgb_lin,
         recipe,
         asset_id=int(asset_id),
         config=config,
     )
-    del rgb_u8
+    del rgb_lin
     out_h, out_w = int(rendered_u8.shape[0]), int(rendered_u8.shape[1])
     encoded_bytes = _encode_rgb_image(rendered_u8, effective_format, req.quality)
     del rendered_u8

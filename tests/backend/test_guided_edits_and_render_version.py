@@ -12,7 +12,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import cv2
 import httpx
 import numpy as np
 import pytest
@@ -43,7 +42,6 @@ from mirrormere.worker.handlers.edit_renderer import (
     apply_exif_and_software_tag,
     apply_parametric_recipe_fullres,
 )
-from mirrormere.worker.handlers.luts import apply_lut_to_rgb
 from mirrormere.worker.handlers.masking import generate_asset_mask
 from mirrormere.worker.handlers.proxies import PROXY_TIERS, ensure_proxy
 from mirrormere.worker.handlers.scanner import reconcile_library
@@ -1187,168 +1185,13 @@ def test_render_version_replace_original_safety_backup_and_proxy_invalidation(
         db.close()
 
 
-def _reference_apply_parametric_recipe_float32(
-    rgb_u8: np.ndarray,
-    recipe: ParametricRecipe,
-) -> np.ndarray:
-    """Naive full-frame float32 reference implementation for strip-chunk equivalence testing."""
-
-    def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
-        t = np.clip((x - np.float32(edge0)) / np.float32(max(edge1 - edge0, 1e-6)), 0.0, 1.0)
-        return t * t * (np.float32(3.0) - np.float32(2.0) * t)
-
-    work = rgb_u8.astype(np.float32) * np.float32(1.0 / 255.0)
-    if abs(recipe.exposure_ev) > 1e-4:
-        gain = np.float32(max(0.0625, min(16.0, 2.0 ** float(recipe.exposure_ev))))
-        work = work * gain
-        if float(gain) > 1.0:
-            knee = np.float32(0.62)
-            headroom = np.float32(0.38)
-            gain_minus_knee = np.float32(max(float(gain) - 0.62, 1e-5))
-            gain_minus_one = np.float32(float(gain) - 1.0)
-            above = work > knee
-            excess = np.maximum(work - knee, np.float32(0.0))
-            u = excess / gain_minus_knee
-            rolled = knee + excess / (np.float32(1.0) + (gain_minus_one * u) / headroom)
-            work = np.where(above, rolled, work)
-        work = np.clip(work, 0.0, 1.0)
-
-    warm_shift = float(recipe.temp_shift) / 100.0
-    if abs(warm_shift) < 1e-4 and recipe.temperature_k is not None:
-        warm_shift = max(-1.0, min(1.0, (float(recipe.temperature_k) - 5500.0) / 4500.0))
-    tint_shift = float(recipe.tint) / 100.0
-    if abs(warm_shift) > 1e-4 or abs(tint_shift) > 1e-4:
-        r_gain = np.float32(max(0.5, 1.0 + 0.16 * warm_shift + 0.07 * tint_shift))
-        g_gain = np.float32(max(0.5, 1.0 + 0.02 * warm_shift - 0.14 * tint_shift))
-        b_gain = np.float32(max(0.5, 1.0 - 0.16 * warm_shift + 0.07 * tint_shift))
-        work[..., 0] = work[..., 0] * r_gain
-        work[..., 1] = work[..., 1] * g_gain
-        work[..., 2] = work[..., 2] * b_gain
-        work = np.clip(work, 0.0, 1.0)
-
-    if abs(recipe.highlights) > 1e-3 or abs(recipe.shadows) > 1e-3:
-        luma = (
-            np.float32(0.2126) * work[..., 0]
-            + np.float32(0.7152) * work[..., 1]
-            + np.float32(0.0722) * work[..., 2]
-        )
-        if abs(recipe.highlights) > 1e-3:
-            hi_mask = _smoothstep(0.45, 1.0, luma)[..., None]
-            delta_hi = np.float32((float(recipe.highlights) / 100.0) * 0.28) * hi_mask
-            work = np.clip(work + delta_hi * (np.float32(1.0) - work * np.float32(0.35)), 0.0, 1.0)
-        if abs(recipe.shadows) > 1e-3:
-            sh_mask = (np.float32(1.0) - _smoothstep(0.0, 0.55, luma))[..., None]
-            delta_sh = np.float32((float(recipe.shadows) / 100.0) * 0.28) * sh_mask
-            work = np.clip(
-                work + delta_sh * (np.float32(0.25) + np.float32(0.75) * (np.float32(1.0) - luma[..., None])),
-                0.0,
-                1.0,
-            )
-
-    if abs(recipe.whites) > 1e-3 or abs(recipe.blacks) > 1e-3:
-        black_pt = np.float32(-(float(recipe.blacks) / 100.0) * 0.12)
-        white_pt = np.float32(1.0 - (float(recipe.whites) / 100.0) * 0.12)
-        span = np.float32(max(0.15, float(white_pt - black_pt)))
-        work = np.clip((work - black_pt) / span, 0.0, 1.0)
-
-    if abs(recipe.contrast) > 1e-3:
-        c_raw = max(-1.0, min(1.0, float(recipe.contrast) / 100.0))
-        c_factor = np.float32(c_raw * (0.48 if c_raw > 0.0 else 0.88))
-        four_c = np.float32(4.0 * float(c_factor))
-        work = np.clip(
-            work + work * (np.float32(1.0) - work) * (work - np.float32(0.5)) * four_c,
-            0.0,
-            1.0,
-        )
-
-    if abs(recipe.vibrance) > 1e-3:
-        v_amt = np.float32(float(recipe.vibrance) / 100.0)
-        c_max = np.max(work, axis=2, keepdims=True)
-        c_min = np.min(work, axis=2, keepdims=True)
-        sat = c_max - c_min
-        luma = (
-            np.float32(0.2126) * work[..., 0:1]
-            + np.float32(0.7152) * work[..., 1:2]
-            + np.float32(0.0722) * work[..., 2:3]
-        )
-        boost = np.float32(1.0) + v_amt * (np.float32(1.0) - np.clip(sat, 0.0, 1.0))
-        if float(v_amt) > 0.0:
-            hi_diff = c_max - luma
-            lo_diff = luma - c_min
-            hi_cap = np.where(hi_diff > np.float32(1e-5), (np.float32(1.0) - luma) / np.maximum(hi_diff, np.float32(1e-5)), boost)
-            lo_cap = np.where(lo_diff > np.float32(1e-5), luma / np.maximum(lo_diff, np.float32(1e-5)), boost)
-            boost = np.maximum(np.minimum(boost, np.minimum(hi_cap, lo_cap)), np.float32(1.0))
-        work = np.clip(luma + (work - luma) * boost, 0.0, 1.0)
-
-    if abs(recipe.saturation) > 1e-3:
-        s_factor = np.float32(max(0.0, 1.0 + float(recipe.saturation) / 100.0))
-        luma = (
-            np.float32(0.2126) * work[..., 0:1]
-            + np.float32(0.7152) * work[..., 1:2]
-            + np.float32(0.0722) * work[..., 2:3]
-        )
-        if float(s_factor) > 1.0:
-            c_max = np.max(work, axis=2, keepdims=True)
-            c_min = np.min(work, axis=2, keepdims=True)
-            sat_map = np.full_like(luma, s_factor)
-            hi_diff = c_max - luma
-            lo_diff = luma - c_min
-            hi_cap = np.where(hi_diff > np.float32(1e-5), (np.float32(1.0) - luma) / np.maximum(hi_diff, np.float32(1e-5)), sat_map)
-            lo_cap = np.where(lo_diff > np.float32(1e-5), luma / np.maximum(lo_diff, np.float32(1e-5)), sat_map)
-            sat_map = np.maximum(np.minimum(sat_map, np.minimum(hi_cap, lo_cap)), np.float32(1.0))
-            work = np.clip(luma + (work - luma) * sat_map, 0.0, 1.0)
-        else:
-            work = np.clip(luma + (work - luma) * s_factor, 0.0, 1.0)
-
-    if recipe.rotation_90 == 90:
-        work = cv2.rotate(work, cv2.ROTATE_90_CLOCKWISE)
-    elif recipe.rotation_90 == 180:
-        work = cv2.rotate(work, cv2.ROTATE_180)
-    elif recipe.rotation_90 == 270:
-        work = cv2.rotate(work, cv2.ROTATE_90_COUNTERCLOCKWISE)
-
-    if recipe.flip_h:
-        work = np.ascontiguousarray(work[:, ::-1, :])
-    if recipe.flip_v:
-        work = np.ascontiguousarray(work[::-1, :, :])
-
-    if (
-        recipe.crop_x > 1e-5
-        or recipe.crop_y > 1e-5
-        or recipe.crop_w < (1.0 - 1e-5)
-        or recipe.crop_h < (1.0 - 1e-5)
-    ):
-        h, w = work.shape[:2]
-        x1 = max(0, min(w - 1, int(round(float(recipe.crop_x) * w))))
-        y1 = max(0, min(h - 1, int(round(float(recipe.crop_y) * h))))
-        x2 = max(x1 + 1, min(w, int(round(float(recipe.crop_x + recipe.crop_w) * w))))
-        y2 = max(y1 + 1, min(h, int(round(float(recipe.crop_y + recipe.crop_h) * h))))
-        work = np.ascontiguousarray(work[y1:y2, x1:x2, :])
-
-    if abs(recipe.clarity) > 1e-4:
-        h, w = work.shape[:2]
-        sigma = max(2.0, min(h, w) / 40.0)
-        blurred = cv2.GaussianBlur(work, (0, 0), sigmaX=sigma)
-        luma = (
-            np.float32(0.299) * work[..., 0:1]
-            + np.float32(0.587) * work[..., 1:2]
-            + np.float32(0.114) * work[..., 2:3]
-        )
-        mid_weight = np.clip(np.float32(4.0) * luma * (np.float32(1.0) - luma), 0.0, 1.0)
-        c_amt = np.float32((float(recipe.clarity) / 100.0) * 0.45)
-        work = np.clip(work + (work - blurred) * c_amt * mid_weight, 0.0, 1.0)
-
-    if recipe.lut_id and recipe.lut_strength > 1e-4:
-        work = apply_lut_to_rgb(work, recipe.lut_id, recipe.lut_strength)
-
-    return np.clip(np.rint(work * np.float32(255.0)), 0.0, 255.0).astype(np.uint8)
-
-
 def test_strip_chunked_fullres_render_matches_reference_and_stays_fast() -> None:
-    """Verify geometry-first strip-chunked renderer matches full-frame reference (tone+color+crop+LUT) & is fast."""
+    """Verify canonical v5 32-bit linear darkroom parity, immutability, geometry, LUTs & speed."""
+    from mirrormere.imaging.linear_pipeline import apply_linear_pipeline, srgb_to_linear
+
     rng = np.random.default_rng(12345)
 
-    # 1. Exact equivalence for tone + color + rotation + flip + crop (and input immutability)
+    # 1. Exact parity with apply_linear_pipeline for tone + Bradford WB + Guided H/S + rotation + flip + crop
     src_small = rng.integers(0, 256, size=(320, 480, 3), dtype=np.uint8)
     src_snapshot = src_small.copy()
     recipe_tone_crop = ParametricRecipe(
@@ -1369,14 +1212,14 @@ def test_strip_chunked_fullres_render_matches_reference_and_stays_fast() -> None
         crop_w=0.75,
         crop_h=0.70,
     )
-    ref_tone = _reference_apply_parametric_recipe_float32(src_small, recipe_tone_crop)
+    ref_tone = apply_linear_pipeline(srgb_to_linear(src_small), recipe_tone_crop)
     got_tone = apply_parametric_recipe_fullres(src_small, recipe_tone_crop)
     assert np.array_equal(src_small, src_snapshot)  # Never mutates caller buffer
     assert got_tone.shape == ref_tone.shape and got_tone.dtype == np.uint8
     assert got_tone.flags.c_contiguous
-    assert int(np.max(np.abs(ref_tone.astype(np.int16) - got_tone.astype(np.int16)))) <= 1
+    assert np.array_equal(got_tone, ref_tone)
 
-    # 2. Equivalence with built-in 3D LUT + crop + tone + color + temperature_k fallback
+    # 2. Parity with built-in 3D LUT in float32 + crop + tone + Bradford temperature_k
     recipe_lut = ParametricRecipe(
         exposure_ev=-0.25,
         contrast=12.0,
@@ -1395,27 +1238,23 @@ def test_strip_chunked_fullres_render_matches_reference_and_stays_fast() -> None
         lut_id="film_portra_subtle",
         lut_strength=0.65,
     )
-    ref_lut = _reference_apply_parametric_recipe_float32(src_small, recipe_lut)
+    ref_lut = apply_linear_pipeline(srgb_to_linear(src_small), recipe_lut)
     got_lut = apply_parametric_recipe_fullres(src_small, recipe_lut)
     assert got_lut.shape == ref_lut.shape
-    diff_lut = np.abs(ref_lut.astype(np.int16) - got_lut.astype(np.int16))
-    assert int(diff_lut.max()) <= 2
-    assert float(diff_lut.mean()) < 0.35
+    assert np.array_equal(got_lut, ref_lut)
 
-    # 3. Clarity equivalence + tiny clarity (<= 1e-4) skipped cleanly
+    # 3. Clarity parity + neutral/tiny clarity (<= 1e-4) skipped identically
     recipe_clarity = recipe_lut.model_copy(update={"clarity": 18.0})
-    ref_cl = _reference_apply_parametric_recipe_float32(src_small, recipe_clarity)
+    ref_cl = apply_linear_pipeline(srgb_to_linear(src_small), recipe_clarity)
     got_cl = apply_parametric_recipe_fullres(src_small, recipe_clarity)
-    diff_cl = np.abs(ref_cl.astype(np.int16) - got_cl.astype(np.int16))
-    assert int(diff_cl.max()) <= 3
-    assert float(diff_cl.mean()) < 0.5
+    assert np.array_equal(got_cl, ref_cl)
 
     got_no_cl = apply_parametric_recipe_fullres(src_small, ParametricRecipe(clarity=0.0))
     got_eps_cl = apply_parametric_recipe_fullres(src_small, ParametricRecipe(clarity=5e-5))
     assert np.array_equal(got_no_cl, src_small)
     assert np.array_equal(got_eps_cl, src_small)
 
-    # 4. Multi-strip parallel path (> 1 MP) matches reference and stays fast
+    # 4. Large frame (~1.9 MP) full linear darkroom stays fast & exact
     src_large = rng.integers(0, 256, size=(1200, 1600, 3), dtype=np.uint8)
     recipe_multi = ParametricRecipe(
         exposure_ev=0.35,
@@ -1438,13 +1277,7 @@ def test_strip_chunked_fullres_render_matches_reference_and_stays_fast() -> None
     t0 = time.perf_counter()
     got_large = apply_parametric_recipe_fullres(src_large, recipe_multi)
     elapsed_sec = time.perf_counter() - t0
-    ref_large = _reference_apply_parametric_recipe_float32(src_large, recipe_multi)
-    diff_large = np.abs(ref_large.astype(np.int16) - got_large.astype(np.int16))
+    ref_large = apply_linear_pipeline(srgb_to_linear(src_large), recipe_multi)
     assert got_large.shape == ref_large.shape
-    # 32^3 OKLab constant-lightness gamut projection has steep slope at extreme cube corners
-    # (e.g. pure saturated yellow), so +/-0.5 uint8 pre-LUT quantization can amplify up to ~7 levels
-    # on <0.3% of random-noise pixels while mean drift stays < 0.35 and 99.5%+ stay <= 2.
-    assert float(diff_large.mean()) < 0.35
-    assert int(np.percentile(diff_large, 99.5)) <= 2
-    assert int(diff_large.max()) <= 8
-    assert elapsed_sec < 2.5  # Generous CI guard; typical is <0.10s for ~1.9MP
+    assert np.array_equal(got_large, ref_large)
+    assert elapsed_sec < 3.5  # Generous CI guard for full 32-bit float linear + guided filter + float32 LUT

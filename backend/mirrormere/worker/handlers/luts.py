@@ -188,6 +188,7 @@ _BUILTIN_META_BY_ID: dict[str, LutInfoOut] = {item.id: item for item in _BUILTIN
 _LUT_CACHE_LOCK = threading.Lock()
 _BUILTIN_LUT_CACHE: dict[str, ParsedCubeLut] = {}
 _CUSTOM_LUT_CACHE: dict[tuple[str, int], ParsedCubeLut] = {}
+_EPHEMERAL_LUT_CACHE: dict[str, ParsedCubeLut] = {}
 
 
 def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
@@ -614,6 +615,11 @@ def _load_lut(lut_id: str, data_dir: Path | None) -> ParsedCubeLut:
     if lut_id in _BUILTIN_META_BY_ID:
         return _get_builtin_lut(lut_id)
 
+    with _LUT_CACHE_LOCK:
+        ephemeral = _EPHEMERAL_LUT_CACHE.get(lut_id)
+        if ephemeral is not None:
+            return ephemeral
+
     if not _SAFE_LUT_ID_RE.match(lut_id):
         raise ValueError(f"Invalid LUT id: {lut_id!r}")
     if data_dir is None:
@@ -882,3 +888,242 @@ def apply_lut_to_rgb(
         raise ValueError(f"Expected (H, W, 3) RGB array, got shape {rgb_array.shape}")
     lut = _load_lut(str(lut_id).strip(), data_dir)
     return _apply_parsed_lut(rgb_array, lut, float(strength), inplace_u8=inplace_u8)
+
+
+def serialize_cube_lut(lut: ParsedCubeLut, title: str | None = None) -> str:
+    """Serialize a ParsedCubeLut into standard Adobe `.cube` text (R varies fastest, then G, then B)."""
+    safe_title = (title or lut.title or "Mirrormere Look").replace('"', "'").strip() or "Mirrormere Look"
+    # table is (R, G, B, 3) -> transpose to (B, G, R, 3) so R varies fastest
+    bgr = np.clip(np.transpose(lut.table, (2, 1, 0, 3)), 0.0, 1.0).reshape(-1, 3)
+    lines = [
+        f'TITLE "{safe_title}"',
+        f"LUT_3D_SIZE {int(lut.size)}",
+        "DOMAIN_MIN 0.0 0.0 0.0",
+        "DOMAIN_MAX 1.0 1.0 1.0",
+    ]
+    lines.extend(f"{row[0]:.6f} {row[1]:.6f} {row[2]:.6f}" for row in bgr)
+    return "\n".join(lines) + "\n"
+
+
+def export_lut_texture_rgb8(
+    lut_id: str,
+    data_dir: Path | None = None,
+    *,
+    size: int = _BUILTIN_LUT_SIZE,
+) -> bytes:
+    """Export any built-in or custom 3D LUT as exact `size^3 * 3` raw RGB uint8 bytes for WebGL2 sampler3D.
+
+    For `size=32`, returns exactly `32 * 32 * 32 * 3 = 98,304` bytes ordered `(B, G, R, 3)`
+    where R varies fastest (X), G next (Y), and B slowest (Z) matching `gl.texImage3D`.
+    """
+    target_size = int(size)
+    if target_size < 2 or target_size > _MAX_CUBE_SIZE:
+        raise ValueError(f"Unsupported LUT texture size: {target_size}")
+
+    lut = _load_lut(str(lut_id).strip(), data_dir)
+    if (
+        lut.size == target_size
+        and np.allclose(lut.domain_min, 0.0, atol=1e-6)
+        and np.allclose(lut.domain_max, 1.0, atol=1e-6)
+    ):
+        table = lut.table
+    else:
+        grid = _make_identity_grid(target_size)
+        # Reshape (N, N, N, 3) -> (N*N, N, 3) and resample in float32 trilinear
+        resampled = _apply_parsed_lut(grid.reshape(target_size * target_size, target_size, 3), lut, strength=1.0)
+        table = resampled.reshape(target_size, target_size, target_size, 3)
+
+    # WebGL2 3D texture memory layout: X=R fastest, Y=G middle, Z=B slowest -> (B, G, R, 3)
+    bgr = np.ascontiguousarray(np.transpose(np.clip(table, 0.0, 1.0), (2, 1, 0, 3)), dtype=np.float32)
+    u8 = np.clip(np.rint(bgr * np.float32(255.0)), 0.0, 255.0).astype(np.uint8)
+    return u8.tobytes()
+
+
+def _rgb_to_oklab_flat(rgb: np.ndarray, *, max_samples: int = 4096) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Subsample an RGB image cleanly and convert to OKLab `(L, a, b)` 1D float64 vectors (<1 ms)."""
+    arr = np.asarray(rgb)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        raise ValueError(f"Expected (H, W, 3) RGB array, got shape {arr.shape}")
+    h, w = arr.shape[:2]
+    total = h * w
+    if total > max_samples:
+        step = max(1, int(math.sqrt(total / float(max_samples))))
+        sampled = arr[::step, ::step, :3]
+    else:
+        sampled = arr[:, :, :3]
+
+    if sampled.dtype == np.uint8:
+        srgb = sampled.astype(np.float64) * (1.0 / 255.0)
+    else:
+        srgb = np.clip(sampled.astype(np.float64), 0.0, 1.0)
+
+    lin = _srgb_to_linear(srgb)
+    r, g, b = lin[..., 0].reshape(-1), lin[..., 1].reshape(-1), lin[..., 2].reshape(-1)
+    l_c = np.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    m_c = np.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    s_c = np.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+
+    light = 0.2104542553 * l_c + 0.793617785 * m_c - 0.0040720468 * s_c
+    a_ok = 1.9779984951 * l_c - 2.428592205 * m_c + 0.4505937099 * s_c
+    b_ok = 0.0259040371 * l_c + 0.7827717662 * m_c - 0.808675766 * s_c
+    return light, a_ok, b_ok
+
+
+def build_reference_match_lut(
+    source_rgb: np.ndarray,
+    reference_rgb: np.ndarray,
+    *,
+    name: str = "Matched Look",
+    data_dir: Path | None = None,
+    size: int = _BUILTIN_LUT_SIZE,
+) -> LutInfoOut:
+    """Compute a <10 ms local OKLab quantile tone-curve + hue-sector chroma transfer 32^3 `.cube` LUT.
+
+    When `data_dir` is provided, persists the `.cube` LUT into `DATA_DIR/luts/` via `save_custom_lut`.
+    When `data_dir` is None, caches the LUT in-memory so `apply_lut_to_rgb` & `export_lut_texture_rgb8`
+    can immediately consume the returned `LutInfoOut.id`.
+    """
+    src_l, src_a, src_b = _rgb_to_oklab_flat(source_rgb)
+    ref_l, ref_a, ref_b = _rgb_to_oklab_flat(reference_rgb)
+
+    # 1. Monotone OKLab quantile lightness transfer anchored smoothly at [0, 1]
+    quantiles = np.array([0.02, 0.12, 0.25, 0.40, 0.50, 0.65, 0.80, 0.90, 0.98], dtype=np.float64)
+    src_q = np.quantile(src_l, quantiles)
+    ref_q = np.quantile(ref_l, quantiles)
+
+    # Damp extreme lightness shifts slightly so tone transfer stays photographic & non-inverting
+    blended_ref_q = src_q + (ref_q - src_q) * 0.82
+    xs = np.concatenate([[0.0], np.clip(src_q, 0.005, 0.995), [1.0]])
+    ys = np.concatenate([[0.0], np.clip(blended_ref_q, 0.005, 0.995), [1.0]])
+    # Enforce strict monotonicity on xs and non-decreasing ys
+    for i in range(1, len(xs)):
+        if xs[i] <= xs[i - 1] + 1e-4:
+            xs[i] = min(1.0, xs[i - 1] + 1e-4)
+        if ys[i] < ys[i - 1]:
+            ys[i] = ys[i - 1]
+    xs[-1] = 1.0
+    ys[-1] = max(ys[-2], 1.0)
+
+    # 2. Shadow / Highlight OKLab (a, b) color-cast transfer (split-tone transfer)
+    src_sh = src_l <= float(np.quantile(src_l, 0.35))
+    src_hi = src_l >= float(np.quantile(src_l, 0.65))
+    ref_sh = ref_l <= float(np.quantile(ref_l, 0.35))
+    ref_hi = ref_l >= float(np.quantile(ref_l, 0.65))
+
+    d_sh_a = float(np.clip(np.median(ref_a[ref_sh]) - np.median(src_a[src_sh]), -0.06, 0.06)) if (np.any(src_sh) and np.any(ref_sh)) else 0.0
+    d_sh_b = float(np.clip(np.median(ref_b[ref_sh]) - np.median(src_b[src_sh]), -0.06, 0.06)) if (np.any(src_sh) and np.any(ref_sh)) else 0.0
+    d_hi_a = float(np.clip(np.median(ref_a[ref_hi]) - np.median(src_a[src_hi]), -0.06, 0.06)) if (np.any(src_hi) and np.any(ref_hi)) else 0.0
+    d_hi_b = float(np.clip(np.median(ref_b[ref_hi]) - np.median(src_b[src_hi]), -0.06, 0.06)) if (np.any(src_hi) and np.any(ref_hi)) else 0.0
+
+    # 3. 6-sector OKLab hue-sector chroma ratio & subtle hue attraction
+    src_c = np.hypot(src_a, src_b)
+    ref_c = np.hypot(ref_a, ref_b)
+    src_ang = np.degrees(np.arctan2(src_b, src_a))
+    ref_ang = np.degrees(np.arctan2(ref_b, ref_a))
+
+    global_src_c = max(0.015, float(np.mean(src_c)))
+    global_ref_c = float(np.mean(ref_c))
+    global_chroma_ratio = float(np.clip(global_ref_c / global_src_c, 0.25, 1.85))
+    is_mono_ref = global_ref_c < 0.008
+
+    sector_centers = (-150.0, -90.0, -30.0, 30.0, 90.0, 150.0)
+    sector_chroma_gains: list[float] = []
+    sector_hue_shifts: list[float] = []
+    for center in sector_centers:
+        sw = _oklab_sector(src_ang, center, 48.0) * _smoothstep(0.015, 0.05, src_c)
+        rw = _oklab_sector(ref_ang, center, 48.0) * _smoothstep(0.015, 0.05, ref_c)
+        sw_sum = float(sw.sum())
+        rw_sum = float(rw.sum())
+        if sw_sum >= 12.0 and rw_sum >= 12.0:
+            sc_mean = float((src_c * sw).sum() / sw_sum)
+            rc_mean = float((ref_c * rw).sum() / rw_sum)
+            ratio = float(np.clip(rc_mean / max(sc_mean, 0.012), 0.4, 1.8))
+            # Shrink gently toward global ratio based on support
+            conf = min(1.0, min(sw_sum, rw_sum) / 80.0)
+            sector_chroma_gains.append(global_chroma_ratio * (1.0 - conf) + ratio * conf)
+
+            # Circular mean hue offset in this sector (clamped to +/- 14 deg to stay natural)
+            s_rad = np.radians(src_ang)
+            r_rad = np.radians(ref_ang)
+            s_mean_ang = math.degrees(math.atan2(float((np.sin(s_rad) * sw).sum()), float((np.cos(s_rad) * sw).sum())))
+            r_mean_ang = math.degrees(math.atan2(float((np.sin(r_rad) * rw).sum()), float((np.cos(r_rad) * rw).sum())))
+            dh = ((r_mean_ang - s_mean_ang + 180.0) % 360.0) - 180.0
+            sector_hue_shifts.append(float(np.clip(dh * 0.55 * conf, -14.0, 14.0)))
+        else:
+            sector_chroma_gains.append(global_chroma_ratio)
+            sector_hue_shifts.append(0.0)
+
+    # 4. Evaluate transfer across the 32^3 sRGB identity lattice in vectorized NumPy
+    grid = _make_identity_grid(int(size))
+    lin = _srgb_to_linear(grid.astype(np.float64, copy=False))
+    r, g, b = lin[..., 0], lin[..., 1], lin[..., 2]
+    l_c = np.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    m_c = np.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    s_c = np.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+
+    gl = 0.2104542553 * l_c + 0.793617785 * m_c - 0.0040720468 * s_c
+    ga = 1.9779984951 * l_c - 2.428592205 * m_c + 0.4505937099 * s_c
+    gb = 0.0259040371 * l_c + 0.7827717662 * m_c - 0.808675766 * s_c
+
+    target_l = np.interp(np.clip(gl, 0.0, 1.0), xs, ys)
+
+    if is_mono_ref:
+        aa = np.zeros_like(ga)
+        bb = np.zeros_like(gb)
+    else:
+        g_chroma = np.hypot(ga, gb)
+        g_ang = np.degrees(np.arctan2(gb, ga))
+        w_sum = np.full_like(gl, 1e-6)
+        c_gain = np.zeros_like(gl)
+        h_shift = np.zeros_like(gl)
+        for center, cg, hs in zip(sector_centers, sector_chroma_gains, sector_hue_shifts, strict=True):
+            sec_w = _oklab_sector(g_ang, center, 60.0)
+            w_sum += sec_w
+            c_gain += sec_w * cg
+            h_shift += sec_w * hs
+        c_gain /= w_sum
+        h_shift /= w_sum
+
+        # Protect extreme saturation & neutrals softly
+        sat_rolloff = 1.0 - 0.45 * _smoothstep(0.16, 0.30, g_chroma)
+        eff_gain = 1.0 + (c_gain - 1.0) * sat_rolloff
+        rot_rad = np.radians(h_shift * _smoothstep(0.015, 0.06, g_chroma))
+        cos_r = np.cos(rot_rad) * eff_gain
+        sin_r = np.sin(rot_rad) * eff_gain
+
+        # Split-tone (a, b) cast shift anchored away from pure black/white
+        tone_w = _smoothstep(0.04, 0.25, gl) * (1.0 - _smoothstep(0.78, 0.98, gl))
+        hi_mix = _smoothstep(0.30, 0.72, gl)
+        aa = ga * cos_r - gb * sin_r + tone_w * (d_sh_a + (d_hi_a - d_sh_a) * hi_mix) * 0.85
+        bb = gb * cos_r + ga * sin_r + tone_w * (d_sh_b + (d_hi_b - d_sh_b) * hi_mix) * 0.85
+
+    graded = np.clip(_oklab_to_srgb_gamut_projected(target_l, aa, bb), 0.0, 1.0).astype(np.float32, copy=False)
+    flat = np.ascontiguousarray(graded.reshape(-1, 3), dtype=np.float32)
+    parsed = ParsedCubeLut(
+        size=int(size),
+        domain_min=np.zeros(3, dtype=np.float32),
+        domain_max=np.ones(3, dtype=np.float32),
+        table=graded,
+        flat_table=flat,
+        title=name.strip() or "Matched Look",
+    )
+
+    if data_dir is not None:
+        cube_text = serialize_cube_lut(parsed, title=name)
+        return save_custom_lut(data_dir, name, cube_text)
+
+    slug = _SAFE_SLUG_RE.sub("_", (name or "matched_look").lower()).strip("_")[:48] or "matched_look"
+    lut_id = f"custom_{slug}"
+    with _LUT_CACHE_LOCK:
+        if len(_EPHEMERAL_LUT_CACHE) >= 32:
+            _EPHEMERAL_LUT_CACHE.clear()
+        _EPHEMERAL_LUT_CACHE[lut_id] = parsed
+
+    return LutInfoOut(
+        id=lut_id,
+        name=name.strip() or "Matched Look",
+        description=f"Reference-matched {size}x{size}x{size} OKLab 3D LUT",
+        category="custom",
+        is_builtin=False,
+        preview_swatches=_sample_preview_swatches(parsed),
+    )

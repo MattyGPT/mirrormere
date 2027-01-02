@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 import pyvips
-from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from reportlab.lib.colors import HexColor
 from reportlab.lib.units import mm
 from reportlab.lib.utils import ImageReader
@@ -34,8 +34,7 @@ from mirrormere.models import (
     PhotoBookSlotOut,
     PhotoBookSpreadOut,
 )
-from mirrormere.worker.handlers.luts import apply_lut_to_rgb
-from mirrormere.worker.handlers.masking import apply_local_masks_to_rgb
+from mirrormere.worker.handlers.edit_renderer import apply_parametric_recipe_fullres
 from mirrormere.worker.handlers.proxies import ensure_proxy
 
 logger = logging.getLogger(__name__)
@@ -148,73 +147,20 @@ def _apply_parametric_recipe(
     *,
     asset_id: int | None = None,
     config: BootstrapConfig | None = None,
+    db: Database | None = None,
 ) -> Image.Image:
-    """Apply non-destructive Track 1 ParametricRecipe edits, local masks & film 3D LUTs in memory."""
+    """Apply full unified 32-bit linear ParametricRecipe (no Pillow ImageEnhance subset or black corners)."""
     if recipe is None:
         return img
-
-    out = img
-    if recipe.rotation_90:
-        # Pillow rotates counter-clockwise; clockwise 90 deg = -90
-        out = out.rotate(-int(recipe.rotation_90), expand=True)
-    if recipe.flip_h:
-        out = ImageOps.mirror(out)
-    if recipe.flip_v:
-        out = ImageOps.flip(out)
-    if abs(recipe.straighten_deg) > 1e-3:
-        out = out.rotate(-float(recipe.straighten_deg), resample=Image.Resampling.BICUBIC, expand=False)
-
-    # Apply normalized recipe crop
-    if (
-        recipe.crop_x > 1e-5
-        or recipe.crop_y > 1e-5
-        or recipe.crop_w < (1.0 - 1e-5)
-        or recipe.crop_h < (1.0 - 1e-5)
-    ):
-        w, h = out.size
-        x1 = max(0, int(round(recipe.crop_x * w)))
-        y1 = max(0, int(round(recipe.crop_y * h)))
-        x2 = min(w, int(round((recipe.crop_x + recipe.crop_w) * w)))
-        y2 = min(h, int(round((recipe.crop_y + recipe.crop_h) * h)))
-        if x2 > x1 + 4 and y2 > y1 + 4:
-            out = out.crop((x1, y1, x2, y2))
-
-    # Apply restrained tonal/color adjustments
-    if abs(recipe.exposure_ev) > 1e-3:
-        factor = max(0.25, min(3.0, 2.0 ** float(recipe.exposure_ev)))
-        out = ImageEnhance.Brightness(out).enhance(factor)
-    if abs(recipe.contrast) > 1e-2:
-        factor = max(0.2, min(2.0, 1.0 + float(recipe.contrast) / 100.0))
-        out = ImageEnhance.Contrast(out).enhance(factor)
-    color_delta = float(recipe.saturation) + float(recipe.vibrance) * 0.5
-    if abs(color_delta) > 1e-2:
-        factor = max(0.0, min(2.0, 1.0 + color_delta / 100.0))
-        out = ImageEnhance.Color(out).enhance(factor)
-
-    # Apply cached on-demand local AI masks (T2.4) and Film 3D LUTs (T1.3)
-    needs_rgb_array = bool(recipe.masks) or bool(recipe.lut_id and recipe.lut_strength > 1e-4)
-    if needs_rgb_array:
-        rgb_np = np.asarray(out.convert("RGB"), dtype=np.uint8)
-        if recipe.masks and asset_id is not None and config is not None:
-            try:
-                rgb_np = apply_local_masks_to_rgb(rgb_np, recipe.masks, asset_id, config.cache_dir)
-            except Exception as exc:
-                logger.warning("Local mask compositing skipped for asset %d: %s", asset_id, exc)
-        if recipe.lut_id and recipe.lut_strength > 1e-4:
-            try:
-                rgb_np = apply_lut_to_rgb(
-                    rgb_np,
-                    recipe.lut_id,
-                    recipe.lut_strength,
-                    config.data_dir if config is not None else None,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "LUT %r application skipped for asset %s: %s", recipe.lut_id, asset_id, exc
-                )
-        out = Image.fromarray(rgb_np, mode="RGB")
-
-    return out
+    rgb_np = np.ascontiguousarray(np.asarray(img.convert("RGB"), dtype=np.uint8))
+    rendered = apply_parametric_recipe_fullres(
+        rgb_np,
+        recipe,
+        asset_id=asset_id,
+        config=config,
+        db=db,
+    )
+    return Image.fromarray(rendered, mode="RGB")
 
 
 def _apply_slot_crop_and_fit(
@@ -314,7 +260,7 @@ def _resolve_slot_image(
         return None
 
     img = _load_image_readonly(src_path)
-    img = _apply_parametric_recipe(img, recipe, asset_id=slot.asset_id, config=config)
+    img = _apply_parametric_recipe(img, recipe, asset_id=slot.asset_id, config=config, db=db)
     img = _apply_slot_crop_and_fit(img, slot.crop_json, box_w_mm, box_h_mm)
     return img
 

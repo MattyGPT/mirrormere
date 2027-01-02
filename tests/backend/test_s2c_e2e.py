@@ -26,11 +26,11 @@ Zero hardcoded user paths; all test artifacts live strictly inside pytest tmp_pa
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -57,7 +57,11 @@ from mirrormere.db.queries import visual_search as vs_q
 from mirrormere.models import ParametricRecipe
 from mirrormere.secrets import GEMINI_API_KEY_NAME, set_secret
 from mirrormere.worker.handlers.cloud_gemini import CloudImageResponse, CloudJsonResponse
-from mirrormere.worker.handlers.gallery_exporter import decrypt_gallery_envelope
+from mirrormere.worker.handlers.gallery_exporter import (
+    decrypt_gallery_binary,
+    decrypt_gallery_envelope,
+    derive_gallery_key,
+)
 from mirrormere.worker.handlers.pets import DetectedPet
 from mirrormere.worker.handlers.proxies import generate_proxies_for_asset
 from mirrormere.worker.handlers.scanner import reconcile_library
@@ -933,28 +937,33 @@ def test_s2c_e2e_gate4_inbox_encrypted_gallery_tailscale_auth_and_cli(
 
             index_html = Path(exp["index_html_path"])
             assert index_html.is_file()
-            # Only standalone index.html (no unencrypted loose WebP files in output_dir)
-            exported_files = sorted(p.name for p in enc_dir.rglob("*") if p.is_file())
-            assert exported_files == ["index.html"]
+            # Per-photo binary .webp.enc + lightweight manifest.enc + index.html (zero plaintext WebP files!)
+            exported_files = sorted(p.relative_to(enc_dir).as_posix() for p in enc_dir.rglob("*") if p.is_file())
+            assert exported_files == [
+                "images/0001.webp.enc",
+                "index.html",
+                "manifest.enc",
+                "thumbs/0001.webp.enc",
+            ]
 
             html_text = index_html.read_text(encoding="utf-8")
             html_bytes = index_html.read_bytes()
+            manifest_raw = (enc_dir / "manifest.enc").read_text(encoding="utf-8")
             assert "crypto.subtle" in html_text
-            assert secret_caption not in html_text
-            assert "Coastal Retreat" not in html_text  # title is encrypted inside payload too
-            assert "settled_beach.jpg" not in html_text
-            assert "UklGR" not in html_text  # base64("RIFF") must not leak in plaintext
-            assert b"WEBP" not in html_bytes
+            assert "IntersectionObserver" in html_text
+            assert "createObjectURL" in html_text
+            assert "ENCRYPTED_GALLERY_CONFIG" in html_text
             assert "https://" not in html_text  # zero external CDN links
+            for text_blob in (html_text, manifest_raw):
+                assert secret_caption not in text_blob
+                assert "Coastal Retreat" not in text_blob  # title is encrypted inside payload too
+                assert "settled_beach.jpg" not in text_blob
+                assert "UklGR" not in text_blob  # base64("RIFF") must not leak in plaintext
+            assert b"WEBP" not in html_bytes
 
-            # Extract embedded encrypted envelope & verify AES-256-GCM decryption
-            match = re.search(
-                r"const ENCRYPTED_GALLERY\s*=\s*(\{.*?\});",
-                html_text,
-                re.DOTALL,
-            )
-            assert match is not None, "Encrypted payload ENCRYPTED_GALLERY missing from index.html"
-            envelope = json.loads(match.group(1))
+            # Parse encrypted manifest.enc envelope & verify AES-256-GCM decryption + per-photo binary .webp.enc
+            envelope = json.loads(manifest_raw)
+            assert envelope["v"] == 2
             assert envelope["cipher"] == "AES-256-GCM"
             assert envelope["kdf"] == "PBKDF2-SHA256"
 
@@ -964,8 +973,12 @@ def test_s2c_e2e_gate4_inbox_encrypted_gallery_tailscale_auth_and_cli(
             decrypted = decrypt_gallery_envelope(envelope, passphrase)
             assert decrypted["title"] == "Coastal Retreat"
             assert decrypted["items"][0]["caption"] == secret_caption
-            assert decrypted["items"][0]["image_b64"].startswith("UklGR")
-            assert decrypted["items"][0]["thumb_b64"].startswith("UklGR")
+            salt = base64.b64decode(envelope["salt_b64"])
+            aes_key = derive_gallery_key(passphrase, salt, envelope["iterations"])
+            dec_img = decrypt_gallery_binary((enc_dir / decrypted["items"][0]["image_enc"]).read_bytes(), aes_key)
+            dec_thumb = decrypt_gallery_binary((enc_dir / decrypted["items"][0]["thumb_enc"]).read_bytes(), aes_key)
+            assert dec_img[:4] == b"RIFF" and dec_img[8:12] == b"WEBP"
+            assert dec_thumb[:4] == b"RIFF" and dec_thumb[8:12] == b"WEBP"
 
             # Verify zero mutations on chmod -R a-w source library
             assert _sha256_file(settled_photo) == checksum_before
