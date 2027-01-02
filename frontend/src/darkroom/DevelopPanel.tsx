@@ -58,6 +58,7 @@ import {
   type VirtualCopyOut,
 } from '../api/types';
 import type { CloudApprovalLaunch, CloudApprovalResult } from '../components/CloudApprovalModal';
+import { ReferenceLookModal } from '../components/ReferenceLookModal';
 import {
   formatCloudProvider,
   formatMaskType,
@@ -546,6 +547,48 @@ export function DevelopPanel({
   const [autoHorizonNote, setAutoHorizonNote] = useState<string | null>(null);
   const [altKeyHeld, setAltKeyHeld] = useState(false);
   const [sharpenMaskToggle, setSharpenMaskToggle] = useState(false);
+  const [referenceLookOpen, setReferenceLookOpen] = useState(false);
+  const [matchedExtraLuts, setMatchedExtraLuts] = useState<LutInfoOut[]>([]);
+
+  const mergedLuts = useMemo(() => {
+    if (matchedExtraLuts.length === 0) return luts;
+    const seen = new Set<string>();
+    const combined: LutInfoOut[] = [];
+    for (const item of [...matchedExtraLuts, ...luts]) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        combined.push(item);
+      }
+    }
+    return combined;
+  }, [luts, matchedExtraLuts]);
+
+  const handleReferenceLookMatched = (lut: LutInfoOut, strength: number) => {
+    setMatchedExtraLuts((prev) => [lut, ...prev.filter((item) => item.id !== lut.id)]);
+    onUpdateRecipe(
+      (r) => ({
+        ...r,
+        lut_id: lut.id,
+        lut_strength: strength,
+      }),
+      `Matched Look: ${lut.name}`,
+    );
+    onNotify?.(`Applied reference look "${lut.name}"`);
+    void apiClient
+      .getLuts()
+      .then((res) => {
+        if (res?.items && res.items.length > 0) {
+          setMatchedExtraLuts((prev) => {
+            const byId = new Map<string, LutInfoOut>();
+            for (const item of [lut, ...res.items, ...prev]) {
+              if (!byId.has(item.id)) byId.set(item.id, item);
+            }
+            return Array.from(byId.values());
+          });
+        }
+      })
+      .catch(() => {});
+  };
 
   // Track global Alt key release so sharpen mask mode never gets stuck
   useEffect(() => {
@@ -1877,7 +1920,16 @@ export function DevelopPanel({
         defaultOpen
       >
         <div data-testid="loupe-film-looks" className="space-y-2.5">
-          <div className="flex items-center justify-end">
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            <button
+              type="button"
+              data-testid="match-reference-photo-btn"
+              onClick={() => setReferenceLookOpen(true)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius"
+            >
+              <Sparkles className="w-3 h-3" />
+              <span>Match Reference Photo…</span>
+            </button>
             <button
               type="button"
               disabled={uploadingLut}
@@ -1916,7 +1968,7 @@ export function DevelopPanel({
             </button>
 
             {(recommendedLutIds.length > 0
-              ? [...luts].sort((a, b) => {
+              ? [...mergedLuts].sort((a, b) => {
                   const ia = recommendedLutIds.indexOf(a.id);
                   const ib = recommendedLutIds.indexOf(b.id);
                   if (ia === -1 && ib === -1) return 0;
@@ -1924,7 +1976,7 @@ export function DevelopPanel({
                   if (ib === -1) return -1;
                   return ia - ib;
                 })
-              : luts
+              : mergedLuts
             ).map((lut) => {
               const active = recipeDraft.lut_id === lut.id;
               const isTopRecommended = recommendedLutIds[0] === lut.id;
@@ -2857,6 +2909,13 @@ export function DevelopPanel({
           </div>
         </section>
       )}
+
+      <ReferenceLookModal
+        open={referenceLookOpen}
+        sourceAsset={summary}
+        onClose={() => setReferenceLookOpen(false)}
+        onLookMatched={handleReferenceLookMatched}
+      />
     </div>
   );
 }

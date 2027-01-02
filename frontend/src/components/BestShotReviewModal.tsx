@@ -1,13 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Award,
   Check,
   CheckCircle2,
+  Crosshair,
   Crown,
   ExternalLink,
+  FastForward,
   Loader2,
+  ScanEye,
   Sparkles,
+  Star,
   Trash2,
   Wand2,
   X,
@@ -15,12 +19,20 @@ import {
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type {
+  AssetDetail,
   AssetFlag,
   AssetSummary,
   CloudBurstScoreRankingItem,
   CloudBurstScoreResult,
 } from '../api/types';
 import { formatCloudModelName, formatCloudProvider } from '../utils/labels';
+import {
+  DEFAULT_EYE_FOCUS_ANCHOR,
+  type EyeFocusAnchor,
+  extractEyeFocusCenter,
+  FocusPeakingCanvas,
+  isEditableKeyboardTarget,
+} from './CompareSelectedModal';
 
 export interface BestShotReviewModalProps {
   open: boolean;
@@ -33,7 +45,7 @@ export interface BestShotReviewModalProps {
   onClose: () => void;
   onResultReady?: (result: CloudBurstScoreResult) => void;
   onOpenWinnerInLoupe?: (winnerAsset: AssetSummary, allAssets: AssetSummary[]) => void;
-  onAssetsPatched?: (assetIds: number[], patch: { flag?: AssetFlag }) => void;
+  onAssetsPatched?: (assetIds: number[], patch: { flag?: AssetFlag; rating?: number }) => void;
   onStageOthersForTrash?: (otherAssetIds: number[], winnerAssetId: number) => void;
   onSynthesizeBest?: (
     winnerAsset: AssetSummary,
@@ -66,6 +78,14 @@ function largePreviewUrlForAsset(asset: AssetSummary): string {
   return `/media/proxy/${asset.id}/loupe_2560`;
 }
 
+function originalUrlForAsset(asset: AssetSummary, map: Record<number, string>): string {
+  const fromMap = map[asset.id];
+  if (fromMap) return fromMap;
+  const fromDetail = (asset as Partial<AssetDetail>).original_url;
+  if (fromDetail) return fromDetail;
+  return `/media/original/${asset.id}`;
+}
+
 export function BestShotReviewModal({
   open,
   approvalId = null,
@@ -90,11 +110,33 @@ export function BestShotReviewModal({
     initialResult?.best_asset_id ?? assets[0]?.id ?? null,
   );
   const [largeImgFallbackIds, setLargeImgFallbackIds] = useState<Set<number>>(() => new Set());
+  const [origFailedIds, setOrigFailedIds] = useState<Set<number>>(() => new Set());
   const [localFlags, setLocalFlags] = useState<Record<number, AssetFlag>>({});
+  const [localRatings, setLocalRatings] = useState<Record<number, number>>({});
   const [actionBusy, setActionBusy] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [retrySeq, setRetrySeq] = useState(0);
+
+  // Eye-Lock 1:1 + Focus Peaking + Auto-Advance Burst Culling state
+  const [eyeLockActive, setEyeLockActive] = useState(false);
+  const [eyeAnchors, setEyeAnchors] = useState<Record<number, EyeFocusAnchor>>({});
+  const [eyePanDelta, setEyePanDelta] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [originalUrlMap, setOriginalUrlMap] = useState<Record<number, string>>({});
+  const [focusPeaking, setFocusPeaking] = useState(false);
+  const [autoAdvance, setAutoAdvance] = useState(true);
+  const [isDraggingPan, setIsDraggingPan] = useState(false);
+
+  const mainImgRef = useRef<HTMLImageElement | null>(null);
+  const stripImgRefs = useRef<Map<number, HTMLImageElement>>(new Map());
+  const fetchedDetailIdsRef = useRef<Set<number>>(new Set());
+  const dragPanRef = useRef<{
+    startX: number;
+    startY: number;
+    originEyeDelta: { x: number; y: number };
+    width: number;
+    height: number;
+  } | null>(null);
 
   const onResultReadyRef = useRef(onResultReady);
   onResultReadyRef.current = onResultReady;
@@ -107,7 +149,18 @@ export function BestShotReviewModal({
     setActionFeedback(null);
     setActionError(null);
     setLocalFlags({});
+    setLocalRatings({});
     setLargeImgFallbackIds(new Set());
+    setOrigFailedIds(new Set());
+    setEyeLockActive(false);
+    setEyeAnchors({});
+    setEyePanDelta({ x: 0, y: 0 });
+    setOriginalUrlMap({});
+    setFocusPeaking(false);
+    setIsDraggingPan(false);
+    dragPanRef.current = null;
+    fetchedDetailIdsRef.current = new Set();
+
     if (initialResult) {
       setResult(initialResult);
       setPollStatus('succeeded');
@@ -122,20 +175,6 @@ export function BestShotReviewModal({
       notifiedApprovalRef.current = null;
     }
   }, [open, approvalId, initialResult]);
-
-  // Close on Escape
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
 
   // Poll GET /api/cloud/approvals/{approvalId}/result every 1.5s until succeeded or failed
   useEffect(() => {
@@ -266,6 +305,145 @@ export function BestShotReviewModal({
     return winnerAsset ?? orderedAssets[0] ?? null;
   }, [previewAssetId, orderedAssets, winnerAsset]);
 
+  const hydrateEyeAnchors = useCallback(() => {
+    const immediate: Record<number, EyeFocusAnchor> = {};
+    const toFetch: AssetSummary[] = [];
+    for (const a of orderedAssets) {
+      const detail = a as Partial<AssetDetail>;
+      if (Array.isArray(detail.faces) && detail.faces.length > 0) {
+        immediate[a.id] = extractEyeFocusCenter(detail.faces);
+        fetchedDetailIdsRef.current.add(a.id);
+      } else {
+        immediate[a.id] = eyeAnchors[a.id] ?? DEFAULT_EYE_FOCUS_ANCHOR;
+        if (!fetchedDetailIdsRef.current.has(a.id)) {
+          toFetch.push(a);
+        }
+      }
+    }
+    setEyeAnchors((prev) => ({ ...immediate, ...prev }));
+
+    for (const a of toFetch) {
+      fetchedDetailIdsRef.current.add(a.id);
+      void Promise.resolve(apiClient.getAsset(a.id))
+        .then((detail) => {
+          if (!detail) return;
+          setEyeAnchors((prev) => ({ ...prev, [a.id]: extractEyeFocusCenter(detail.faces) }));
+          if (detail.original_url) {
+            setOriginalUrlMap((prev) => ({ ...prev, [a.id]: detail.original_url! }));
+          }
+        })
+        .catch(() => {
+          // Safe fallback to (0.5, 0.42)
+        });
+    }
+  }, [orderedAssets, eyeAnchors]);
+
+  const handleToggleEyeLock = useCallback(() => {
+    setEyeLockActive((prev) => {
+      const next = !prev;
+      setEyePanDelta({ x: 0, y: 0 });
+      if (next) hydrateEyeAnchors();
+      return next;
+    });
+  }, [hydrateEyeAnchors]);
+
+  const commitQuickCull = useCallback(
+    async (patch: { flag?: AssetFlag; rating?: number }) => {
+      if (!inspectedAsset || actionBusy) return;
+      setActionBusy(true);
+      setActionError(null);
+      try {
+        await apiClient.patchAsset(inspectedAsset.id, patch);
+        if (patch.flag !== undefined) {
+          setLocalFlags((prev) => ({ ...prev, [inspectedAsset.id]: patch.flag! }));
+        }
+        if (patch.rating !== undefined) {
+          setLocalRatings((prev) => ({ ...prev, [inspectedAsset.id]: patch.rating! }));
+        }
+        onAssetsPatched?.([inspectedAsset.id], patch);
+
+        const label =
+          patch.flag === 'pick'
+            ? `Picked ${inspectedAsset.filename}`
+            : patch.flag === 'reject'
+              ? `Rejected ${inspectedAsset.filename}`
+              : `Rated ${inspectedAsset.filename} ${patch.rating}★`;
+
+        if (autoAdvance && orderedAssets.length > 1) {
+          const curIdx = orderedAssets.findIndex((a) => a.id === inspectedAsset.id);
+          const nextShot = orderedAssets[curIdx + 1];
+          if (nextShot) {
+            setPreviewAssetId(nextShot.id);
+            setActionFeedback(`${label} · Advanced to ${nextShot.filename}`);
+          } else {
+            setActionFeedback(label);
+          }
+        } else {
+          setActionFeedback(label);
+        }
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setActionBusy(false);
+      }
+    },
+    [inspectedAsset, actionBusy, autoAdvance, orderedAssets, onAssetsPatched],
+  );
+
+  // Hotkeys: Escape, Z (Eye-Lock 1:1), F (Focus Peaking), P/X/1-5 (Auto-Advance Cull), Arrows
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey || isEditableKeyboardTarget(e.target)) {
+        return;
+      }
+      const lower = e.key.toLowerCase();
+      if (lower === 'z') {
+        e.preventDefault();
+        handleToggleEyeLock();
+        return;
+      }
+      if (lower === 'f') {
+        e.preventDefault();
+        setFocusPeaking((v) => !v);
+        return;
+      }
+      if (lower === 'p') {
+        e.preventDefault();
+        void commitQuickCull({ flag: 'pick' });
+        return;
+      }
+      if (lower === 'x') {
+        e.preventDefault();
+        void commitQuickCull({ flag: 'reject' });
+        return;
+      }
+      if (e.key >= '1' && e.key <= '5') {
+        e.preventDefault();
+        void commitQuickCull({ rating: Number(e.key) });
+        return;
+      }
+      if (orderedAssets.length > 1 && inspectedAsset) {
+        const idx = orderedAssets.findIndex((a) => a.id === inspectedAsset.id);
+        if (e.key === 'ArrowRight' && idx >= 0 && idx + 1 < orderedAssets.length) {
+          e.preventDefault();
+          setPreviewAssetId(orderedAssets[idx + 1]!.id);
+        } else if (e.key === 'ArrowLeft' && idx > 0) {
+          e.preventDefault();
+          setPreviewAssetId(orderedAssets[idx - 1]!.id);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose, handleToggleEyeLock, commitQuickCull, orderedAssets, inspectedAsset]);
+
   if (!open) return null;
 
   const effectiveBurstGroupId = result?.burst_group_id ?? burstGroupId ?? null;
@@ -279,6 +457,9 @@ export function BestShotReviewModal({
   const inspectedFlag: AssetFlag = inspectedAsset
     ? (localFlags[inspectedAsset.id] ?? inspectedAsset.flag)
     : 'none';
+  const inspectedRating = inspectedAsset
+    ? (localRatings[inspectedAsset.id] ?? inspectedAsset.rating)
+    : 0;
 
   const providerLabel = result?.provider ? formatCloudProvider(result.provider) : null;
   const modelLabel = result?.model_id
@@ -286,6 +467,49 @@ export function BestShotReviewModal({
       ? formatCloudModelName(result.model_id)
       : result.model_id
     : null;
+
+  const eyeLockScale = eyeLockActive ? 3 : 1;
+  const transformForAsset = (assetId: number): { transform?: string; centerStr: string } => {
+    const anchor = eyeAnchors[assetId] ?? DEFAULT_EYE_FOCUS_ANCHOR;
+    const cx = Math.max(0, Math.min(1, anchor.x + eyePanDelta.x));
+    const cy = Math.max(0, Math.min(1, anchor.y + eyePanDelta.y));
+    const centerStr = `${cx.toFixed(2)},${cy.toFixed(2)}`;
+    if (!eyeLockActive) return { transform: undefined, centerStr };
+    return {
+      transform: `scale(${eyeLockScale}) translate(${((0.5 - cx) * 100).toFixed(2)}%, ${((0.5 - cy) * 100).toFixed(2)}%)`,
+      centerStr,
+    };
+  };
+
+  const handleEyePanStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!eyeLockActive) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    e.preventDefault();
+    dragPanRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      originEyeDelta: eyePanDelta,
+      width: Math.max(1, rect.width),
+      height: Math.max(1, rect.height),
+    };
+    setIsDraggingPan(true);
+  };
+
+  const handleEyePanMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragPanRef.current;
+    if (!drag) return;
+    const dx = (e.clientX - drag.startX) / (drag.width * eyeLockScale);
+    const dy = (e.clientY - drag.startY) / (drag.height * eyeLockScale);
+    setEyePanDelta({
+      x: Math.max(-0.5, Math.min(0.5, drag.originEyeDelta.x - dx)),
+      y: Math.max(-0.5, Math.min(0.5, drag.originEyeDelta.y - dy)),
+    });
+  };
+
+  const handleEyePanEnd = () => {
+    dragPanRef.current = null;
+    setIsDraggingPan(false);
+  };
 
   const handlePickWinner = async () => {
     if (!winnerAsset || actionBusy) return;
@@ -360,6 +584,17 @@ export function BestShotReviewModal({
     }
   };
 
+  const inspectedImgSrc = inspectedAsset
+    ? eyeLockActive && !origFailedIds.has(inspectedAsset.id)
+      ? originalUrlForAsset(inspectedAsset, originalUrlMap)
+      : largeImgFallbackIds.has(inspectedAsset.id)
+        ? previewUrlForAsset(inspectedAsset)
+        : largePreviewUrlForAsset(inspectedAsset)
+    : '';
+  const inspectedTransformInfo = inspectedAsset
+    ? transformForAsset(inspectedAsset.id)
+    : { transform: undefined, centerStr: '0.50,0.42' };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4"
@@ -367,6 +602,8 @@ export function BestShotReviewModal({
       aria-modal="true"
       aria-label="AI Best Shot Review"
       data-testid="best-shot-review-modal"
+      data-eye-lock={eyeLockActive ? 'true' : 'false'}
+      data-focus-peaking={focusPeaking ? 'true' : 'false'}
       onClick={onClose}
     >
       <div
@@ -374,7 +611,7 @@ export function BestShotReviewModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-4 py-3 border-b border-[var(--mm-border)] flex items-center justify-between gap-3 bg-[var(--mm-bg)]/60">
+        <div className="px-4 py-3 border-b border-[var(--mm-border)] flex flex-wrap items-center justify-between gap-2.5 bg-[var(--mm-bg)]/60">
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="w-7 h-7 rounded-full bg-emerald-500/15 border border-emerald-400/50 text-emerald-300 flex items-center justify-center shrink-0">
               <Crown className="w-4 h-4" />
@@ -400,15 +637,67 @@ export function BestShotReviewModal({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close AI Best Shot Review"
-            data-testid="best-shot-close-btn"
-            className="p-1.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg-elevated)] mm-radius shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {result && (
+              <>
+                <button
+                  type="button"
+                  data-testid="best-shot-eye-lock-btn"
+                  aria-pressed={eyeLockActive}
+                  onClick={handleToggleEyeLock}
+                  title="Zoom all burst frames 1:1 locked to detected eyes/faces (Hotkey: Z)"
+                  className={`inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium border mm-radius transition-colors ${
+                    eyeLockActive
+                      ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                      : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                  }`}
+                >
+                  <ScanEye className="w-3.5 h-3.5" />
+                  <span>Eye-Lock 1:1 (Z)</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="best-shot-focus-peaking-btn"
+                  aria-pressed={focusPeaking}
+                  onClick={() => setFocusPeaking((v) => !v)}
+                  title="Highlight sharpest edges in neon cyan/red (Hotkey: F)"
+                  className={`inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium border mm-radius transition-colors ${
+                    focusPeaking
+                      ? 'border-rose-400 bg-rose-500/20 text-rose-200'
+                      : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                  }`}
+                >
+                  <Crosshair className="w-3.5 h-3.5" />
+                  <span>Focus Peaking (F)</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="best-shot-auto-advance-btn"
+                  aria-pressed={autoAdvance}
+                  onClick={() => setAutoAdvance((v) => !v)}
+                  title="Auto-advance to the next shot when pressing P, X, or 1–5"
+                  className={`inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium border mm-radius transition-colors ${
+                    autoAdvance
+                      ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-300'
+                      : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                  }`}
+                >
+                  <FastForward className="w-3 h-3" />
+                  <span>Auto-Advance</span>
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close AI Best Shot Review"
+              data-testid="best-shot-close-btn"
+              className="p-1.5 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg-elevated)] mm-radius shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Body */}
@@ -499,14 +788,31 @@ export function BestShotReviewModal({
               >
                 {/* Large Crisp Preview */}
                 <div className="md:col-span-7 flex flex-col gap-2">
-                  <div className="relative aspect-[4/3] w-full overflow-hidden mm-radius border border-[var(--mm-border)] bg-black/70 flex items-center justify-center">
+                  <div
+                    onPointerDown={handleEyePanStart}
+                    onPointerMove={handleEyePanMove}
+                    onPointerUp={handleEyePanEnd}
+                    onPointerCancel={handleEyePanEnd}
+                    data-testid="best-shot-main-viewport"
+                    data-eye-center={inspectedTransformInfo.centerStr}
+                    className={`relative aspect-[4/3] w-full overflow-hidden mm-radius border border-[var(--mm-border)] bg-black/70 flex items-center justify-center ${
+                      eyeLockActive ? (isDraggingPan ? 'cursor-grabbing' : 'cursor-grab') : ''
+                    }`}
+                  >
                     <img
-                      src={
-                        largeImgFallbackIds.has(inspectedAsset.id)
-                          ? previewUrlForAsset(inspectedAsset)
-                          : largePreviewUrlForAsset(inspectedAsset)
-                      }
+                      ref={mainImgRef}
+                      src={inspectedImgSrc}
+                      crossOrigin="anonymous"
+                      draggable={false}
                       onError={() => {
+                        if (eyeLockActive && !origFailedIds.has(inspectedAsset.id)) {
+                          setOrigFailedIds((prev) => {
+                            const next = new Set(prev);
+                            next.add(inspectedAsset.id);
+                            return next;
+                          });
+                          return;
+                        }
                         setLargeImgFallbackIds((prev) => {
                           if (prev.has(inspectedAsset.id)) return prev;
                           const next = new Set(prev);
@@ -516,11 +822,26 @@ export function BestShotReviewModal({
                       }}
                       alt={inspectedAsset.filename}
                       data-testid="best-shot-main-preview"
-                      className="w-full h-full object-contain"
+                      data-eye-lock={eyeLockActive ? 'true' : 'false'}
+                      style={{
+                        transform: inspectedTransformInfo.transform,
+                        transformOrigin: 'center center',
+                        transition: isDraggingPan ? 'none' : 'transform 120ms ease-out',
+                      }}
+                      className="w-full h-full object-contain select-none"
+                    />
+                    <FocusPeakingCanvas
+                      assetId={inspectedAsset.id}
+                      getImageEl={() => mainImgRef.current}
+                      active={focusPeaking}
+                      imgSrc={inspectedImgSrc}
+                      transform={inspectedTransformInfo.transform}
+                      transition={isDraggingPan ? 'none' : 'transform 120ms ease-out'}
+                      testIdPrefix="best-shot-main"
                     />
 
                     {/* Top-left AI Pick / Comparing Badge */}
-                    <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+                    <div className="absolute top-2.5 left-2.5 z-10 flex flex-wrap items-center gap-1.5">
                       {inspectedIsWinner ? (
                         <span
                           data-testid="best-shot-winner-badge"
@@ -544,26 +865,43 @@ export function BestShotReviewModal({
                           </button>
                         </>
                       )}
+                      {eyeLockActive && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-mono-tabular font-semibold border border-cyan-400/60 bg-cyan-950/85 text-cyan-200 rounded-full shadow">
+                          <ScanEye className="w-3 h-3" />
+                          <span>1:1 Eye-Lock</span>
+                        </span>
+                      )}
                     </div>
 
-                    {/* Top-right Flag indicator */}
-                    {inspectedFlag !== 'none' && (
-                      <span
-                        data-testid={`best-shot-preview-flag-${inspectedAsset.id}`}
-                        className={`absolute top-2.5 right-2.5 inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold uppercase rounded-full shadow ${
-                          inspectedFlag === 'pick'
-                            ? 'bg-emerald-500/90 text-[#0c120e]'
-                            : 'bg-rose-500/90 text-white'
-                        }`}
-                      >
-                        {inspectedFlag === 'pick' ? (
-                          <Check className="w-3 h-3" />
-                        ) : (
-                          <XCircle className="w-3 h-3" />
-                        )}
-                        <span>{inspectedFlag}</span>
-                      </span>
-                    )}
+                    {/* Top-right Flag / Rating indicators */}
+                    <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1">
+                      {inspectedRating > 0 && (
+                        <span
+                          data-testid={`best-shot-preview-rating-${inspectedAsset.id}`}
+                          className="inline-flex items-center gap-0.5 px-2 py-0.5 text-[10px] font-mono-tabular font-semibold bg-amber-500/90 text-[#11121a] rounded-full shadow"
+                        >
+                          <Star className="w-2.5 h-2.5 fill-[#11121a]" />
+                          <span>{inspectedRating}</span>
+                        </span>
+                      )}
+                      {inspectedFlag !== 'none' && (
+                        <span
+                          data-testid={`best-shot-preview-flag-${inspectedAsset.id}`}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold uppercase rounded-full shadow ${
+                            inspectedFlag === 'pick'
+                              ? 'bg-emerald-500/90 text-[#0c120e]'
+                              : 'bg-rose-500/90 text-white'
+                          }`}
+                        >
+                          {inspectedFlag === 'pick' ? (
+                            <Check className="w-3 h-3" />
+                          ) : (
+                            <XCircle className="w-3 h-3" />
+                          )}
+                          <span>{inspectedFlag}</span>
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
 
@@ -678,7 +1016,16 @@ export function BestShotReviewModal({
                     const isWinner = shot.id === winnerAsset.id;
                     const isSelected = shot.id === inspectedAsset.id;
                     const shotFlag = localFlags[shot.id] ?? shot.flag;
+                    const shotRating = localRatings[shot.id] ?? shot.rating;
                     const rankInfo = rankingById.get(shot.id);
+                    const shotTransform = transformForAsset(shot.id);
+                    const shotSrc =
+                      eyeLockActive && !origFailedIds.has(shot.id)
+                        ? originalUrlForAsset(shot, originalUrlMap)
+                        : eyeLockActive
+                          ? largePreviewUrlForAsset(shot)
+                          : previewUrlForAsset(shot);
+
                     return (
                       <button
                         key={shot.id}
@@ -697,38 +1044,79 @@ export function BestShotReviewModal({
                       >
                         <div className="relative aspect-[4/3] w-full overflow-hidden bg-black/50">
                           <img
-                            src={previewUrlForAsset(shot)}
+                            ref={(el) => {
+                              if (el) {
+                                stripImgRefs.current.set(shot.id, el);
+                              } else {
+                                stripImgRefs.current.delete(shot.id);
+                              }
+                            }}
+                            src={shotSrc}
+                            crossOrigin="anonymous"
                             alt={shot.filename}
+                            data-testid={`best-shot-card-img-${shot.id}`}
+                            data-eye-center={shotTransform.centerStr}
+                            style={{
+                              transform: shotTransform.transform,
+                              transformOrigin: 'center center',
+                              transition: isDraggingPan ? 'none' : 'transform 120ms ease-out',
+                            }}
+                            onError={() => {
+                              if (eyeLockActive && !origFailedIds.has(shot.id)) {
+                                setOrigFailedIds((prev) => {
+                                  const next = new Set(prev);
+                                  next.add(shot.id);
+                                  return next;
+                                });
+                              }
+                            }}
                             className="w-full h-full object-cover"
                           />
+                          <FocusPeakingCanvas
+                            assetId={shot.id}
+                            getImageEl={() => stripImgRefs.current.get(shot.id) ?? null}
+                            active={focusPeaking}
+                            imgSrc={shotSrc}
+                            transform={shotTransform.transform}
+                            transition={isDraggingPan ? 'none' : 'transform 120ms ease-out'}
+                            testIdPrefix="best-shot-strip"
+                          />
                           {isWinner ? (
-                            <span className="absolute top-1.5 left-1.5 inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold bg-gradient-to-r from-emerald-500 to-amber-400 text-[#0c120e] rounded shadow">
+                            <span className="absolute top-1.5 left-1.5 z-10 inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold bg-gradient-to-r from-emerald-500 to-amber-400 text-[#0c120e] rounded shadow">
                               <Crown className="w-2.5 h-2.5" />
                               <span>Winner</span>
                             </span>
                           ) : (
-                            <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 text-[10px] font-mono-tabular bg-black/70 text-white/85 rounded">
+                            <span className="absolute top-1.5 left-1.5 z-10 px-1.5 py-0.5 text-[10px] font-mono-tabular bg-black/70 text-white/85 rounded">
                               Other #{idx + 1}
                             </span>
                           )}
 
                           {rankInfo?.score !== null && rankInfo?.score !== undefined && (
-                            <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 text-[10px] font-mono-tabular bg-black/75 text-amber-300 rounded">
+                            <span className="absolute top-1.5 right-1.5 z-10 px-1.5 py-0.5 text-[10px] font-mono-tabular bg-black/75 text-amber-300 rounded">
                               {rankInfo.score.toFixed(1)}
                             </span>
                           )}
 
-                          {shotFlag !== 'none' && (
-                            <span
-                              className={`absolute bottom-1.5 right-1.5 px-1.5 py-0.5 text-[9px] font-semibold uppercase rounded ${
-                                shotFlag === 'pick'
-                                  ? 'bg-emerald-600/90 text-white'
-                                  : 'bg-rose-600/90 text-white'
-                              }`}
-                            >
-                              {shotFlag}
-                            </span>
-                          )}
+                          <div className="absolute bottom-1.5 right-1.5 z-10 flex items-center gap-1">
+                            {shotRating > 0 && (
+                              <span className="inline-flex items-center gap-0.5 px-1 py-0.5 text-[9px] font-mono-tabular font-semibold bg-amber-500/90 text-[#11121a] rounded">
+                                <Star className="w-2 h-2 fill-[#11121a]" />
+                                {shotRating}
+                              </span>
+                            )}
+                            {shotFlag !== 'none' && (
+                              <span
+                                className={`px-1.5 py-0.5 text-[9px] font-semibold uppercase rounded ${
+                                  shotFlag === 'pick'
+                                    ? 'bg-emerald-600/90 text-white'
+                                    : 'bg-rose-600/90 text-white'
+                                }`}
+                              >
+                                {shotFlag}
+                              </span>
+                            )}
+                          </div>
                         </div>
 
                         <div className="p-2 space-y-0.5">
