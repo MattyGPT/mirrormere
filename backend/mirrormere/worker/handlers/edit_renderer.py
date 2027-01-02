@@ -51,6 +51,7 @@ from mirrormere.models import (
 from mirrormere.worker.handlers.proxies import (
     _RAW_SEMAPHORE,
     PROXY_TIERS,
+    base_proxy_rel_path,
     ensure_proxy,
     proxy_rel_path,
 )
@@ -679,6 +680,7 @@ def _invalidate_cached_proxies_on_disk(
             candidates.add((proxies_root / rel).resolve())
     for tier in PROXY_TIERS:
         candidates.add((proxies_root / proxy_rel_path(int(asset_id), tier)).resolve())
+        candidates.add((proxies_root / base_proxy_rel_path(int(asset_id), tier)).resolve())
 
     for path in candidates:
         if not path.is_relative_to(proxies_root):

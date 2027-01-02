@@ -1289,14 +1289,20 @@ def match_midtone_gain(
     den_y = (den_s[..., 0] + np.float32(2.0) * den_s[..., 1] + den_s[..., 2]) * np.float32(0.25)
     ref_y_s = (ref_s[..., 0] + np.float32(2.0) * ref_s[..., 1] + ref_s[..., 2]) * np.float32(0.25)
 
-    # Exclude deep shadows (< 0.05) and near-clipped highlights (> 0.85)
-    mid_mask = (ref_y_s >= np.float32(0.05)) & (ref_y_s <= np.float32(0.85)) & (den_y >= np.float32(0.02))
+    # Exclude deep shadows (< 0.04) and near-clipped highlights (> 0.90).
+    # Allow up to 16x gain so sensor-scale Bayer ONNX output aligns accurately to
+    # LibRaw auto-brightened linear references on underexposed / high-headroom RAWs.
+    mid_mask = (
+        (ref_y_s >= np.float32(0.04))
+        & (ref_y_s <= np.float32(0.90))
+        & (den_y >= np.float32(0.004))
+    )
     gain = 1.0
     if int(np.count_nonzero(mid_mask)) >= 16:
         ratios = ref_y_s[mid_mask] / np.maximum(den_y[mid_mask], np.float32(1e-5))
         med = float(np.median(ratios))
         if math.isfinite(med) and med > 0.0:
-            gain = max(0.5, min(2.0, med))
+            gain = max(0.25, min(16.0, med))
 
     aligned = den * np.float32(gain)
 
@@ -1331,7 +1337,12 @@ def protect_clipped_highlights(
     ref = np.asarray(reference_lin, dtype=np.float32)
     h, w = den.shape[:2]
 
-    mask = (np.max(ref, axis=2) >= np.float32(0.96)) | (np.max(den, axis=2) >= np.float32(0.98))
+    # For 1-stop-headroom linear RAWs (values up to 2.0), only treat near-ceiling pixels (>= 1.85)
+    # or explicit sensor-saturated `clipped_mask` as clipped so clean white backdrops keep AI denoise.
+    ref_peak = float(np.max(ref)) if ref.size > 0 else 1.0
+    clip_thr_ref = np.float32(1.85 if ref_peak > 1.15 else 0.96)
+    clip_thr_den = np.float32(1.88 if ref_peak > 1.15 else 0.98)
+    mask = (np.max(ref, axis=2) >= clip_thr_ref) | (np.max(den, axis=2) >= clip_thr_den)
     if clipped_mask is not None:
         cm = np.asarray(clipped_mask, dtype=bool)
         if cm.shape[:2] != (h, w):

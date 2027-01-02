@@ -2187,6 +2187,15 @@ export function LoupeView({
   const activeRevOverride =
     mediaRevOverride && mediaRevOverride.assetId === asset.id ? mediaRevOverride.rev : 0;
 
+  // WebGL2 Darkroom + Interactive Crop ALWAYS render `recipeDraft` live on top of the source image,
+  // so request `?base=1` on `/media/proxy/*` to guarantee the strictly unedited, uncropped base
+  // proxy (preventing double-crop & double-applied tone edits after `edit_proxy_gen` bakes grids).
+  const withBaseProxyParam = (url: string): string => {
+    if (!url.includes('/media/proxy/')) return url;
+    if (url.includes('base=1')) return url;
+    return url.includes('?') ? `${url}&base=1` : `${url}?base=1`;
+  };
+
   const imageCandidates = useMemo(() => {
     const raw = activeBurstFrame
       ? [
@@ -2204,7 +2213,8 @@ export function LoupeView({
     const list: string[] = [];
     for (const url of raw) {
       if (url) {
-        const versioned = activeRevOverride > 0 ? withMediaRev(url, activeRevOverride) : url;
+        const baseUrl = withBaseProxyParam(url);
+        const versioned = activeRevOverride > 0 ? withMediaRev(baseUrl, activeRevOverride) : baseUrl;
         if (!seen.has(versioned)) {
           seen.add(versioned);
           list.push(versioned);
@@ -2264,6 +2274,9 @@ export function LoupeView({
 
   const progressiveUnderlayUrl = useMemo(() => {
     if (variantSelected || !displayImageUrl || loadedImageUrl === displayImageUrl) return null;
+    // Skip baked grid underlay when crop/edits are active so an already-cropped grid tile
+    // never briefly flashes double-cropped while the clean `?base=1` loupe proxy loads.
+    if (hasCropOrStraighten || hasParametricChanges) return null;
     const previewCandidates = activeBurstFrame
       ? [activeBurstFrame.grid_url, activeBurstFrame.micro_url]
       : [summary.grid_url, summary.micro_url];
@@ -2275,6 +2288,8 @@ export function LoupeView({
     variantSelected,
     displayImageUrl,
     loadedImageUrl,
+    hasCropOrStraighten,
+    hasParametricChanges,
     activeBurstFrame,
     summary.grid_url,
     summary.micro_url,

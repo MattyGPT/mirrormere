@@ -269,13 +269,19 @@ export function ZoomPanViewport({
   );
   const applyVisualCrop = hasUserCrop && !cropModeActive;
 
-  const displayAspectRatio = useMemo(() => {
+  const rotatedAspectRatio = useMemo(() => {
     if (!effectiveAspectRatio || effectiveAspectRatio <= 0) return effectiveAspectRatio;
-    if (!applyVisualCrop) return effectiveAspectRatio;
+    const quarterTurn = recipeDraft.rotation_90 === 90 || recipeDraft.rotation_90 === 270;
+    return quarterTurn ? 1 / effectiveAspectRatio : effectiveAspectRatio;
+  }, [effectiveAspectRatio, recipeDraft.rotation_90]);
+
+  const displayAspectRatio = useMemo(() => {
+    if (!rotatedAspectRatio || rotatedAspectRatio <= 0) return rotatedAspectRatio;
+    if (!applyVisualCrop) return rotatedAspectRatio;
     const cw = Math.max(0.05, recipeDraft.crop_w);
     const ch = Math.max(0.05, recipeDraft.crop_h);
-    return effectiveAspectRatio * (cw / ch);
-  }, [effectiveAspectRatio, applyVisualCrop, recipeDraft.crop_w, recipeDraft.crop_h]);
+    return rotatedAspectRatio * (cw / ch);
+  }, [rotatedAspectRatio, applyVisualCrop, recipeDraft.crop_w, recipeDraft.crop_h]);
 
   const fittedBox = useMemo<{ width: number; height: number } | null>(() => {
     const availW = stageSize.width;

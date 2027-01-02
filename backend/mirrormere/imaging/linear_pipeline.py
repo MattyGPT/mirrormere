@@ -171,9 +171,11 @@ def decode_raw_linear_f32(
 ) -> np.ndarray:
     """Decode a camera RAW file strictly read-only into float32 linear light [0, inf).
 
-    Uses rawpy/LibRaw 16-bit linear (`output_bps=16, gamma=(1, 1), no_auto_bright=True`)
-    with 1-stop linear headroom (`exp_shift=0.5`, rescaled `* 2.0`) so 14-bit highlights
-    above 1.0 survive intact for scene-referred highlight recovery.
+    Uses rawpy/LibRaw 16-bit linear (`output_bps=16, gamma=(1, 1), no_auto_bright=False,
+    bright=0.45`, rescaled `* 2.0 / 65535.0`) so exported & AI-denoised RAWs match the
+    auto-brightened Loupe/Timeline preview brightness 1:1 while preserving a full stop of
+    unclipped >1.0 highlight headroom and neutral `HighlightMode.Clip` highlights (zero
+    magenta cast).
     """
     import rawpy  # type: ignore[import-not-found]
 
@@ -188,19 +190,20 @@ def decode_raw_linear_f32(
     with _get_raw_semaphore(), rawpy.imread(io.BytesIO(raw_bytes)) as raw:
         if preserve_headroom:
             try:
-                # NOTE: Never combine `HighlightMode.Blend` with `exp_shift=0.5` in LibRaw —
-                # LibRaw's Blend+exp_correc path leaves clipped highlights un-desaturated
-                # (severe magenta/pink cast on Sony/Canon/Nikon RAWs). `HighlightMode.Clip`
-                # with `exp_shift=0.5` preserves pure neutral white highlights AND linear headroom.
+                # NOTE: Never use `HighlightMode.Blend` with exposure correction (causes severe
+                # magenta/pink highlight cast on Sony/Canon/Nikon RAWs), and never use
+                # `no_auto_bright=True` (leaves Sony/concert RAWs ~1.5 stops dark & washed out
+                # compared to the Loupe pyvips/embedded preview). `no_auto_bright=False` with
+                # `bright=0.45` and `* 2.0` matches Loupe brightness while retaining [0, 2.0]
+                # linear headroom for highlight recovery.
                 rgb16 = raw.postprocess(
                     output_bps=16,
                     gamma=(1, 1),
-                    no_auto_bright=True,
+                    no_auto_bright=False,
+                    bright=0.45,
                     use_camera_wb=True,
                     output_color=out_color,
                     highlight_mode=rawpy.HighlightMode.Clip,
-                    exp_shift=0.5,
-                    exp_preserve_highlights=0.0,
                 )
                 return np.ascontiguousarray(
                     rgb16[:, :, :3].astype(np.float32) * np.float32(2.0 / 65535.0),
@@ -212,9 +215,11 @@ def decode_raw_linear_f32(
         rgb16 = raw.postprocess(
             output_bps=16,
             gamma=(1, 1),
-            no_auto_bright=True,
+            no_auto_bright=False,
+            bright=0.90,
             use_camera_wb=True,
             output_color=out_color,
+            highlight_mode=rawpy.HighlightMode.Clip,
         )
         return np.ascontiguousarray(
             rgb16[:, :, :3].astype(np.float32) * np.float32(1.0 / 65535.0),

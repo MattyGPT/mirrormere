@@ -95,6 +95,11 @@ def proxy_rel_path(asset_id: int, tier: str) -> str:
     return f"{tier}/{shard}/{asset_id}.webp"
 
 
+def base_proxy_rel_path(asset_id: int, tier: str) -> str:
+    """Relative path for a strictly unedited, uncropped base proxy (used by WebGL2 Darkroom)."""
+    return f"base/{proxy_rel_path(asset_id, tier)}"
+
+
 def _hex_to_signed_i64(hex_str: str) -> int:
     val = int(hex_str, 16) & ((1 << 64) - 1)
     return val - (1 << 64) if val >= (1 << 63) else val
@@ -1372,6 +1377,61 @@ def generate_proxies_for_asset(
                             asset_id=asset_id,
                         )
     return results
+
+
+def ensure_base_proxy(
+    db: Database,
+    config: BootstrapConfig,
+    asset_id: int,
+    tier: str,
+) -> Path:
+    """Return a strictly unedited, uncropped proxy Path for WebGL2 Darkroom & Interactive Crop.
+
+    - If the asset has no baked edits (`edit_proxy_rev == 0`), reuses the regular proxy with zero extra disk cost.
+    - If edits have been baked into `asset_proxies` (`edit_proxy_rev > 0`), serves/generates an
+      isolated unedited proxy under `proxies/base/` so WebGL2 Darkroom & Crop never double-apply edits!
+    """
+    spec = PROXY_TIERS.get(tier)
+    if spec is None:
+        raise ValueError(f"Unsupported proxy tier: {tier!r}. Expected one of {sorted(PROXY_TIERS)}")
+
+    asset = _load_asset_info(db, asset_id)
+    source_mtime_ns = int(asset["mtime_ns"])
+    edit_proxy_rev = int(asset.get("edit_proxy_rev") or 0)
+    if edit_proxy_rev <= 0:
+        return ensure_proxy(db, config, asset_id, tier)
+
+    target_path = (config.proxies_dir / base_proxy_rel_path(asset_id, tier)).resolve()
+    if target_path.is_file():
+        st = target_path.stat()
+        if st.st_size > 0 and st.st_mtime_ns >= source_mtime_ns:
+            return target_path
+
+    lock = _get_generation_lock(asset_id, f"base:{tier}")
+    with lock:
+        if target_path.is_file():
+            st = target_path.stat()
+            if st.st_size > 0 and st.st_mtime_ns >= source_mtime_ns:
+                return target_path
+
+        src_path = Path(str(asset["root_path"])).expanduser().resolve() / str(asset["rel_path"])
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Source file for asset {asset_id} not found: {src_path}")
+
+        vips_img = _decode_to_vips_thumbnail(
+            src_path,
+            max_edge=spec.max_edge,
+            media_type=str(asset["media_type"]),
+            is_raw=bool(asset["is_raw"]),
+            tier=tier,
+            duration_ms=asset["duration_ms"],
+        )
+        _write_webp_atomic(vips_img, target_path, spec.quality)
+        with contextlib.suppress(OSError):
+            st_now = target_path.stat()
+            if st_now.st_mtime_ns < source_mtime_ns:
+                os.utime(target_path, ns=(source_mtime_ns, source_mtime_ns))
+        return target_path
 
 
 def render_edited_proxies_for_asset(

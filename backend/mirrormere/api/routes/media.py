@@ -270,13 +270,48 @@ def _lookup_proxy_row(
 
 
 @router.get("/proxy/{asset_id}/{tier}")
-async def get_media_proxy(request: Request, asset_id: int, tier: str) -> FileResponse:
-    """Serve cached WebP proxy with private Cache-Control, building on-demand behind Semaphore(4)."""
+async def get_media_proxy(
+    request: Request,
+    asset_id: int,
+    tier: str,
+    base: bool = Query(default=False),
+) -> FileResponse:
+    """Serve cached WebP proxy with private Cache-Control, building on-demand behind Semaphore(4).
+
+    When `base=true`, always returns the strictly unedited, uncropped original proxy (cached
+    under `proxies/base/` when the asset has baked edits) so WebGL2 Darkroom and Interactive
+    Crop never double-apply saved crops or tone adjustments.
+    """
     if tier not in VALID_PROXY_TIERS:
         raise HTTPException(status_code=400, detail=f"Invalid proxy tier: {tier!r}")
 
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
+
+    if base:
+        try:
+            from mirrormere.worker.handlers.proxies import ensure_base_proxy
+        except ImportError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Proxy generator is not available yet",
+            ) from exc
+
+        try:
+            async with _get_proxy_gen_semaphore(request):
+                generated = await asyncio.to_thread(ensure_base_proxy, db, config, asset_id, tier)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404 if "not found" in str(exc).lower() else 400, detail=str(exc)) from exc
+        return FileResponse(
+            path=generated,
+            media_type="image/webp",
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     exists, proxy_info = await asyncio.to_thread(_lookup_proxy_row, db, asset_id, tier)
     if not exists:

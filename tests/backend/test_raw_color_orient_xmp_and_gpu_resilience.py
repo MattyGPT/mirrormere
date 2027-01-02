@@ -100,8 +100,94 @@ def test_decode_raw_linear_f32_uses_clip_highlight_mode_not_blend(tmp_path: Path
 
     assert out.shape == (16, 24, 3)
     assert recorded_kwargs["highlight_mode"] == rawpy.HighlightMode.Clip
-    assert recorded_kwargs["exp_shift"] == pytest.approx(0.5)
-    assert recorded_kwargs["exp_preserve_highlights"] == pytest.approx(0.0)
+    assert recorded_kwargs["no_auto_bright"] is False
+    assert recorded_kwargs["bright"] == pytest.approx(0.45)
+    assert "exp_shift" not in recorded_kwargs
+
+
+def test_match_midtone_gain_aligns_high_gain_auto_bright_raw_without_clamping() -> None:
+    """Bayer ONNX output at raw sensor scale must align cleanly to 3.5x auto-bright linear reference."""
+    rng = np.random.default_rng(7)
+    sensor_lin = rng.uniform(0.03, 0.22, size=(64, 64, 3)).astype(np.float32)
+    ref_auto_bright = sensor_lin * np.float32(3.5)
+
+    aligned, gain = rd.match_midtone_gain(sensor_lin, ref_auto_bright)
+    assert gain == pytest.approx(3.5, rel=0.02)
+    assert float(np.median(aligned)) == pytest.approx(float(np.median(ref_auto_bright)), rel=0.03)
+
+
+def test_media_proxy_base_param_never_double_crops_edited_asset(tmp_path: Path) -> None:
+    """GET /media/proxy/{id}/loupe_2560?base=1 must stay uncropped after edit_proxy_gen bakes a crop."""
+    from fastapi.testclient import TestClient
+
+    from mirrormere.api.app import create_app
+    from mirrormere.config import BootstrapConfig
+    from mirrormere.db.connection import Database
+    from mirrormere.db.queries import edits_cloud as edits_q
+    from mirrormere.db.queries import libraries as libs_q
+    from mirrormere.models import LibraryCreate, ParametricRecipe
+    from mirrormere.worker.handlers import proxies as proxies_h
+
+    lib_dir = tmp_path / "photos"
+    lib_dir.mkdir()
+    src = lib_dir / "wide.jpg"
+    Image.new("RGB", (900, 600), (140, 110, 160)).save(src, "JPEG")
+
+    cfg = BootstrapConfig(data_dir=tmp_path / "data", cache_dir=tmp_path / "cache")
+    cfg.ensure_directories()
+    db = Database(cfg.catalog_db_path)
+    db.migrate(backups_dir=cfg.backups_dir)
+
+    with db.write_tx() as wconn:
+        lib = libs_q.create_library(wconn, LibraryCreate(name="Main", root_path=str(lib_dir)))
+        cur = wconn.execute(
+            """
+            INSERT INTO assets (
+                library_id, rel_path, dir_path, filename, ext, stem, media_type, mime_type,
+                file_size, mtime_ns, width, height, aspect_ratio,
+                captured_at_utc, captured_year, captured_month, captured_day
+            )
+            VALUES (
+                ?, 'wide.jpg', '', 'wide.jpg', '.jpg', 'wide', 'photo', 'image/jpeg',
+                ?, ?, 900, 600, 1.5, '2026-12-12T18:00:00.000Z', 2026, 12, 12
+            )
+            """,
+            (int(lib.id), src.stat().st_size, src.stat().st_mtime_ns),
+        )
+        aid = int(cur.lastrowid)
+        edits_q.save_edit_stack(
+            wconn,
+            aid,
+            ParametricRecipe(crop_x=0.25, crop_y=0.0, crop_w=0.45, crop_h=1.0),
+        )
+
+    proxies_h.render_edited_proxies_for_asset(db, cfg, aid)
+
+    app = create_app(
+        config=cfg,
+        db=db,
+        csrf_token="test-csrf",
+        allow_test_hosts=True,
+        enable_theme_watcher=False,
+        pipeline_sse_interval_sec=0.0,
+        use_keyring=False,
+    )
+    client = TestClient(app)
+
+    # Regular loupe_2560 has the portrait crop baked in (for Android / non-WebGL viewers)
+    r_edited = client.get(f"/media/proxy/{aid}/loupe_2560")
+    assert r_edited.status_code == 200
+    with Image.open(io.BytesIO(r_edited.content)) as im_ed:
+        assert im_ed.width < im_ed.height
+
+    # `?base=1` MUST return the full uncropped 3:2 landscape base image (for WebGL Darkroom + Crop!)
+    r_base = client.get(f"/media/proxy/{aid}/loupe_2560?base=1")
+    assert r_base.status_code == 200
+    with Image.open(io.BytesIO(r_base.content)) as im_base:
+        assert im_base.width > im_base.height
+        assert (im_base.width / im_base.height) == pytest.approx(1.5, abs=0.05)
+
+    db.close()
 
 
 def test_vram_aware_tile_adaptation_and_cuda_oom_retry_ladder(tmp_path: Path) -> None:

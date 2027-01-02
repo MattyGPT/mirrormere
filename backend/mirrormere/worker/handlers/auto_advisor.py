@@ -40,7 +40,7 @@ from mirrormere.models import (
 )
 from mirrormere.worker.handlers.edit_renderer import apply_parametric_recipe_fullres
 from mirrormere.worker.handlers.luts import list_available_luts
-from mirrormere.worker.handlers.proxies import ensure_proxy
+from mirrormere.worker.handlers.proxies import ensure_base_proxy, ensure_proxy
 
 logger = logging.getLogger(__name__)
 
@@ -582,6 +582,10 @@ def _load_preview_rgb_384(image_path: Path, *, is_raw: bool = False) -> np.ndarr
 
 
 def _resolve_advisor_proxy(db: Database, config: BootstrapConfig, asset_id: int) -> Path:
+    try:
+        return ensure_base_proxy(db, config, asset_id, "grid_640")
+    except Exception:
+        pass
     with db.read_conn() as rconn:
         rows = rconn.execute(
             """
