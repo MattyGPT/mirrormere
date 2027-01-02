@@ -375,7 +375,7 @@ def is_request_true_loopback(request: Request) -> bool:
 
 _DEFAULT_CSP = (
     b"default-src 'self'; "
-    b"script-src 'self' 'unsafe-inline'; "
+    b"script-src 'self'; "
     b"style-src 'self' 'unsafe-inline'; "
     b"img-src 'self' data: blob: https://*.tile.openstreetmap.org https://server.arcgisonline.com https://*.basemaps.cartocdn.com; "
     b"font-src 'self' data:; "

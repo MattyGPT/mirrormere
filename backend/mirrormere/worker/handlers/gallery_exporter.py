@@ -290,7 +290,9 @@ def _safe_json_for_script(obj: Any) -> str:
     """Serialize JSON safely for inline HTML <script> embedding."""
     return (
         json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-        .replace("</", "<\\/")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
     )
@@ -305,294 +307,27 @@ def _format_display_date(captured_at_utc: str | None) -> str:
     return raw
 
 
-_SHARED_GALLERY_CSS = """
-:root {
-  color-scheme: dark;
-  --bg: #111218;
-  --bg-elev: #1a1c26;
-  --fg: #e6e9f4;
-  --fg-muted: #9aa3bd;
-  --border: #2a2e40;
-  --accent: #7aa2f7;
-  --danger: #f7768e;
-}
-* { box-sizing: border-box; }
-html, body {
-  margin: 0;
-  padding: 0;
-  background: var(--bg);
-  color: var(--fg);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-  line-height: 1.5;
-}
-.header {
-  max-width: 1400px;
-  margin: 0 auto;
-  padding: 2.25rem 1.5rem 1.25rem;
-  border-bottom: 1px solid var(--border);
-}
-.header h1 {
-  margin: 0;
-  font-size: 1.75rem;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-}
-.header p {
-  margin: 0.4rem 0 0;
-  color: var(--fg-muted);
-  font-size: 0.95rem;
-}
-.meta-line {
-  margin-top: 0.5rem;
-  font-size: 0.82rem;
-  color: var(--fg-muted);
-}
-.grid {
-  max-width: 1400px;
-  margin: 0 auto;
-  padding: 1.5rem;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 1rem;
-}
-.card {
-  background: var(--bg-elev);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  overflow: hidden;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  transition: transform 140ms ease, border-color 140ms ease;
-}
-.card:hover, .card:focus-visible {
-  transform: translateY(-2px);
-  border-color: var(--accent);
-  outline: none;
-}
-.card img {
-  width: 100%;
-  aspect-ratio: 4 / 3;
-  object-fit: cover;
-  display: block;
-  background: #0b0c10;
-}
-.card-body {
-  padding: 0.65rem 0.75rem;
-  font-size: 0.84rem;
-}
-.card-caption {
-  color: var(--fg);
-  margin: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-}
-.card-date {
-  color: var(--fg-muted);
-  font-size: 0.75rem;
-  margin-top: 0.25rem;
-}
-.lightbox {
-  position: fixed;
-  inset: 0;
-  background: rgba(8, 9, 14, 0.95);
-  display: none;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  z-index: 1000;
-  padding: 1.5rem;
-}
-.lightbox.open { display: flex; }
-.lightbox img {
-  max-width: 92vw;
-  max-height: 78vh;
-  object-fit: contain;
-  border-radius: 6px;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6);
-}
-.lb-bar {
-  width: min(92vw, 960px);
-  margin-top: 1rem;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-  color: var(--fg-muted);
-  font-size: 0.9rem;
-}
-.lb-text { color: var(--fg); flex: 1; }
-.lb-controls { display: flex; gap: 0.5rem; }
-.btn {
-  background: var(--bg-elev);
-  color: var(--fg);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 0.45rem 0.85rem;
-  cursor: pointer;
-  font-size: 0.85rem;
-}
-.btn:hover { border-color: var(--accent); }
-.btn-primary {
-  background: var(--accent);
-  color: #0e1018;
-  border-color: var(--accent);
-  font-weight: 600;
-}
-.lock-screen {
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 1.5rem;
-}
-.lock-card {
-  width: min(100%, 400px);
-  background: var(--bg-elev);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 2rem;
-}
-.lock-card h1 { margin: 0 0 0.5rem; font-size: 1.35rem; }
-.lock-card p { margin: 0 0 1.25rem; color: var(--fg-muted); font-size: 0.9rem; }
-.lock-card input {
-  width: 100%;
-  padding: 0.65rem 0.75rem;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--fg);
-  font-size: 0.95rem;
-  margin-bottom: 0.85rem;
-}
-.lock-card button { width: 100%; padding: 0.65rem; }
-.lock-err {
-  margin-top: 0.75rem;
-  color: var(--danger);
-  font-size: 0.85rem;
-  min-height: 1.2em;
-}
-.hidden { display: none !important; }
-"""
+def _load_offline_gallery_assets() -> tuple[str, str]:
+    """Load the Vite-built offline gallery CSS & JS bundles from static/share."""
+    from mirrormere.worker.handlers.share_gallery_html import read_share_static_asset
 
-_SHARED_RENDERER_JS = """
-function renderGallery(manifest) {
-  const root = document.getElementById("gallery-root");
-  const titleEl = document.getElementById("gallery-title");
-  const subEl = document.getElementById("gallery-subtitle");
-  const metaEl = document.getElementById("gallery-meta");
-  const gridEl = document.getElementById("gallery-grid");
-  const lb = document.getElementById("lightbox");
-  const lbImg = document.getElementById("lb-img");
-  const lbCaption = document.getElementById("lb-caption");
-  const lbCounter = document.getElementById("lb-counter");
-
-  document.title = manifest.title || "Photo Gallery";
-  titleEl.textContent = manifest.title || "Photo Gallery";
-  if (manifest.subtitle) {
-    subEl.textContent = manifest.subtitle;
-    subEl.classList.remove("hidden");
-  } else {
-    subEl.classList.add("hidden");
-  }
-  const items = Array.isArray(manifest.items) ? manifest.items : [];
-  metaEl.textContent = items.length + (items.length === 1 ? " photo" : " photos");
-  gridEl.innerHTML = "";
-
-  let activeIndex = -1;
-  function itemThumbSrc(it) {
-    return it.thumb_b64 ? ("data:image/webp;base64," + it.thumb_b64) : it.thumb_src;
-  }
-  function itemFullSrc(it) {
-    return it.image_b64 ? ("data:image/webp;base64," + it.image_b64) : it.image_src;
-  }
-  function openAt(idx) {
-    if (!items.length) return;
-    activeIndex = (idx + items.length) % items.length;
-    const it = items[activeIndex];
-    lbImg.src = itemFullSrc(it);
-    lbImg.alt = it.caption || ("Photo " + (activeIndex + 1));
-    const parts = [];
-    if (it.caption) parts.push(it.caption);
-    if (it.date) parts.push(it.date);
-    lbCaption.textContent = parts.join(" · ");
-    lbCounter.textContent = (activeIndex + 1) + " / " + items.length;
-    lb.classList.add("open");
-  }
-  function closeLb() {
-    lb.classList.remove("open");
-    activeIndex = -1;
-  }
-
-  items.forEach((it, idx) => {
-    const card = document.createElement("article");
-    card.className = "card";
-    card.tabIndex = 0;
-    const img = document.createElement("img");
-    img.loading = "lazy";
-    img.src = itemThumbSrc(it);
-    img.alt = it.caption || ("Photo " + (idx + 1));
-    card.appendChild(img);
-
-    if (it.caption || it.date) {
-      const body = document.createElement("div");
-      body.className = "card-body";
-      if (it.caption) {
-        const cap = document.createElement("p");
-        cap.className = "card-caption";
-        cap.textContent = it.caption;
-        body.appendChild(cap);
-      }
-      if (it.date) {
-        const dt = document.createElement("div");
-        dt.className = "card-date";
-        dt.textContent = it.date;
-        body.appendChild(dt);
-      }
-      card.appendChild(body);
-    }
-
-    card.addEventListener("click", () => openAt(idx));
-    card.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" || ev.key === " ") {
-        ev.preventDefault();
-        openAt(idx);
-      }
-    });
-    gridEl.appendChild(card);
-  });
-
-  document.getElementById("lb-prev").onclick = () => openAt(activeIndex - 1);
-  document.getElementById("lb-next").onclick = () => openAt(activeIndex + 1);
-  document.getElementById("lb-close").onclick = closeLb;
-  lb.addEventListener("click", (ev) => {
-    if (ev.target === lb) closeLb();
-  });
-  document.addEventListener("keydown", (ev) => {
-    if (!lb.classList.contains("open")) return;
-    if (ev.key === "Escape") closeLb();
-    else if (ev.key === "ArrowLeft") openAt(activeIndex - 1);
-    else if (ev.key === "ArrowRight") openAt(activeIndex + 1);
-  });
-
-  root.classList.remove("hidden");
-}
-"""
+    return (
+        read_share_static_asset("offline-gallery.css"),
+        read_share_static_asset("offline-gallery.js"),
+    )
 
 
 def _render_unencrypted_html(manifest: dict[str, Any]) -> str:
     safe_title = html.escape(str(manifest.get("title") or "Photo Gallery"))
     manifest_json = _safe_json_for_script(manifest)
+    offline_css, offline_js = _load_offline_gallery_assets()
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{safe_title}</title>
-  <style>{_SHARED_GALLERY_CSS}</style>
+  <style>{offline_css}</style>
 </head>
 <body>
   <main id="gallery-root">
@@ -615,11 +350,8 @@ def _render_unencrypted_html(manifest: dict[str, Any]) -> str:
       </div>
     </div>
   </div>
-  <script>
-    const GALLERY_MANIFEST = {manifest_json};
-    {_SHARED_RENDERER_JS}
-    renderGallery(GALLERY_MANIFEST);
-  </script>
+  <script type="application/json" id="mm-offline-manifest">{manifest_json}</script>
+  <script>{offline_js}</script>
 </body>
 </html>
 """
@@ -628,13 +360,14 @@ def _render_unencrypted_html(manifest: dict[str, Any]) -> str:
 def _render_inline_encrypted_html(envelope: dict[str, Any]) -> str:
     """Backward-compatible single-file encrypted HTML renderer (used by share_renderer.py)."""
     envelope_json = _safe_json_for_script(envelope)
+    offline_css, offline_js = _load_offline_gallery_assets()
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Protected Photo Gallery</title>
-  <style>{_SHARED_GALLERY_CSS}</style>
+  <style>{offline_css}</style>
 </head>
 <body>
   <section id="lock-screen" class="lock-screen">
@@ -666,66 +399,8 @@ def _render_inline_encrypted_html(envelope: dict[str, Any]) -> str:
       </div>
     </div>
   </div>
-  <script>
-    const ENCRYPTED_GALLERY = {envelope_json};
-    {_SHARED_RENDERER_JS}
-    function b64ToBytes(b64) {{
-      const bin = atob(b64);
-      const out = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-      return out;
-    }}
-    async function unlockGallery(password) {{
-      if (!window.crypto || !window.crypto.subtle) {{
-        throw new Error("WebCrypto API (crypto.subtle) requires a secure context (HTTPS or localhost).");
-      }}
-      const enc = new TextEncoder();
-      const baseKey = await window.crypto.subtle.importKey(
-        "raw",
-        enc.encode(password),
-        "PBKDF2",
-        false,
-        ["deriveKey"]
-      );
-      const aesKey = await window.crypto.subtle.deriveKey(
-        {{
-          name: "PBKDF2",
-          salt: b64ToBytes(ENCRYPTED_GALLERY.salt_b64),
-          iterations: ENCRYPTED_GALLERY.iterations || 200000,
-          hash: "SHA-256"
-        }},
-        baseKey,
-        {{ name: "AES-GCM", length: 256 }},
-        false,
-        ["decrypt"]
-      );
-      const plainBuf = await window.crypto.subtle.decrypt(
-        {{ name: "AES-GCM", iv: b64ToBytes(ENCRYPTED_GALLERY.iv_b64) }},
-        aesKey,
-        b64ToBytes(ENCRYPTED_GALLERY.ciphertext_b64)
-      );
-      return JSON.parse(new TextDecoder().decode(plainBuf));
-    }}
-    document.getElementById("unlock-form").addEventListener("submit", async (ev) => {{
-      ev.preventDefault();
-      const errEl = document.getElementById("lock-err");
-      const btn = document.getElementById("unlock-btn");
-      const pw = document.getElementById("pw-input").value;
-      errEl.textContent = "";
-      btn.disabled = true;
-      btn.textContent = "Decrypting...";
-      try {{
-        const manifest = await unlockGallery(pw);
-        document.getElementById("lock-screen").classList.add("hidden");
-        renderGallery(manifest);
-      }} catch (_err) {{
-        errEl.textContent = "Incorrect password or corrupted gallery payload.";
-      }} finally {{
-        btn.disabled = false;
-        btn.textContent = "Unlock Gallery";
-      }}
-    }});
-  </script>
+  <script>const ENCRYPTED_GALLERY = {envelope_json};window.__MM_OFFLINE_ENVELOPE = ENCRYPTED_GALLERY;</script>
+  <script>{offline_js}</script>
 </body>
 </html>
 """
@@ -744,13 +419,14 @@ def _render_encrypted_html(manifest_or_envelope: str | dict[str, Any] = "manifes
             "cipher": "AES-256-GCM",
         }
     )
+    offline_css, offline_js = _load_offline_gallery_assets()
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Protected Photo Gallery</title>
-  <style>{_SHARED_GALLERY_CSS}</style>
+  <style>{offline_css}</style>
 </head>
 <body>
   <section id="lock-screen" class="lock-screen">
@@ -782,215 +458,8 @@ def _render_encrypted_html(manifest_or_envelope: str | dict[str, Any] = "manifes
       </div>
     </div>
   </div>
-  <script>
-    const ENCRYPTED_GALLERY_CONFIG = {config_json};
-    function b64ToBytes(b64) {{
-      const bin = atob(b64);
-      const out = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-      return out;
-    }}
-    async function decryptBinaryBlobUrl(url, aesKey, cache) {{
-      if (cache.has(url)) return cache.get(url);
-      const resp = await fetch(url);
-      if (!resp.ok) throw new Error("Failed to fetch encrypted media");
-      const raw = new Uint8Array(await resp.arrayBuffer());
-      const iv = raw.slice(0, 12);
-      const ct = raw.slice(12);
-      const plain = await window.crypto.subtle.decrypt({{ name: "AES-GCM", iv }}, aesKey, ct);
-      const blobUrl = URL.createObjectURL(new Blob([plain], {{ type: "image/webp" }}));
-      cache.set(url, blobUrl);
-      return blobUrl;
-    }}
-    function renderEncryptedGallery(manifest, aesKey) {{
-      const root = document.getElementById("gallery-root");
-      const titleEl = document.getElementById("gallery-title");
-      const subEl = document.getElementById("gallery-subtitle");
-      const metaEl = document.getElementById("gallery-meta");
-      const gridEl = document.getElementById("gallery-grid");
-      const lb = document.getElementById("lightbox");
-      const lbImg = document.getElementById("lb-img");
-      const lbCaption = document.getElementById("lb-caption");
-      const lbCounter = document.getElementById("lb-counter");
-
-      document.title = manifest.title || "Photo Gallery";
-      titleEl.textContent = manifest.title || "Photo Gallery";
-      if (manifest.subtitle) {{
-        subEl.textContent = manifest.subtitle;
-        subEl.classList.remove("hidden");
-      }} else {{
-        subEl.classList.add("hidden");
-      }}
-      const items = Array.isArray(manifest.items) ? manifest.items : [];
-      metaEl.textContent = items.length + (items.length === 1 ? " photo" : " photos");
-      gridEl.innerHTML = "";
-
-      const blobCache = new Map();
-      window.addEventListener("beforeunload", () => {{
-        for (const u of blobCache.values()) URL.revokeObjectURL(u);
-      }});
-
-      let activeIndex = -1;
-      async function openAt(idx) {{
-        if (!items.length) return;
-        activeIndex = (idx + items.length) % items.length;
-        const myIdx = activeIndex;
-        const it = items[activeIndex];
-        lbImg.alt = it.caption || ("Photo " + (activeIndex + 1));
-        const parts = [];
-        if (it.caption) parts.push(it.caption);
-        if (it.date) parts.push(it.date);
-        lbCaption.textContent = parts.join(" · ");
-        lbCounter.textContent = (activeIndex + 1) + " / " + items.length;
-        lb.classList.add("open");
-        try {{
-          const srcUrl = it.image_enc
-            ? await decryptBinaryBlobUrl(it.image_enc, aesKey, blobCache)
-            : (it.image_b64 ? ("data:image/webp;base64," + it.image_b64) : it.image_src);
-          if (activeIndex === myIdx) lbImg.src = srcUrl;
-        }} catch (_e) {{}}
-      }}
-      function closeLb() {{
-        lb.classList.remove("open");
-        activeIndex = -1;
-      }}
-
-      const observer = typeof IntersectionObserver !== "undefined"
-        ? new IntersectionObserver((entries) => {{
-            for (const entry of entries) {{
-              if (!entry.isIntersecting) continue;
-              const img = entry.target;
-              observer.unobserve(img);
-              const encSrc = img.dataset.thumbEnc;
-              if (encSrc) {{
-                decryptBinaryBlobUrl(encSrc, aesKey, blobCache)
-                  .then((u) => {{ img.src = u; }})
-                  .catch(() => {{}});
-              }}
-            }}
-          }}, {{ rootMargin: "240px" }})
-        : null;
-
-      items.forEach((it, idx) => {{
-        const card = document.createElement("article");
-        card.className = "card";
-        card.tabIndex = 0;
-        const img = document.createElement("img");
-        img.alt = it.caption || ("Photo " + (idx + 1));
-        if (it.thumb_enc) {{
-          img.dataset.thumbEnc = it.thumb_enc;
-          if (observer) {{
-            observer.observe(img);
-          }} else {{
-            decryptBinaryBlobUrl(it.thumb_enc, aesKey, blobCache)
-              .then((u) => {{ img.src = u; }})
-              .catch(() => {{}});
-          }}
-        }} else if (it.thumb_b64) {{
-          img.src = "data:image/webp;base64," + it.thumb_b64;
-        }} else if (it.thumb_src) {{
-          img.src = it.thumb_src;
-        }}
-        card.appendChild(img);
-
-        if (it.caption || it.date) {{
-          const body = document.createElement("div");
-          body.className = "card-body";
-          if (it.caption) {{
-            const cap = document.createElement("p");
-            cap.className = "card-caption";
-            cap.textContent = it.caption;
-            body.appendChild(cap);
-          }}
-          if (it.date) {{
-            const dt = document.createElement("div");
-            dt.className = "card-date";
-            dt.textContent = it.date;
-            body.appendChild(dt);
-          }}
-          card.appendChild(body);
-        }}
-
-        card.addEventListener("click", () => openAt(idx));
-        card.addEventListener("keydown", (ev) => {{
-          if (ev.key === "Enter" || ev.key === " ") {{
-            ev.preventDefault();
-            openAt(idx);
-          }}
-        }});
-        gridEl.appendChild(card);
-      }});
-
-      document.getElementById("lb-prev").onclick = () => openAt(activeIndex - 1);
-      document.getElementById("lb-next").onclick = () => openAt(activeIndex + 1);
-      document.getElementById("lb-close").onclick = closeLb;
-      lb.addEventListener("click", (ev) => {{
-        if (ev.target === lb) closeLb();
-      }});
-      document.addEventListener("keydown", (ev) => {{
-        if (!lb.classList.contains("open")) return;
-        if (ev.key === "Escape") closeLb();
-        else if (ev.key === "ArrowLeft") openAt(activeIndex - 1);
-        else if (ev.key === "ArrowRight") openAt(activeIndex + 1);
-      }});
-
-      root.classList.remove("hidden");
-    }}
-    async function unlockGallery(password) {{
-      if (!window.crypto || !window.crypto.subtle) {{
-        throw new Error("WebCrypto API (crypto.subtle) requires a secure context (HTTPS or localhost).");
-      }}
-      const envResp = await fetch(ENCRYPTED_GALLERY_CONFIG.manifest_src);
-      if (!envResp.ok) throw new Error("Failed to load encrypted manifest");
-      const envelope = await envResp.json();
-      const enc = new TextEncoder();
-      const baseKey = await window.crypto.subtle.importKey(
-        "raw",
-        enc.encode(password),
-        "PBKDF2",
-        false,
-        ["deriveKey"]
-      );
-      const aesKey = await window.crypto.subtle.deriveKey(
-        {{
-          name: "PBKDF2",
-          salt: b64ToBytes(envelope.salt_b64),
-          iterations: envelope.iterations || 200000,
-          hash: "SHA-256"
-        }},
-        baseKey,
-        {{ name: "AES-GCM", length: 256 }},
-        false,
-        ["decrypt"]
-      );
-      const plainBuf = await window.crypto.subtle.decrypt(
-        {{ name: "AES-GCM", iv: b64ToBytes(envelope.iv_b64) }},
-        aesKey,
-        b64ToBytes(envelope.ciphertext_b64)
-      );
-      const manifest = JSON.parse(new TextDecoder().decode(plainBuf));
-      return {{ manifest, aesKey }};
-    }}
-    document.getElementById("unlock-form").addEventListener("submit", async (ev) => {{
-      ev.preventDefault();
-      const errEl = document.getElementById("lock-err");
-      const btn = document.getElementById("unlock-btn");
-      const pw = document.getElementById("pw-input").value;
-      errEl.textContent = "";
-      btn.disabled = true;
-      btn.textContent = "Decrypting...";
-      try {{
-        const {{ manifest, aesKey }} = await unlockGallery(pw);
-        document.getElementById("lock-screen").classList.add("hidden");
-        renderEncryptedGallery(manifest, aesKey);
-      }} catch (_err) {{
-        errEl.textContent = "Incorrect password or corrupted gallery payload.";
-      }} finally {{
-        btn.disabled = false;
-        btn.textContent = "Unlock Gallery";
-      }}
-    }});
-  </script>
+  <script type="application/json" id="mm-offline-config">{config_json}</script>
+  <script>{offline_js}</script>
 </body>
 </html>
 """

@@ -712,6 +712,8 @@ def test_pluggable_destinations_and_publishers_encrypted_static_and_s3_r2(tmp_pa
             assert static_data["provider"] == "self_hosted_static"
             assert static_data["published_count"] == 1
             assert (static_dir / "index.html").is_file()
+            assert (static_dir / "static" / "share-gallery.css").is_file()
+            assert (static_dir / "static" / "share-gallery.js").is_file()
             photos_files = list((static_dir / "photos").glob("*.jpg"))
             assert len(photos_files) == 1
             assert b"SecretCameraMake" not in photos_files[0].read_bytes()
@@ -735,7 +737,9 @@ def test_pluggable_destinations_and_publishers_encrypted_static_and_s3_r2(tmp_pa
             assert s3_data["url"] is not None
             assert s3_data["url"].startswith("https://photos.example.invalid/albums/")
             assert s3_data["url"].endswith("/index.html")
-            assert len(s3_uploads) == 2  # 1 photo + index.html
+            assert len(s3_uploads) == 4  # 1 photo + static/share-gallery.{css,js} + index.html
+            assert any(u["url"].endswith("/static/share-gallery.css") for u in s3_uploads)
+            assert any(u["url"].endswith("/static/share-gallery.js") for u in s3_uploads)
             for req_rec in s3_uploads:
                 assert req_rec["method"] == "PUT"
                 hdrs = {k.lower(): v for k, v in req_rec["headers"].items()}

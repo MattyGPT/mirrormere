@@ -301,243 +301,8 @@ def render_share_image(
 
 
 # ============================================================================
-# Self-Contained Dark-Mode HTML Album Templates (Zero CDN / Zero Dependencies)
+# Externalized HTML Album Templates (delegated to share_gallery_html.py)
 # ============================================================================
-
-_ALBUM_CSS = """
-:root {
-  color-scheme: dark;
-  --bg: #0f1117;
-  --bg-card: #171a24;
-  --bg-elev: #1f2433;
-  --fg: #eef1f8;
-  --fg-muted: #98a2b9;
-  --border: #2a3042;
-  --accent: #7aa2f7;
-  --accent-hover: #89b4fa;
-  --danger: #f7768e;
-  --ok: #9ece6a;
-}
-* { box-sizing: border-box; }
-html, body {
-  margin: 0;
-  padding: 0;
-  background: var(--bg);
-  color: var(--fg);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-  line-height: 1.5;
-  min-height: 100vh;
-}
-a { color: var(--accent); text-decoration: none; }
-header.album-header {
-  max-width: 1440px;
-  margin: 0 auto;
-  padding: 2rem 1.5rem 1.25rem;
-  border-bottom: 1px solid var(--border);
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: flex-end;
-  gap: 1rem;
-}
-header.album-header h1 {
-  margin: 0;
-  font-size: 1.8rem;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-}
-.album-meta {
-  margin-top: 0.35rem;
-  color: var(--fg-muted);
-  font-size: 0.9rem;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.65rem;
-  align-items: center;
-}
-.pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 0.15rem 0.55rem;
-  border-radius: 999px;
-  font-size: 0.78rem;
-  border: 1px solid var(--border);
-  background: var(--bg-elev);
-  color: var(--fg-muted);
-}
-.pill.privacy {
-  border-color: rgba(158, 206, 106, 0.35);
-  color: var(--ok);
-}
-.gallery-grid {
-  max-width: 1440px;
-  margin: 0 auto;
-  padding: 1.5rem;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 1rem;
-}
-.photo-card {
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  transition: transform 0.15s ease, border-color 0.15s ease;
-}
-.photo-card:hover {
-  transform: translateY(-2px);
-  border-color: var(--accent);
-}
-.photo-thumb-btn {
-  appearance: none;
-  border: 0;
-  padding: 0;
-  margin: 0;
-  background: #090b10;
-  cursor: pointer;
-  display: block;
-  width: 100%;
-  aspect-ratio: 4 / 3;
-  overflow: hidden;
-}
-.photo-thumb-btn img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-.photo-footer {
-  padding: 0.6rem 0.75rem;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 0.5rem;
-  font-size: 0.82rem;
-  color: var(--fg-muted);
-}
-.photo-caption {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.35rem;
-  padding: 0.38rem 0.75rem;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--bg-elev);
-  color: var(--fg);
-  font-size: 0.82rem;
-  font-weight: 500;
-  cursor: pointer;
-}
-.btn:hover {
-  border-color: var(--accent);
-  color: var(--accent-hover);
-}
-.btn-primary {
-  background: var(--accent);
-  color: #0b0e14;
-  border-color: var(--accent);
-}
-.btn-primary:hover {
-  background: var(--accent-hover);
-  color: #0b0e14;
-}
-.lightbox {
-  position: fixed;
-  inset: 0;
-  background: rgba(8, 10, 15, 0.94);
-  display: none;
-  flex-direction: column;
-  z-index: 1000;
-}
-.lightbox.open { display: flex; }
-.lb-bar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 0.85rem 1.25rem;
-  border-bottom: 1px solid var(--border);
-  gap: 0.75rem;
-}
-.lb-stage {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  position: relative;
-  padding: 1rem 3.5rem;
-  min-height: 0;
-}
-.lb-stage img {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-  border-radius: 6px;
-}
-.lb-nav {
-  position: absolute;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 42px;
-  height: 42px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: rgba(23, 26, 36, 0.85);
-  color: var(--fg);
-  font-size: 1.25rem;
-  cursor: pointer;
-}
-.lb-nav.prev { left: 1rem; }
-.lb-nav.next { right: 1rem; }
-.lb-nav:hover { border-color: var(--accent); }
-.lock-wrap {
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 1.5rem;
-}
-.lock-card {
-  width: 100%;
-  max-width: 400px;
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  padding: 2rem;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
-}
-.lock-card h1 {
-  margin: 0 0 0.4rem;
-  font-size: 1.4rem;
-}
-.lock-card p {
-  margin: 0 0 1.25rem;
-  color: var(--fg-muted);
-  font-size: 0.92rem;
-}
-.lock-input {
-  width: 100%;
-  padding: 0.65rem 0.85rem;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--fg);
-  font-size: 0.95rem;
-  margin-bottom: 0.85rem;
-}
-.lock-err {
-  color: var(--danger);
-  font-size: 0.86rem;
-  margin-bottom: 0.85rem;
-}
-"""
 
 
 def render_password_prompt_html(
@@ -546,6 +311,7 @@ def render_password_prompt_html(
     unlock_action: str,
     error_message: str | None = None,
     theme: str = "obsidian",
+    static_base_url: str = "/s/static",
 ) -> str:
     """Render a zero-dependency Mirrormere-styled password prompt page for protected shared links."""
     from mirrormere.worker.handlers.share_gallery_html import (
@@ -557,6 +323,7 @@ def render_password_prompt_html(
         unlock_action=unlock_action,
         error_message=error_message,
         theme=theme,
+        static_base_url=static_base_url,
     )
 
 
@@ -579,8 +346,10 @@ def render_album_html(
     cover_index: int = 0,
     qr_base_url: str | None = None,
     home_url: str = "/about",
+    static_base_url: str = "/s/static",
+    pick_goal_count: int | None = None,
 ) -> str:
-    """Render a self-contained Mirrormere editorial photo & video album HTML page with pro lightbox."""
+    """Render a Mirrormere editorial photo & video album HTML shell with external static bundles."""
     from mirrormere.worker.handlers.share_gallery_html import render_editorial_album_html
 
     return render_editorial_album_html(
@@ -601,6 +370,8 @@ def render_album_html(
         cover_index=cover_index,
         qr_base_url=qr_base_url,
         home_url=home_url,
+        static_base_url=static_base_url,
+        pick_goal_count=pick_goal_count,
     )
 
 
@@ -792,11 +563,21 @@ def build_static_album_bundle(
             }
         )
 
+    from mirrormere.worker.handlers.share_gallery_html import (
+        SHARE_STATIC_ASSET_MIME_TYPES,
+        read_share_static_asset,
+    )
+
+    for asset_name in ("share-gallery.css", "share-gallery.js"):
+        asset_bytes = read_share_static_asset(asset_name).encode("utf-8")
+        files.append((f"static/{asset_name}", asset_bytes, SHARE_STATIC_ASSET_MIME_TYPES[asset_name]))
+
     index_html = render_album_html(
         title=title.strip(),
         items=html_items,
         allow_download=True,
         strip_metadata=strip_metadata,
+        static_base_url="./static",
     )
     return index_html, files
 
@@ -813,7 +594,7 @@ def publish_self_hosted_static_album(
     bake_edits: bool = True,
     size_preset: ShareSizePreset = "2k",
 ) -> dict[str, Any]:
-    """Generate a self-contained static dark-mode HTML album folder (index.html + photos/*.jpg)."""
+    """Generate a self-contained static dark-mode HTML album folder (index.html + static/* + photos/*.jpg)."""
     utc_stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     slug = slugify_title(title)
     if output_dir and output_dir.strip():
@@ -839,16 +620,17 @@ def publish_self_hosted_static_album(
         _write_bytes_atomic(target_dir / rel_path, data)
     _write_bytes_atomic(target_dir / "index.html", index_html.encode("utf-8"))
 
+    photo_count = sum(1 for rel_path, _, _ in files if rel_path.startswith("photos/"))
     public_url: str | None = None
     if public_base_url and public_base_url.strip():
         public_url = f"{public_base_url.strip().rstrip('/')}/{slug}/"
 
     return {
         "provider": "self_hosted_static",
-        "published_count": len(files),
+        "published_count": photo_count,
         "output_dir": str(target_dir),
         "url": public_url,
-        "message": f"Built static HTML album ({len(files)} photo(s)) at {target_dir}.",
+        "message": f"Built static HTML album ({photo_count} photo(s)) at {target_dir}.",
     }
 
 
@@ -1004,11 +786,12 @@ def publish_to_s3_r2(
                     f"S3/R2 upload failed for {obj_key} with HTTP {resp.status_code}: {resp.text[:200]}"
                 )
 
+    photo_count = sum(1 for rel_path, _, _ in files if rel_path.startswith("photos/"))
     album_url = f"{clean_public}/{album_prefix}/index.html"
     return {
         "provider": "s3_r2",
-        "published_count": len(files),
+        "published_count": photo_count,
         "output_dir": None,
         "url": album_url,
-        "message": f"Uploaded {len(files)} photo(s) + album page to {clean_bucket}/{album_prefix}.",
+        "message": f"Uploaded {photo_count} photo(s) + album page to {clean_bucket}/{album_prefix}.",
     }
