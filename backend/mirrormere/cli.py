@@ -1950,6 +1950,15 @@ def gpu_worker(
             help="Idle poll interval in seconds.",
         ),
     ] = 2.0,
+    concurrency: Annotated[
+        int | None,
+        typer.Option(
+            "--concurrency",
+            min=1,
+            max=8,
+            help="Number of pipelined worker slots overlapping network/CPU I/O around CUDA (default: auto).",
+        ),
+    ] = None,
     once: Annotated[
         bool,
         typer.Option(
@@ -1973,6 +1982,7 @@ def gpu_worker(
         token_file=token_file,
         worker_id=worker_id,
         poll_interval_s=poll_interval,
+        concurrency=concurrency,
         once=once,
     )
 

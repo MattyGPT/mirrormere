@@ -391,3 +391,154 @@ def test_release_local_llama_vram_unloads_when_vram_tight(monkeypatch: pytest.Mo
         res = gpu_client.release_local_llama_vram(min_free_mb=2500)
         assert res == ["qwen/qwen4-35b-a3b"]
         assert unloaded_models == ["qwen/qwen4-35b-a3b"]
+
+
+def test_warm_cuda_session_cache_reuses_session_and_evicts_cleanly(tmp_path: Path) -> None:
+    fake_onnx = tmp_path / "warm_model.onnx"
+    fake_onnx.write_bytes(b"fake-onnx")
+    spec = rd.DenoiseModelSpec(
+        model_id="warm_test",
+        name="Warm Test",
+        cfa_type="bayer",
+        input_layout="rggb_4ch",
+        scale=2,
+        tile_size=128,
+        overlap=16,
+        onnx_path=fake_onnx,
+        is_builtin=False,
+    )
+
+    init_count = [0]
+
+    class _FakeInput:
+        name = "input"
+        shape = [1, 4, None, None]
+        type = "tensor(float)"
+
+    class _FakeOutput:
+        name = "output"
+
+    class _FakeCudaSession:
+        def __init__(self, _path: str, sess_options: Any = None, providers: Any = None) -> None:
+            init_count[0] += 1
+
+        def get_providers(self) -> list[str]:
+            return ["CUDAExecutionProvider"]
+
+        def get_inputs(self) -> list[Any]:
+            return [_FakeInput()]
+
+        def get_outputs(self) -> list[Any]:
+            return [_FakeOutput()]
+
+        def run(self, _outs: Any, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            inp = feed["input"]
+            _, _, h, w = inp.shape
+            return [np.full((1, 3, h * 2, w * 2), 0.3, dtype=np.float32)]
+
+    import onnxruntime as ort  # type: ignore[import-not-found]
+
+    inp = np.full((1, 4, 32, 32), 0.3, dtype=np.float32)
+    rd.set_cuda_session_caching(True)
+    try:
+        with (
+            patch.object(rd, "_detect_free_cuda_vram_mb", return_value=6000),
+            patch.object(
+                rd,
+                "_select_onnx_providers",
+                return_value=([("CUDAExecutionProvider", {})], "cuda"),
+            ),
+            patch.object(ort, "InferenceSession", _FakeCudaSession),
+        ):
+            _, prov1 = rd.run_tiled_onnx_denoise(inp, spec, device="cuda")
+            _, prov2 = rd.run_tiled_onnx_denoise(inp, spec, device="cuda")
+            assert prov1 == "cuda" and prov2 == "cuda"
+            assert init_count[0] == 1, "Warm CUDA cache must reuse session across consecutive jobs"
+
+            cleared = rd.clear_onnx_session_cache()
+            assert cleared == 1
+
+            _, prov3 = rd.run_tiled_onnx_denoise(inp, spec, device="cuda")
+            assert prov3 == "cuda"
+            assert init_count[0] == 2
+    finally:
+        rd.set_cuda_session_caching(False)
+
+
+def test_fast_large_image_post_processing_preserves_radiometric_accuracy() -> None:
+    # 1500x1500 = 2.25M pixels (> 2M threshold) exercises the strided/downsampled fast paths
+    h, w = 1500, 1500
+    ref = np.full((h, w, 3), 0.4, dtype=np.float32)
+    ref[600:700, 600:700, :] = 1.0  # clipped white patch
+    den = np.full((h, w, 3), 0.2, dtype=np.float32)  # exact 0.5x scale
+    den[600:700, 600:700, :] = 0.5
+
+    aligned, gain = rd.match_midtone_gain(den, ref)
+    assert gain == pytest.approx(2.0, abs=1e-3)
+    assert float(aligned[100, 100, 1]) == pytest.approx(0.4, abs=1e-3)
+
+    # Introduce artificial color error inside the clipped patch and verify protect_clipped_highlights repairs it
+    aligned_err = aligned.copy()
+    aligned_err[600:700, 600:700, 1] = 0.4
+    protected = rd.protect_clipped_highlights(aligned_err, ref, radius=8)
+    assert float(protected[650, 650, 1]) == pytest.approx(1.0, abs=1e-2)
+    # Far outside clipped patch stays untouched
+    assert float(protected[100, 100, 1]) == pytest.approx(0.4, abs=1e-3)
+
+    # Memory-frugal blend_denoised_luminance
+    blended = rd.blend_denoised_luminance(protected, ref, 75.0)
+    assert blended.shape == ref.shape
+    assert float(blended[100, 100, 1]) == pytest.approx(0.4, abs=1e-3)
+
+
+def test_multislot_gpu_worker_heartbeats_all_active_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MIRRORMERE_GPU_CONCURRENCY", "4")
+    assert gpu_client.default_gpu_worker_concurrency(cuda_available=True) == 4
+    monkeypatch.delenv("MIRRORMERE_GPU_CONCURRENCY", raising=False)
+    assert gpu_client.default_gpu_worker_concurrency(cuda_available=False) == 1
+
+    seen_job_hbs: list[int] = []
+    seen_worker_active: list[int | None] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/gpu-worker/heartbeat":
+            import json
+
+            body = json.loads(request.content.decode("utf-8"))
+            seen_worker_active.append(body.get("active_job_id"))
+            return httpx.Response(200, json={"online": True})
+        if request.url.path.startswith("/api/gpu-worker/jobs/") and request.url.path.endswith("/heartbeat"):
+            jid = int(request.url.path.split("/")[-2])
+            seen_job_hbs.append(jid)
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    cfg = BootstrapConfig(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    client = httpx.Client(base_url="http://testserver", transport=httpx.MockTransport(_handler))
+    try:
+        worker = gpu_client.RemoteGpuWorker(
+            server_url="http://testserver",
+            bearer_token="tok",
+            config=cfg,
+            concurrency=4,
+            http_client=client,
+        )
+        worker._mark_job_active(101)
+        worker._mark_job_active(102)
+        worker.send_heartbeat(refresh_caps=False)
+        assert seen_worker_active[-1] == 101
+        assert sorted(seen_job_hbs) == [101, 102]
+
+        worker._mark_job_done(101)
+        seen_job_hbs.clear()
+        worker.send_heartbeat(refresh_caps=False)
+        assert seen_worker_active[-1] == 102
+        assert seen_job_hbs == [102]
+    finally:
+        client.close()

@@ -456,6 +456,22 @@ async def gpu_worker_claim_endpoint(
                 worker_id=body.worker_id,
                 lease_ttl_ms=body.lease_ttl_ms,
             )
+            # When a multi-slot pipelined GPU worker polls empty while sibling slots are still
+            # rendering, keep reporting any active leased/running job owned by this worker.
+            active_id: int | None = int(job["id"]) if job is not None else None
+            if active_id is None:
+                still_active = wconn.execute(
+                    """
+                    SELECT id FROM jobs
+                    WHERE worker_id = ?
+                      AND status IN ('leased', 'running')
+                    ORDER BY id ASC
+                    LIMIT 1
+                    """,
+                    (body.worker_id,),
+                ).fetchone()
+                if still_active is not None:
+                    active_id = int(still_active["id"])
             jobs_q.record_gpu_worker_heartbeat(
                 wconn,
                 worker_id=body.worker_id,
@@ -465,7 +481,7 @@ async def gpu_worker_claim_endpoint(
                 cuda_available=body.cuda_available,
                 providers=body.providers,
                 models=body.models,
-                active_job_id=int(job["id"]) if job is not None else None,
+                active_job_id=active_id,
             )
         if job is None:
             return None
