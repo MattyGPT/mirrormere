@@ -7,7 +7,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
 
-from mirrormere.config import get_repo_root
+from mirrormere.resources import get_logo_svg_path, get_site_screenshot_path
 from mirrormere.worker.handlers.public_home_html import render_public_home_html
 from mirrormere.worker.handlers.share_edge import get_oci_edge_config
 
@@ -48,27 +48,11 @@ def _resolve_origin(request: Request) -> str:
 def _find_screenshot_path(filename: str) -> Path | None:
     if filename not in _ALLOWED_SCREENSHOTS:
         return None
-    candidates = [
-        get_repo_root() / "docs" / "screenshots" / filename,
-        Path("/app/docs/screenshots") / filename,
-        Path(__file__).resolve().parents[2] / "static" / "site" / filename,
-    ]
-    for cand in candidates:
-        if cand.is_file():
-            return cand
-    return None
+    return get_site_screenshot_path(filename)
 
 
 def _find_logo_path() -> Path | None:
-    candidates = [
-        get_repo_root() / "share" / "mirrormere.svg",
-        Path("/app/share/mirrormere.svg"),
-        Path(__file__).resolve().parents[2] / "static" / "icon.svg",
-    ]
-    for cand in candidates:
-        if cand.is_file():
-            return cand
-    return None
+    return get_logo_svg_path()
 
 
 def render_homepage_response(request: Request) -> HTMLResponse:

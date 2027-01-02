@@ -29,7 +29,7 @@ import uvicorn
 from mirrormere import APP_NAME, __version__
 from mirrormere.api.app import create_app
 from mirrormere.api.security import validate_bind_host
-from mirrormere.config import BootstrapConfig, get_repo_root, load_bootstrap_config
+from mirrormere.config import BootstrapConfig, load_bootstrap_config
 from mirrormere.db.connection import Database
 from mirrormere.db.geonames import get_geonames_status
 from mirrormere.db.queries import edits_cloud as edits_q
@@ -49,6 +49,11 @@ from mirrormere.ops.backup import (
     create_online_backup,
     restore_backup_archive,
     verify_catalog_health,
+)
+from mirrormere.resources import (
+    get_desktop_template_path,
+    get_geonames_builder_path,
+    get_logo_svg_path,
 )
 from mirrormere.secrets import ensure_or_rotate_bearer_token, mask_secret_hint
 
@@ -271,9 +276,11 @@ def _is_worker_running(config: BootstrapConfig) -> bool:
 
 
 def _load_build_geonames_module():
-    script_path = get_repo_root() / "scripts" / "build-geonames.py"
-    if not script_path.is_file():
-        raise FileNotFoundError(f"GeoNames builder script not found at {script_path}")
+    script_path = get_geonames_builder_path()
+    if script_path is None or not script_path.is_file():
+        raise FileNotFoundError(
+            "GeoNames builder script (scripts/build-geonames.py) not found."
+        )
     spec = importlib.util.spec_from_file_location("mirrormere_build_geonames", script_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Unable to load GeoNames builder from {script_path}")
@@ -1392,13 +1399,17 @@ def install_desktop(
     ] = None,
 ) -> None:
     """Install Mirrormere .desktop launcher and SVG icon into user XDG directories."""
-    repo_root = get_repo_root()
-    desktop_template = repo_root / "share" / "mirrormere.desktop.in"
-    icon_src = repo_root / "share" / "mirrormere.svg"
+    desktop_template = get_desktop_template_path()
+    icon_src = get_logo_svg_path()
 
-    if not desktop_template.is_file() or not icon_src.is_file():
+    if (
+        desktop_template is None
+        or not desktop_template.is_file()
+        or icon_src is None
+        or not icon_src.is_file()
+    ):
         typer.secho(
-            f"Missing desktop assets in {repo_root / 'share'}",
+            "Missing desktop launcher assets (mirrormere.desktop.in / mirrormere.svg).",
             fg=typer.colors.RED,
             err=True,
         )
