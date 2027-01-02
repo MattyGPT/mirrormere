@@ -63,7 +63,7 @@ echo "==> [2/4] Staging catalog.db.new, GeoNames reference, and edited variants 
 ssh "${SSH_OPTS[@]}" -- "${REMOTE_HOST}" \
   "mkdir -p '${REMOTE_DIR}/data' '${REMOTE_DIR}/cache' '${REMOTE_DIR}/shares'"
 
-rsync -az --chmod=Fu=rw,Fg=r,Fo=r -e "ssh ${SSH_OPTS[*]}" -- \
+rsync -az --fuzzy --chmod=Fu=rw,Fg=r,Fo=r -e "ssh ${SSH_OPTS[*]}" -- \
   "${SNAP_PATH}" "${REMOTE_HOST}:${REMOTE_DIR}/data/catalog.db.new"
 
 for subdir in reference variants; do
