@@ -741,6 +741,7 @@ table.compare th.mm-col, table.compare td.mm-col {
   line-height: 1.65;
 }
 .term-body .p { color: #7aa2f7; user-select: none; }
+.term-body .c { color: #7882b0; font-style: italic; }
 
 /* Footer */
 .footer {
@@ -749,12 +750,33 @@ table.compare th.mm-col, table.compare td.mm-col {
   font-size: 0.82rem;
   color: var(--fg-muted);
 }
+.footer-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 1.1rem;
+}
 .footer-inner {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 1rem;
+}
+.footer-ack {
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.76rem;
+  line-height: 1.6;
+  color: var(--fg-muted);
+}
+.footer-ack strong {
+  color: var(--fg-soft);
+}
+.footer-ack a {
+  color: var(--accent);
+}
+.footer-ack a:hover {
+  text-decoration: underline;
 }
 .footer-brand {
   display: inline-flex;
