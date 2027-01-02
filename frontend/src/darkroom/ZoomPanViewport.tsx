@@ -203,6 +203,7 @@ export function ZoomPanViewport({
 }: ZoomPanViewportProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const zoomContainerRef = useRef<HTMLDivElement | null>(null);
+  const fullImageFrameRef = useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
     width: 0,
     height: 0,
@@ -256,22 +257,55 @@ export function ZoomPanViewport({
     return () => observer.disconnect();
   }, []);
 
+  const effectiveCompareOriginal = isParametricCompareOriginal || holdCompareOriginal;
+  const bypassWebGL = isViewingRenderedExport || effectiveCompareOriginal;
+
+  const hasUserCrop = Boolean(
+    !bypassWebGL &&
+      (recipeDraft.crop_x > 0.001 ||
+        recipeDraft.crop_y > 0.001 ||
+        recipeDraft.crop_w < 0.999 ||
+        recipeDraft.crop_h < 0.999),
+  );
+  const applyVisualCrop = hasUserCrop && !cropModeActive;
+
+  const displayAspectRatio = useMemo(() => {
+    if (!effectiveAspectRatio || effectiveAspectRatio <= 0) return effectiveAspectRatio;
+    if (!applyVisualCrop) return effectiveAspectRatio;
+    const cw = Math.max(0.05, recipeDraft.crop_w);
+    const ch = Math.max(0.05, recipeDraft.crop_h);
+    return effectiveAspectRatio * (cw / ch);
+  }, [effectiveAspectRatio, applyVisualCrop, recipeDraft.crop_w, recipeDraft.crop_h]);
+
   const fittedBox = useMemo<{ width: number; height: number } | null>(() => {
     const availW = stageSize.width;
     const availH = stageSize.height;
-    if (availW <= 0 || availH <= 0 || !effectiveAspectRatio || effectiveAspectRatio <= 0) {
+    if (availW <= 0 || availH <= 0 || !displayAspectRatio || displayAspectRatio <= 0) {
       return null;
     }
     const stageRatio = availW / availH;
-    if (stageRatio > effectiveAspectRatio) {
+    if (stageRatio > displayAspectRatio) {
       const height = Math.max(1, Math.round(availH));
-      const width = Math.max(1, Math.round(availH * effectiveAspectRatio));
+      const width = Math.max(1, Math.round(availH * displayAspectRatio));
       return { width, height };
     }
     const width = Math.max(1, Math.round(availW));
-    const height = Math.max(1, Math.round(availW / effectiveAspectRatio));
+    const height = Math.max(1, Math.round(availW / displayAspectRatio));
     return { width, height };
-  }, [stageSize.width, stageSize.height, effectiveAspectRatio]);
+  }, [stageSize.width, stageSize.height, displayAspectRatio]);
+
+  const cropFrameStyle = useMemo<React.CSSProperties | undefined>(() => {
+    if (!applyVisualCrop) return undefined;
+    const cw = Math.max(0.05, recipeDraft.crop_w);
+    const ch = Math.max(0.05, recipeDraft.crop_h);
+    return {
+      position: 'absolute',
+      width: `${(100 / cw).toFixed(4)}%`,
+      height: `${(100 / ch).toFixed(4)}%`,
+      left: `${((-recipeDraft.crop_x / cw) * 100).toFixed(4)}%`,
+      top: `${((-recipeDraft.crop_y / ch) * 100).toFixed(4)}%`,
+    };
+  }, [applyVisualCrop, recipeDraft.crop_x, recipeDraft.crop_y, recipeDraft.crop_w, recipeDraft.crop_h]);
 
   // True 1:1 Native Pixel Zoom: swap smoothly to original_url when zoomed >= 100% (scale >= 2)
   const useNativeOriginal = Boolean(
@@ -293,9 +327,6 @@ export function ZoomPanViewport({
   useEffect(() => {
     setVideoReady(false);
   }, [activeVideoSrc]);
-
-  const effectiveCompareOriginal = isParametricCompareOriginal || holdCompareOriginal;
-  const bypassWebGL = isViewingRenderedExport || effectiveCompareOriginal;
 
   const zoomAtPoint = (nextZoomRaw: number, clientX?: number, clientY?: number) => {
     const nextZoom = Math.max(1, Math.min(4, Number(nextZoomRaw.toFixed(2))));
@@ -395,13 +426,24 @@ export function ZoomPanViewport({
   };
 
   const getNormalizedClickCoord = (clientX: number, clientY: number): { x: number; y: number } | null => {
+    const frameRect = applyVisualCrop ? fullImageFrameRef.current?.getBoundingClientRect() : null;
+    if (frameRect && frameRect.width > 0 && frameRect.height > 0) {
+      return {
+        x: Math.max(0, Math.min(1, Number(((clientX - frameRect.left) / frameRect.width).toFixed(4)))),
+        y: Math.max(0, Math.min(1, Number(((clientY - frameRect.top) / frameRect.height).toFixed(4)))),
+      };
+    }
     const el = zoomContainerRef.current;
     if (!el) return null;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
+    const relX = (clientX - rect.left) / rect.width;
+    const relY = (clientY - rect.top) / rect.height;
+    const mappedX = applyVisualCrop ? recipeDraft.crop_x + relX * recipeDraft.crop_w : relX;
+    const mappedY = applyVisualCrop ? recipeDraft.crop_y + relY * recipeDraft.crop_h : relY;
     return {
-      x: Math.max(0, Math.min(1, Number(((clientX - rect.left) / rect.width).toFixed(4)))),
-      y: Math.max(0, Math.min(1, Number(((clientY - rect.top) / rect.height).toFixed(4)))),
+      x: Math.max(0, Math.min(1, Number(mappedX.toFixed(4)))),
+      y: Math.max(0, Math.min(1, Number(mappedY.toFixed(4)))),
     };
   };
 
@@ -789,94 +831,175 @@ export function ZoomPanViewport({
                 fittedBox ? '' : 'max-w-full max-h-full'
               } items-center justify-center ${stageCursorClass}`}
             >
-              <WebGLDarkroomCanvas
-                assetId={asset.id}
-                imageUrl={resolvedPrimaryImageUrl}
-                underlayUrl={resolvedUnderlayUrl}
-                alt={asset.filename}
-                recipe={recipeDraft}
-                selectedLut={selectedLut}
-                bypassEdits={bypassWebGL}
-                showSharpenMask={showSharpenMask}
-                showClipping={showClipping}
-                fittedBox={fittedBox}
-                onImageLoad={onImageLoad}
-                onImageError={(failedUrl) => {
-                  if (useNativeOriginal && failedUrl === originalUrl) {
-                    setOriginalFailedForAsset(asset.id);
-                  } else {
-                    onImageError(failedUrl);
+              {/* Clipped Media Frame: eliminates diagonal black wedges on straighten AND cleanly crops outside Interactive Crop */}
+              <div
+                data-testid="loupe-media-clip-frame"
+                data-cropped={applyVisualCrop ? 'true' : 'false'}
+                className={`relative overflow-hidden ${
+                  fittedBox ? 'w-full h-full' : 'inline-flex max-w-full max-h-full'
+                }`}
+              >
+                <div
+                  ref={fullImageFrameRef}
+                  data-testid="loupe-crop-frame"
+                  style={cropFrameStyle}
+                  className={
+                    applyVisualCrop
+                      ? 'overflow-hidden'
+                      : fittedBox
+                        ? 'relative w-full h-full overflow-hidden'
+                        : 'relative inline-flex max-w-full max-h-full overflow-hidden'
                   }
-                }}
-                onUnderlayError={onUnderlayError}
-                onSampledPixels={onSampledPixels}
-              />
-
-              {/* Translucent Ruby Overlay for Active Selective Mask */}
-              {activeRubyMaskUrl && (
-                <div
-                  data-testid="loupe-mask-ruby-overlay"
-                  data-mask-type={overlayMaskType ?? ''}
-                  style={{
-                    backgroundColor: 'rgba(225, 29, 72, 0.38)',
-                    maskImage: `url(${activeRubyMaskUrl})`,
-                    WebkitMaskImage: `url(${activeRubyMaskUrl})`,
-                    maskSize: '100% 100%',
-                    WebkitMaskSize: '100% 100%',
-                    maskRepeat: 'no-repeat',
-                    WebkitMaskRepeat: 'no-repeat',
-                  }}
-                  className="absolute inset-0 pointer-events-none transition-opacity"
-                />
-              )}
-
-              {/* Click-to-Mask Point Select Markers */}
-              {pointSelectActive && pointSelectPoints.length > 0 && (
-                <div
-                  data-testid="point-select-markers"
-                  className="absolute inset-0 pointer-events-none z-20"
                 >
-                  {pointSelectPoints.map((pt, i) => (
-                    <span
-                      key={`${pt.x}-${pt.y}-${i}`}
-                      style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
-                      className={`absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full border-2 border-white shadow-lg flex items-center justify-center text-[9px] font-bold ${
-                        pt.label === 0 ? 'bg-red-500 text-white' : 'bg-emerald-400 text-[#11121a]'
-                      }`}
-                    >
-                      {pt.label === 0 ? '−' : '+'}
-                    </span>
-                  ))}
-                </div>
-              )}
+                  <WebGLDarkroomCanvas
+                    assetId={asset.id}
+                    imageUrl={resolvedPrimaryImageUrl}
+                    underlayUrl={resolvedUnderlayUrl}
+                    alt={asset.filename}
+                    recipe={recipeDraft}
+                    selectedLut={selectedLut}
+                    bypassEdits={bypassWebGL}
+                    showSharpenMask={showSharpenMask}
+                    showClipping={showClipping}
+                    fittedBox={fittedBox}
+                    imageAspectRatio={effectiveAspectRatio ?? 1.5}
+                    onImageLoad={onImageLoad}
+                    onImageError={(failedUrl) => {
+                      if (useNativeOriginal && failedUrl === originalUrl) {
+                        setOriginalFailedForAsset(asset.id);
+                      } else {
+                        onImageError(failedUrl);
+                      }
+                    }}
+                    onUnderlayError={onUnderlayError}
+                    onSampledPixels={onSampledPixels}
+                  />
 
-              {/* Spot Heal / Clone Stamp Stroke Pins */}
-              {spotHealTool.active && (recipeDraft.spot_heals?.length ?? 0) > 0 && (
-                <div
-                  data-testid="spot-heal-overlay"
-                  className="absolute inset-0 pointer-events-none z-20"
-                >
-                  {(recipeDraft.spot_heals ?? []).map((stroke, idx) => (
+                  {/* Translucent Ruby Overlay for Active Selective Mask */}
+                  {activeRubyMaskUrl && (
                     <div
-                      key={`${stroke.x}-${stroke.y}-${idx}`}
+                      data-testid="loupe-mask-ruby-overlay"
+                      data-mask-type={overlayMaskType ?? ''}
                       style={{
-                        left: `${stroke.x * 100}%`,
-                        top: `${stroke.y * 100}%`,
-                        width: `${Math.max(1.5, stroke.radius * 200)}%`,
-                        height: `${Math.max(1.5, stroke.radius * 200)}%`,
+                        backgroundColor: 'rgba(225, 29, 72, 0.38)',
+                        maskImage: `url(${activeRubyMaskUrl})`,
+                        WebkitMaskImage: `url(${activeRubyMaskUrl})`,
+                        maskSize: '100% 100%',
+                        WebkitMaskSize: '100% 100%',
+                        maskRepeat: 'no-repeat',
+                        WebkitMaskRepeat: 'no-repeat',
                       }}
-                      className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full border ${
-                        stroke.mode === 'clone'
-                          ? 'border-cyan-300 bg-cyan-400/15'
-                          : 'border-amber-300 bg-amber-400/15'
-                      }`}
+                      className="absolute inset-0 pointer-events-none transition-opacity"
                     />
-                  ))}
-                </div>
-              )}
+                  )}
 
-              {/* Interactive Crop & Straighten Overlay */}
-              {!isViewingRenderedExport && !isParametricCompareOriginal && showEditPanel && (
+                  {/* Click-to-Mask Point Select Markers */}
+                  {pointSelectActive && pointSelectPoints.length > 0 && (
+                    <div
+                      data-testid="point-select-markers"
+                      className="absolute inset-0 pointer-events-none z-20"
+                    >
+                      {pointSelectPoints.map((pt, i) => (
+                        <span
+                          key={`${pt.x}-${pt.y}-${i}`}
+                          style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
+                          className={`absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full border-2 border-white shadow-lg flex items-center justify-center text-[9px] font-bold ${
+                            pt.label === 0 ? 'bg-red-500 text-white' : 'bg-emerald-400 text-[#11121a]'
+                          }`}
+                        >
+                          {pt.label === 0 ? '−' : '+'}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Spot Heal / Clone Stamp Stroke Pins */}
+                  {spotHealTool.active && (recipeDraft.spot_heals?.length ?? 0) > 0 && (
+                    <div
+                      data-testid="spot-heal-overlay"
+                      className="absolute inset-0 pointer-events-none z-20"
+                    >
+                      {(recipeDraft.spot_heals ?? []).map((stroke, idx) => (
+                        <div
+                          key={`${stroke.x}-${stroke.y}-${idx}`}
+                          style={{
+                            left: `${stroke.x * 100}%`,
+                            top: `${stroke.y * 100}%`,
+                            width: `${Math.max(1.5, stroke.radius * 200)}%`,
+                            height: `${Math.max(1.5, stroke.radius * 200)}%`,
+                          }}
+                          className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full border ${
+                            stroke.mode === 'clone'
+                              ? 'border-cyan-300 bg-cyan-400/15'
+                              : 'border-amber-300 bg-amber-400/15'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Face Bounding-Box Overlay (f) */}
+                  {showFacesOverlay && visibleFaces.length > 0 && (
+                    <div
+                      data-testid="loupe-face-overlay"
+                      className="absolute inset-0 pointer-events-none"
+                    >
+                      {visibleFaces.map((face) => {
+                        const isAssigned =
+                          face.assignment_state === 'user_confirmed' ||
+                          face.assignment_state === 'confirmed' ||
+                          face.assignment_state === 'auto_assigned';
+                        const isSuggested = face.assignment_state === 'auto_suggested';
+                        const borderClass = isAssigned
+                          ? 'border-2 border-[var(--mm-accent)]'
+                          : isSuggested
+                            ? 'border-2 border-dashed border-[var(--mm-warning)]'
+                            : 'border border-white/60';
+                        const label = isAssigned
+                          ? face.person_name ?? 'Assigned'
+                          : isSuggested
+                            ? `Suggested: ${face.suggested_person_name ?? 'Person'}`
+                            : 'Unknown';
+
+                        return (
+                          <button
+                            key={face.id}
+                            type="button"
+                            data-testid={`face-box-${face.id}`}
+                            data-state={face.assignment_state}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectFace(face);
+                            }}
+                            style={{
+                              left: `${face.bbox_x * 100}%`,
+                              top: `${face.bbox_y * 100}%`,
+                              width: `${face.bbox_w * 100}%`,
+                              height: `${face.bbox_h * 100}%`,
+                            }}
+                            className={`absolute pointer-events-auto cursor-pointer rounded-sm transition-colors hover:bg-[var(--mm-accent)]/10 ${borderClass}`}
+                          >
+                            <span
+                              className={`absolute -bottom-5 left-1/2 -translate-x-1/2 whitespace-nowrap px-1.5 py-0.5 text-[10px] font-medium rounded shadow ${
+                                isAssigned
+                                  ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                                  : isSuggested
+                                    ? 'bg-[var(--mm-warning)] text-[#11121a]'
+                                    : 'bg-black/80 text-white/90'
+                              }`}
+                            >
+                              {label}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Interactive Crop & Straighten Overlay (outside overflow-hidden so handles & HUD are never clipped) */}
+              {!isViewingRenderedExport && !isParametricCompareOriginal && cropModeActive && (
                 <CropStraightenOverlay
                   assetId={asset.id}
                   imageAspectRatio={effectiveAspectRatio ?? 1.5}
@@ -885,64 +1008,6 @@ export function ZoomPanViewport({
                   onChangeRecipe={onChangeRecipe}
                   onDone={onCropDone}
                 />
-              )}
-
-              {/* Face Bounding-Box Overlay (f) */}
-              {showFacesOverlay && visibleFaces.length > 0 && (
-                <div
-                  data-testid="loupe-face-overlay"
-                  className="absolute inset-0 pointer-events-none"
-                >
-                  {visibleFaces.map((face) => {
-                    const isAssigned =
-                      face.assignment_state === 'user_confirmed' ||
-                      face.assignment_state === 'confirmed' ||
-                      face.assignment_state === 'auto_assigned';
-                    const isSuggested = face.assignment_state === 'auto_suggested';
-                    const borderClass = isAssigned
-                      ? 'border-2 border-[var(--mm-accent)]'
-                      : isSuggested
-                        ? 'border-2 border-dashed border-[var(--mm-warning)]'
-                        : 'border border-white/60';
-                    const label = isAssigned
-                      ? face.person_name ?? 'Assigned'
-                      : isSuggested
-                        ? `Suggested: ${face.suggested_person_name ?? 'Person'}`
-                        : 'Unknown';
-
-                    return (
-                      <button
-                        key={face.id}
-                        type="button"
-                        data-testid={`face-box-${face.id}`}
-                        data-state={face.assignment_state}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSelectFace(face);
-                        }}
-                        style={{
-                          left: `${face.bbox_x * 100}%`,
-                          top: `${face.bbox_y * 100}%`,
-                          width: `${face.bbox_w * 100}%`,
-                          height: `${face.bbox_h * 100}%`,
-                        }}
-                        className={`absolute pointer-events-auto cursor-pointer rounded-sm transition-colors hover:bg-[var(--mm-accent)]/10 ${borderClass}`}
-                      >
-                        <span
-                          className={`absolute -bottom-5 left-1/2 -translate-x-1/2 whitespace-nowrap px-1.5 py-0.5 text-[10px] font-medium rounded shadow ${
-                            isAssigned
-                              ? 'bg-[var(--mm-accent)] text-[#11121a]'
-                              : isSuggested
-                                ? 'bg-[var(--mm-warning)] text-[#11121a]'
-                                : 'bg-black/80 text-white/90'
-                          }`}
-                        >
-                          {label}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
               )}
 
               {/* Anchored Face Popover */}

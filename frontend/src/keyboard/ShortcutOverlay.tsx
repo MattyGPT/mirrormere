@@ -36,6 +36,7 @@ const GROUPS: ShortcutGroup[] = [
       { keys: ['h', 'l'], desc: 'Previous / Next photo (or ← / →)' },
       { keys: ['i'], desc: 'Toggle Photo Info & AI Tags sidebar' },
       { keys: ['e'], desc: 'Toggle Photo Edit panel' },
+      { keys: ['r'], desc: 'Crop & Straighten photo (Enter / Esc to finish)' },
       { keys: ['\\'], desc: 'Compare Original vs. Edited / Cleaned photo' },
       { keys: ['Dbl-Click'], desc: 'Reset any edit slider or label to default' },
       { keys: ['f'], desc: 'Show / Hide Face Boxes' },

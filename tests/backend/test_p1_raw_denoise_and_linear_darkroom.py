@@ -1024,3 +1024,24 @@ def test_v5_edits_xmp_api_batch_develop_horizon_denoise_luts_virtual_copies_and_
             assert client.delete(f"/api/presets/{p1.json()['id']}", headers=headers).status_code == 200
     finally:
         db.close()
+
+
+def test_straighten_auto_inscribed_crop_has_zero_black_edges_and_preserves_aspect() -> None:
+    """Straightening any aspect ratio must auto-crop inward with zero dark wedges and preserve AR."""
+    import math
+
+    from mirrormere.imaging.linear_pipeline import _largest_rotated_inscribed_rect
+
+    for w, h in [(600, 400), (400, 600), (640, 360)]:
+        # Bright uniform frame so any out-of-bounds black pixel would stand out immediately
+        src = np.full((h, w, 3), 200, dtype=np.uint8)
+        for deg in (-1.5, 2.4, -7.5, 15.0):
+            iw, ih = _largest_rotated_inscribed_rect(w, h, math.radians(deg))
+            assert iw < w and ih < h
+            # Preserves original aspect ratio within rounding tolerance
+            assert (iw / ih) == pytest.approx(w / h, rel=0.015)
+
+            out = apply_parametric_recipe_fullres(src, ParametricRecipe(straighten_deg=deg))
+            assert out.shape[:2] == (ih, iw)
+            # Zero black corners anywhere along top, bottom, left, right edges
+            assert int(out.min()) >= 195

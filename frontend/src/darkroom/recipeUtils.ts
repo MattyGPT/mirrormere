@@ -226,9 +226,57 @@ export function computeBradfordWbMatrixColMajor(
 // CSS Filter Fallback Style (for non-WebGL2 browsers & jsdom tests)
 // ============================================================================
 
+/**
+ * Exact uniform zoom scale required to inscribe the largest same-aspect-ratio rectangle inside
+ * an image rotated by `straightenDeg`, eliminating all diagonal black wedges on all four edges.
+ * Matches backend `_largest_rotated_inscribed_rect` (`cos(θ) + max(r, 1/r) * sin(θ)`).
+ */
+export function computeStraightenInscribedScale(
+  straightenDeg: number,
+  aspectRatio: number = 1.5,
+): number {
+  const theta = (Math.abs(straightenDeg) * Math.PI) / 180;
+  if (!Number.isFinite(theta) || theta < 1e-5) return 1;
+  const safeAspect =
+    Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : 1.5;
+  const r = Math.max(safeAspect, 1 / safeAspect);
+  // 0.25% safety margin prevents 1-subpixel dark corner seams under CSS/GPU compositing
+  return (Math.cos(theta) + r * Math.sin(theta)) * 1.0025;
+}
+
+/**
+ * Build CSS transform string matching backend `_apply_geometry` order:
+ * 1) rotation_90 -> 2) flip_h/flip_v -> 3) straighten_deg -> 4) inscribed auto-crop zoom.
+ * (CSS applies transforms right-to-left.)
+ */
+export function buildGeometryTransform(
+  recipe: Pick<ParametricRecipe, 'rotation_90' | 'straighten_deg' | 'flip_h' | 'flip_v'>,
+  aspectRatio: number = 1.5,
+): { transform: string | undefined; inscribedScale: number } {
+  const inscribedScale = computeStraightenInscribedScale(recipe.straighten_deg, aspectRatio);
+  const parts: string[] = [];
+  if (inscribedScale > 1.0001) {
+    parts.push(`scale(${inscribedScale.toFixed(5)})`);
+  }
+  if (Math.abs(recipe.straighten_deg) > 1e-4) {
+    parts.push(`rotate(${recipe.straighten_deg}deg)`);
+  }
+  if (recipe.flip_h || recipe.flip_v) {
+    parts.push(`scale(${recipe.flip_h ? -1 : 1}, ${recipe.flip_v ? -1 : 1})`);
+  }
+  if (recipe.rotation_90 !== 0) {
+    parts.push(`rotate(${recipe.rotation_90}deg)`);
+  }
+  return {
+    transform: parts.length > 0 ? parts.join(' ') : undefined,
+    inscribedScale,
+  };
+}
+
 export function buildParametricPreviewStyle(
   recipe: ParametricRecipe,
   selectedLut?: LutInfoOut | null,
+  aspectRatio: number = 1.5,
 ): React.CSSProperties {
   let brightness = Math.max(
     0.2,
@@ -290,13 +338,7 @@ export function buildParametricPreviewStyle(
     }
   }
 
-  const transforms: string[] = [];
-  if (recipe.rotation_90 !== 0 || recipe.straighten_deg !== 0) {
-    transforms.push(`rotate(${recipe.rotation_90 + recipe.straighten_deg}deg)`);
-  }
-  if (recipe.flip_h || recipe.flip_v) {
-    transforms.push(`scale(${recipe.flip_h ? -1 : 1}, ${recipe.flip_v ? -1 : 1})`);
-  }
+  const { transform } = buildGeometryTransform(recipe, aspectRatio);
 
   const filterParts = [
     `brightness(${brightness.toFixed(3)})`,
@@ -311,7 +353,7 @@ export function buildParametricPreviewStyle(
 
   return {
     filter: filterParts.join(' '),
-    transform: transforms.length > 0 ? transforms.join(' ') : undefined,
+    transform,
     transition: 'filter 80ms linear, transform 120ms ease-out',
   };
 }

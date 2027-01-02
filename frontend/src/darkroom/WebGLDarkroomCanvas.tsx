@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { studioApi } from '../api/studio';
 import type { LutInfoOut, ParametricRecipe } from '../api/types';
-import { buildParametricPreviewStyle } from './recipeUtils';
+import { buildGeometryTransform, buildParametricPreviewStyle } from './recipeUtils';
 import {
   canProbeCanvasContext,
   createWebGLDarkroomEngine,
@@ -34,6 +34,7 @@ export interface WebGLDarkroomCanvasProps {
   showSharpenMask?: boolean;
   showClipping?: boolean;
   fittedBox?: { width: number; height: number } | null;
+  imageAspectRatio?: number;
   onImageLoad?: (e: React.SyntheticEvent<HTMLImageElement>) => void;
   onImageError?: (url: string) => void;
   onUnderlayError?: (url: string) => void;
@@ -51,6 +52,7 @@ export function WebGLDarkroomCanvas({
   showSharpenMask = false,
   showClipping = false,
   fittedBox = null,
+  imageAspectRatio,
   onImageLoad,
   onImageError,
   onUnderlayError,
@@ -280,28 +282,52 @@ export function WebGLDarkroomCanvas({
     onSampledPixels,
   ]);
 
+  const resolvedAspectRatio = useMemo(() => {
+    if (imageAspectRatio && Number.isFinite(imageAspectRatio) && imageAspectRatio > 0) {
+      return imageAspectRatio;
+    }
+    if (fittedBox && fittedBox.width > 0 && fittedBox.height > 0) {
+      return fittedBox.width / fittedBox.height;
+    }
+    return 1.5;
+  }, [imageAspectRatio, fittedBox]);
+
   // CSS fallback style (used whenever WebGL2 is unavailable, e.g. jsdom or software browsers)
   const fallbackStyle = useMemo(
-    () => (bypassEdits ? undefined : buildParametricPreviewStyle(recipe, selectedLut)),
-    [bypassEdits, recipe, selectedLut],
+    () =>
+      bypassEdits
+        ? undefined
+        : buildParametricPreviewStyle(recipe, selectedLut, resolvedAspectRatio),
+    [bypassEdits, recipe, selectedLut, resolvedAspectRatio],
   );
 
-  // Geometric CSS transform for live rotation/straighten/flip preview on both WebGL canvas & fallback img
-  const geometryTransformStyle = useMemo<React.CSSProperties | undefined>(() => {
-    if (bypassEdits) return undefined;
-    const parts: string[] = [];
-    if (recipe.rotation_90 !== 0 || recipe.straighten_deg !== 0) {
-      parts.push(`rotate(${recipe.rotation_90 + recipe.straighten_deg}deg)`);
-    }
-    if (recipe.flip_h || recipe.flip_v) {
-      parts.push(`scale(${recipe.flip_h ? -1 : 1}, ${recipe.flip_v ? -1 : 1})`);
-    }
-    if (parts.length === 0) return undefined;
+  // Geometric CSS transform for live rotation/straighten (auto-inscribed!)/flip preview
+  const { geometryTransformStyle, inscribedScale } = useMemo<{
+    geometryTransformStyle: React.CSSProperties | undefined;
+    inscribedScale: number;
+  }>(() => {
+    if (bypassEdits) return { geometryTransformStyle: undefined, inscribedScale: 1 };
+    const { transform, inscribedScale: scale } = buildGeometryTransform(
+      recipe,
+      resolvedAspectRatio,
+    );
+    if (!transform) return { geometryTransformStyle: undefined, inscribedScale: 1 };
     return {
-      transform: parts.join(' '),
-      transition: 'transform 100ms ease-out',
+      geometryTransformStyle: {
+        transform,
+        transformOrigin: 'center center',
+        transition: 'transform 100ms ease-out',
+      },
+      inscribedScale: scale,
     };
-  }, [bypassEdits, recipe.rotation_90, recipe.straighten_deg, recipe.flip_h, recipe.flip_v]);
+  }, [
+    bypassEdits,
+    recipe.rotation_90,
+    recipe.straighten_deg,
+    recipe.flip_h,
+    recipe.flip_v,
+    resolvedAspectRatio,
+  ]);
 
   const showWebglCanvas = webglReady && imageUploaded;
 
@@ -348,6 +374,7 @@ export function WebGLDarkroomCanvas({
         data-webgl-active={showWebglCanvas ? 'true' : 'false'}
         data-sharpen-mask-mode={showSharpenMask ? 'true' : 'false'}
         data-clipping-zebras={showClipping ? 'true' : 'false'}
+        data-straighten-scale={inscribedScale.toFixed(4)}
         style={geometryTransformStyle}
         className={
           showWebglCanvas

@@ -381,6 +381,7 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
   const mobileUploadInputRef = useRef<HTMLInputElement | null>(null);
   const [facesOverlayOpen, setFacesOverlayOpen] = useState(false);
   const [facesZoomToggleSeq, setFacesZoomToggleSeq] = useState(0);
+  const [cropToggleSeq, setCropToggleSeq] = useState(0);
   const [similarTargetAsset, setSimilarTargetAsset] = useState<AssetSummary | null>(null);
   const [editModeOpen, setEditModeOpen] = useState(false);
   const [compareMode, setCompareMode] = useState<'original' | 'variant' | 'split'>('original');
@@ -1397,6 +1398,9 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
     },
     onToggleEdit: () => {
       setEditModeOpen((prev) => !prev);
+    },
+    onToggleCrop: () => {
+      setCropToggleSeq((s) => s + 1);
     },
     onToggleCompare: () => {
       setCompareMode((prev) => (prev === 'split' ? 'original' : 'split'));
@@ -2488,6 +2492,7 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
             lastCloudApproval={lastCloudApproval}
             onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
             facesZoomToggleSeq={facesZoomToggleSeq}
+            cropToggleSeq={cropToggleSeq}
             onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
             onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
             onShareAssets={openShareModal}

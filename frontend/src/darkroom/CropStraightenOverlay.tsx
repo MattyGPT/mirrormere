@@ -286,9 +286,43 @@ export function CropStraightenOverlay({
           onClick={(e) => e.stopPropagation()}
           className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 bg-[#0f111a]/92 backdrop-blur-xs border border-[var(--mm-border)] rounded-full shadow-2xl text-[11px]"
         >
+          <select
+            aria-label="Crop aspect ratio"
+            data-testid="crop-hud-aspect-select"
+            value={recipe.aspect_ratio ?? 'free'}
+            onChange={(e) => {
+              const id = e.target.value;
+              const target = resolveAspectRatioValue(id, imageAspectRatio);
+              const box = computeCropBoxForAspect(target, imageAspectRatio);
+              const optLabel = CROP_ASPECT_OPTIONS.find((o) => o.id === id)?.label ?? id;
+              onChangeRecipe(
+                {
+                  aspect_ratio: id === 'free' ? null : id,
+                  ...box,
+                },
+                `Crop Aspect ${optLabel}`,
+              );
+            }}
+            className="px-2 py-0.5 rounded-full border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg)] text-[11px] focus:border-[var(--mm-accent)] focus:outline-none"
+          >
+            {CROP_ASPECT_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
           <span className="font-mono-tabular text-[var(--mm-fg-muted)]">
             {recipe.straighten_deg.toFixed(1)}°
           </span>
+          {Math.abs(recipe.straighten_deg) >= 0.05 && (
+            <span
+              data-testid="crop-auto-inscribed-badge"
+              title="Automatically cropped inward to eliminate black diagonal edges"
+              className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/40 text-emerald-300 text-[10px] font-medium"
+            >
+              Auto-fit
+            </span>
+          )}
           <input
             type="range"
             min={-45}

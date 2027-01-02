@@ -43,6 +43,7 @@ export interface VimRouterCallbacks {
   onToggleFaces?: () => void;
   onToggleFacesZoom?: () => void;
   onToggleEdit?: () => void;
+  onToggleCrop?: () => void;
   onToggleCompare?: () => void;
   onToggleGridLayout?: () => void;
   onCycleBadgeOverlay?: () => void;
@@ -476,6 +477,11 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
           case 'e':
             event.preventDefault();
             cb.onToggleEdit?.();
+            return;
+          case 'r':
+          case 'R':
+            event.preventDefault();
+            cb.onToggleCrop?.();
             return;
           case '\\':
             event.preventDefault();

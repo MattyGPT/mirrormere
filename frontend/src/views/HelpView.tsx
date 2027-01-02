@@ -233,9 +233,9 @@ const HELP_SECTIONS: HelpSectionDef[] = [
             keywords: 'unflag clear flag',
           },
           {
-            keys: ['Del'],
-            description: 'Move active photo to Trash or delete from disk',
-            keywords: 'delete trash remove',
+            keys: ['Del', 'Ctrl+Backspace'],
+            description: 'Move active, selected, or all Rejected photos to Trash or delete from disk',
+            keywords: 'delete trash remove rejected bulk purge',
           },
           {
             keys: ['[', ']', 'B'],
@@ -251,6 +251,11 @@ const HELP_SECTIONS: HelpSectionDef[] = [
             keys: ['E'],
             description: 'Toggle Develop (WebGL2 Linear Darkroom) panel',
             keywords: 'edit develop darkroom sliders',
+          },
+          {
+            keys: ['R'],
+            description: 'Toggle Interactive Crop & Straighten overlay (auto-fits rotated frame to eliminate black edges; Enter / Esc to finish)',
+            keywords: 'crop straighten horizon rotate aspect ratio r auto-fit',
           },
           {
             keys: ['I'],

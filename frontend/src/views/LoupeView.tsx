@@ -4,6 +4,7 @@ import {
   Check,
   Cloud,
   Columns2,
+  Crop,
   Crown,
   FolderPlus,
   Images,
@@ -130,6 +131,7 @@ export interface LoupeViewProps {
   lastCloudApproval?: CloudApprovalResult | null;
   onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
   facesZoomToggleSeq?: number;
+  cropToggleSeq?: number;
   onFindSimilar?: (asset: AssetSummary) => void;
   onOpenLoupeWithAssets?: (assets: AssetSummary[], index: number) => void;
   onFilterTimeline?: (patch: {
@@ -224,6 +226,7 @@ export function LoupeView({
   lastCloudApproval = null,
   onOpenCloudApproval,
   facesZoomToggleSeq,
+  cropToggleSeq,
   onFindSimilar,
   onOpenLoupeWithAssets,
   onFilterTimeline,
@@ -273,13 +276,13 @@ export function LoupeView({
     }
   }, [showEditPanel, inspectorTab]);
 
-  const handleToggleEdit = () => {
+  const handleToggleEdit = useCallback(() => {
     if (onToggleEditMode) {
       onToggleEditMode();
     } else {
       setInternalEditOpen((v) => !v);
     }
-  };
+  }, [onToggleEditMode]);
 
   const dockOpen = inspectorOpen || showEditPanel;
   const effectiveInspectorTab: InspectorTabId =
@@ -474,6 +477,35 @@ export function LoupeView({
   const lastBurstStepSeqRef = useRef<number>(burstStepSignal?.seq ?? 0);
   const lastBurstPickSeqRef = useRef<number>(burstPickSignal);
   const lastFacesZoomSeqRef = useRef<number>(facesZoomToggleSeq ?? 0);
+  const lastCropToggleSeqRef = useRef<number>(cropToggleSeq ?? 0);
+
+  const hasCropOrStraighten = Boolean(
+    Math.abs(recipeDraft.straighten_deg) > 1e-3 ||
+      recipeDraft.rotation_90 !== 0 ||
+      recipeDraft.flip_h ||
+      recipeDraft.flip_v ||
+      recipeDraft.crop_x > 0.001 ||
+      recipeDraft.crop_y > 0.001 ||
+      recipeDraft.crop_w < 0.999 ||
+      recipeDraft.crop_h < 0.999,
+  );
+
+  const handleToggleCropMode = useCallback(() => {
+    if (isVideo) return;
+    setCropModeActive((prev) => {
+      if (prev) return false;
+      setZoomLevel(1);
+      setPanOffset({ x: 0, y: 0 });
+      setPointSelectActive(false);
+      setSpotHealTool((t) => (t.active ? { ...t, active: false } : t));
+      if (!showEditPanel) {
+        if (onToggleEditMode) onToggleEditMode();
+        else setInternalEditOpen(true);
+      }
+      setInspectorTab('develop');
+      return true;
+    });
+  }, [isVideo, showEditPanel, onToggleEditMode]);
 
   // Unified recipe update helper that pushes to Undo/Redo history stack
   const updateRecipeWithHistory = useCallback(
@@ -709,6 +741,39 @@ export function LoupeView({
       });
     }
   }, [facesZoomToggleSeq, visibleFaces.length, isVideo]);
+
+  // Handle 'r' Crop & Straighten toggle from App-level vim router
+  useEffect(() => {
+    if (cropToggleSeq === undefined || cropToggleSeq === lastCropToggleSeqRef.current) {
+      return;
+    }
+    lastCropToggleSeqRef.current = cropToggleSeq;
+    handleToggleCropMode();
+  }, [cropToggleSeq, handleToggleCropMode]);
+
+  // Standalone 'r' shortcut fallback when mounted without App-level vim router + Enter/Esc exit while cropping
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (cropModeActive) {
+        if (e.key === 'Escape' || e.key === 'Enter') {
+          if (isEditableElement(e.target) && e.key === 'Enter') return;
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setCropModeActive(false);
+          return;
+        }
+      }
+      if (cropToggleSeq !== undefined) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+      if (e.key === 'r' || e.key === 'R') {
+        e.preventDefault();
+        handleToggleCropMode();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [cropModeActive, cropToggleSeq, handleToggleCropMode]);
 
   // Standalone 'z' shortcut fallback when mounted without App-level vim router
   useEffect(() => {
@@ -2392,6 +2457,27 @@ export function LoupeView({
               >
                 <Columns2 className="w-3.5 h-3.5" />
                 <span className="hidden xl:inline">Compare (\)</span>
+              </button>
+            )}
+
+            {!isVideo && (
+              <button
+                type="button"
+                data-testid="loupe-crop-btn"
+                onClick={handleToggleCropMode}
+                aria-label="Crop and Straighten"
+                aria-pressed={cropModeActive}
+                title="Crop & Straighten (r)"
+                className={`flex items-center gap-1 px-1.5 xl:px-2 py-1 text-xs border mm-radius transition-colors ${
+                  cropModeActive
+                    ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] font-medium'
+                    : hasCropOrStraighten
+                      ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/10 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/18'
+                      : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                }`}
+              >
+                <Crop className="w-3.5 h-3.5" />
+                <span className="hidden xl:inline">Crop</span>
               </button>
             )}
 

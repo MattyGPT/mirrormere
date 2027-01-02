@@ -15,8 +15,10 @@ import {
   HistogramAndScopes,
 } from '../HistogramAndScopes';
 import {
+  buildGeometryTransform,
   COPIED_RECIPE_STORAGE_KEY,
   computeBradfordWbMatrixColMajor,
+  computeStraightenInscribedScale,
 } from '../recipeUtils';
 import {
   clearLutTextureCache,
@@ -1067,5 +1069,68 @@ describe('V5 Develop Accordions, History Stack, Auto-Commit & Viewport Features'
     await waitFor(() => {
       expect(restoreSpy).toHaveBeenCalledWith(950);
     });
+  });
+
+  it('auto-inscribes straighten to eliminate diagonal black wedges and supports R shortcut + top-bar Crop button', async () => {
+    stubCommonDarkroomApis();
+
+    // Pure geometry math verification (3:2 landscape, 2:3 portrait, 0° neutral)
+    expect(computeStraightenInscribedScale(0, 1.5)).toBe(1);
+    const scaleLandscape = computeStraightenInscribedScale(-1.5, 1.5);
+    const scalePortrait = computeStraightenInscribedScale(1.5, 2 / 3);
+    expect(scaleLandscape).toBeGreaterThan(1.038);
+    expect(scaleLandscape).toBeCloseTo(scalePortrait, 5);
+
+    const geom = buildGeometryTransform(
+      { rotation_90: 0, straighten_deg: -1.5, flip_h: false, flip_v: false },
+      1.5,
+    );
+    expect(geom.transform).toContain('scale(');
+    expect(geom.transform).toContain('rotate(-1.5deg)');
+
+    const onClose = vi.fn();
+    const props = makeLoupeProps();
+    render(
+      <LoupeView
+        {...props}
+        editModeOpen={false}
+        onToggleEditMode={undefined}
+        onClose={onClose}
+      />,
+    );
+
+    // Top toolbar Crop button exists even when Develop panel is closed
+    const topCropBtn = screen.getByTestId('loupe-crop-btn');
+    expect(topCropBtn).toBeInTheDocument();
+    expect(screen.queryByTestId('crop-straighten-hud')).not.toBeInTheDocument();
+
+    // Pressing 'r' opens Interactive Crop & Straighten HUD and activates Develop
+    fireEvent.keyDown(window, { key: 'r' });
+    expect(screen.getByTestId('crop-straighten-hud')).toBeInTheDocument();
+    expect(screen.getByTestId('loupe-crop-overlay')).toBeInTheDocument();
+
+    // Adjusting straighten dial scales the clipped canvas > 1.0 (zero black corners!) + shows Auto-fit badge
+    fireEvent.change(screen.getByTestId('crop-straighten-dial'), { target: { value: '-1.5' } });
+    expect(screen.getByTestId('crop-auto-inscribed-badge')).toBeInTheDocument();
+    const canvas = screen.getByTestId('webgl-darkroom-canvas');
+    expect(Number(canvas.getAttribute('data-straighten-scale'))).toBeGreaterThan(1.038);
+    expect(screen.getByTestId('loupe-media-clip-frame').className).toContain('overflow-hidden');
+
+    // Picking 16:9 from the HUD aspect selector updates crop box
+    fireEvent.change(screen.getByTestId('crop-hud-aspect-select'), { target: { value: '16:9' } });
+    expect(screen.getByTestId('loupe-crop-overlay').style.height).not.toBe('100%');
+
+    // Pressing Escape while cropping exits Crop mode WITHOUT closing Loupe!
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('crop-straighten-hud')).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    // Outside Crop mode, the clipped media frame visually applies the cropped composition
+    expect(screen.getByTestId('loupe-media-clip-frame')).toHaveAttribute('data-cropped', 'true');
+
+    // Clicking the top-bar Crop button re-opens Crop mode, and Enter closes it cleanly
+    fireEvent.click(screen.getByTestId('loupe-crop-btn'));
+    expect(screen.getByTestId('crop-straighten-hud')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Enter' });
+    expect(screen.queryByTestId('crop-straighten-hud')).not.toBeInTheDocument();
   });
 });

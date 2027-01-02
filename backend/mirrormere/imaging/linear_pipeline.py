@@ -464,30 +464,22 @@ def bradford_wb_matrix(
 
 
 def _largest_rotated_inscribed_rect(w: int, h: int, angle_rad: float) -> tuple[int, int]:
-    """Compute largest axis-aligned rectangle (w, h) inscribed inside a rotated rectangle."""
+    """Return the largest axis-aligned inscribed rectangle preserving the image's aspect ratio.
+
+    Guarantees zero black/out-of-bounds diagonal wedges at any straighten angle while keeping
+    aspect ratio and normalized crop coordinates 1-to-1 identical with the live WebGL preview.
+    """
     if w <= 0 or h <= 0:
         return max(1, w), max(1, h)
     theta = abs(angle_rad) % (math.pi / 2.0)
     if theta < 1e-6:
         return w, h
 
-    width_is_longer = w >= h
-    side_long, side_short = (w, h) if width_is_longer else (h, w)
-    sin_a = math.sin(theta)
-    cos_a = math.cos(theta)
-
-    if side_short <= 2.0 * sin_a * cos_a * side_long or abs(sin_a - cos_a) < 1e-10:
-        x = 0.5 * side_short
-        if width_is_longer:
-            wr, hr = x / sin_a, x / cos_a
-        else:
-            wr, hr = x / cos_a, x / sin_a
-    else:
-        cos_2a = cos_a * cos_a - sin_a * sin_a
-        wr = (w * cos_a - h * sin_a) / cos_2a
-        hr = (h * cos_a - w * sin_a) / cos_2a
-
-    return max(1, min(w, int(math.floor(wr)))), max(1, min(h, int(math.floor(hr))))
+    aspect = max(w / h, h / w)
+    scale = math.cos(theta) + aspect * math.sin(theta)
+    wr = max(1, min(w, int(math.floor(w / scale))))
+    hr = max(1, min(h, int(math.floor(h / scale))))
+    return wr, hr
 
 
 def _apply_geometry(img: np.ndarray, recipe: ParametricRecipe) -> np.ndarray:
