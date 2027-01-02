@@ -113,6 +113,7 @@ export interface AssetListResponse {
   items: AssetSummary[];
   next_cursor: string | null;
   total_count: number;
+  rejected_count?: number | null;
 }
 
 export interface AssetQueryParams {
@@ -254,6 +255,8 @@ export interface BatchDeletePreviewResponse {
   asset_ids: number[];
   total_assets: number;
   raw_count: number;
+  rejected_count?: number;
+  rejected_asset_ids?: number[];
   companion_count: number;
   sidecar_count: number;
   total_bytes: number;

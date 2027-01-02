@@ -179,6 +179,7 @@ class AssetListResponse(BaseModel):
     items: list[AssetSummary]
     next_cursor: str | None = None
     total_count: int
+    rejected_count: int | None = None
 
 
 class TimelineBucket(BaseModel):
@@ -610,6 +611,8 @@ class BatchDeletePreviewResponse(BaseModel):
     asset_ids: list[int] = Field(default_factory=list)
     total_assets: int = 0
     raw_count: int = 0
+    rejected_count: int = 0
+    rejected_asset_ids: list[int] = Field(default_factory=list)
     companion_count: int = 0
     sidecar_count: int = 0
     total_bytes: int = 0

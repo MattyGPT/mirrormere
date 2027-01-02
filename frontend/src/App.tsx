@@ -339,6 +339,7 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
   const [openAiCompatReasoningModel, setOpenAiCompatReasoningModel] = useState('');
   const [assets, setAssets] = useState<AssetSummary[]>([]);
   const [totalCount, setTotalCount] = useState(0);
+  const [timelineRejectedCount, setTimelineRejectedCount] = useState(0);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [buckets, setBuckets] = useState<TimelineBucket[]>([]);
   const [pipelineStatus, setPipelineStatus] = useState<PipelineStatusResponse | null>(null);
@@ -616,6 +617,9 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
           setAssets(res.items);
           setNextCursor(res.next_cursor);
           setTotalCount(res.total_count);
+          if (typeof res.rejected_count === 'number') {
+            setTimelineRejectedCount(res.rejected_count);
+          }
           setSearchMeta(null);
           setSelectedIndex((prev) =>
             res.items.length === 0 ? 0 : Math.min(prev, res.items.length - 1),
@@ -1111,7 +1115,22 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
               }
             : item,
         );
-      setAssets(applyList);
+      setAssets((prev) => {
+        if (patch.flag !== undefined) {
+          let delta = 0;
+          for (const item of prev) {
+            if (!idSet.has(item.id)) continue;
+            const wasRej = item.flag === 'reject';
+            const nowRej = patch.flag === 'reject';
+            if (!wasRej && nowRej) delta += 1;
+            else if (wasRej && !nowRej) delta -= 1;
+          }
+          if (delta !== 0) {
+            setTimelineRejectedCount((c) => Math.max(0, c + delta));
+          }
+        }
+        return applyList(prev);
+      });
       setLoupeSourceAssets((prev) => (prev ? applyList(prev) : prev));
       setAskGridOverride((prev) => (prev ? { ...prev, assets: applyList(prev.assets) } : prev));
       setLoupeDetail((prev) =>
@@ -1183,7 +1202,18 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
             : item,
         );
 
-      setAssets(applyPatch);
+      setAssets((prev) => {
+        if (patch.flag !== undefined) {
+          const cur = prev.find((item) => item.id === targetId);
+          if (cur) {
+            const wasRej = cur.flag === 'reject';
+            const nowRej = patch.flag === 'reject';
+            if (!wasRej && nowRej) setTimelineRejectedCount((c) => c + 1);
+            else if (wasRej && !nowRej) setTimelineRejectedCount((c) => Math.max(0, c - 1));
+          }
+        }
+        return applyPatch(prev);
+      });
       setLoupeSourceAssets((prev) => (prev ? applyPatch(prev) : prev));
       setAskGridOverride((prev) => (prev ? { ...prev, assets: applyPatch(prev.assets) } : prev));
       setLoupeDetail((prev) =>
@@ -1490,6 +1520,10 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
       const nextLoupeList = currentList.filter((a) => !deletedSet.has(a.id));
 
       setAssets((prev) => {
+        const removedRejected = prev.filter((a) => deletedSet.has(a.id) && a.flag === 'reject').length;
+        if (removedRejected > 0) {
+          setTimelineRejectedCount((c) => Math.max(0, c - removedRejected));
+        }
         const next = prev.filter((a) => !deletedSet.has(a.id));
         if (next.length !== prev.length) {
           setTotalCount((c) => Math.max(0, c - (prev.length - next.length)));
@@ -1555,6 +1589,10 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
       const deletedSet = new Set(result.deleted_asset_ids);
       if (deletedSet.size > 0) {
         setAssets((prev) => {
+          const removedRejected = prev.filter((a) => deletedSet.has(a.id) && a.flag === 'reject').length;
+          if (removedRejected > 0) {
+            setTimelineRejectedCount((c) => Math.max(0, c - removedRejected));
+          }
           const next = prev.filter((a) => !deletedSet.has(a.id));
           if (next.length !== prev.length) {
             setTotalCount((c) => Math.max(0, c - (prev.length - next.length)));
@@ -2146,6 +2184,7 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
             <TimelineView
               assets={displayedTimelineAssets}
               totalCount={displayedTimelineTotal}
+              rejectedCount={timelineRejectedCount}
               loading={askGridOverride ? false : bootstrapping || loadingAssets}
               loadingMore={askGridOverride ? false : loadingMore}
               hasMore={askGridOverride ? false : Boolean(nextCursor)}

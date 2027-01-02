@@ -313,7 +313,7 @@ def _resolve_batch_delete_plan(
 ) -> dict[str, object]:
     """Resolve primary assets, companions, and safe-to-delete sidecars for batch deletion."""
     primary_rows: list[dict] = []
-    if payload.rejected_only:
+    if payload.rejected_only and not payload.asset_ids:
         clauses: list[str] = [
             "a.status = 'active'",
             "a.primary_asset_id IS NULL",
@@ -354,7 +354,7 @@ def _resolve_batch_delete_plan(
             f"""
             SELECT
                 a.id, a.library_id, a.rel_path, a.dir_path, a.filename, a.stem,
-                a.media_type, a.is_raw, a.status, a.file_size,
+                a.media_type, a.is_raw, a.flag, a.status, a.file_size,
                 l.root_path AS library_root_path, l.role AS library_role
             FROM assets a
             JOIN libraries l ON l.id = a.library_id
@@ -371,15 +371,16 @@ def _resolve_batch_delete_plan(
             by_id: dict[int, dict] = {}
             for chunk in _chunked(unique_ids):
                 ph = ",".join("?" for _ in chunk)
+                flag_clause = " AND a.flag = 'reject'" if payload.rejected_only else ""
                 rows = conn.execute(
                     f"""
                     SELECT
                         a.id, a.library_id, a.rel_path, a.dir_path, a.filename, a.stem,
-                        a.media_type, a.is_raw, a.status, a.file_size,
+                        a.media_type, a.is_raw, a.flag, a.status, a.file_size,
                         l.root_path AS library_root_path, l.role AS library_role
                     FROM assets a
                     JOIN libraries l ON l.id = a.library_id
-                    WHERE a.id IN ({ph}) AND a.status != 'ignored'
+                    WHERE a.id IN ({ph}) AND a.status != 'ignored'{flag_clause}
                     """,
                     chunk,
                 ).fetchall()
@@ -514,6 +515,9 @@ def _resolve_batch_delete_plan(
         )
 
     raw_count = sum(1 for r in primary_rows if bool(r.get("is_raw")))
+    rejected_asset_ids = [
+        int(r["id"]) for r in primary_rows if str(r.get("flag") or "") == "reject"
+    ]
     sample_filenames = [str(r["filename"]) for r in primary_rows[:6]]
 
     return {
@@ -521,6 +525,8 @@ def _resolve_batch_delete_plan(
         "companion_rows": companion_rows,
         "target_entries": target_entries,
         "raw_count": raw_count,
+        "rejected_count": len(rejected_asset_ids),
+        "rejected_asset_ids": rejected_asset_ids,
         "sidecar_count": total_sidecars,
         "total_bytes": total_bytes,
         "sample_filenames": sample_filenames,
@@ -546,6 +552,8 @@ def preview_batch_delete_endpoint(
         asset_ids=[int(r["id"]) for r in primary_rows],
         total_assets=len(primary_rows),
         raw_count=int(plan["raw_count"]),  # type: ignore[arg-type]
+        rejected_count=int(plan["rejected_count"]),  # type: ignore[arg-type]
+        rejected_asset_ids=list(plan["rejected_asset_ids"]),  # type: ignore[arg-type]
         companion_count=len(companion_rows),
         sidecar_count=int(plan["sidecar_count"]),  # type: ignore[arg-type]
         total_bytes=int(plan["total_bytes"]),  # type: ignore[arg-type]

@@ -500,6 +500,56 @@ def list_assets(
             count_sql = f"SELECT COUNT(*) FROM assets a {' '.join(joins)} WHERE {' AND '.join(base_where)}"
             total_count = int(conn.execute(count_sql, base_params).fetchone()[0])
 
+    # Compute live rejected_count across the active scope (ignoring quick-filter flag/rating/media)
+    # on first-page loads only (zero overhead during infinite scroll pagination).
+    rejected_count: int | None = None
+    if cursor is None:
+        if (
+            flag == "reject"
+            and media_type is None
+            and min_rating is None
+            and not collapse_bursts
+            and not clean_person_ids
+            and min_aesthetic is None
+            and not exclude_blinks
+            and not exclude_clutter
+            and bbox is None
+            and not need_location_join
+        ):
+            rejected_count = total_count
+        else:
+            rej_clauses: list[str] = [
+                "a.primary_asset_id IS NULL",
+                "a.status IN ('active', 'hidden_in_app')" if include_hidden else "a.status = 'active'",
+                "a.flag = 'reject'",
+            ]
+            rej_params: list[Any] = []
+            if library_id is not None:
+                rej_clauses.append("a.library_id = ?")
+                rej_params.append(library_id)
+            if year is not None:
+                rej_clauses.append("a.captured_year = ?")
+                rej_params.append(year)
+            if month is not None:
+                rej_clauses.append("a.captured_month = ?")
+                rej_params.append(month)
+            if q is not None and q.strip():
+                fts_expr = sanitize_fts_query(q)
+                if fts_expr:
+                    rej_clauses.append(
+                        "a.id IN (SELECT rowid FROM fts_assets WHERE fts_assets MATCH ?)"
+                    )
+                    rej_params.append(fts_expr)
+                else:
+                    rej_clauses.append("a.filename LIKE ?")
+                    rej_params.append(f"%{q.strip()}%")
+            rejected_count = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM assets a WHERE {' AND '.join(rej_clauses)}",
+                    rej_params,
+                ).fetchone()[0]
+            )
+
     page_where = list(base_where)
     page_params = list(base_params)
     if cursor_ts is not None and cursor_id is not None:
@@ -597,7 +647,12 @@ def list_assets(
             total_count=total_count,
         )
 
-    return AssetListResponse(items=items, next_cursor=next_cursor, total_count=total_count)
+    return AssetListResponse(
+        items=items,
+        next_cursor=next_cursor,
+        total_count=total_count,
+        rejected_count=rejected_count,
+    )
 
 
 def list_asset_ids(

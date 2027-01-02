@@ -250,4 +250,115 @@ describe('Bulk Delete & Rejected Shoot Culling UI', () => {
       }),
     );
   });
+
+  it('TimelineView displays live Rejected (N) count badge while browsing All', () => {
+    const assets = [makeAsset(1, { flag: 'pick' }), makeAsset(2, { flag: 'reject' })];
+    render(
+      <TimelineView
+        assets={assets}
+        totalCount={122}
+        rejectedCount={32}
+        loading={false}
+        loadingMore={false}
+        hasMore={false}
+        selectedIndex={0}
+        columns={4}
+        onColumnsChange={vi.fn()}
+        onSelectIndex={vi.fn()}
+        onOpenAsset={vi.fn()}
+        onLoadMore={vi.fn()}
+        filters={{ quickFilter: 'all', q: '', libraryId: 1, year: null, month: null }}
+        onFiltersChange={vi.fn()}
+        buckets={[]}
+        libraries={LIBRARIES}
+        offlineMode={false}
+        searchInputRef={createRef<HTMLInputElement>()}
+        onDeleteAssets={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('quick-filter-rejected')).toHaveTextContent('Rejected (32)');
+  });
+
+  it('BatchDeleteModal offers 1-click Delete Rejected Only toggle when selection mixes kept and rejected photos', async () => {
+    const kept = makeAsset(10, { flag: 'pick' });
+    const rejected = makeAsset(11, { flag: 'reject' });
+
+    const previewSpy = vi.spyOn(apiClient, 'previewBatchDelete').mockImplementation(async (req) => {
+      if (req.rejected_only) {
+        return {
+          asset_ids: [11],
+          total_assets: 1,
+          raw_count: 1,
+          rejected_count: 1,
+          rejected_asset_ids: [11],
+          companion_count: 0,
+          sidecar_count: 0,
+          total_bytes: 42_000_000,
+          sample_filenames: ['DSC00011.ARW'],
+        };
+      }
+      return {
+        asset_ids: [10, 11],
+        total_assets: 2,
+        raw_count: 2,
+        rejected_count: 1,
+        rejected_asset_ids: [11],
+        companion_count: 0,
+        sidecar_count: 0,
+        total_bytes: 84_000_000,
+        sample_filenames: ['DSC00010.ARW', 'DSC00011.ARW'],
+      };
+    });
+
+    const deleteSpy = vi.spyOn(apiClient, 'batchDeleteAssets').mockResolvedValue({
+      deleted_count: 1,
+      deleted_asset_ids: [11],
+      failed_count: 0,
+      failed: [],
+      mode: 'trash',
+      freed_bytes: 42_000_000,
+      deleted_sidecars_count: 0,
+      already_missing_count: 0,
+      trash_paths: ['/trash/DSC00011.ARW'],
+    });
+
+    const onCompleted = vi.fn();
+    render(
+      <BatchDeleteModal
+        target={{ kind: 'selection', assetIds: [10, 11], loadedAssets: [kept, rejected] }}
+        onClose={vi.fn()}
+        onCompleted={onCompleted}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('batch-delete-mixed-selection-banner')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('batch-delete-scope-rejected-only')).toHaveTextContent(
+      'Delete Rejected Only (1)',
+    );
+
+    // Switch to Rejected Only -> re-previews and deletes ONLY rejected IDs
+    fireEvent.click(screen.getByTestId('batch-delete-scope-rejected-only'));
+    await waitFor(() => {
+      expect(previewSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ asset_ids: [10, 11], rejected_only: true }),
+      );
+      expect(screen.getByTestId('batch-delete-count')).toHaveTextContent('1 photo');
+    });
+
+    fireEvent.click(screen.getByTestId('batch-delete-confirm-btn'));
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          asset_ids: [10, 11],
+          rejected_only: true,
+          confirm: true,
+          mode: 'trash',
+        }),
+      );
+      expect(onCompleted).toHaveBeenCalledTimes(1);
+    });
+  });
 });

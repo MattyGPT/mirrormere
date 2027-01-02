@@ -39,6 +39,11 @@ export function formatDiskBytes(bytes: number): string {
 export function BatchDeleteModal({ target, onClose, onCompleted }: BatchDeleteModalProps) {
   const [mode, setMode] = useState<DeleteAssetMode>('trash');
   const [includeSidecarsAndPairs, setIncludeSidecarsAndPairs] = useState(true);
+  const [selectionRejectedOnly, setSelectionRejectedOnly] = useState(false);
+  const [selectionMixCounts, setSelectionMixCounts] = useState<{
+    total: number;
+    rejected: number;
+  } | null>(null);
   const [preview, setPreview] = useState<BatchDeletePreviewResponse | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -62,17 +67,27 @@ export function BatchDeleteModal({ target, onClose, onCompleted }: BatchDeleteMo
     }
     return {
       asset_ids: target.assetIds ?? [],
-      rejected_only: false,
+      rejected_only: selectionRejectedOnly,
       include_paired_files: includeSidecarsAndPairs,
       include_sidecars: includeSidecarsAndPairs,
     };
-  }, [target, includeSidecarsAndPairs]);
+  }, [target, includeSidecarsAndPairs, selectionRejectedOnly]);
 
   // Reset modal controls when opening for a new target
   useEffect(() => {
     if (!target) return;
     setMode('trash');
     setIncludeSidecarsAndPairs(true);
+    setSelectionRejectedOnly(false);
+    if (target.kind === 'selection' && target.loadedAssets && target.loadedAssets.length > 0) {
+      const loadedRej = target.loadedAssets.filter((a) => a.flag === 'reject').length;
+      setSelectionMixCounts({
+        total: target.assetIds?.length ?? target.loadedAssets.length,
+        rejected: loadedRej,
+      });
+    } else {
+      setSelectionMixCounts(null);
+    }
     setDeleteError(null);
   }, [target]);
 
@@ -90,7 +105,19 @@ export function BatchDeleteModal({ target, onClose, onCompleted }: BatchDeleteMo
     apiClient
       .previewBatchDelete(previewPayload)
       .then((res) => {
-        if (!cancelled) setPreview(res);
+        if (!cancelled) {
+          setPreview(res);
+          if (
+            target.kind === 'selection' &&
+            !previewPayload.rejected_only &&
+            typeof res.rejected_count === 'number'
+          ) {
+            setSelectionMixCounts({
+              total: res.total_assets,
+              rejected: res.rejected_count,
+            });
+          }
+        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -161,10 +188,21 @@ export function BatchDeleteModal({ target, onClose, onCompleted }: BatchDeleteMo
     }
   };
 
+  const hasMixedRejectedSelection = Boolean(
+    target.kind === 'selection' &&
+      selectionMixCounts &&
+      selectionMixCounts.rejected > 0 &&
+      selectionMixCounts.rejected < selectionMixCounts.total,
+  );
+  const nonRejectedInSelection =
+    selectionMixCounts ? Math.max(0, selectionMixCounts.total - selectionMixCounts.rejected) : 0;
+
   const title =
     target.kind === 'rejected'
       ? 'Delete Rejected Photos from Disk'
-      : `Delete ${effectiveCount.toLocaleString()} Selected ${effectiveCount === 1 ? 'Photo' : 'Photos'}`;
+      : selectionRejectedOnly
+        ? `Delete ${effectiveCount.toLocaleString()} Rejected ${effectiveCount === 1 ? 'Photo' : 'Photos'} from Selection`
+        : `Delete ${effectiveCount.toLocaleString()} Selected ${effectiveCount === 1 ? 'Photo' : 'Photos'}`;
 
   return (
     <div
@@ -199,6 +237,56 @@ export function BatchDeleteModal({ target, onClose, onCompleted }: BatchDeleteMo
 
         {/* Body */}
         <div className="p-4 space-y-3.5 text-xs">
+          {/* Mixed selection safeguard: let user switch to Rejected Only in 1 click */}
+          {hasMixedRejectedSelection && selectionMixCounts && (
+            <div
+              data-testid="batch-delete-mixed-selection-banner"
+              className="p-2.5 border border-amber-400/50 bg-amber-500/10 mm-radius space-y-2"
+            >
+              <div className="text-[11px] text-amber-200 leading-snug">
+                Your selection mixes{' '}
+                <strong className="font-semibold text-white">
+                  {nonRejectedInSelection.toLocaleString()} kept/unflagged
+                </strong>{' '}
+                {nonRejectedInSelection === 1 ? 'photo' : 'photos'} with{' '}
+                <strong className="font-semibold text-rose-300">
+                  {selectionMixCounts.rejected.toLocaleString()} rejected
+                </strong>
+                . Choose what to delete:
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  disabled={deleting}
+                  data-testid="batch-delete-scope-all-selected"
+                  aria-pressed={!selectionRejectedOnly}
+                  onClick={() => setSelectionRejectedOnly(false)}
+                  className={`px-2.5 py-1.5 text-[11px] font-medium border mm-radius transition-colors ${
+                    !selectionRejectedOnly
+                      ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/18 text-[var(--mm-fg)]'
+                      : 'border-[var(--mm-border)] bg-[var(--mm-bg)]/70 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                  }`}
+                >
+                  All Selected ({selectionMixCounts.total.toLocaleString()})
+                </button>
+                <button
+                  type="button"
+                  disabled={deleting}
+                  data-testid="batch-delete-scope-rejected-only"
+                  aria-pressed={selectionRejectedOnly}
+                  onClick={() => setSelectionRejectedOnly(true)}
+                  className={`px-2.5 py-1.5 text-[11px] font-semibold border mm-radius transition-colors ${
+                    selectionRejectedOnly
+                      ? 'border-[var(--mm-danger)] bg-[var(--mm-danger)]/22 text-[var(--mm-danger)]'
+                      : 'border-[var(--mm-danger)]/45 bg-[var(--mm-bg)]/70 text-rose-300 hover:bg-[var(--mm-danger)]/12'
+                  }`}
+                >
+                  Delete Rejected Only ({selectionMixCounts.rejected.toLocaleString()})
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Summary readout */}
           <div className="p-3 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius space-y-2">
             {target.scopeLabel && (

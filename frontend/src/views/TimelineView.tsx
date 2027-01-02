@@ -62,6 +62,7 @@ export interface TimelineFilterState {
 export interface TimelineViewProps {
   assets: AssetSummary[];
   totalCount: number;
+  rejectedCount?: number;
   loading: boolean;
   loadingMore: boolean;
   hasMore: boolean;
@@ -146,6 +147,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 export function TimelineView({
   assets,
   totalCount,
+  rejectedCount = 0,
   loading,
   loadingMore,
   hasMore,
@@ -648,6 +650,10 @@ export function TimelineView({
             {quickPills.map((pill) => {
               const active = filters.quickFilter === pill.id;
               const isRejectedPill = pill.id === 'rejected';
+              const displayRejectedCount =
+                isRejectedPill && filters.quickFilter === 'rejected'
+                  ? totalCount
+                  : rejectedCount;
               return (
                 <button
                   key={pill.id}
@@ -659,12 +665,16 @@ export function TimelineView({
                       ? isRejectedPill
                         ? 'bg-[var(--mm-danger)]/20 text-[var(--mm-danger)] border border-[var(--mm-danger)]/55'
                         : 'bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] border border-[var(--mm-accent)]/50'
-                      : isRejectedPill
-                        ? 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/10 border border-transparent'
-                        : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60 border border-transparent'
+                      : isRejectedPill && displayRejectedCount > 0
+                        ? 'text-rose-300 bg-[var(--mm-danger)]/10 hover:bg-[var(--mm-danger)]/18 border border-[var(--mm-danger)]/35'
+                        : isRejectedPill
+                          ? 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/10 border border-transparent'
+                          : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60 border border-transparent'
                   }`}
                 >
-                  {pill.label}
+                  {isRejectedPill && displayRejectedCount > 0
+                    ? `${pill.label} (${displayRejectedCount.toLocaleString()})`
+                    : pill.label}
                 </button>
               );
             })}

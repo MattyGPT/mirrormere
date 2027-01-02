@@ -259,3 +259,59 @@ def test_batch_delete_blocked_in_read_only_mode(tmp_path: Path) -> None:
         headers=headers,
     )
     assert r.status_code == 503
+
+
+def test_list_assets_rejected_count_and_mixed_selection_rejected_only_delete(tmp_path: Path) -> None:
+    db, cfg, lib_id, lib_dir = _seed_shoot(tmp_path)
+    app = create_app(db=db, config=cfg)
+    client = TestClient(app)
+    csrf = client.get("/api/bootstrap").json()["csrf_token"]
+    headers = {CSRF_HEADER: csrf}
+
+    # GET /api/assets returns live rejected_count=4 even when browsing All or Picks
+    r_all = client.get("/api/assets", params={"library_id": lib_id})
+    assert r_all.status_code == 200
+    assert r_all.json()["rejected_count"] == 4
+
+    r_picks = client.get("/api/assets", params={"library_id": lib_id, "flag": "pick"})
+    assert r_picks.status_code == 200
+    assert r_picks.json()["total_count"] == 1
+    assert r_picks.json()["rejected_count"] == 4
+
+    with db.read_conn() as rconn:
+        by_name = {
+            r["filename"]: int(r["id"])
+            for r in rconn.execute("SELECT id, filename FROM assets WHERE status = 'active'").fetchall()
+        }
+
+    mixed_ids = [by_name["DSC0001.ARW"], by_name["DSC0003.ARW"]]
+
+    # Mixed selection preview reports both total_assets=2 and rejected_count=1
+    r_prev = client.post(
+        "/api/assets/batch-delete/preview",
+        json={"asset_ids": mixed_ids, "rejected_only": False},
+        headers=headers,
+    )
+    assert r_prev.status_code == 200
+    p = r_prev.json()
+    assert p["total_assets"] == 2
+    assert p["rejected_count"] == 1
+    assert p["rejected_asset_ids"] == [by_name["DSC0001.ARW"]]
+
+    # Deleting with asset_ids + rejected_only=True deletes ONLY DSC0001.ARW and preserves DSC0003.ARW
+    r_del = client.post(
+        "/api/assets/batch-delete",
+        json={"asset_ids": mixed_ids, "rejected_only": True, "confirm": True, "mode": "permanent"},
+        headers=headers,
+    )
+    assert r_del.status_code == 200
+    body = r_del.json()
+    assert body["deleted_count"] == 1
+    assert body["deleted_asset_ids"] == [by_name["DSC0001.ARW"]]
+
+    shoot_a = lib_dir / "2027" / "Recital"
+    assert not (shoot_a / "DSC0001.ARW").exists()
+    assert (shoot_a / "DSC0003.ARW").is_file()
+
+    r_after = client.get("/api/assets", params={"library_id": lib_id})
+    assert r_after.json()["rejected_count"] == 3
