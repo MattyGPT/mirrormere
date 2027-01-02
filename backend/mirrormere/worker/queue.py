@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import os
@@ -16,7 +17,12 @@ import httpx
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries.edits_cloud import CloudGuardrailError
-from mirrormere.db.queries.jobs import claim_job, complete_job, fail_job
+from mirrormere.db.queries.jobs import (
+    claim_job,
+    complete_job,
+    fail_job,
+    record_journal_event,
+)
 from mirrormere.models import XmpExportRequest
 from mirrormere.worker.handlers.bursts_dedup import recompute_duplicates_and_bursts
 from mirrormere.worker.handlers.cloud_gemini import CloudTransport, execute_cloud_job
@@ -26,13 +32,18 @@ from mirrormere.worker.handlers.geonames import resolve_asset_location
 from mirrormere.worker.handlers.metadata import ExifToolPool, extract_metadata
 from mirrormere.worker.handlers.ocr import process_asset_ocr
 from mirrormere.worker.handlers.pets import PetEngine, process_pet_detect
-from mirrormere.worker.handlers.proxies import PermanentDecodeError, generate_proxies_for_asset
+from mirrormere.worker.handlers.proxies import (
+    PermanentDecodeError,
+    generate_proxies_for_asset,
+    render_edited_proxies_for_asset,
+)
 from mirrormere.worker.handlers.scanner import (
     compute_sha256,
     ingest_single_path,
     reconcile_library,
 )
 from mirrormere.worker.handlers.video_intel import (
+    generate_video_proxy,
     process_video_keyframes,
     process_video_transcribe,
 )
@@ -76,6 +87,23 @@ class JobExecutionContext:
     face_engine_pool_size: int = 1
     pet_engine: PetEngine | None = None
     cloud_transport: CloudTransport | None = None
+    raw_denoiser: Callable[..., Any] | None = None
+    sd_importer: Callable[..., Any] | None = None
+
+
+_ASSET_UPDATED_JOB_TYPES: frozenset[str] = frozenset(
+    {
+        "exif_extract",
+        "geonames_resolve",
+        "thumb_gen",
+        "vlm_tag",
+        "ocr_extract",
+        "video_keyframes",
+        "video_transcribe",
+        "face_detect",
+        "pet_detect",
+    }
+)
 
 
 def _parse_payload(raw_json: str | None) -> dict[str, Any]:
@@ -177,6 +205,129 @@ def dispatch_job(ctx: JobExecutionContext, job: dict[str, Any]) -> None:
         else:
             tiers = ("micro_320", "grid_640")
         generate_proxies_for_asset(ctx.db, ctx.config, asset_id, tiers=tiers)
+        return
+
+    if job_type == "edit_proxy_gen":
+        if asset_id is None:
+            raw_aid = payload.get("asset_id")
+            if raw_aid is None:
+                raise ValueError("edit_proxy_gen job missing asset_id")
+            asset_id = int(raw_aid)
+        raw_tiers = payload.get("tiers")
+        if isinstance(raw_tiers, list) and raw_tiers:
+            tiers = tuple(str(t) for t in raw_tiers)
+        else:
+            tiers = ("micro_320", "grid_640", "loupe_2560")
+        render_edited_proxies_for_asset(ctx.db, ctx.config, asset_id, tiers=tiers)
+        return
+
+    if job_type == "video_proxy":
+        if asset_id is None:
+            raw_aid = payload.get("asset_id")
+            if raw_aid is None:
+                raise ValueError("video_proxy job missing asset_id")
+            asset_id = int(raw_aid)
+        generate_video_proxy(
+            ctx.db,
+            ctx.config,
+            asset_id,
+            force=bool(payload.get("force", False)),
+        )
+        return
+
+    if job_type == "raw_ai_denoise":
+        if asset_id is None:
+            raw_aid = payload.get("asset_id")
+            if raw_aid is None:
+                raise ValueError("raw_ai_denoise job missing asset_id")
+            asset_id = int(raw_aid)
+        model_id = payload.get("model_id")
+        device = str(payload.get("device", "auto"))
+        amount = payload.get("amount")
+        apply_to_stack = bool(payload.get("apply_to_stack", False))
+
+        with ctx.db.write_tx() as wconn:
+            record_journal_event(
+                wconn,
+                "denoise_progress",
+                {
+                    "asset_id": asset_id,
+                    "status": "running",
+                    "model_id": str(model_id) if model_id else None,
+                    "device": device,
+                },
+            )
+
+        try:
+            if ctx.raw_denoiser is not None:
+                denoise_res = ctx.raw_denoiser(
+                    ctx.db,
+                    ctx.config,
+                    asset_id,
+                    model_id=str(model_id) if model_id else None,
+                    device=device,
+                    amount=float(amount) if amount is not None else None,
+                    apply_to_stack=apply_to_stack,
+                )
+            else:
+                denoise_mod = importlib.import_module("mirrormere.imaging.raw_denoise")
+                fn = (
+                    denoise_mod.run_raw_ai_denoise
+                    if hasattr(denoise_mod, "run_raw_ai_denoise")
+                    else denoise_mod.process_raw_ai_denoise
+                )
+                denoise_res = fn(
+                    ctx.db,
+                    ctx.config,
+                    asset_id,
+                    model_id=str(model_id) if model_id else None,
+                    device=device,
+                    amount=float(amount) if amount is not None else None,
+                    apply_to_stack=apply_to_stack,
+                )
+        except Exception as exc:
+            with ctx.db.write_tx() as wconn:
+                record_journal_event(
+                    wconn,
+                    "denoise_progress",
+                    {
+                        "asset_id": asset_id,
+                        "status": "failed",
+                        "model_id": str(model_id) if model_id else None,
+                        "error": str(exc)[:300],
+                    },
+                )
+            raise
+
+        with ctx.db.write_tx() as wconn:
+            progress_payload: dict[str, Any] = {
+                "asset_id": asset_id,
+                "status": "succeeded",
+                "model_id": (
+                    denoise_res.get("model_id")
+                    if isinstance(denoise_res, dict)
+                    else (str(model_id) if model_id else None)
+                ),
+            }
+            if isinstance(denoise_res, dict) and denoise_res.get("elapsed_ms") is not None:
+                progress_payload["elapsed_ms"] = int(denoise_res["elapsed_ms"])
+            record_journal_event(wconn, "denoise_progress", progress_payload)
+            record_journal_event(
+                wconn,
+                "asset_updated",
+                {
+                    "asset_id": asset_id,
+                    "action": "raw_ai_denoise",
+                },
+            )
+        return
+
+    if job_type == "sd_import":
+        if ctx.sd_importer is not None:
+            ctx.sd_importer(ctx.db, ctx.config, payload)
+        else:
+            sd_mod = importlib.import_module("mirrormere.worker.handlers.sd_importer")
+            sd_mod.execute_card_import(ctx.db, ctx.config, payload)
         return
 
     if job_type == "vlm_tag":
@@ -463,6 +614,18 @@ def process_one_job(
     else:
         with ctx.db.write_tx() as wconn:
             complete_job(wconn, job_id=job_id, worker_id=worker_id)
+            jtype = str(job["job_type"])
+            aid = int(job["asset_id"]) if job.get("asset_id") is not None else None
+            if aid is not None and jtype in _ASSET_UPDATED_JOB_TYPES:
+                record_journal_event(
+                    wconn,
+                    "asset_updated",
+                    {
+                        "asset_id": aid,
+                        "action": jtype,
+                        "job_id": job_id,
+                    },
+                )
         return {
             "job_id": job_id,
             "lane": lane,
@@ -493,6 +656,8 @@ def run_worker_once(
     face_engine: FaceEngine | None = None,
     pet_engine: PetEngine | None = None,
     cloud_transport: CloudTransport | None = None,
+    raw_denoiser: Callable[..., Any] | None = None,
+    sd_importer: Callable[..., Any] | None = None,
     retry_delay_ms: int = 5_000,
     circuit_threshold: int = 3,
     circuit_base_backoff_ms: int = 15_000,
@@ -525,6 +690,8 @@ def run_worker_once(
         face_engine=face_engine,
         pet_engine=pet_engine,
         cloud_transport=cloud_transport,
+        raw_denoiser=raw_denoiser,
+        sd_importer=sd_importer,
     )
 
     processed = 0

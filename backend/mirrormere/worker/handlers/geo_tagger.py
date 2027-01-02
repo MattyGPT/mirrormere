@@ -2719,6 +2719,79 @@ def run_cloud_geo_recommendation(
         raise ValueError("At least one asset_id is required")
 
     provider, model_id, base_url = _resolve_cloud_geo_config(db)
+
+    # Enforce cloud_monthly_budget_usd & create a valid ai_approvals record for ai_usage_ledger
+    num_images = len(unique_ids)
+    est_in_tokens = 400 + num_images * 1200
+    est_out_tokens = 300
+    if provider == "openai_compat":
+        pre_est_cost = (est_in_tokens * 0.00000015) + (est_out_tokens * 0.00000060)
+    else:
+        pre_est_cost = (est_in_tokens * 0.00000030) + (est_out_tokens * 0.00000250)
+    pre_est_cost = round(max(0.0, pre_est_cost), 6)
+
+    scope_type = "asset" if num_images == 1 else "batch"
+    asset_ids_json = json.dumps(unique_ids, separators=(",", ":"))
+    budget_error_msg: str | None = None
+    with db.write_tx() as wconn:
+        spend = edits_q.get_cloud_spend_summary(wconn, limit=1)
+        monthly_budget = float(spend.monthly_budget_usd)
+        monthly_spent = float(spend.monthly_spent_usd)
+        over_budget = monthly_budget <= 0.0 or (monthly_spent + pre_est_cost) > monthly_budget
+
+        ap_status = "rejected" if over_budget else "approved"
+        ap_row = wconn.execute(
+            """
+            INSERT INTO ai_approvals (
+                scope_type, operation_type, provider, model_id,
+                proxy_tier, max_proxy_long_edge, asset_count, asset_ids_json,
+                estimated_input_tokens, estimated_output_tokens,
+                estimated_cost_usd, max_budget_usd, status, approved_at
+            )
+            VALUES (
+                ?, 'cloud_vlm_tag', ?, ?,
+                'grid_640', 1024, ?, ?,
+                ?, ?, ?, ?, ?,
+                CASE WHEN ? = 'approved' THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') ELSE NULL END
+            )
+            RETURNING id
+            """,
+            (
+                scope_type,
+                provider,
+                model_id,
+                num_images,
+                asset_ids_json,
+                est_in_tokens,
+                est_out_tokens,
+                pre_est_cost,
+                round(max(pre_est_cost, monthly_budget), 6),
+                ap_status,
+                ap_status,
+            ),
+        ).fetchone()
+        approval_id = int(ap_row["id"])
+
+        if over_budget:
+            budget_error_msg = (
+                f"Monthly Cloud AI budget exceeded (${monthly_spent:.4f} spent of "
+                f"${monthly_budget:.2f} USD limit; estimated +${pre_est_cost:.5f})."
+            )
+            edits_q.record_ai_usage(
+                wconn,
+                approval_id=approval_id,
+                asset_id=unique_ids[0],
+                provider=provider,
+                model_id=model_id,
+                operation_type="cloud_geo_locate",
+                status="blocked_budget",
+                estimated_cost_usd=pre_est_cost,
+                error_message=budget_error_msg,
+            )
+
+    if budget_error_msg is not None:
+        raise RuntimeError(budget_error_msg)
+
     active_transport = transport
     if active_transport is None:
         secret_name = OPENAI_COMPAT_API_KEY_NAME if provider == "openai_compat" else GEMINI_API_KEY_NAME
@@ -2796,12 +2869,30 @@ def run_cloud_geo_recommendation(
     )
 
     t0 = time.monotonic()
-    resp = active_transport.generate_json(
-        model_id=model_id,
-        prompt=prompt,
-        images=images,
-        response_schema=_CLOUD_GEO_SCHEMA,
-    )
+    try:
+        resp = active_transport.generate_json(
+            model_id=model_id,
+            prompt=prompt,
+            images=images,
+            response_schema=_CLOUD_GEO_SCHEMA,
+        )
+    except Exception as exc:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        with db.write_tx() as wconn:
+            edits_q.mark_approval_consumed(wconn, approval_id)
+            edits_q.record_ai_usage(
+                wconn,
+                approval_id=approval_id,
+                asset_id=unique_ids[0],
+                provider=provider,
+                model_id=model_id,
+                operation_type="cloud_geo_locate",
+                status="failed",
+                estimated_cost_usd=0.0,
+                latency_ms=latency_ms,
+                error_message=str(exc)[:500],
+            )
+        raise
     latency_ms = int((time.monotonic() - t0) * 1000)
     parsed = resp.data if isinstance(resp.data, dict) else {}
 
@@ -2847,9 +2938,11 @@ def run_cloud_geo_recommendation(
         + (resp.output_tokens * (0.00000060 if provider == "openai_compat" else 0.00000250))
     )
 
-    with contextlib.suppress(Exception), db.write_tx() as wconn:
+    with db.write_tx() as wconn:
+        edits_q.mark_approval_consumed(wconn, approval_id)
         edits_q.record_ai_usage(
             wconn,
+            approval_id=approval_id,
             asset_id=unique_ids[0],
             provider=provider,
             model_id=model_id,

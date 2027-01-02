@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import uuid
@@ -119,79 +120,26 @@ def ensure_face_model_config(
     return int(cur.fetchone()["id"])
 
 
-def _sync_vec_face_row(conn: sqlite3.Connection, face_id: int) -> None:
-    row = conn.execute(
-        """
-        SELECT id, asset_id, embedding_f32, person_id, assignment_state
-        FROM face_detections
-        WHERE id = ?
-        """,
-        (face_id,),
-    ).fetchone()
-    if row is None:
-        conn.execute("DELETE FROM vec_face_embeddings WHERE face_id = ?", (face_id,))
-        return
-    pid = int(row["person_id"]) if row["person_id"] is not None else 0
-    cur = conn.execute(
-        """
-        UPDATE vec_face_embeddings
-        SET person_id = ?, assignment_state = ?
-        WHERE face_id = ?
-        """,
-        (pid, str(row["assignment_state"]), face_id),
-    )
-    if cur.rowcount == 0:
+def _upsert_face_embedding(
+    conn: sqlite3.Connection,
+    face_id: int,
+    embedding_f32: bytes,
+) -> None:
+    """Persist L2-normalized face embedding into the `face_embeddings` side-table."""
+    with contextlib.suppress(sqlite3.OperationalError):
         conn.execute(
             """
-            INSERT INTO vec_face_embeddings (face_id, embedding, person_id, assignment_state, asset_id)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO face_embeddings (face_id, embedding_f32)
+            VALUES (?, ?)
+            ON CONFLICT(face_id) DO UPDATE SET embedding_f32 = excluded.embedding_f32
             """,
-            (face_id, row["embedding_f32"], pid, str(row["assignment_state"]), int(row["asset_id"])),
+            (int(face_id), embedding_f32),
         )
 
 
-def _insert_missing_vec_faces(conn: sqlite3.Connection, face_ids: Sequence[int]) -> None:
-    """Insert vec_face_embeddings rows for any face_ids missing from the virtual table."""
-    if not face_ids:
-        return
-    for chunk in _chunked(face_ids):
-        missing = [
-            int(fid)
-            for fid in chunk
-            if conn.execute(
-                "SELECT 1 FROM vec_face_embeddings WHERE face_id = ?",
-                (int(fid),),
-            ).fetchone()
-            is None
-        ]
-        if not missing:
-            continue
-        mph = ",".join("?" for _ in missing)
-        rows = conn.execute(
-            f"""
-            SELECT id, asset_id, embedding_f32, person_id, assignment_state
-            FROM face_detections
-            WHERE id IN ({mph})
-            """,
-            missing,
-        ).fetchall()
-        if rows:
-            conn.executemany(
-                """
-                INSERT INTO vec_face_embeddings (face_id, embedding, person_id, assignment_state, asset_id)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        int(r["id"]),
-                        r["embedding_f32"],
-                        int(r["person_id"]) if r["person_id"] is not None else 0,
-                        str(r["assignment_state"]),
-                        int(r["asset_id"]),
-                    )
-                    for r in rows
-                ],
-            )
+def _sync_vec_face_row(conn: sqlite3.Connection, face_id: int) -> None:
+    """Deprecated no-op: dead write-only `vec_face_embeddings` virtual table is no longer updated."""
+    return None
 
 
 def _bulk_update_vec_faces_uniform(
@@ -201,58 +149,47 @@ def _bulk_update_vec_faces_uniform(
     person_id: int | None,
     assignment_state: str,
 ) -> None:
-    """Fast PK-indexed metadata update on vec_face_embeddings (avoids vec0 full scan on IN (...))."""
-    if not face_ids:
-        return
-    pid = int(person_id) if person_id is not None else 0
-    for chunk in _chunked(face_ids):
-        params = [(pid, assignment_state, int(fid)) for fid in chunk]
-        cur = conn.executemany(
-            """
-            UPDATE vec_face_embeddings
-            SET person_id = ?, assignment_state = ?
-            WHERE face_id = ?
-            """,
-            params,
-        )
-        if cur.rowcount < len(chunk):
-            _insert_missing_vec_faces(conn, chunk)
+    """Deprecated no-op: dead write-only `vec_face_embeddings` virtual table is no longer updated."""
+    return None
 
 
 def _sync_vec_face_rows_bulk(conn: sqlite3.Connection, face_ids: Sequence[int]) -> None:
-    """Fast chunked sync of vec_face_embeddings metadata from face_detections (avoids reading BLOBs)."""
-    if not face_ids:
-        return
-    uniq = sorted({int(fid) for fid in face_ids})
-    for chunk in _chunked(uniq):
-        ph = ",".join("?" for _ in chunk)
-        rows = conn.execute(
-            f"""
-            SELECT id, person_id, assignment_state
-            FROM face_detections
-            WHERE id IN ({ph})
-            """,
-            chunk,
-        ).fetchall()
-        params = [
-            (
-                int(r["person_id"]) if r["person_id"] is not None else 0,
-                str(r["assignment_state"]),
-                int(r["id"]),
-            )
-            for r in rows
-        ]
-        if params:
-            cur = conn.executemany(
-                """
-                UPDATE vec_face_embeddings
-                SET person_id = ?, assignment_state = ?
-                WHERE face_id = ?
-                """,
-                params,
-            )
-            if cur.rowcount < len(params):
-                _insert_missing_vec_faces(conn, [int(r["id"]) for r in rows])
+    """Deprecated no-op: dead write-only `vec_face_embeddings` virtual table is no longer updated."""
+    return None
+
+
+def delete_unassigned_faces_for_asset(
+    conn: sqlite3.Connection,
+    asset_id: int,
+    *,
+    entity_type: EntityType = "person",
+) -> list[int]:
+    """Delete prior unassigned detections for `asset_id` (making retries idempotent)."""
+    valid_et = _validate_entity_type(entity_type)
+    rows = conn.execute(
+        """
+        SELECT id
+        FROM face_detections
+        WHERE asset_id = ?
+          AND entity_type = ?
+          AND assignment_state = 'unassigned'
+        """,
+        (int(asset_id), valid_et),
+    ).fetchall()
+    if not rows:
+        return []
+    old_ids = [int(r["id"]) for r in rows]
+    ph = ",".join("?" for _ in old_ids)
+    conn.execute(
+        f"""
+        UPDATE face_clusters
+        SET representative_face_id = NULL
+        WHERE representative_face_id IN ({ph})
+        """,
+        old_ids,
+    )
+    conn.execute(f"DELETE FROM face_detections WHERE id IN ({ph})", old_ids)
+    return old_ids
 
 
 def upsert_face_detection(
@@ -281,7 +218,7 @@ def upsert_face_detection(
     model_id: str = "insightface/buffalo_l",
     model_config_id: int | None = None,
 ) -> int:
-    """Insert a face detection + L2-normalized 512-d vector into face_detections and vec_face_embeddings."""
+    """Insert a face detection + L2-normalized 512-d vector into face_detections and face_embeddings."""
     valid_entity_type = _validate_entity_type(entity_type)
     _, norm_bytes = _normalize_embedding_bytes(embedding_f32)
     mc_id = (
@@ -331,7 +268,7 @@ def upsert_face_detection(
         ),
     )
     face_id = int(cur.fetchone()["id"])
-    _sync_vec_face_row(conn, face_id)
+    _upsert_face_embedding(conn, face_id, norm_bytes)
     conn.execute(
         """
         UPDATE assets
@@ -710,12 +647,13 @@ def rebuild_person_prototypes(
         """
         SELECT
             fd.id,
-            fd.embedding_f32,
+            COALESCE(fe.embedding_f32, fd.embedding_f32) AS embedding_f32,
             fd.assignment_state,
             fd.is_exemplar,
             fd.quality_score,
             a.captured_year
         FROM face_detections fd
+        LEFT JOIN face_embeddings fe ON fe.face_id = fd.id
         JOIN assets a ON a.id = fd.asset_id
         WHERE fd.person_id = ?
           AND fd.assignment_state IN ('user_confirmed', 'auto_assigned')
@@ -866,10 +804,13 @@ def match_face_to_people(
     """Match a face detection against multi-prototype person centroids respecting negative constraints."""
     face = conn.execute(
         """
-        SELECT id, asset_id, embedding_f32, assignment_state, cluster_eligible,
-               person_id, suggested_person_id, entity_type
-        FROM face_detections
-        WHERE id = ?
+        SELECT fd.id, fd.asset_id,
+               COALESCE(fe.embedding_f32, fd.embedding_f32) AS embedding_f32,
+               fd.assignment_state, fd.cluster_eligible,
+               fd.person_id, fd.suggested_person_id, fd.entity_type
+        FROM face_detections fd
+        LEFT JOIN face_embeddings fe ON fe.face_id = fd.id
+        WHERE fd.id = ?
         """,
         (face_id,),
     ).fetchone()

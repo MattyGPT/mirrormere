@@ -67,11 +67,51 @@ def _format_date_range_label(start_dt: datetime, end_dt: datetime) -> str:
     return f"{start_dt.strftime('%b %Y')}–{end_dt.strftime('%b %Y')}"
 
 
+def _extract_ordered_waypoints(cluster: list[dict[str, Any]]) -> list[str]:
+    """Return ordered unique city/region waypoints visited chronologically across a trip."""
+    waypoints: list[str] = []
+    seen_lower: set[str] = set()
+    for item in cluster:
+        place = (
+            str(item.get("city_name") or "").strip()
+            or str(item.get("admin1_name") or "").strip()
+            or str(item.get("country_name") or "").strip()
+        )
+        if not place:
+            continue
+        low = place.lower()
+        if low not in seen_lower:
+            seen_lower.add(low)
+            waypoints.append(place)
+    return waypoints
+
+
 def _build_trip_title_and_label(
     cluster: list[dict[str, Any]],
     start_dt: datetime,
     end_dt: datetime,
+    waypoints: list[str] | None = None,
 ) -> tuple[str, str]:
+    ordered_cities: list[str] = []
+    seen_cities: set[str] = set()
+    for item in cluster:
+        city = str(item.get("city_name") or "").strip()
+        if city and city.lower() not in seen_cities:
+            seen_cities.add(city.lower())
+            ordered_cities.append(city)
+
+    date_suffix = _format_date_range_label(start_dt, end_dt)
+
+    # Multi-stop journey across >= 2 distinct cities: build route-aware title & location label
+    if len(ordered_cities) >= 2:
+        if len(ordered_cities) <= 3:
+            route_label = " → ".join(ordered_cities)
+            place_title = route_label
+        else:
+            route_label = " → ".join(ordered_cities[:6])
+            place_title = f"{ordered_cities[0]} to {ordered_cities[-1]} ({len(ordered_cities)} stops)"
+        return f"{place_title} — {date_suffix}", route_label
+
     cities = Counter(
         str(x["city_name"]).strip()
         for x in cluster
@@ -107,11 +147,13 @@ def _build_trip_title_and_label(
     elif top_country:
         place_title = top_country
         location_label = top_country
+    elif waypoints:
+        place_title = " → ".join(waypoints[:3])
+        location_label = place_title
     else:
         place_title = "Trip"
         location_label = "Unknown Location"
 
-    date_suffix = _format_date_range_label(start_dt, end_dt)
     return f"{place_title} — {date_suffix}", location_label
 
 
@@ -181,26 +223,31 @@ def detect_trips(
         return []
     home_lat, home_lon = home
 
-    away_items = [
-        item
-        for item in items
-        if haversine_km(float(item["lat"]), float(item["lon"]), home_lat, home_lon)
-        >= min_distance_km
-    ]
-    if len(away_items) < min_photos:
-        return []
-
+    # Cluster contiguous away-from-home journeys into ONE multi-stop Trip until returning home
+    # (< min_distance_km from home centroid) or exceeding gap_hours between away photos.
+    # Never split mid-trip on inter-city hops > 50 km (e.g. Tokyo -> Kyoto -> Osaka road/rail trips).
     gap_seconds = gap_hours * 3600.0
     clusters: list[list[dict[str, Any]]] = []
-    current: list[dict[str, Any]] = [away_items[0]]
+    current: list[dict[str, Any]] = []
 
-    for item in away_items[1:]:
+    for item in items:
+        dist_from_home = haversine_km(
+            float(item["lat"]), float(item["lon"]), home_lat, home_lon
+        )
+        if dist_from_home < min_distance_km:
+            # Returned home: close any active trip cluster
+            if len(current) >= min_photos:
+                clusters.append(current)
+            current = []
+            continue
+
+        if not current:
+            current = [item]
+            continue
+
         prev = current[-1]
         time_delta = (item["dt"] - prev["dt"]).total_seconds()
-        dist_jump = haversine_km(
-            float(prev["lat"]), float(prev["lon"]), float(item["lat"]), float(item["lon"])
-        )
-        if time_delta >= gap_seconds or dist_jump >= min_distance_km:
+        if time_delta >= gap_seconds:
             if len(current) >= min_photos:
                 clusters.append(current)
             current = [item]
@@ -213,21 +260,92 @@ def detect_trips(
     if not clusters:
         return []
 
+    # Enrich each trip with non-GPS mirrorless/DSLR photos captured within [start_utc, end_utc]
+    non_gps_by_cluster: list[list[dict[str, Any]]] = []
+    with db.read_conn() as rconn:
+        for cluster in clusters:
+            start_utc = str(cluster[0]["captured_at_utc"])
+            end_utc = str(cluster[-1]["captured_at_utc"])
+            ng_where = [
+                "a.status = 'active'",
+                "a.primary_asset_id IS NULL",
+                "COALESCE(m.gps_lat, l.resolved_lat) IS NULL",
+                "COALESCE(m.gps_lon, l.resolved_lon) IS NULL",
+                "a.captured_at_utc >= ?",
+                "a.captured_at_utc <= ?",
+                "COALESCE(a.date_precision, 'time') = 'time'",
+                "COALESCE(a.date_origin, 'camera') NOT IN ('mtime', 'folder')",
+            ]
+            ng_params: list[Any] = [start_utc, end_utc]
+            if library_id is not None:
+                ng_where.append("a.library_id = ?")
+                ng_params.append(library_id)
+            ng_rows = rconn.execute(
+                f"""
+                SELECT a.id, a.captured_at_utc, a.rating
+                FROM assets a
+                LEFT JOIN asset_metadata m ON m.asset_id = a.id
+                LEFT JOIN asset_locations l ON l.asset_id = a.id
+                WHERE {' AND '.join(ng_where)}
+                ORDER BY a.captured_at_utc ASC, a.id ASC
+                """,
+                ng_params,
+            ).fetchall()
+            non_gps_by_cluster.append([dict(r) for r in ng_rows])
+
     detected: list[CollectionOut] = []
     with db.write_tx() as wconn:
-        for cluster in clusters:
+        for cluster, non_gps_items in zip(clusters, non_gps_by_cluster, strict=True):
             start_dt = cluster[0]["dt"]
             end_dt = cluster[-1]["dt"]
             start_utc = str(cluster[0]["captured_at_utc"])
             end_utc = str(cluster[-1]["captured_at_utc"])
-            title, location_label = _build_trip_title_and_label(cluster, start_dt, end_dt)
+            waypoints = _extract_ordered_waypoints(cluster)
+            title, location_label = _build_trip_title_and_label(
+                cluster, start_dt, end_dt, waypoints=waypoints
+            )
             slug = _make_trip_slug(start_dt, location_label)
             centroid_lat = round(sum(float(x["lat"]) for x in cluster) / len(cluster), 6)
             centroid_lon = round(sum(float(x["lon"]) for x in cluster) / len(cluster), 6)
 
-            cover_item = max(cluster, key=lambda x: (int(x["rating"] or 0), -int(x["id"])))
+            # Merge geotagged + non-GPS photos in chronological order without duplicates
+            merged_members: dict[int, dict[str, Any]] = {}
+            for x in cluster:
+                merged_members[int(x["id"])] = {
+                    "id": int(x["id"]),
+                    "captured_at_utc": str(x["captured_at_utc"]),
+                    "rating": int(x["rating"] or 0),
+                }
+            for ng in non_gps_items:
+                ng_id = int(ng["id"])
+                if ng_id not in merged_members:
+                    merged_members[ng_id] = {
+                        "id": ng_id,
+                        "captured_at_utc": str(ng["captured_at_utc"]),
+                        "rating": int(ng["rating"] or 0),
+                    }
+
+            ordered_members = sorted(
+                merged_members.values(),
+                key=lambda x: (x["captured_at_utc"], x["id"]),
+            )
+            cover_item = max(ordered_members, key=lambda x: (x["rating"], -x["id"]))
             cover_asset_id = int(cover_item["id"])
-            asset_ids = [int(x["id"]) for x in cluster]
+            asset_ids = [int(x["id"]) for x in ordered_members]
+
+            if len(waypoints) >= 2:
+                waypoints_text = " → ".join(waypoints)
+                description = (
+                    f"Auto-detected multi-stop trip ({len(asset_ids)} photos) · "
+                    f"Waypoints: {waypoints_text}"
+                )
+            elif waypoints:
+                description = (
+                    f"Auto-detected trip ({len(asset_ids)} photos) · "
+                    f"Waypoints: {waypoints[0]}"
+                )
+            else:
+                description = f"Auto-detected trip ({len(asset_ids)} photos)"
 
             existing = wconn.execute(
                 """
@@ -244,6 +362,7 @@ def detect_trips(
                     """
                     UPDATE collections
                     SET title = ?,
+                        description = ?,
                         cover_asset_id = ?,
                         date_start_utc = ?,
                         date_end_utc = ?,
@@ -255,6 +374,7 @@ def detect_trips(
                     """,
                     (
                         title,
+                        description,
                         cover_asset_id,
                         start_utc,
                         end_utc,
@@ -279,7 +399,7 @@ def detect_trips(
                     (
                         slug,
                         title,
-                        f"Auto-detected trip ({len(asset_ids)} photos)",
+                        description,
                         cover_asset_id,
                         start_utc,
                         end_utc,

@@ -226,7 +226,7 @@ def test_hidden_groups_ignore_list_unignore_undo_and_pagination(tmp_path: Path) 
                 for ev, payload in published
             )
 
-            # Verify DB state + vec_face_embeddings updated
+            # Verify DB state + face_embeddings preserved
             with db.read_conn() as rconn:
                 cl_row = rconn.execute(
                     "SELECT status FROM face_clusters WHERE id = ?", (cid_a,)
@@ -240,14 +240,13 @@ def test_hidden_groups_ignore_list_unignore_undo_and_pagination(tmp_path: Path) 
                     ).fetchall()
                 }
                 assert states == {"unassigned"}
-                vec_states = {
-                    r["assignment_state"]
-                    for r in rconn.execute(
-                        f"SELECT assignment_state FROM vec_face_embeddings WHERE face_id IN ({','.join('?' for _ in fids_a)})",
+                emb_cnt = int(
+                    rconn.execute(
+                        f"SELECT COUNT(*) FROM face_embeddings WHERE face_id IN ({','.join('?' for _ in fids_a)})",
                         fids_a,
-                    ).fetchall()
-                }
-                assert vec_states == {"unassigned"}
+                    ).fetchone()[0]
+                )
+                assert emb_cnt == len(fids_a)
 
             # Calling unignore again on an already-restored cluster returns 409
             r_dup = client.post(

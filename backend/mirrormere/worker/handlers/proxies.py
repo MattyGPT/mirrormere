@@ -24,7 +24,7 @@ from PIL import Image, ImageFile, ImageOps, UnidentifiedImageError
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database, is_sqlite_lock_error
-from mirrormere.db.queries.jobs import enqueue_job
+from mirrormere.db.queries.jobs import enqueue_job, record_journal_event
 from mirrormere.db.queries.settings import get_setting
 from mirrormere.worker.handlers.bursts_dedup import maybe_enqueue_burst_group
 
@@ -62,6 +62,7 @@ class ProxyTierSpec:
 PROXY_TIERS: dict[str, ProxyTierSpec] = {
     "micro_320": ProxyTierSpec("micro_320", 320, 75),
     "grid_640": ProxyTierSpec("grid_640", 640, 80),
+    "grid_1280": ProxyTierSpec("grid_1280", 1280, 82),
     "loupe_2560": ProxyTierSpec("loupe_2560", 2560, 88),
     "vlm_1024": ProxyTierSpec("vlm_1024", 1024, 85),
 }
@@ -69,25 +70,23 @@ PROXY_TIERS: dict[str, ProxyTierSpec] = {
 _EVICTION_TIER_PRIORITY: dict[str, int] = {
     "loupe_2560": 0,
     "vlm_1024": 1,
-    "grid_640": 2,
-    "micro_320": 3,
+    "grid_1280": 2,
+    "grid_640": 3,
+    "micro_320": 4,
 }
 
 # Bound concurrent full RAW demosaics to cap peak worker RAM
 _RAW_SEMAPHORE = threading.Semaphore(2)
 _PILLOW_FALLBACK_LOCK = threading.Lock()
-_GENERATION_LOCKS_GUARD = threading.Lock()
-_GENERATION_LOCKS: dict[tuple[int, str], threading.Lock] = {}
+_GENERATION_LOCK_STRIPES = 256
+_GENERATION_LOCKS: tuple[threading.Lock, ...] = tuple(
+    threading.Lock() for _ in range(_GENERATION_LOCK_STRIPES)
+)
 
 
 def _get_generation_lock(asset_id: int, tier: str) -> threading.Lock:
-    key = (asset_id, tier)
-    with _GENERATION_LOCKS_GUARD:
-        lock = _GENERATION_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _GENERATION_LOCKS[key] = lock
-        return lock
+    tier_hash = sum(ord(ch) for ch in tier)
+    return _GENERATION_LOCKS[(int(asset_id) * 31 + tier_hash) % _GENERATION_LOCK_STRIPES]
 
 
 def proxy_rel_path(asset_id: int, tier: str) -> str:
@@ -102,7 +101,11 @@ def _hex_to_signed_i64(hex_str: str) -> int:
 
 
 def compute_sharpness_score_from_bytes(image_bytes: bytes) -> float:
-    """Compute a fast in-memory 2D discrete Laplacian variance sharpness score via NumPy."""
+    """Compute bokeh-safe sharpness: 95th percentile of local 32x32 block Laplacian/Tenengrad score.
+
+    Evaluates local 32x32 blocks (stride 16) so tack-sharp shallow-DOF f/1.4 portraits with
+    80%+ creamy bokeh retain a high sharpness score while genuinely out-of-focus photos stay low.
+    """
     with Image.open(io.BytesIO(image_bytes)) as pil_img:
         gray = pil_img.convert("L")
         if max(gray.width, gray.height) > 256:
@@ -119,7 +122,55 @@ def compute_sharpness_score_from_bytes(image_bytes: bytes) -> float:
         + arr[1:-1, :-2]
         + arr[1:-1, 2:]
     )
-    return round(float(np.var(lap)), 4)
+    gx = (arr[1:-1, 2:] - arr[1:-1, :-2]) * np.float32(0.5)
+    gy = (arr[2:, 1:-1] - arr[:-2, 1:-1]) * np.float32(0.5)
+    tenengrad = (gx * gx + gy * gy) * np.float32(0.25)
+
+    lh, lw = lap.shape
+    block = 32
+    if lh < block or lw < block:
+        return round(float(max(np.var(lap), np.mean(tenengrad))), 4)
+
+    stride = 16
+    y_starts = list(range(0, lh - block + 1, stride))
+    if y_starts[-1] != lh - block:
+        y_starts.append(lh - block)
+    x_starts = list(range(0, lw - block + 1, stride))
+    if x_starts[-1] != lw - block:
+        x_starts.append(lw - block)
+
+    block_scores: list[float] = []
+    for y in y_starts:
+        y_end = y + block
+        for x in x_starts:
+            x_end = x + block
+            lap_v = float(np.var(lap[y:y_end, x:x_end]))
+            ten_v = float(np.mean(tenengrad[y:y_end, x:x_end]))
+            block_scores.append(max(lap_v, ten_v))
+
+    return round(float(np.percentile(block_scores, 95)), 4)
+
+
+def compute_luma_hist_16_from_bytes(image_bytes: bytes) -> bytes | None:
+    """Compute a compact 16-byte quantized uint8[16] 16-bin luminance distribution (<0.5 ms)."""
+    with Image.open(io.BytesIO(image_bytes)) as pil_img:
+        gray = pil_img.convert("L")
+        if max(gray.width, gray.height) > 64:
+            gray.thumbnail((64, 64), Image.Resampling.BILINEAR)
+        arr = np.asarray(gray, dtype=np.uint8)
+    if arr.size == 0:
+        return None
+    hist, _ = np.histogram(arr, bins=16, range=(0, 256))
+    hist_f = hist.astype(np.float32)
+    total = float(hist_f.sum())
+    if total <= 0.0:
+        return None
+    quantized = np.clip(np.rint((hist_f / np.float32(total)) * np.float32(255.0)), 0, 255).astype(
+        np.uint8
+    )
+    if int(quantized.sum()) == 0:
+        quantized[int(np.argmax(hist_f))] = 255
+    return quantized.tobytes()
 
 
 def compute_pixel_quality_from_bytes(
@@ -787,6 +838,7 @@ def _load_asset_info(db: Database, asset_id: int) -> dict[str, Any]:
             SELECT
                 a.id, a.library_id, a.rel_path, a.media_type, a.is_raw, a.mtime_ns,
                 a.duration_ms, a.dhash_64, a.phash_64, a.sharpness_score, a.width, a.height,
+                a.luma_hist_16,
                 l.root_path
             FROM assets a
             JOIN libraries l ON l.id = a.library_id
@@ -828,6 +880,8 @@ def ensure_proxy(
     config: BootstrapConfig,
     asset_id: int,
     tier: str,
+    *,
+    touch_lru: bool = True,
 ) -> Path:
     """Return an existing valid proxy Path immediately, or generate it synchronously on demand.
 
@@ -855,8 +909,18 @@ def ensure_proxy(
     if existing is not None and int(existing["source_mtime_ns"]) == source_mtime_ns:
         cached_path = config.proxies_dir / str(existing["rel_path"])
         if cached_path.is_file() and cached_path.stat().st_size > 0:
-            _best_effort_touch_proxy(db, asset_id, tier)
+            if touch_lru:
+                _best_effort_touch_proxy(db, asset_id, tier)
             return cached_path
+
+    # On-disk fast-path for extended tiers (e.g. grid_1280 on schemas whose asset_proxies CHECK
+    # only lists the original 4 tiers)
+    if existing is None and tier == "grid_1280":
+        disk_path = config.proxies_dir / proxy_rel_path(asset_id, tier)
+        if disk_path.is_file():
+            st = disk_path.stat()
+            if st.st_size > 0 and st.st_mtime_ns >= source_mtime_ns:
+                return disk_path
 
     # Serialize concurrent on-demand requests for the exact same (asset_id, tier)
     lock = _get_generation_lock(asset_id, tier)
@@ -942,34 +1006,49 @@ def ensure_proxy(
             except Exception as exc:
                 logger.debug("Failed to compute pixel quality for asset %d: %s", asset_id, exc)
 
+        luma_hist_16: bytes | None = None
+        if asset.get("luma_hist_16") is None and tier in ("micro_320", "grid_640"):
+            try:
+                luma_hist_16 = compute_luma_hist_16_from_bytes(webp_bytes)
+            except Exception as exc:
+                logger.debug("Failed to compute luma_hist_16 for asset %d: %s", asset_id, exc)
+
         try:
             with db.write_tx() as wconn:
-                wconn.execute(
-                    """
-                    INSERT INTO asset_proxies (
-                        asset_id, tier, rel_path, format, width, height,
-                        byte_size, color_space, source_mtime_ns, created_at, last_accessed_at
+                try:
+                    wconn.execute(
+                        """
+                        INSERT INTO asset_proxies (
+                            asset_id, tier, rel_path, format, width, height,
+                            byte_size, color_space, source_mtime_ns, created_at, last_accessed_at
+                        )
+                        VALUES (
+                            ?, ?, ?, 'webp', ?, ?,
+                            ?, 'sRGB', ?,
+                            strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                            strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        )
+                        ON CONFLICT(asset_id, tier) DO UPDATE SET
+                            rel_path         = excluded.rel_path,
+                            format           = excluded.format,
+                            width            = excluded.width,
+                            height           = excluded.height,
+                            byte_size        = excluded.byte_size,
+                            color_space      = excluded.color_space,
+                            source_mtime_ns  = excluded.source_mtime_ns,
+                            last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        """,
+                        (asset_id, tier, rel, width, height, byte_size, source_mtime_ns),
                     )
-                    VALUES (
-                        ?, ?, ?, 'webp', ?, ?,
-                        ?, 'sRGB', ?,
-                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                    )
-                    ON CONFLICT(asset_id, tier) DO UPDATE SET
-                        rel_path         = excluded.rel_path,
-                        format           = excluded.format,
-                        width            = excluded.width,
-                        height           = excluded.height,
-                        byte_size        = excluded.byte_size,
-                        color_space      = excluded.color_space,
-                        source_mtime_ns  = excluded.source_mtime_ns,
-                        last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                    """,
-                    (asset_id, tier, rel, width, height, byte_size, source_mtime_ns),
-                )
-                if (computed_hashes and dhash_64 is not None and phash_64 is not None) or (
-                    computed_sharpness and sharpness_score is not None
+                except sqlite3.IntegrityError:
+                    # Extended tiers like `grid_1280` are cached cleanly on disk even when
+                    # `asset_proxies.tier` retains the original 4-tier CHECK constraint.
+                    if tier != "grid_1280":
+                        raise
+                if (
+                    (computed_hashes and dhash_64 is not None and phash_64 is not None)
+                    or (computed_sharpness and sharpness_score is not None)
+                    or luma_hist_16 is not None
                 ):
                     if pixel_quality is not None:
                         wconn.execute(
@@ -982,6 +1061,7 @@ def ensure_proxy(
                                 luma_contrast = COALESCE(luma_contrast, ?),
                                 luma_clipped = COALESCE(luma_clipped, ?),
                                 quality_issue = COALESCE(quality_issue, ?),
+                                luma_hist_16 = COALESCE(luma_hist_16, ?),
                                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                             WHERE id = ?
                             """,
@@ -993,6 +1073,7 @@ def ensure_proxy(
                                 pixel_quality["luma_contrast"],
                                 pixel_quality["luma_clipped"],
                                 pixel_quality["quality_issue"],
+                                luma_hist_16,
                                 asset_id,
                             ),
                         )
@@ -1003,10 +1084,11 @@ def ensure_proxy(
                             SET dhash_64 = COALESCE(dhash_64, ?),
                                 phash_64 = COALESCE(phash_64, ?),
                                 sharpness_score = COALESCE(sharpness_score, ?),
+                                luma_hist_16 = COALESCE(luma_hist_16, ?),
                                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                             WHERE id = ?
                             """,
-                            (dhash_64, phash_64, sharpness_score, asset_id),
+                            (dhash_64, phash_64, sharpness_score, luma_hist_16, asset_id),
                         )
         except sqlite3.OperationalError as exc:
             if is_sqlite_lock_error(exc):
@@ -1159,6 +1241,14 @@ def generate_proxies_for_asset(
                         priority=140,
                         asset_id=asset_id,
                     )
+                    enqueue_job(
+                        wconn,
+                        lane="thumbs",
+                        job_type="video_proxy",
+                        dedupe_key=f"video_proxy:{asset_id}",
+                        priority=50_500_000,
+                        asset_id=asset_id,
+                    )
                     if audio_transcription_enabled:
                         enqueue_job(
                             wconn,
@@ -1169,6 +1259,171 @@ def generate_proxies_for_asset(
                             asset_id=asset_id,
                         )
     return results
+
+
+def render_edited_proxies_for_asset(
+    db: Database,
+    config: BootstrapConfig,
+    asset_id: int,
+    *,
+    tiers: tuple[str, ...] = ("micro_320", "grid_640", "loupe_2560"),
+) -> dict[str, Any]:
+    """Re-bake edited WebP proxies using the active ParametricRecipe and bump `assets.edit_proxy_rev`.
+
+    Applies `edit_renderer.apply_parametric_recipe_fullres` (when an active edit stack exists;
+    regenerates clean unedited proxies when reverted), writes each tier atomically, updates
+    `asset_proxies`, increments `assets.edit_proxy_rev`, and records an `asset_updated` journal event.
+    """
+    # Lazy imports avoid circular import between proxies.py and edit_renderer.py
+    from mirrormere.db.queries.edits_cloud import get_active_edit_stack
+    from mirrormere.worker.handlers.edit_renderer import (
+        _vips_to_rgb_u8,
+        apply_parametric_recipe_fullres,
+    )
+
+    valid_tiers = [t for t in tiers if t in PROXY_TIERS]
+    if not valid_tiers:
+        valid_tiers = ["micro_320", "grid_640", "loupe_2560"]
+
+    asset = _load_asset_info(db, asset_id)
+    source_mtime_ns = int(asset["mtime_ns"])
+    src_path = Path(str(asset["root_path"])).expanduser().resolve() / str(asset["rel_path"])
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Source file for asset {asset_id} not found: {src_path}")
+
+    with db.read_conn() as rconn:
+        active_stack = get_active_edit_stack(rconn, asset_id)
+        cached_tiers = {
+            str(r["tier"])
+            for r in rconn.execute(
+                "SELECT tier FROM asset_proxies WHERE asset_id = ?",
+                (asset_id,),
+            ).fetchall()
+        }
+
+    # Keep any already-cached grid_1280 tier in sync so HiDPI grids never serve stale unedited tiles
+    grid_1280_disk = config.proxies_dir / proxy_rel_path(asset_id, "grid_1280")
+    if (
+        ("grid_1280" in cached_tiers or grid_1280_disk.is_file())
+        and "grid_1280" not in valid_tiers
+    ):
+        valid_tiers.append("grid_1280")
+
+    recipe = active_stack.recipe if active_stack is not None else None
+    max_target_edge = max(PROXY_TIERS[t].max_edge for t in valid_tiers)
+    decode_edge = max_target_edge
+    if recipe is not None:
+        min_crop = min(float(recipe.crop_w), float(recipe.crop_h))
+        if 0.05 < min_crop < 0.99:
+            decode_edge = min(6000, int(round(max_target_edge / max(0.25, min_crop))))
+
+    media_type = str(asset["media_type"])
+    base_vips = _decode_to_vips_thumbnail(
+        src_path,
+        max_edge=decode_edge,
+        media_type=media_type,
+        is_raw=bool(asset["is_raw"]),
+        tier="loupe_2560" if decode_edge >= 1280 else "grid_640",
+        duration_ms=asset["duration_ms"],
+    )
+
+    if recipe is not None:
+        rgb_u8 = _vips_to_rgb_u8(base_vips)
+        edited_u8 = apply_parametric_recipe_fullres(
+            rgb_u8,
+            recipe,
+            asset_id=asset_id,
+            config=config,
+        )
+        eh, ew = int(edited_u8.shape[0]), int(edited_u8.shape[1])
+        master_vips = pyvips.Image.new_from_memory(
+            np.ascontiguousarray(edited_u8, dtype=np.uint8).data,
+            ew,
+            eh,
+            3,
+            "uchar",
+        ).copy_memory()
+    else:
+        master_vips = base_vips.copy_memory()
+
+    written_meta: list[tuple[str, str, int, int, int]] = []
+    paths_by_tier: dict[str, Path] = {}
+    mw, mh = int(master_vips.width), int(master_vips.height)
+    master_long = max(mw, mh, 1)
+
+    for tier in valid_tiers:
+        spec = PROXY_TIERS[tier]
+        if master_long > spec.max_edge:
+            scale = float(spec.max_edge) / float(master_long)
+            tier_img = master_vips.resize(scale)
+        else:
+            tier_img = master_vips
+
+        rel = proxy_rel_path(asset_id, tier)
+        target_path = config.proxies_dir / rel
+        with _get_generation_lock(asset_id, tier):
+            w, h, bsize, _ = _write_webp_atomic(tier_img, target_path, spec.quality)
+        written_meta.append((tier, rel, w, h, bsize))
+        paths_by_tier[tier] = target_path
+
+    with db.write_tx() as wconn:
+        for tier, rel, w, h, bsize in written_meta:
+            try:
+                wconn.execute(
+                    """
+                    INSERT INTO asset_proxies (
+                        asset_id, tier, rel_path, format, width, height,
+                        byte_size, color_space, source_mtime_ns, created_at, last_accessed_at
+                    )
+                    VALUES (
+                        ?, ?, ?, 'webp', ?, ?,
+                        ?, 'sRGB', ?,
+                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    )
+                    ON CONFLICT(asset_id, tier) DO UPDATE SET
+                        rel_path         = excluded.rel_path,
+                        format           = excluded.format,
+                        width            = excluded.width,
+                        height           = excluded.height,
+                        byte_size        = excluded.byte_size,
+                        color_space      = excluded.color_space,
+                        source_mtime_ns  = excluded.source_mtime_ns,
+                        last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    """,
+                    (asset_id, tier, rel, w, h, bsize, source_mtime_ns),
+                )
+            except sqlite3.IntegrityError:
+                if tier != "grid_1280":
+                    raise
+        rev_row = wconn.execute(
+            """
+            UPDATE assets
+            SET edit_proxy_rev = edit_proxy_rev + 1,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+            RETURNING edit_proxy_rev
+            """,
+            (asset_id,),
+        ).fetchone()
+        new_rev = int(rev_row["edit_proxy_rev"]) if rev_row is not None else 1
+        record_journal_event(
+            wconn,
+            "asset_updated",
+            {
+                "asset_id": int(asset_id),
+                "action": "edit_proxy_gen",
+                "edit_proxy_rev": new_rev,
+                "tiers": [t for t, *_ in written_meta],
+            },
+        )
+
+    return {
+        "asset_id": int(asset_id),
+        "edit_proxy_rev": new_rev,
+        "has_recipe": recipe is not None,
+        "tiers": {t: str(p) for t, p in paths_by_tier.items()},
+    }
 
 
 def evict_proxy_cache(

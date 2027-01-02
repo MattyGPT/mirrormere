@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -24,7 +25,7 @@ from watchdog.observers import Observer
 
 from mirrormere.db.connection import Database
 from mirrormere.db.queries.assets import sync_asset_search_doc
-from mirrormere.db.queries.jobs import enqueue_job
+from mirrormere.db.queries.jobs import enqueue_job, record_journal_event
 from mirrormere.db.queries.libraries import set_library_available, touch_library_scan
 
 logger = logging.getLogger(__name__)
@@ -136,9 +137,38 @@ _STANDALONE_YEAR_RE = re.compile(
 )
 
 _QUICK_HASH_CHUNK_BYTES = 65_536
-_SYNC_SHA256_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB; larger videos defer full sha256 to hash_compute
+_SYNC_SHA256_MAX_BYTES = 4 * 1024 * 1024  # 4 MiB; larger files defer full sha256 to hash_compute
+SCAN_COMMIT_CHUNK_SIZE = 500
 MASS_VANISH_RATIO_THRESHOLD = 0.25
 MASS_VANISH_MIN_ACTIVE_ASSETS = 10
+
+NETWORK_FS_TYPES = frozenset(
+    {
+        "cifs",
+        "smb",
+        "smb2",
+        "smb3",
+        "smbfs",
+        "nfs",
+        "nfs4",
+        "fuse.sshfs",
+        "sshfs",
+        "davfs",
+        "fuse.rclone",
+        "afpfs",
+        "webdav",
+        "ncpfs",
+    }
+)
+
+_MOTION_PHOTO_EXTS = frozenset({"jpg", "jpeg", "heic", "heif"})
+_MICRO_VIDEO_OFFSET_RE = re.compile(
+    rb'GCamera:MicroVideoOffset\s*=\s*"(\d+)"|<GCamera:MicroVideoOffset>\s*(\d+)\s*</GCamera:MicroVideoOffset>'
+)
+_CONTAINER_ITEM_RE = re.compile(rb"<(?:Container:Item|rdf:li)\b([^>]*)/?>", re.DOTALL)
+_ITEM_LENGTH_RE = re.compile(rb'Item:Length\s*=\s*"(\d+)"')
+_MP4_FTYP_BRANDS = (b"ftypmp4", b"ftypisom", b"ftyp3gp", b"ftypM4V", b"ftypqt ", b"ftypavc1")
+_MOTION_PHOTO_MAX_TAIL_SCAN_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,6 +411,236 @@ def compute_sha256(path: Path) -> str:
         os.close(fd)
 
 
+def _find_mp4_box_offset_in_buffer(buf: bytes, *, min_offset: int = 0) -> int | None:
+    """Find byte offset of an embedded ISO BMFF MP4 `ftyp` box inside `buf`."""
+    best: int | None = None
+    for marker in _MP4_FTYP_BRANDS:
+        start = max(4, min_offset + 4)
+        while True:
+            pos = buf.find(marker, start)
+            if pos < 4:
+                break
+            box_offset = pos - 4
+            box_size = int.from_bytes(buf[box_offset : box_offset + 4], "big")
+            if 16 <= box_size <= 256:
+                if best is None or box_offset < best:
+                    best = box_offset
+                break
+            start = pos + 4
+    return best
+
+
+def _extract_xmp_motion_photo_length(xmp_bytes: bytes) -> int | None:
+    """Parse Android Motion Photo / MicroVideo trailer byte length from XMP metadata."""
+    mv = _MICRO_VIDEO_OFFSET_RE.search(xmp_bytes)
+    if mv is not None:
+        raw = mv.group(1) or mv.group(2)
+        if raw:
+            val = int(raw)
+            if val > 16:
+                return val
+
+    if b"MotionPhoto" in xmp_bytes or b"video/mp4" in xmp_bytes:
+        for item_m in _CONTAINER_ITEM_RE.finditer(xmp_bytes):
+            attrs = item_m.group(1)
+            if b"video/mp4" in attrs or b"MotionPhoto" in attrs:
+                len_m = _ITEM_LENGTH_RE.search(attrs)
+                if len_m is not None:
+                    val = int(len_m.group(1))
+                    if val > 16:
+                        return val
+    return None
+
+
+def detect_motion_photo_offset(
+    path: Path,
+    *,
+    ext: str | None = None,
+    file_size: int | None = None,
+) -> int | None:
+    """Detect Android Motion Photo embedded MP4 byte offset strictly via O_RDONLY.
+
+    Supports Google Pixel MotionPhoto v2 (`GCamera:MotionPhoto` + `Container:Item` `Item:Length`),
+    MicroVideo v1 (`GCamera:MicroVideoOffset`), Samsung `MotionPhoto_Data`, and raw JPEG+MP4
+    (`ftypmp4`/`ftypisom`) trailers. Performs zero extra reads on normal JPEGs ending in `FF D9`.
+    """
+    eff_ext = (ext if ext is not None else path.suffix.lstrip(".")).lower()
+    if eff_ext not in _MOTION_PHOTO_EXTS:
+        return None
+
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        size = int(st.st_size) if file_size is None else int(file_size)
+        if size < 64:
+            return None
+
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            head = fh.read(_QUICK_HASH_CHUNK_BYTES)
+            if size > _QUICK_HASH_CHUNK_BYTES:
+                tail_start = max(0, size - _QUICK_HASH_CHUNK_BYTES)
+                fh.seek(tail_start)
+                tail = fh.read(_QUICK_HASH_CHUNK_BYTES)
+            else:
+                tail_start = 0
+                tail = head
+
+            # 1. Explicit XMP offset / length (Google MotionPhoto v2 & MicroVideo v1)
+            xmp_length = _extract_xmp_motion_photo_length(head)
+            if xmp_length is None and tail is not head:
+                xmp_length = _extract_xmp_motion_photo_length(tail)
+
+            if xmp_length is not None and 16 < xmp_length < size - 16:
+                cand = size - xmp_length
+                probe_start = max(0, cand - 64)
+                fh.seek(probe_start)
+                probe = fh.read(160)
+                rel = _find_mp4_box_offset_in_buffer(probe, min_offset=0)
+                if rel is not None:
+                    actual = probe_start + rel
+                    if 0 < actual < size - 16:
+                        return actual
+                # Direct ftyp box check even with uncommon major brand
+                local_idx = cand - probe_start
+                if (
+                    local_idx >= 0
+                    and local_idx + 8 <= len(probe)
+                    and probe[local_idx + 4 : local_idx + 8] == b"ftyp"
+                ):
+                    return cand
+
+            is_jpeg = eff_ext in ("jpg", "jpeg")
+            has_motion_hint = (
+                b"MotionPhoto" in head
+                or b"MicroVideo" in head
+                or b"MotionPhoto_Data" in tail
+            )
+
+            # Fast zero-extra-read exit for normal JPEGs ending cleanly at EOI (0xFF 0xD9)
+            if is_jpeg and not has_motion_hint:
+                trimmed = tail.rstrip(b"\x00")
+                if len(trimmed) >= 2 and trimmed[-2:] == b"\xff\xd9":
+                    return None
+            elif not is_jpeg and not has_motion_hint:
+                return None
+
+            # 2. Check already-read tail buffer for Samsung MotionPhoto_Data or MP4 ftyp box
+            samsung_idx = tail.find(b"MotionPhoto_Data")
+            if samsung_idx >= 0:
+                after_marker = samsung_idx + len(b"MotionPhoto_Data")
+                rel = _find_mp4_box_offset_in_buffer(tail, min_offset=after_marker)
+                if rel is not None:
+                    actual = tail_start + rel
+                    if (is_jpeg and actual > 0) or (not is_jpeg and actual > 1024):
+                        return actual
+
+            min_rel = 0 if (is_jpeg or tail_start > 1024) else max(0, 1024 - tail_start)
+            rel_in_tail = _find_mp4_box_offset_in_buffer(tail, min_offset=min_rel)
+            if rel_in_tail is not None:
+                actual = tail_start + rel_in_tail
+                if (is_jpeg and actual > 0) or (not is_jpeg and actual > 1024):
+                    return actual
+
+            # 3. Bounded backward chunk scan (up to 16 MiB) for larger embedded MP4 trailers
+            if size > _QUICK_HASH_CHUNK_BYTES:
+                scan_floor = max(1024 if not is_jpeg else 4, size - _MOTION_PHOTO_MAX_TAIL_SCAN_BYTES)
+                chunk_bytes = 256 * 1024
+                overlap = 64
+                pos = tail_start
+                while pos > scan_floor:
+                    read_start = max(scan_floor, pos - chunk_bytes)
+                    read_len = min(size - read_start, (pos - read_start) + overlap)
+                    fh.seek(read_start)
+                    chunk = fh.read(read_len)
+                    if not chunk:
+                        break
+                    sm_pos = chunk.find(b"MotionPhoto_Data")
+                    if sm_pos >= 0:
+                        rel = _find_mp4_box_offset_in_buffer(
+                            chunk, min_offset=sm_pos + len(b"MotionPhoto_Data")
+                        )
+                        if rel is not None:
+                            return read_start + rel
+                    rel = _find_mp4_box_offset_in_buffer(chunk, min_offset=0)
+                    if rel is not None:
+                        actual = read_start + rel
+                        if (is_jpeg and actual > 0) or (not is_jpeg and actual > 1024):
+                            return actual
+                    pos = read_start
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return None
+
+
+def _unescape_mount_path(raw: str) -> str:
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def is_network_mount(
+    path: Path,
+    *,
+    proc_mounts_path: Path = Path("/proc/mounts"),
+) -> bool:
+    """Return True if `path` resides on an SMB/CIFS/NFS/SSHFS/WebDAV network filesystem."""
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        resolved = path.expanduser()
+    resolved_str = str(resolved)
+
+    if proc_mounts_path.is_file():
+        best_mount = ""
+        best_fstype = ""
+        try:
+            for line in proc_mounts_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mount_point = _unescape_mount_path(parts[1])
+                fstype = parts[2].lower()
+                if (
+                    mount_point == "/"
+                    or resolved_str == mount_point
+                    or resolved_str.startswith(mount_point.rstrip("/") + "/")
+                ) and len(mount_point) >= len(best_mount):
+                    best_mount = mount_point
+                    best_fstype = fstype
+        except OSError:
+            return False
+        return best_fstype in NETWORK_FS_TYPES
+
+    # Cross-OS fallback via psutil.disk_partitions (macOS/Windows)
+    try:
+        import psutil
+
+        best_mount = ""
+        best_fstype = ""
+        for part in psutil.disk_partitions(all=True):
+            mp = part.mountpoint
+            if not mp:
+                continue
+            if (
+                mp == "/"
+                or resolved_str == mp
+                or resolved_str.startswith(mp.rstrip("/") + "/")
+            ) and len(mp) >= len(best_mount):
+                best_mount = mp
+                best_fstype = (part.fstype or "").lower()
+        return best_fstype in NETWORK_FS_TYPES
+    except Exception:
+        return False
+
+
 def scan_directory_tree(
     root_path: Path,
     *,
@@ -525,22 +785,8 @@ def _parse_ignore_globs(raw_json: str | None) -> list[str]:
     return []
 
 
-def detect_pairs_for_library(conn: sqlite3.Connection, library_id: int) -> int:
-    """Detect Apple Live Photo (.jpg/.heic + .mov) and RAW+JPEG pairs in a library."""
-    rows = conn.execute(
-        """
-        SELECT
-            a.id, a.dir_path, a.stem, a.ext, a.media_type, a.is_raw,
-            a.duration_ms, a.primary_asset_id, m.apple_content_id
-        FROM assets a
-        LEFT JOIN asset_metadata m ON m.asset_id = a.id
-        WHERE a.library_id = ?
-          AND a.status = 'active'
-        ORDER BY a.id ASC
-        """,
-        (library_id,),
-    ).fetchall()
-
+def _pair_asset_rows(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> int:
+    """Pair Live Photo (.jpg/.heic + .mov) and RAW+JPEG assets within a candidate row list."""
     by_dir_stem: dict[tuple[str, str], list[sqlite3.Row]] = {}
     by_apple_cid: dict[str, list[sqlite3.Row]] = {}
     for r in rows:
@@ -621,6 +867,95 @@ def detect_pairs_for_library(conn: sqlite3.Connection, library_id: int) -> int:
             _record_pair(int(raws[0]["id"]), int(jpegs[0]["id"]), "raw_jpeg", False)
 
     return created
+
+
+def detect_pairs_for_library(conn: sqlite3.Connection, library_id: int) -> int:
+    """Detect Apple Live Photo (.jpg/.heic + .mov) and RAW+JPEG pairs in a library."""
+    rows = conn.execute(
+        """
+        SELECT
+            a.id, a.dir_path, a.stem, a.ext, a.media_type, a.is_raw,
+            a.duration_ms, a.primary_asset_id, m.apple_content_id
+        FROM assets a
+        LEFT JOIN asset_metadata m ON m.asset_id = a.id
+        WHERE a.library_id = ?
+          AND a.status = 'active'
+        ORDER BY a.id ASC
+        """,
+        (library_id,),
+    ).fetchall()
+    return _pair_asset_rows(conn, rows)
+
+
+def detect_pairs_for_asset(
+    conn: sqlite3.Connection,
+    library_id: int,
+    asset_id: int,
+) -> int:
+    """O(1) stem- and apple_content_id-scoped pair detector for single-file watchdog ingestion."""
+    target = conn.execute(
+        """
+        SELECT
+            a.id, a.dir_path, a.stem, a.ext, a.media_type, a.is_raw,
+            a.duration_ms, a.primary_asset_id, m.apple_content_id
+        FROM assets a
+        LEFT JOIN asset_metadata m ON m.asset_id = a.id
+        WHERE a.id = ?
+          AND a.library_id = ?
+          AND a.status = 'active'
+        LIMIT 1
+        """,
+        (int(asset_id), int(library_id)),
+    ).fetchone()
+    if target is None:
+        return 0
+
+    dir_path = str(target["dir_path"])
+    stem = str(target["stem"])
+    stem_variants = list(dict.fromkeys([stem, stem.lower(), stem.upper()]))
+    stem_ph = ",".join("?" for _ in stem_variants)
+
+    rows_by_id: dict[int, sqlite3.Row] = {}
+    stem_rows = conn.execute(
+        f"""
+        SELECT
+            a.id, a.dir_path, a.stem, a.ext, a.media_type, a.is_raw,
+            a.duration_ms, a.primary_asset_id, m.apple_content_id
+        FROM assets a
+        LEFT JOIN asset_metadata m ON m.asset_id = a.id
+        WHERE a.library_id = ?
+          AND a.dir_path = ?
+          AND a.stem IN ({stem_ph})
+          AND a.status = 'active'
+        ORDER BY a.id ASC
+        """,
+        [int(library_id), dir_path, *stem_variants],
+    ).fetchall()
+    for r in stem_rows:
+        rows_by_id[int(r["id"])] = r
+
+    apple_cid = target["apple_content_id"]
+    if apple_cid and str(apple_cid).strip():
+        cid_rows = conn.execute(
+            """
+            SELECT
+                a.id, a.dir_path, a.stem, a.ext, a.media_type, a.is_raw,
+                a.duration_ms, a.primary_asset_id, m.apple_content_id
+            FROM asset_metadata m
+            JOIN assets a ON a.id = m.asset_id
+            WHERE m.apple_content_id = ?
+              AND a.library_id = ?
+              AND a.status = 'active'
+            ORDER BY a.id ASC
+            """,
+            (str(apple_cid).strip(), int(library_id)),
+        ).fetchall()
+        for r in cid_rows:
+            rows_by_id[int(r["id"])] = r
+
+    if len(rows_by_id) < 2:
+        return 0
+    return _pair_asset_rows(conn, [rows_by_id[k] for k in sorted(rows_by_id)])
 
 
 _SIDECAR_MAX_SHA256_BYTES = 4 * 1024 * 1024
@@ -905,6 +1240,7 @@ def _insert_new_asset(
     *,
     quick_hash_64: int,
     sha256: str | None,
+    motion_photo_offset: int | None = None,
 ) -> tuple[int, str]:
     fn_dt = parse_timestamp_from_filename(item.filename)
     dt = fn_dt if fn_dt is not None else mtime_ns_to_utc(item.mtime_ns)
@@ -916,10 +1252,10 @@ def _insert_new_asset(
             library_id, rel_path, dir_path, filename, stem, ext,
             media_type, mime_type,
             file_size, mtime_ns, ctime_ns, dev_id, inode,
-            quick_hash_64, sha256, is_raw,
+            quick_hash_64, sha256, is_raw, motion_photo_offset,
             status, captured_at_utc, captured_year, captured_month, captured_day
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
         RETURNING id
         """,
         (
@@ -939,6 +1275,7 @@ def _insert_new_asset(
             quick_hash_64,
             sha256,
             1 if item.is_raw else 0,
+            motion_photo_offset,
             captured_at_utc,
             dt.year,
             dt.month,
@@ -1004,8 +1341,10 @@ def reconcile_library(
     *,
     trigger_source: str = "manual",
     enqueue_downstream: bool = True,
+    commit_chunk_size: int = SCAN_COMMIT_CHUNK_SIZE,
 ) -> ScanSummary:
-    """Reconcile a read-only photo library with 2-pass move detection, pairing, and mass-vanish guard."""
+    """Reconcile a read-only photo library with chunked 500-row commits, 2-pass moves & scan_progress events."""
+    chunk_size = max(1, int(commit_chunk_size))
     with db.write_tx() as wconn:
         lib_row = wconn.execute(
             """
@@ -1057,6 +1396,20 @@ def reconcile_library(
                 WHERE id = ?
                 """,
                 (scan_run_id,),
+            )
+            record_journal_event(
+                wconn,
+                "scan_progress",
+                {
+                    "library_id": library_id,
+                    "scan_run_id": scan_run_id,
+                    "status": "unavailable",
+                    "files_scanned": 0,
+                    "files_added": 0,
+                    "files_moved": 0,
+                    "files_modified": 0,
+                    "files_missing": 0,
+                },
             )
         logger.warning(
             "Library %d root %s is unavailable; preserved %d active assets",
@@ -1179,82 +1532,67 @@ def reconcile_library(
         else:
             still_new_files.append(item)
 
-    # Pass 2: Cross-FS / copy-delete move matching via (file_size, quick_hash_64) verified by sha256
+    # Pass 2: Cross-FS / copy-delete move matching via (file_size, quick_hash_64) verified by sha256.
+    # Only pre-hash before chunked commits when unseen assets exist that could be move candidates!
+    # On initial scans (unseen_by_qhash empty), hash + commit directly in 500-row chunks so large
+    # NAS libraries stream assets into SQLite immediately instead of waiting hours before first commit.
     unseen_by_qhash: dict[tuple[int, int], list[int]] = {}
     for aid, row in unseen_existing.items():
         if row["quick_hash_64"] is not None:
             key = (int(row["file_size"]), int(row["quick_hash_64"]))
             unseen_by_qhash.setdefault(key, []).append(aid)
 
-    truly_new_files: list[tuple[DiscoveredFile, int, str | None]] = []
-    for item in still_new_files:
-        try:
-            qhash = compute_quick_hash_64(item.abs_path, item.file_size)
-        except OSError as exc:
-            logger.warning("Cannot read %s for quick hash: %s", item.abs_path, exc)
-            continue
+    prehashed_new_files: list[tuple[DiscoveredFile, int, str | None, int | None]] = []
+    deferred_new_files: list[DiscoveredFile] = []
 
-        candidates = unseen_by_qhash.get((item.file_size, qhash), [])
-        matched_aid = None
-        new_sha: str | None = None
-
-        if candidates:
+    if unseen_by_qhash:
+        for item in still_new_files:
             try:
-                new_sha = compute_sha256(item.abs_path)
+                qhash = compute_quick_hash_64(item.abs_path, item.file_size)
             except OSError as exc:
-                logger.warning("Cannot read %s for sha256 verification: %s", item.abs_path, exc)
+                logger.warning("Cannot read %s for quick hash: %s", item.abs_path, exc)
                 continue
 
-            for idx, cand_id in enumerate(candidates):
-                cand_row = unseen_existing.get(cand_id)
-                if cand_row is None:
-                    continue
-                cand_sha = cand_row.get("sha256")
-                if cand_sha is not None and str(cand_sha) != new_sha:
-                    continue
-                matched_aid = cand_id
-                candidates.pop(idx)
-                unseen_existing.pop(cand_id, None)
-                break
+            candidates = unseen_by_qhash.get((item.file_size, qhash), [])
+            matched_aid = None
+            new_sha: str | None = None
 
-        if matched_aid is not None:
-            moved_matches.append((matched_aid, item, qhash, new_sha))
-        else:
-            if new_sha is None and item.file_size <= _SYNC_SHA256_MAX_BYTES:
+            if candidates:
                 try:
                     new_sha = compute_sha256(item.abs_path)
                 except OSError as exc:
-                    logger.warning("Cannot compute sha256 for %s: %s", item.abs_path, exc)
+                    logger.warning("Cannot read %s for sha256 verification: %s", item.abs_path, exc)
                     continue
-            truly_new_files.append((item, qhash, new_sha))
 
-    # Pre-compute hashes for modified files outside the DB write transaction
-    modified_prepared: list[tuple[int, DiscoveredFile, int, str | None]] = []
-    for aid, item in modified_same_path:
-        try:
-            qhash = compute_quick_hash_64(item.abs_path, item.file_size)
-            sha = compute_sha256(item.abs_path) if item.file_size <= _SYNC_SHA256_MAX_BYTES else None
-            modified_prepared.append((aid, item, qhash, sha))
-        except OSError as exc:
-            logger.warning("Cannot hash modified file %s: %s", item.abs_path, exc)
+                for idx, cand_id in enumerate(candidates):
+                    cand_row = unseen_existing.get(cand_id)
+                    if cand_row is None:
+                        continue
+                    cand_sha = cand_row.get("sha256")
+                    if cand_sha is not None and str(cand_sha) != new_sha:
+                        continue
+                    matched_aid = cand_id
+                    candidates.pop(idx)
+                    unseen_existing.pop(cand_id, None)
+                    break
 
-    returning_prepared: list[tuple[int, DiscoveredFile, bool, int | None, str | None]] = []
-    for aid, item, changed in returning_same_path:
-        if changed:
-            try:
-                qhash = compute_quick_hash_64(item.abs_path, item.file_size)
-                sha = (
-                    compute_sha256(item.abs_path)
-                    if item.file_size <= _SYNC_SHA256_MAX_BYTES
-                    else None
+            if matched_aid is not None:
+                moved_matches.append((matched_aid, item, qhash, new_sha))
+            else:
+                if new_sha is None and item.file_size <= _SYNC_SHA256_MAX_BYTES:
+                    try:
+                        new_sha = compute_sha256(item.abs_path)
+                    except OSError as exc:
+                        logger.warning("Cannot compute sha256 for %s: %s", item.abs_path, exc)
+                        continue
+                motion_offset = detect_motion_photo_offset(
+                    item.abs_path, ext=item.ext, file_size=item.file_size
                 )
-            except OSError:
-                continue
-            returning_prepared.append((aid, item, True, qhash, sha))
-        else:
-            returning_prepared.append((aid, item, False, None, None))
+                prehashed_new_files.append((item, qhash, new_sha, motion_offset))
+    else:
+        deferred_new_files = still_new_files
 
-    # Mass-vanish guardrail check on remaining unseen ACTIVE assets
+    # Mass-vanish guardrail check on remaining unseen ACTIVE assets BEFORE mutating anything
     missing_active_ids = [
         aid for aid, row in unseen_existing.items() if str(row["status"]) == "active"
     ]
@@ -1263,15 +1601,9 @@ def reconcile_library(
         and (len(missing_active_ids) / prev_active_count) > MASS_VANISH_RATIO_THRESHOLD
     )
 
-    files_added = 0
-    files_moved = 0
-    files_modified = 0
-    files_missing = 0
-    pairs_created = 0
-
-    with db.write_tx() as wconn:
-        if aborted_mass_vanish:
-            # Abort all deletions/missing transitions and mark library unavailable!
+    total_discovered = len(discovered_files)
+    if aborted_mass_vanish:
+        with db.write_tx() as wconn:
             set_library_available(wconn, library_id, False)
             wconn.execute(
                 """
@@ -1285,49 +1617,177 @@ def reconcile_library(
                     completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE id = ?
                 """,
-                (len(discovered_files), scan_run_id),
+                (total_discovered, scan_run_id),
             )
-            logger.warning(
-                "Mass-vanish guardrail triggered on library %d: %d/%d active assets missing (>25%%). "
-                "Preserved all asset rows and marked library unavailable.",
-                library_id,
-                len(missing_active_ids),
-                prev_active_count,
+            record_journal_event(
+                wconn,
+                "scan_progress",
+                {
+                    "library_id": library_id,
+                    "scan_run_id": scan_run_id,
+                    "status": "aborted_mass_vanish",
+                    "files_scanned": total_discovered,
+                    "files_added": 0,
+                    "files_moved": 0,
+                    "files_modified": 0,
+                    "files_missing": 0,
+                },
             )
-            return ScanSummary(
-                library_id=library_id,
-                scan_run_id=scan_run_id,
-                files_scanned=len(discovered_files),
-                files_added=0,
-                files_moved=0,
-                files_modified=0,
-                files_missing=0,
-                pairs_created=0,
-                aborted_mass_vanish=True,
-                is_available=False,
-            )
+        logger.warning(
+            "Mass-vanish guardrail triggered on library %d: %d/%d active assets missing (>25%%). "
+            "Preserved all asset rows and marked library unavailable.",
+            library_id,
+            len(missing_active_ids),
+            prev_active_count,
+        )
+        return ScanSummary(
+            library_id=library_id,
+            scan_run_id=scan_run_id,
+            files_scanned=total_discovered,
+            files_added=0,
+            files_moved=0,
+            files_modified=0,
+            files_missing=0,
+            pairs_created=0,
+            aborted_mass_vanish=True,
+            is_available=False,
+        )
 
-        # Library mount is healthy
+    files_added = 0
+    files_moved = 0
+    files_modified = 0
+    files_missing = 0
+    pairs_created = 0
+    processed_so_far = 0
+    queued_exif_asset_ids: set[int] = set()
+
+    # Mark library mount healthy
+    with db.write_tx() as wconn:
         set_library_available(wconn, library_id, True)
 
-        # 1. Touch last_seen_at for unchanged assets
-        if unchanged_ids:
+    # 1. Touch last_seen_at for unchanged assets in chunks
+    for start in range(0, len(unchanged_ids), chunk_size):
+        batch = unchanged_ids[start : start + chunk_size]
+        with db.write_tx() as wconn:
             wconn.executemany(
                 "UPDATE assets SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
-                [(aid,) for aid in unchanged_ids],
+                [(aid,) for aid in batch],
+            )
+        processed_so_far += len(batch)
+
+    # 2. Restore assets that reappeared at the same rel_path in chunks
+    for start in range(0, len(returning_same_path), chunk_size):
+        raw_chunk = returning_same_path[start : start + chunk_size]
+        prepared_ret: list[tuple[int, DiscoveredFile, bool, int | None, str | None, int | None]] = []
+        for aid, item, changed in raw_chunk:
+            if changed:
+                try:
+                    qhash = compute_quick_hash_64(item.abs_path, item.file_size)
+                    sha = (
+                        compute_sha256(item.abs_path)
+                        if item.file_size <= _SYNC_SHA256_MAX_BYTES
+                        else None
+                    )
+                    motion_offset = detect_motion_photo_offset(
+                        item.abs_path, ext=item.ext, file_size=item.file_size
+                    )
+                except OSError:
+                    continue
+                prepared_ret.append((aid, item, True, qhash, sha, motion_offset))
+            else:
+                prepared_ret.append((aid, item, False, None, None, None))
+        if not prepared_ret:
+            continue
+        with db.write_tx() as wconn:
+            for aid, item, changed, qhash, sha, motion_offset in prepared_ret:
+                if changed:
+                    wconn.execute(
+                        """
+                        UPDATE assets
+                        SET file_size = ?, mtime_ns = ?, ctime_ns = ?, dev_id = ?, inode = ?,
+                            quick_hash_64 = ?, sha256 = ?, motion_photo_offset = ?,
+                            status = 'active', missing_since = NULL,
+                            last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        WHERE id = ?
+                        """,
+                        (
+                            item.file_size,
+                            item.mtime_ns,
+                            item.ctime_ns,
+                            item.dev_id,
+                            item.inode,
+                            qhash,
+                            sha,
+                            motion_offset,
+                            aid,
+                        ),
+                    )
+                    wconn.execute("DELETE FROM asset_proxies WHERE asset_id = ?", (aid,))
+                    files_modified += 1
+                    if enqueue_downstream:
+                        _enqueue_post_ingest_jobs(
+                            wconn,
+                            aid,
+                            str(existing_by_rel[item.rel_path]["captured_at_utc"]),
+                            need_sha256=(sha is None),
+                        )
+                        queued_exif_asset_ids.add(aid)
+                else:
+                    wconn.execute(
+                        """
+                        UPDATE assets
+                        SET status = 'active', missing_since = NULL,
+                            last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        WHERE id = ?
+                        """,
+                        (aid,),
+                    )
+            processed_so_far += len(prepared_ret)
+            record_journal_event(
+                wconn,
+                "scan_progress",
+                {
+                    "library_id": library_id,
+                    "scan_run_id": scan_run_id,
+                    "status": "running",
+                    "files_scanned": total_discovered,
+                    "files_processed": processed_so_far,
+                    "files_added": files_added,
+                    "files_moved": files_moved,
+                    "files_modified": files_modified,
+                    "files_missing": files_missing,
+                },
             )
 
-        queued_exif_asset_ids: set[int] = set()
-
-        # 2. Restore assets that reappeared at the same rel_path
-        for aid, item, changed, qhash, sha in returning_prepared:
-            if changed:
+    # 3. Update in-place modified assets in chunks
+    for start in range(0, len(modified_same_path), chunk_size):
+        raw_chunk = modified_same_path[start : start + chunk_size]
+        prepared_mod: list[tuple[int, DiscoveredFile, int, str | None, int | None]] = []
+        for aid, item in raw_chunk:
+            try:
+                qhash = compute_quick_hash_64(item.abs_path, item.file_size)
+                sha = (
+                    compute_sha256(item.abs_path)
+                    if item.file_size <= _SYNC_SHA256_MAX_BYTES
+                    else None
+                )
+                motion_offset = detect_motion_photo_offset(
+                    item.abs_path, ext=item.ext, file_size=item.file_size
+                )
+                prepared_mod.append((aid, item, qhash, sha, motion_offset))
+            except OSError as exc:
+                logger.warning("Cannot hash modified file %s: %s", item.abs_path, exc)
+        if not prepared_mod:
+            continue
+        with db.write_tx() as wconn:
+            for aid, item, qhash, sha, motion_offset in prepared_mod:
                 wconn.execute(
                     """
                     UPDATE assets
                     SET file_size = ?, mtime_ns = ?, ctime_ns = ?, dev_id = ?, inode = ?,
-                        quick_hash_64 = ?, sha256 = ?,
-                        status = 'active', missing_since = NULL,
+                        quick_hash_64 = ?, sha256 = ?, motion_photo_offset = ?,
                         last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                     WHERE id = ?
@@ -1340,6 +1800,7 @@ def reconcile_library(
                         item.inode,
                         qhash,
                         sha,
+                        motion_offset,
                         aid,
                     ),
                 )
@@ -1353,70 +1814,172 @@ def reconcile_library(
                         need_sha256=(sha is None),
                     )
                     queued_exif_asset_ids.add(aid)
-            else:
-                wconn.execute(
-                    """
-                    UPDATE assets
-                    SET status = 'active', missing_since = NULL,
-                        last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                    WHERE id = ?
-                    """,
-                    (aid,),
-                )
+            processed_so_far += len(prepared_mod)
+            record_journal_event(
+                wconn,
+                "scan_progress",
+                {
+                    "library_id": library_id,
+                    "scan_run_id": scan_run_id,
+                    "status": "running",
+                    "files_scanned": total_discovered,
+                    "files_processed": processed_so_far,
+                    "files_added": files_added,
+                    "files_moved": files_moved,
+                    "files_modified": files_modified,
+                    "files_missing": files_missing,
+                },
+            )
 
-        # 3. Update in-place modified assets
-        for aid, item, qhash, sha in modified_prepared:
+    # 4. Re-attach moved/renamed assets in place in chunks
+    for start in range(0, len(moved_matches), chunk_size):
+        batch = moved_matches[start : start + chunk_size]
+        with db.write_tx() as wconn:
+            for aid, item, qhash, sha in batch:
+                _reattach_moved_asset(wconn, aid, item, quick_hash_64=qhash, sha256=sha)
+                files_moved += 1
+            processed_so_far += len(batch)
+            record_journal_event(
+                wconn,
+                "scan_progress",
+                {
+                    "library_id": library_id,
+                    "scan_run_id": scan_run_id,
+                    "status": "running",
+                    "files_scanned": total_discovered,
+                    "files_processed": processed_so_far,
+                    "files_added": files_added,
+                    "files_moved": files_moved,
+                    "files_modified": files_modified,
+                    "files_missing": files_missing,
+                },
+            )
+
+    # 5a. Insert pre-hashed new assets in 500-row chunked write_tx() commits
+    for start in range(0, len(prehashed_new_files), chunk_size):
+        batch = prehashed_new_files[start : start + chunk_size]
+        with db.write_tx() as wconn:
+            for item, qhash, sha, motion_offset in batch:
+                aid, captured_at_utc = _insert_new_asset(
+                    wconn,
+                    library_id,
+                    item,
+                    quick_hash_64=qhash,
+                    sha256=sha,
+                    motion_photo_offset=motion_offset,
+                )
+                files_added += 1
+                if enqueue_downstream:
+                    _enqueue_post_ingest_jobs(
+                        wconn, aid, captured_at_utc, need_sha256=(sha is None)
+                    )
+                    queued_exif_asset_ids.add(aid)
+            processed_so_far += len(batch)
             wconn.execute(
                 """
-                UPDATE assets
-                SET file_size = ?, mtime_ns = ?, ctime_ns = ?, dev_id = ?, inode = ?,
-                    quick_hash_64 = ?, sha256 = ?,
-                    last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                UPDATE scan_runs
+                SET files_scanned = ?, files_added = ?, files_moved = ?,
+                    files_modified = ?, files_missing = ?
                 WHERE id = ?
                 """,
                 (
-                    item.file_size,
-                    item.mtime_ns,
-                    item.ctime_ns,
-                    item.dev_id,
-                    item.inode,
-                    qhash,
-                    sha,
-                    aid,
+                    total_discovered,
+                    files_added,
+                    files_moved,
+                    files_modified,
+                    files_missing,
+                    scan_run_id,
                 ),
             )
-            wconn.execute("DELETE FROM asset_proxies WHERE asset_id = ?", (aid,))
-            files_modified += 1
-            if enqueue_downstream:
-                _enqueue_post_ingest_jobs(
-                    wconn,
-                    aid,
-                    str(existing_by_rel[item.rel_path]["captured_at_utc"]),
-                    need_sha256=(sha is None),
-                )
-                queued_exif_asset_ids.add(aid)
-
-        # 4. Re-attach moved/renamed assets in place (preserving id, ratings, VLM annotations, etc.)
-        for aid, item, qhash, sha in moved_matches:
-            _reattach_moved_asset(wconn, aid, item, quick_hash_64=qhash, sha256=sha)
-            files_moved += 1
-
-        # 5. Insert truly new assets
-        for item, qhash, sha in truly_new_files:
-            aid, captured_at_utc = _insert_new_asset(
-                wconn, library_id, item, quick_hash_64=qhash, sha256=sha
+            record_journal_event(
+                wconn,
+                "scan_progress",
+                {
+                    "library_id": library_id,
+                    "scan_run_id": scan_run_id,
+                    "status": "running",
+                    "files_scanned": total_discovered,
+                    "files_processed": processed_so_far,
+                    "files_added": files_added,
+                    "files_moved": files_moved,
+                    "files_modified": files_modified,
+                    "files_missing": files_missing,
+                },
             )
-            files_added += 1
-            if enqueue_downstream:
-                _enqueue_post_ingest_jobs(
-                    wconn, aid, captured_at_utc, need_sha256=(sha is None)
-                )
-                queued_exif_asset_ids.add(aid)
 
-        # 6. Soft-mark individually missing assets (never hard-delete automatically)
-        if missing_active_ids:
+    # 5b. Stream deferred new assets (initial/addition scans) in 500-row hash-and-commit chunks
+    for start in range(0, len(deferred_new_files), chunk_size):
+        raw_chunk = deferred_new_files[start : start + chunk_size]
+        prepared_new: list[tuple[DiscoveredFile, int, str | None, int | None]] = []
+        for item in raw_chunk:
+            try:
+                qhash = compute_quick_hash_64(item.abs_path, item.file_size)
+                sha = (
+                    compute_sha256(item.abs_path)
+                    if item.file_size <= _SYNC_SHA256_MAX_BYTES
+                    else None
+                )
+                motion_offset = detect_motion_photo_offset(
+                    item.abs_path, ext=item.ext, file_size=item.file_size
+                )
+                prepared_new.append((item, qhash, sha, motion_offset))
+            except OSError as exc:
+                logger.warning("Cannot hash new file %s: %s", item.abs_path, exc)
+        if not prepared_new:
+            continue
+        with db.write_tx() as wconn:
+            for item, qhash, sha, motion_offset in prepared_new:
+                aid, captured_at_utc = _insert_new_asset(
+                    wconn,
+                    library_id,
+                    item,
+                    quick_hash_64=qhash,
+                    sha256=sha,
+                    motion_photo_offset=motion_offset,
+                )
+                files_added += 1
+                if enqueue_downstream:
+                    _enqueue_post_ingest_jobs(
+                        wconn, aid, captured_at_utc, need_sha256=(sha is None)
+                    )
+                    queued_exif_asset_ids.add(aid)
+            processed_so_far += len(prepared_new)
+            wconn.execute(
+                """
+                UPDATE scan_runs
+                SET files_scanned = ?, files_added = ?, files_moved = ?,
+                    files_modified = ?, files_missing = ?
+                WHERE id = ?
+                """,
+                (
+                    total_discovered,
+                    files_added,
+                    files_moved,
+                    files_modified,
+                    files_missing,
+                    scan_run_id,
+                ),
+            )
+            record_journal_event(
+                wconn,
+                "scan_progress",
+                {
+                    "library_id": library_id,
+                    "scan_run_id": scan_run_id,
+                    "status": "running",
+                    "files_scanned": total_discovered,
+                    "files_processed": processed_so_far,
+                    "files_added": files_added,
+                    "files_moved": files_moved,
+                    "files_modified": files_modified,
+                    "files_missing": files_missing,
+                },
+            )
+
+    # 6. Soft-mark individually missing assets in chunks (never hard-delete automatically)
+    for start in range(0, len(missing_active_ids), chunk_size):
+        batch = missing_active_ids[start : start + chunk_size]
+        with db.write_tx() as wconn:
             wconn.executemany(
                 """
                 UPDATE assets
@@ -1425,14 +1988,13 @@ def reconcile_library(
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE id = ?
                 """,
-                [(aid,) for aid in missing_active_ids],
+                [(aid,) for aid in batch],
             )
-            files_missing = len(missing_active_ids)
+        files_missing += len(batch)
 
-        # 7. Detect Live Photo and RAW+JPEG pairs
+    # 7 & 8. Finalize pairs, external sidecars, scan_runs completion & final scan_progress event
+    with db.write_tx() as wconn:
         pairs_created = detect_pairs_for_library(wconn, library_id)
-
-        # 8. Reconcile companion external sidecars (.xmp, .aae, .dop)
         sync_external_sidecars(
             wconn,
             library_id,
@@ -1441,7 +2003,6 @@ def reconcile_library(
             enqueue_xmp_refresh=enqueue_downstream,
             already_queued_asset_ids=queued_exif_asset_ids,
         )
-
         touch_library_scan(wconn, library_id)
         wconn.execute(
             """
@@ -1456,7 +2017,7 @@ def reconcile_library(
             WHERE id = ?
             """,
             (
-                len(discovered_files),
+                total_discovered,
                 files_added,
                 files_moved,
                 files_modified,
@@ -1464,11 +2025,27 @@ def reconcile_library(
                 scan_run_id,
             ),
         )
+        record_journal_event(
+            wconn,
+            "scan_progress",
+            {
+                "library_id": library_id,
+                "scan_run_id": scan_run_id,
+                "status": "completed",
+                "files_scanned": total_discovered,
+                "files_processed": total_discovered,
+                "files_added": files_added,
+                "files_moved": files_moved,
+                "files_modified": files_modified,
+                "files_missing": files_missing,
+                "pairs_created": pairs_created,
+            },
+        )
 
     return ScanSummary(
         library_id=library_id,
         scan_run_id=scan_run_id,
-        files_scanned=len(discovered_files),
+        files_scanned=total_discovered,
         files_added=files_added,
         files_moved=files_moved,
         files_modified=files_modified,
@@ -1567,6 +2144,9 @@ def ingest_single_path(
 
     qhash = compute_quick_hash_64(item.abs_path, item.file_size)
     sha = compute_sha256(item.abs_path) if item.file_size <= _SYNC_SHA256_MAX_BYTES else None
+    motion_offset = detect_motion_photo_offset(
+        item.abs_path, ext=item.ext, file_size=item.file_size
+    )
 
     with db.write_tx() as wconn:
         existing = wconn.execute(
@@ -1589,6 +2169,7 @@ def ingest_single_path(
                 UPDATE assets
                 SET file_size = ?, mtime_ns = ?, ctime_ns = ?, dev_id = ?, inode = ?,
                     quick_hash_64 = ?, sha256 = COALESCE(?, sha256),
+                    motion_photo_offset = COALESCE(?, motion_photo_offset),
                     status = 'active', missing_since = NULL,
                     last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -1602,6 +2183,7 @@ def ingest_single_path(
                     item.inode,
                     qhash,
                     sha,
+                    motion_offset,
                     aid,
                 ),
             )
@@ -1611,7 +2193,7 @@ def ingest_single_path(
                     _enqueue_post_ingest_jobs(
                         wconn, aid, str(existing["captured_at_utc"]), need_sha256=(sha is None)
                     )
-            detect_pairs_for_library(wconn, library_id)
+            detect_pairs_for_asset(wconn, library_id, aid)
             _sync_companion_sidecars_for_asset(wconn, library_id, root_path, aid, item)
             return aid
 
@@ -1629,7 +2211,7 @@ def ingest_single_path(
             if moved is not None:
                 aid = int(moved["id"])
                 _reattach_moved_asset(wconn, aid, item, quick_hash_64=qhash, sha256=sha)
-                detect_pairs_for_library(wconn, library_id)
+                detect_pairs_for_asset(wconn, library_id, aid)
                 _sync_companion_sidecars_for_asset(wconn, library_id, root_path, aid, item)
                 return aid
 
@@ -1648,16 +2230,21 @@ def ingest_single_path(
             ):
                 aid = int(moved_hash["id"])
                 _reattach_moved_asset(wconn, aid, item, quick_hash_64=qhash, sha256=sha)
-                detect_pairs_for_library(wconn, library_id)
+                detect_pairs_for_asset(wconn, library_id, aid)
                 _sync_companion_sidecars_for_asset(wconn, library_id, root_path, aid, item)
                 return aid
 
         aid, captured_at_utc = _insert_new_asset(
-            wconn, library_id, item, quick_hash_64=qhash, sha256=sha
+            wconn,
+            library_id,
+            item,
+            quick_hash_64=qhash,
+            sha256=sha,
+            motion_photo_offset=motion_offset,
         )
         if enqueue_downstream:
             _enqueue_post_ingest_jobs(wconn, aid, captured_at_utc, need_sha256=(sha is None))
-        detect_pairs_for_library(wconn, library_id)
+        detect_pairs_for_asset(wconn, library_id, aid)
         _sync_companion_sidecars_for_asset(wconn, library_id, root_path, aid, item)
         return aid
 
@@ -1721,7 +2308,7 @@ class _DebouncedLibraryEventHandler(FileSystemEventHandler):
 
 
 class LibraryWatcher:
-    """Debounced watchdog observer with Linux inotify limit guard and size-stability settle."""
+    """Debounced watchdog observer with Linux inotify limit guard, dynamic reload & NAS mount detection."""
 
     def __init__(
         self,
@@ -1729,19 +2316,51 @@ class LibraryWatcher:
         *,
         settle_seconds: float = 1.5,
         proc_inotify_path: Path = Path("/proc/sys/fs/inotify/max_user_watches"),
+        proc_mounts_path: Path = Path("/proc/mounts"),
     ) -> None:
         self.db = db
         self.settle_seconds = settle_seconds
         self.proc_inotify_path = proc_inotify_path
+        self.proc_mounts_path = proc_mounts_path
         self.degraded_polling = False
         self._observer: Any = None
         self._watched_libraries: dict[int, Path] = {}
+        self._watch_handles: dict[int, Any] = {}
+        self._network_libraries: dict[int, Path] = {}
+        self._all_known_libraries: dict[int, Path] = {}
         self._lock = threading.Lock()
         # (library_id, path) -> (last_event_monotonic, last_observed_size)
         self._pending_paths: dict[tuple[int, Path], tuple[float, int | None]] = {}
         self._pending_reconciles: dict[int, float] = {}
         self._stop_event = threading.Event()
         self._flusher_thread: threading.Thread | None = None
+
+    @property
+    def network_libraries(self) -> dict[int, Path]:
+        with self._lock:
+            return dict(self._network_libraries)
+
+    def libraries_requiring_polling(self) -> list[int]:
+        """Return library IDs that require periodic scan reconciliation (degraded inotify or NAS mount)."""
+        with self._lock:
+            if self.degraded_polling:
+                known = sorted(self._all_known_libraries.keys())
+                if known:
+                    return known
+            else:
+                return sorted(self._network_libraries.keys())
+        with self.db.read_conn() as rconn:
+            rows = rconn.execute(
+                "SELECT id FROM libraries WHERE is_available = 1 ORDER BY id ASC"
+            ).fetchall()
+        return [int(r["id"]) for r in rows]
+
+    def _load_db_libraries(self) -> list[tuple[int, Path]]:
+        with self.db.read_conn() as rconn:
+            rows = rconn.execute(
+                "SELECT id, root_path FROM libraries WHERE is_available = 1 ORDER BY id ASC"
+            ).fetchall()
+        return [(int(r["id"]), Path(str(r["root_path"])).expanduser()) for r in rows]
 
     def record_path_event(self, library_id: int, path: Path) -> None:
         if is_ignored_file_name(path.name) or "." not in path.name:
@@ -1763,14 +2382,27 @@ class LibraryWatcher:
     def start(self, libraries: list[tuple[int, Path]] | None = None) -> bool:
         """Start watching configured libraries. Returns False if degraded to polling."""
         if libraries is None:
-            with self.db.read_conn() as rconn:
-                rows = rconn.execute(
-                    "SELECT id, root_path FROM libraries WHERE is_available = 1"
-                ).fetchall()
-            libraries = [(int(r["id"]), Path(str(r["root_path"])).expanduser()) for r in rows]
+            libraries = self._load_db_libraries()
 
         valid_libs = [(lid, p) for lid, p in libraries if p.is_dir()]
-        total_dirs = sum(_count_subdirectories(p) for _, p in valid_libs)
+        local_libs: list[tuple[int, Path]] = []
+        net_libs: dict[int, Path] = {}
+        for lid, p in valid_libs:
+            if is_network_mount(p, proc_mounts_path=self.proc_mounts_path):
+                net_libs[lid] = p
+                logger.info(
+                    "Library %d (%s) is on a network mount; using periodic scan reconciliation instead of inotify.",
+                    lid,
+                    p,
+                )
+            else:
+                local_libs.append((lid, p))
+
+        with self._lock:
+            self._all_known_libraries = {lid: p for lid, p in valid_libs}
+            self._network_libraries = net_libs
+
+        total_dirs = sum(_count_subdirectories(p) for _, p in local_libs)
         has_headroom, limit, required = check_inotify_headroom(
             total_dirs, proc_path=self.proc_inotify_path
         )
@@ -1788,11 +2420,12 @@ class LibraryWatcher:
         self.degraded_polling = False
         self._stop_event.clear()
         observer = Observer()
-        for lid, root_path in valid_libs:
+        for lid, root_path in local_libs:
             handler = _DebouncedLibraryEventHandler(self, lid)
             try:
-                observer.schedule(handler, str(root_path), recursive=True)
+                handle = observer.schedule(handler, str(root_path), recursive=True)
                 self._watched_libraries[lid] = root_path
+                self._watch_handles[lid] = handle
             except OSError as exc:
                 logger.warning("Failed to watch library %d (%s): %s", lid, root_path, exc)
 
@@ -1803,6 +2436,106 @@ class LibraryWatcher:
         )
         self._flusher_thread.start()
         return True
+
+    def sync_libraries(self, libraries: list[tuple[int, Path]] | None = None) -> dict[str, Any]:
+        """Dynamically reconcile watched directories with the current `libraries` table."""
+        if libraries is None:
+            libraries = self._load_db_libraries()
+
+        valid_libs = [(lid, p) for lid, p in libraries if p.is_dir()]
+        desired_local: dict[int, Path] = {}
+        desired_net: dict[int, Path] = {}
+        for lid, p in valid_libs:
+            if is_network_mount(p, proc_mounts_path=self.proc_mounts_path):
+                desired_net[lid] = p
+            else:
+                desired_local[lid] = p
+
+        added: list[int] = []
+        removed: list[int] = []
+
+        with self._lock:
+            self._all_known_libraries = {lid: p for lid, p in valid_libs}
+            self._network_libraries = desired_net
+
+        # Check inotify headroom across desired local libraries
+        total_dirs = sum(_count_subdirectories(p) for p in desired_local.values())
+        has_headroom, limit, required = check_inotify_headroom(
+            total_dirs, proc_path=self.proc_inotify_path
+        )
+        if not has_headroom:
+            if self._observer is not None:
+                self._observer.stop()
+                self._observer.join(timeout=3.0)
+                self._observer = None
+            self._watched_libraries.clear()
+            self._watch_handles.clear()
+            self.degraded_polling = True
+            logger.warning(
+                "Dynamic watch reload exceeded inotify headroom (%s < %d for %d dirs); degraded to polling.",
+                limit,
+                required,
+                total_dirs,
+            )
+            return {
+                "added": [],
+                "removed": [],
+                "watched_libraries": [],
+                "network_libraries": sorted(desired_net.keys()),
+                "degraded_polling": True,
+            }
+
+        self.degraded_polling = False
+        if self._observer is None:
+            self._stop_event.clear()
+            observer = Observer()
+            for lid, root_path in desired_local.items():
+                handler = _DebouncedLibraryEventHandler(self, lid)
+                try:
+                    handle = observer.schedule(handler, str(root_path), recursive=True)
+                    self._watched_libraries[lid] = root_path
+                    self._watch_handles[lid] = handle
+                    added.append(lid)
+                except OSError as exc:
+                    logger.warning("Failed to watch library %d (%s): %s", lid, root_path, exc)
+            observer.start()
+            self._observer = observer
+            if self._flusher_thread is None or not self._flusher_thread.is_alive():
+                self._flusher_thread = threading.Thread(
+                    target=self._flush_loop, name="mirrormere-watcher-flush", daemon=True
+                )
+                self._flusher_thread.start()
+        else:
+            # Remove deleted or path-changed libraries
+            for lid in list(self._watched_libraries.keys()):
+                if lid not in desired_local or desired_local[lid] != self._watched_libraries[lid]:
+                    handle = self._watch_handles.pop(lid, None)
+                    if handle is not None:
+                        with contextlib.suppress(Exception):
+                            self._observer.unschedule(handle)
+                    self._watched_libraries.pop(lid, None)
+                    removed.append(lid)
+
+            # Schedule newly added local libraries
+            for lid, root_path in desired_local.items():
+                if lid in self._watched_libraries:
+                    continue
+                handler = _DebouncedLibraryEventHandler(self, lid)
+                try:
+                    handle = self._observer.schedule(handler, str(root_path), recursive=True)
+                    self._watched_libraries[lid] = root_path
+                    self._watch_handles[lid] = handle
+                    added.append(lid)
+                except OSError as exc:
+                    logger.warning("Failed to watch new library %d (%s): %s", lid, root_path, exc)
+
+        return {
+            "added": sorted(added),
+            "removed": sorted(removed),
+            "watched_libraries": sorted(self._watched_libraries.keys()),
+            "network_libraries": sorted(desired_net.keys()),
+            "degraded_polling": self.degraded_polling,
+        }
 
     def _flush_loop(self) -> None:
         tick = min(0.25, max(0.05, self.settle_seconds / 3.0))
@@ -1874,3 +2607,6 @@ class LibraryWatcher:
             self._flusher_thread.join(timeout=3.0)
             self._flusher_thread = None
         self._watched_libraries.clear()
+        self._watch_handles.clear()
+        self._network_libraries.clear()
+        self._all_known_libraries.clear()
