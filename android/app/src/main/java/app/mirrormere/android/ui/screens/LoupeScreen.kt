@@ -109,6 +109,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import app.mirrormere.android.data.api.ApiClientFactory
+import app.mirrormere.android.data.api.MediaFileHelper
 import app.mirrormere.android.data.api.MirrormereApi
 import app.mirrormere.android.data.model.AssetDetail
 import app.mirrormere.android.data.model.AssetPatchRequest
@@ -199,29 +200,45 @@ fun LoupeScreen(
                 val url = ApiClientFactory.resolveMediaUrl(
                     baseUrl,
                     if (isVideo) (detail?.originalUrl ?: "/media/original/${asset.id}")
-                    else (detail?.loupeUrl ?: asset.gridUrl ?: asset.microUrl),
+                    else (detail?.loupeUrl ?: "/media/proxy/${asset.id}/loupe_2560"),
                 ) ?: return@launch
-                val shareFile = withContext(Dispatchers.IO) {
+                val (shareFile, mimeType) = withContext(Dispatchers.IO) {
                     val dir = File(context.cacheDir, "shared").apply { mkdirs() }
-                    val out = File(dir, asset.filename.ifBlank { "media_${asset.id}.${if (isVideo) "mp4" else "jpg"}" })
                     val req = Request.Builder().url(url).build()
                     okHttpClient.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) error("Download failed (${resp.code})")
-                        resp.body?.byteStream()?.use { input ->
+                        if (!resp.isSuccessful) error("Download failed (HTTP ${resp.code})")
+                        val body = resp.body ?: error("Empty response body")
+                        val mime = MediaFileHelper.inferMimeType(
+                            contentTypeHeader = resp.header("Content-Type"),
+                            filename = asset.filename,
+                            isVideo = isVideo,
+                        )
+                        val fallbackExt = MediaFileHelper.extensionForMimeType(
+                            mime,
+                            fallbackExt = if (isVideo) "mp4" else "webp",
+                        )
+                        val safeName = MediaFileHelper.sanitizeFilename(
+                            rawName = asset.filename,
+                            fallbackBase = "media_${asset.id}",
+                            fallbackExt = fallbackExt,
+                        )
+                        val alignedName = MediaFileHelper.alignFilenameExtension(safeName, mime)
+                        val out = MediaFileHelper.resolveSafeChildFile(dir, "${asset.id}_$alignedName")
+                        body.byteStream().use { input ->
                             out.outputStream().use { output -> input.copyTo(output) }
                         }
+                        out to mime
                     }
-                    out
                 }
                 val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", shareFile)
                 val intent = Intent(Intent.ACTION_SEND).apply {
-                    type = if (isVideo) "video/*" else "image/*"
+                    type = mimeType
                     putExtra(Intent.EXTRA_STREAM, uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 context.startActivity(Intent.createChooser(intent, "Share media"))
             } catch (e: Exception) {
-                showToast("Share failed: ${e.message}")
+                showToast("Share failed: ${ApiClientFactory.friendlyError(e)}")
             } finally {
                 busyAction = false
             }
@@ -238,34 +255,84 @@ fun LoupeScreen(
                     baseUrl,
                     detail?.originalUrl ?: detail?.loupeUrl ?: asset.gridUrl,
                 ) ?: error("No media URL")
-                val filename = asset.filename.ifBlank { "mirrormere_${asset.id}.${if (isVideo) "mp4" else "jpg"}" }
-                withContext(Dispatchers.IO) {
-                    val collection = if (isVideo) {
-                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                    } else {
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                    }
-                    val values = ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
-                        put(MediaStore.MediaColumns.MIME_TYPE, if (isVideo) "video/mp4" else "image/jpeg")
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            val dir = if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
-                            put(MediaStore.MediaColumns.RELATIVE_PATH, "$dir/Mirrormere")
-                        }
-                    }
-                    val targetUri = context.contentResolver.insert(collection, values)
-                        ?: error("Unable to create gallery entry")
+                val (savedFilename, savedFolder) = withContext(Dispatchers.IO) {
                     val req = Request.Builder().url(url).build()
                     okHttpClient.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) error("Download failed (${resp.code})")
-                        context.contentResolver.openOutputStream(targetUri)?.use { out ->
-                            resp.body?.byteStream()?.copyTo(out)
+                        if (!resp.isSuccessful) error("Download failed (HTTP ${resp.code})")
+                        val body = resp.body ?: error("Empty response body")
+                        val mimeType = MediaFileHelper.inferMimeType(
+                            contentTypeHeader = resp.header("Content-Type"),
+                            filename = asset.filename,
+                            isVideo = isVideo,
+                        )
+                        val fallbackExt = MediaFileHelper.extensionForMimeType(
+                            mimeType,
+                            fallbackExt = if (isVideo) "mp4" else "jpg",
+                        )
+                        val safeName = MediaFileHelper.sanitizeFilename(
+                            rawName = asset.filename,
+                            fallbackBase = "mirrormere_${asset.id}",
+                            fallbackExt = fallbackExt,
+                        )
+                        val alignedFilename = MediaFileHelper.alignFilenameExtension(safeName, mimeType)
+
+                        val primaryCollection = if (isVideo) {
+                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                        } else {
+                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
                         }
+                        val primaryDir = if (isVideo) {
+                            Environment.DIRECTORY_MOVIES
+                        } else {
+                            Environment.DIRECTORY_PICTURES
+                        }
+
+                        fun buildValues(relativeDir: String): ContentValues = ContentValues().apply {
+                            put(MediaStore.MediaColumns.DISPLAY_NAME, alignedFilename)
+                            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                put(MediaStore.MediaColumns.RELATIVE_PATH, "$relativeDir/Mirrormere")
+                                put(MediaStore.MediaColumns.IS_PENDING, 1)
+                            }
+                        }
+
+                        var usedDir = primaryDir
+                        val targetUri = try {
+                            context.contentResolver.insert(primaryCollection, buildValues(primaryDir))
+                        } catch (_: IllegalArgumentException) {
+                            // Some OEM MediaStore implementations reject niche RAW MIME types
+                            // under Images; fall back cleanly to Downloads on Android Q+.
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                usedDir = Environment.DIRECTORY_DOWNLOADS
+                                context.contentResolver.insert(
+                                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                    buildValues(Environment.DIRECTORY_DOWNLOADS),
+                                )
+                            } else {
+                                null
+                            }
+                        } ?: error("Unable to create gallery entry")
+
+                        try {
+                            context.contentResolver.openOutputStream(targetUri)?.use { out ->
+                                body.byteStream().use { input -> input.copyTo(out) }
+                            } ?: error("Unable to open gallery output stream")
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                val doneValues = ContentValues().apply {
+                                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                                }
+                                context.contentResolver.update(targetUri, doneValues, null, null)
+                            }
+                        } catch (writeErr: Exception) {
+                            runCatching { context.contentResolver.delete(targetUri, null, null) }
+                            throw writeErr
+                        }
+                        alignedFilename to "$usedDir/Mirrormere"
                     }
                 }
-                showToast("Saved $filename to Pictures/Mirrormere")
+                showToast("Saved $savedFilename to $savedFolder")
             } catch (e: Exception) {
-                showToast("Save failed: ${e.message}")
+                showToast("Save failed: ${ApiClientFactory.friendlyError(e)}")
             } finally {
                 busyAction = false
             }
@@ -591,12 +658,12 @@ fun LoupeScreen(
                         confirmDelete = false
                         scope.launch {
                             try {
-                                api.deleteAsset(currentSummary.id, DeleteAssetRequest(permanent = false))
+                                api.deleteAsset(currentSummary.id, DeleteAssetRequest(confirm = true, mode = "trash"))
                                 showToast("Moved to Trash")
                                 onMutated()
                                 onClose()
                             } catch (e: Exception) {
-                                showToast("Delete failed: ${e.message}")
+                                showToast("Delete failed: ${ApiClientFactory.friendlyError(e)}")
                             }
                         }
                     },

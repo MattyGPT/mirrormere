@@ -79,6 +79,7 @@ import app.mirrormere.android.data.api.ApiClientFactory
 import app.mirrormere.android.data.api.MirrormereApi
 import app.mirrormere.android.data.model.AssetPatchRequest
 import app.mirrormere.android.data.model.AssetSummary
+import app.mirrormere.android.data.model.CheckHashesRequest
 import app.mirrormere.android.data.model.FileAssetsRequest
 import app.mirrormere.android.data.model.FileItemRequest
 import app.mirrormere.android.data.model.FolderSuggestionOut
@@ -291,23 +292,88 @@ fun InboxScreen(
             var uploaded = 0
             var dupes = 0
             var failed = 0
+            var firstError: String? = null
+
+            // 1. Compute SHA-256 locally and deduplicate within this batch
+            val uniqueHashed = mutableListOf<Pair<Uri, String>>()
+            val seenLocalHashes = HashSet<String>()
             uris.forEachIndexed { idx, uri ->
-                uploadingText = "Uploading ${idx + 1} of ${uris.size}…"
+                uploadingText = "Checking ${idx + 1} of ${uris.size}…"
                 try {
-                    val res = withContext(Dispatchers.IO) {
-                        MediaUploadHelper.uploadUri(context.contentResolver, api, uri)
+                    val sha = withContext(Dispatchers.IO) {
+                        MediaUploadHelper.computeSha256(context.contentResolver, uri)
+                    }.lowercase()
+                    if (seenLocalHashes.add(sha)) {
+                        uniqueHashed.add(uri to sha)
+                    } else {
+                        dupes += 1
                     }
-                    if (res.status == "duplicate") dupes += 1 else uploaded += 1
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                     failed += 1
+                    if (firstError == null) firstError = ApiClientFactory.friendlyError(e)
                 }
             }
+
+            // 2. Pre-upload SHA-256 check against server so already-backed-up files (e.g. 400 MB
+            //    videos) are NEVER streamed over the network needlessly.
+            val existingOnServer = HashSet<String>()
+            for (chunk in uniqueHashed.chunked(500)) {
+                try {
+                    val checkResp = api.checkHashes(CheckHashesRequest(chunk.map { it.second }))
+                    checkResp.existing.forEach { existingOnServer.add(it.lowercase()) }
+                } catch (e: Exception) {
+                    // If server is unreachable / errors out, stop before wasting bandwidth
+                    uploadingText = null
+                    Toast.makeText(
+                        context,
+                        "Upload check failed: ${ApiClientFactory.friendlyError(e)}",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return@launch
+                }
+            }
+
+            val toUpload = mutableListOf<Pair<Uri, String>>()
+            for (entry in uniqueHashed) {
+                if (entry.second in existingOnServer) {
+                    dupes += 1
+                } else {
+                    toUpload.add(entry)
+                }
+            }
+
+            // 3. Stream only truly missing items, reusing precomputed SHA-256
+            toUpload.forEachIndexed { idx, (uri, sha) ->
+                uploadingText = "Uploading ${idx + 1} of ${toUpload.size}…"
+                try {
+                    val res = withContext(Dispatchers.IO) {
+                        MediaUploadHelper.uploadUri(
+                            resolver = context.contentResolver,
+                            api = api,
+                            uri = uri,
+                            precomputedSha256 = sha,
+                        )
+                    }
+                    if (res.status == "duplicate") dupes += 1 else uploaded += 1
+                } catch (e: Exception) {
+                    failed += 1
+                    if (firstError == null) firstError = ApiClientFactory.friendlyError(e)
+                }
+            }
+
             uploadingText = null
-            val msg = "Uploaded $uploaded" +
-                (if (dupes > 0) " ($dupes already backed up)" else "") +
-                (if (failed > 0) ", $failed failed" else "")
+            val msg = buildString {
+                append("Uploaded $uploaded")
+                if (dupes > 0) append(" ($dupes already backed up)")
+                if (failed > 0) {
+                    append(", $failed failed")
+                    if (!firstError.isNullOrBlank()) append(": $firstError")
+                }
+            }
             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-            refreshInbox()
+            if (uploaded > 0) {
+                refreshInbox()
+            }
         }
     }
 

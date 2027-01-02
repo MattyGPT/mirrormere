@@ -21,6 +21,7 @@ import app.mirrormere.android.data.model.CreatedTokenResponse
 import app.mirrormere.android.data.model.DateSuggestionsRequest
 import app.mirrormere.android.data.model.DateSuggestionsResponse
 import app.mirrormere.android.data.model.DeleteAssetRequest
+import app.mirrormere.android.data.model.DeviceTokenListResponse
 import app.mirrormere.android.data.model.FileAssetsRequest
 import app.mirrormere.android.data.model.FileAssetsResponse
 import app.mirrormere.android.data.model.FolderAssetsResponse
@@ -56,6 +57,7 @@ import app.mirrormere.android.data.model.UpdateCaptureDateRequest
 import app.mirrormere.android.data.model.UpdateCaptureDateResponse
 import okhttp3.RequestBody
 import retrofit2.http.Body
+import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.Header
 import retrofit2.http.PATCH
@@ -82,11 +84,17 @@ interface MirrormereApi {
         @Body payload: MfaVerifyRequest,
     ): LoginResponse
 
+    @GET("api/auth/tokens")
+    suspend fun listDeviceTokens(): DeviceTokenListResponse
+
     @POST("api/auth/tokens")
     suspend fun createDeviceToken(
         @Header("X-Mirrormere-CSRF") csrf: String,
         @Body payload: CreateTokenRequest,
     ): CreatedTokenResponse
+
+    @DELETE("api/auth/tokens/{id}")
+    suspend fun revokeDeviceToken(@Path("id") tokenId: Int)
 
     // --- Assets & Timeline ---
 
@@ -117,7 +125,7 @@ interface MirrormereApi {
     @POST("api/assets/{id}/delete")
     suspend fun deleteAsset(
         @Path("id") assetId: Long,
-        @Body payload: DeleteAssetRequest = DeleteAssetRequest(permanent = false),
+        @Body payload: DeleteAssetRequest = DeleteAssetRequest(confirm = true, mode = "trash"),
     )
 
     @POST("api/assets/{id}/retag-vlm")

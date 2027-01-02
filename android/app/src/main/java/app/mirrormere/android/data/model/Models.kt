@@ -48,6 +48,20 @@ data class CreatedTokenResponse(
 )
 
 @Serializable
+data class DeviceTokenSummary(
+    val id: Int,
+    val name: String = "",
+    @SerialName("token_prefix") val tokenPrefix: String = "",
+    val scopes: String = "full",
+    val revoked: Boolean = false,
+)
+
+@Serializable
+data class DeviceTokenListResponse(
+    val items: List<DeviceTokenSummary> = emptyList(),
+)
+
+@Serializable
 data class AssetSummary(
     val id: Long,
     @SerialName("library_id") val libraryId: Int = 1,
@@ -170,7 +184,10 @@ data class AssetPatchRequest(
 )
 
 @Serializable
-data class DeleteAssetRequest(val permanent: Boolean = false)
+data class DeleteAssetRequest(
+    val confirm: Boolean = true,
+    val mode: String = "trash",
+)
 
 // --- People ---
 

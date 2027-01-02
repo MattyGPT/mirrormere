@@ -50,6 +50,8 @@ class MirrormereApp : Application(), SingletonImageLoader.Factory {
 
     fun resetApiClients() {
         synchronized(this) {
+            cachedClient?.connectionPool?.evictAll()
+            cachedClient = null
             cachedApi = null
             cachedBaseUrl = null
         }

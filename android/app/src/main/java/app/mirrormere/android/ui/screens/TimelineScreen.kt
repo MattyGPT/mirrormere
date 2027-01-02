@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import app.mirrormere.android.data.api.ApiClientFactory
+import app.mirrormere.android.data.api.MediaFileHelper
 import app.mirrormere.android.data.api.MirrormereApi
 import app.mirrormere.android.data.model.AddCollectionItemsRequest
 import app.mirrormere.android.data.model.AssetPatchRequest
@@ -221,43 +222,91 @@ fun TimelineScreen(
         if (shouldLoadMore) loadPage(nextCursor)
     }
 
-    fun toast(msg: String) {
-        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+    fun toast(msg: String, longDuration: Boolean = false) {
+        Toast.makeText(context, msg, if (longDuration) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
     }
 
     fun shareSelectedNatively() {
         val chosen = items.filter { it.id in selectedIds }.take(10)
         if (chosen.isEmpty()) return
         scope.launch {
-            toast("Preparing ${chosen.size} photos to share…")
+            toast("Preparing ${chosen.size} items to share…")
             try {
-                val uris = withContext(Dispatchers.IO) {
+                val downloaded = withContext(Dispatchers.IO) {
                     val dir = File(context.cacheDir, "shared").apply { mkdirs() }
                     chosen.mapNotNull { asset ->
-                        val url = ApiClientFactory.resolveMediaUrl(baseUrl, asset.gridUrl ?: asset.microUrl)
-                            ?: return@mapNotNull null
-                        val out = File(dir, asset.filename.ifBlank { "photo_${asset.id}.jpg" })
-                        val req = Request.Builder().url(url).build()
-                        okHttpClient.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) return@mapNotNull null
-                            resp.body?.byteStream()?.use { input ->
-                                out.outputStream().use { o -> input.copyTo(o) }
+                        val isVideo = asset.mediaType == "video"
+                        val candidatePaths = if (isVideo) {
+                            listOf("/media/original/${asset.id}")
+                        } else {
+                            listOfNotNull(
+                                "/media/proxy/${asset.id}/loupe_2560",
+                                asset.gridUrl,
+                                asset.microUrl,
+                            ).distinct()
+                        }
+
+                        var sharedEntry: Pair<android.net.Uri, String>? = null
+                        for (path in candidatePaths) {
+                            val url = ApiClientFactory.resolveMediaUrl(baseUrl, path) ?: continue
+                            val req = Request.Builder().url(url).build()
+                            val entry = okHttpClient.newCall(req).execute().use { resp ->
+                                if (!resp.isSuccessful) return@use null
+                                val body = resp.body ?: return@use null
+                                val mime = MediaFileHelper.inferMimeType(
+                                    contentTypeHeader = resp.header("Content-Type"),
+                                    filename = asset.filename,
+                                    isVideo = isVideo,
+                                )
+                                val fallbackExt = MediaFileHelper.extensionForMimeType(
+                                    mime,
+                                    fallbackExt = if (isVideo) "mp4" else "webp",
+                                )
+                                val safeBase = MediaFileHelper.sanitizeFilename(
+                                    rawName = asset.filename,
+                                    fallbackBase = "media_${asset.id}",
+                                    fallbackExt = fallbackExt,
+                                )
+                                val alignedName = MediaFileHelper.alignFilenameExtension(safeBase, mime)
+                                val uniqueName = "${asset.id}_$alignedName"
+                                val out = MediaFileHelper.resolveSafeChildFile(dir, uniqueName)
+                                body.byteStream().use { input ->
+                                    out.outputStream().use { o -> input.copyTo(o) }
+                                }
+                                FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    out,
+                                ) to mime
+                            }
+                            if (entry != null) {
+                                sharedEntry = entry
+                                break
                             }
                         }
-                        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", out)
+                        sharedEntry
                     }
                 }
-                if (uris.isNotEmpty()) {
+                if (downloaded.isNotEmpty()) {
+                    val uris = ArrayList(downloaded.map { it.first })
+                    val allImages = downloaded.all { it.second.startsWith("image/") }
+                    val allVideos = downloaded.all { it.second.startsWith("video/") }
                     val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                        type = "image/*"
-                        putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                        type = when {
+                            allImages -> "image/*"
+                            allVideos -> "video/*"
+                            else -> "*/*"
+                        }
+                        putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    context.startActivity(Intent.createChooser(intent, "Share ${uris.size} photos"))
+                    context.startActivity(Intent.createChooser(intent, "Share ${uris.size} items"))
                     selectedIds = emptySet()
+                } else {
+                    toast("Could not download selected items for sharing", longDuration = true)
                 }
             } catch (e: Exception) {
-                toast("Share failed: ${e.message}")
+                toast("Share failed: ${ApiClientFactory.friendlyError(e)}", longDuration = true)
             }
         }
     }
@@ -634,12 +683,41 @@ fun TimelineScreen(
                         confirmBulkTrash = false
                         val ids = selectedIds.toList()
                         scope.launch {
-                            ids.forEach { id ->
-                                runCatching { api.deleteAsset(id, DeleteAssetRequest(permanent = false)) }
+                            val succeededIds = mutableSetOf<Long>()
+                            var failedCount = 0
+                            var firstError: String? = null
+                            for (id in ids) {
+                                try {
+                                    api.deleteAsset(id, DeleteAssetRequest(confirm = true, mode = "trash"))
+                                    succeededIds.add(id)
+                                } catch (e: Exception) {
+                                    failedCount += 1
+                                    if (firstError == null) {
+                                        firstError = ApiClientFactory.friendlyError(e)
+                                    }
+                                }
                             }
-                            selectedIds = emptySet()
-                            toast("Moved ${ids.size} items to Trash")
-                            loadPage(null)
+                            selectedIds = selectedIds - succeededIds
+                            when {
+                                succeededIds.isEmpty() -> {
+                                    toast(
+                                        "Move to Trash failed: ${firstError ?: "Unknown error"}",
+                                        longDuration = true,
+                                    )
+                                }
+                                failedCount > 0 -> {
+                                    toast(
+                                        "Moved ${succeededIds.size} of ${ids.size} items to Trash ($failedCount failed: ${firstError ?: "error"})",
+                                        longDuration = true,
+                                    )
+                                }
+                                else -> {
+                                    toast("Moved ${succeededIds.size} of ${ids.size} items to Trash")
+                                }
+                            }
+                            if (succeededIds.isNotEmpty()) {
+                                loadPage(null)
+                            }
                         }
                     },
                 ) { Text("Move to Trash", color = MirrormereColors.Danger) }
