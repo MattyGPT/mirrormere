@@ -240,14 +240,31 @@ def _lookup_proxy_row(
     db: Database, asset_id: int, tier: str
 ) -> tuple[bool, tuple[str, str] | None]:
     with db.read_conn() as conn:
-        asset_row = conn.execute("SELECT id FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        asset_row = conn.execute(
+            "SELECT id, is_raw, width, height, edit_proxy_rev FROM assets WHERE id = ?",
+            (asset_id,),
+        ).fetchone()
         if asset_row is None:
             return False, None
         proxy_row = conn.execute(
-            "SELECT rel_path, format FROM asset_proxies WHERE asset_id = ? AND tier = ?",
+            "SELECT rel_path, format, width, height FROM asset_proxies WHERE asset_id = ? AND tier = ?",
             (asset_id, tier),
         ).fetchone()
     if proxy_row is None:
+        return True, None
+    # Self-heal legacy sideways unedited RAW proxies on demand
+    if (
+        bool(asset_row["is_raw"])
+        and int(asset_row["edit_proxy_rev"] or 0) == 0
+        and asset_row["width"]
+        and asset_row["height"]
+        and proxy_row["width"]
+        and proxy_row["height"]
+        and (
+            (int(asset_row["width"]) < int(asset_row["height"]) and int(proxy_row["width"]) > int(proxy_row["height"]))
+            or (int(asset_row["width"]) > int(asset_row["height"]) and int(proxy_row["width"]) < int(proxy_row["height"]))
+        )
+    ):
         return True, None
     return True, (str(proxy_row["rel_path"]), str(proxy_row["format"]))
 

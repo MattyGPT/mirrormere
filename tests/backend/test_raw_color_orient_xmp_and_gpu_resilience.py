@@ -542,3 +542,62 @@ def test_multislot_gpu_worker_heartbeats_all_active_jobs(
         assert seen_job_hbs == [102]
     finally:
         client.close()
+
+
+def test_backlit_center_subject_triggers_smart_lighting_during_import_without_faces() -> None:
+    from mirrormere.worker.handlers.auto_advisor import PhotoLight
+
+    # Synthetic backlit stage portrait (like DSC02401.ARW on SD card import before InsightFace runs):
+    # bright lavender/white outer backdrop (~0.62) with darker foreground center subjects (~0.24)
+    img = np.full((128, 192, 3), 160, dtype=np.uint8)
+    img[22:96, 44:148, :] = 62
+    img[36:72, 68:124, :] = 34
+
+    pl = PhotoLight.from_rgb_u8(img, face_boxes=None)
+    assert pl.face_luma is None
+    assert pl._is_backlit_center_subject() is True
+    adj = pl.smart_adjustments()
+    assert adj["smart_lighting"] >= 20.0, f"Expected Smart Lighting >= 20 on backlit subject, got {adj}"
+    assert adj["shadows"] >= 12.0, f"Expected Shadows >= 12 on backlit subject, got {adj}"
+
+    # Verify raw proxy orientation mismatch detector only flags unedited sideways RAWs
+    assert proxies_h._raw_proxy_orientation_mismatched(
+        is_raw=True, edit_proxy_rev=0, asset_w=6336, asset_h=9504, proxy_w=640, proxy_h=428
+    ) is True
+    assert proxies_h._raw_proxy_orientation_mismatched(
+        is_raw=True, edit_proxy_rev=0, asset_w=6336, asset_h=9504, proxy_w=427, proxy_h=640
+    ) is False
+    assert proxies_h._raw_proxy_orientation_mismatched(
+        is_raw=True, edit_proxy_rev=1, asset_w=6336, asset_h=9504, proxy_w=640, proxy_h=428
+    ) is False
+
+
+def test_auto_enhance_resolves_blown_highlights_and_harsh_face_shadows_together() -> None:
+    from mirrormere.worker.handlers.auto_advisor import suggest_recipe_from_rgb
+
+    # Simulate a group portrait with BOTH blown-out stage spotlights/highlights (top-right = 254)
+    # AND one nicely lit face (left) paired with one deeply shadowed / split-lit face (right)
+    img = np.full((128, 192, 3), 120, dtype=np.uint8)
+    img[0:24, 140:192, :] = 254  # blown-out spotlight/window highlights (~4% of frame)
+    # Face 1 (left): well-lit (~150)
+    img[30:70, 35:75, :] = 150
+    # Face 2 (right): harsh split lighting (left half 125, right half/eyes crushed to 20)
+    img[24:64, 100:120, :] = 125
+    img[24:64, 120:144, :] = 20
+
+    face_boxes = [
+        (35 / 192, 30 / 128, 75 / 192, 70 / 128),
+        (100 / 192, 24 / 128, 144 / 192, 64 / 128),
+    ]
+    recipe, reason, _luts, metrics = suggest_recipe_from_rgb(
+        img,
+        face_boxes=face_boxes,
+        include_film_look=False,
+    )
+    assert metrics["blown_highlights"] >= 0.02
+    assert metrics["face_shadow_p15"] < 0.14
+    assert recipe.highlights <= -18.0, f"Expected highlight recovery <= -18, got {recipe.highlights}"
+    assert recipe.smart_lighting >= 28.0, f"Expected Smart Lighting >= 28, got {recipe.smart_lighting}"
+    assert recipe.shadows >= 20.0, f"Expected Shadows >= 20, got {recipe.shadows}"
+    assert recipe.exposure_ev <= 0.15, f"Exposure must stay highlight-safe, got {recipe.exposure_ev}"
+    assert "face shadows" in reason.lower() and "highlights" in reason.lower()

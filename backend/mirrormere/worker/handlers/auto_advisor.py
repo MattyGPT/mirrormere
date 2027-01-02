@@ -81,6 +81,15 @@ class PhotoLight:
     micro_contrast: float = 0.05
     face_luma: float | None = None
     face_count: int = 0
+    face_min_luma: float | None = None
+    face_shadow_p15: float | None = None
+    face_contrast_span: float = 0.0
+    face_highlight_p95: float | None = None
+    blown_highlights: float = 0.0
+    center_luma: float = 0.45
+    center_p25: float = 0.25
+    border_luma: float = 0.45
+    border_p90: float = 0.75
 
     @classmethod
     def from_rgb_u8(
@@ -103,7 +112,9 @@ class PhotoLight:
         g = arr[..., 1]
         b = arr[..., 2]
         luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        spread = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+        max_rgb = np.maximum(np.maximum(r, g), b)
+        min_rgb = np.minimum(np.minimum(r, g), b)
+        spread = max_rgb - min_rgb
         cast = r - b
         tint_sig = g - 0.5 * (r + b)
 
@@ -114,6 +125,7 @@ class PhotoLight:
         chroma = float(np.mean(spread))
         clipped = float(np.mean((luma < 0.015) | (luma > 0.985)))
         highlights = float(np.mean(luma > 0.90))
+        blown_highlights = float(np.mean((max_rgb >= 0.97) | (luma >= 0.96)))
         p02, p10, p50, p90, p98 = (
             float(v) for v in np.percentile(luma, [2.0, 10.0, 50.0, 90.0, 98.0])
         )
@@ -149,11 +161,34 @@ class PhotoLight:
         blur_luma = cv2.GaussianBlur(luma_f32, (0, 0), sigmaX=1.5)
         micro_contrast = float(np.mean(np.abs(luma_f32 - blur_luma)))
 
-        # Face-aware spot metering from normalized face boxes (x1, y1, x2, y2) in [0, 1]
+        # Center-weighted foreground vs outer backdrop metering (catches backlit subjects during
+        # SD card import BEFORE InsightFace face detection has completed!)
+        sh_l, sw_l = luma.shape
+        cy0, cy1 = int(sh_l * 0.15), max(int(sh_l * 0.75), int(sh_l * 0.15) + 1)
+        cx0, cx1 = int(sw_l * 0.20), max(int(sw_l * 0.80), int(sw_l * 0.20) + 1)
+        center_patch = luma[cy0:cy1, cx0:cx1]
+        border_mask = np.ones((sh_l, sw_l), dtype=bool)
+        border_mask[cy0:cy1, cx0:cx1] = False
+        border_vals = luma[border_mask]
+        center_luma = float(np.median(center_patch)) if center_patch.size > 0 else mean
+        center_p25 = float(np.percentile(center_patch, 25.0)) if center_patch.size > 0 else p10
+        border_luma = float(np.median(border_vals)) if border_vals.size > 0 else mean
+        border_p90 = float(np.percentile(border_vals, 90.0)) if border_vals.size > 0 else p90
+
+        # Face-aware spot metering from normalized face boxes (x1, y1, x2, y2) in [0, 1].
+        # Inspects each individual face (expanded 10% for eye/chin/hairline shadows) so a single
+        # shadowed face in a group photo or harsh split-lighting across eyes is never averaged away.
         face_luma: float | None = None
+        face_min_luma: float | None = None
+        face_shadow_p15: float | None = None
+        face_contrast_span = 0.0
+        face_highlight_p95: float | None = None
         face_count = 0
         if face_boxes:
-            face_vals: list[float] = []
+            face_medians: list[float] = []
+            face_p15s: list[float] = []
+            face_p95s: list[float] = []
+            face_spans: list[float] = []
             sh, sw = luma.shape
             for box in face_boxes:
                 if len(box) < 4:
@@ -161,16 +196,28 @@ class PhotoLight:
                 x1, y1, x2, y2 = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
                 if x2 <= x1 or y2 <= y1:
                     continue
-                ix0 = max(0, min(sw - 1, int(round(x1 * sw))))
-                iy0 = max(0, min(sh - 1, int(round(y1 * sh))))
-                ix1 = max(ix0 + 1, min(sw, int(round(x2 * sw))))
-                iy1 = max(iy0 + 1, min(sh, int(round(y2 * sh))))
+                pad_x = (x2 - x1) * 0.10
+                pad_y = (y2 - y1) * 0.10
+                ix0 = max(0, min(sw - 1, int(round((x1 - pad_x) * sw))))
+                iy0 = max(0, min(sh - 1, int(round((y1 - pad_y) * sh))))
+                ix1 = max(ix0 + 1, min(sw, int(round((x2 + pad_x) * sw))))
+                iy1 = max(iy0 + 1, min(sh, int(round((y2 + pad_y) * sh))))
                 patch = luma[iy0:iy1, ix0:ix1]
+                patch_max = max_rgb[iy0:iy1, ix0:ix1]
                 if patch.size > 0:
-                    face_vals.append(float(np.median(patch)))
+                    fp15, fp50, fp85 = (float(v) for v in np.percentile(patch, [15.0, 50.0, 85.0]))
+                    fp95 = float(np.percentile(patch_max, 95.0))
+                    face_medians.append(fp50)
+                    face_p15s.append(fp15)
+                    face_p95s.append(fp95)
+                    face_spans.append(max(0.0, fp85 - fp15))
                     face_count += 1
-            if face_vals:
-                face_luma = float(np.mean(face_vals))
+            if face_medians:
+                face_luma = float(np.mean(face_medians))
+                face_min_luma = float(min(face_medians))
+                face_shadow_p15 = float(min(face_p15s))
+                face_contrast_span = float(max(face_spans))
+                face_highlight_p95 = float(max(face_p95s))
 
         return cls(
             mean=mean,
@@ -190,17 +237,71 @@ class PhotoLight:
             micro_contrast=micro_contrast,
             face_luma=face_luma,
             face_count=face_count,
+            face_min_luma=face_min_luma,
+            face_shadow_p15=face_shadow_p15,
+            face_contrast_span=face_contrast_span,
+            face_highlight_p95=face_highlight_p95,
+            blown_highlights=blown_highlights,
+            center_luma=center_luma,
+            center_p25=center_p25,
+            border_luma=border_luma,
+            border_p90=border_p90,
+        )
+
+    def _is_backlit_center_subject(self) -> bool:
+        """Detect a dark foreground subject against a brighter backdrop when faces aren't cached yet."""
+        return (
+            self.face_luma is None
+            and (self.border_luma - self.center_luma) >= 0.10
+            and self.center_luma < 0.42
+            and (self.border_p90 - self.center_p25) >= 0.32
+        )
+
+    def _has_harsh_face_shadows(self) -> bool:
+        """Detect deep/uneven shadows on any individual face (group imbalance or split lighting)."""
+        if self.face_count <= 0:
+            return False
+        if self.face_min_luma is not None and self.face_min_luma < 0.34:
+            return True
+        if self.face_shadow_p15 is not None and self.face_shadow_p15 < 0.14:
+            return True
+        return (
+            self.face_shadow_p15 is not None
+            and self.face_contrast_span >= 0.30
+            and self.face_shadow_p15 < 0.22
+        )
+
+    def _has_blown_highlights(self) -> bool:
+        """Detect blown-out highlight clusters (skies, spotlights, specular skin/shirts)."""
+        return (
+            self.blown_highlights >= 0.008
+            or self.highlights > 0.06
+            or self.p98 > 0.955
+            or (self.face_highlight_p95 is not None and self.face_highlight_p95 >= 0.90)
         )
 
     def raw_steps(self) -> tuple[float, float, float, float]:
         """Return coupled (exposure_step, contrast_step, balance_step, sat_step) in LVLY step units."""
-        # When faces are present and dark (backlit portrait), blend target metering toward face luma
-        effective_mean = (
-            self.mean * 0.60 + self.face_luma * 0.40
-            if self.face_luma is not None
-            else self.mean
-        )
-        cap = 2.0 if self.highlights > 0.08 else 8.0
+        # When faces (or backlit center subjects during import) are dark, blend metering toward subject
+        if self.face_luma is not None:
+            ref_face = (
+                min(self.face_luma, self.face_min_luma)
+                if self.face_min_luma is not None
+                else self.face_luma
+            )
+            effective_mean = self.mean * 0.60 + ref_face * 0.40
+        elif self._is_backlit_center_subject():
+            effective_mean = self.mean * 0.70 + self.center_luma * 0.30
+        else:
+            effective_mean = self.mean
+        if self.blown_highlights >= 0.02 or (
+            self.face_highlight_p95 is not None and self.face_highlight_p95 >= 0.93
+        ):
+            cap = 1.0
+        elif self.highlights > 0.08 or self.blown_highlights >= 0.008:
+            cap = 2.0
+        else:
+            cap = 8.0
         exp_step = round(max(-5.0, min(cap, (0.46 - effective_mean) * 19.0)))
         # Protect shadow/highlight headroom before boosting contrast alongside exposure changes.
         depth_cap = max(0.0, 5.0 - abs(exp_step))
@@ -227,52 +328,80 @@ class PhotoLight:
             and self.face_luma < 0.36
             and (self.p90 - self.face_luma) > 0.34
         )
-        is_high_dr = dr_span > 0.80 or (self.highlights > 0.05 and self.p10 < 0.16)
+        has_harsh_face_shadows = self._has_harsh_face_shadows()
+        has_blown_highlights = self._has_blown_highlights()
+        is_backlit_center = self._is_backlit_center_subject()
+        is_high_dr = dr_span > 0.72 or (self.highlights > 0.05 and self.p10 < 0.16)
 
-        # 1. Exposure EV (gentle, highlight-safe)
+        # 1. Exposure EV (gentle, highlight-safe so lifting shadows never blows out highlights)
         exposure_ev = round(exp_step * 0.10, 2)
+        if has_blown_highlights and exposure_ev > 0.15:
+            exposure_ev = 0.1
 
-        # 2. Highlights recovery (recover hot skies/windows instead of darkening subjects)
+        # 2. Highlights recovery (recover blown skies, spotlights, hot foreheads, windows)
         highlights_adj = 0.0
-        if self.highlights > 0.14 or self.p98 > 0.965:
-            highlights_adj = -round(min(48.0, 14.0 + self.highlights * 130.0), 1)
+        if has_blown_highlights:
+            blown_pull = 16.0 + self.blown_highlights * 260.0 + self.highlights * 120.0
+            if self.face_highlight_p95 is not None and self.face_highlight_p95 >= 0.90:
+                blown_pull = max(blown_pull, 20.0 + (self.face_highlight_p95 - 0.88) * 260.0)
+            highlights_adj = -round(min(55.0, blown_pull), 1)
         elif self.highlights > 0.04 or self.p90 > 0.85:
             highlights_adj = -round(min(30.0, 8.0 + self.highlights * 105.0), 1)
         elif self.p98 < 0.72 and exposure_ev < 0.3:
             highlights_adj = round(min(14.0, (0.76 - self.p98) * 45.0), 1)
 
-        # 3. Shadows & DxO Smart Lighting (stronger on backlit portraits & high-DR scenes)
+        # 3. Shadows & DxO Smart Lighting (targets dark/split-lit faces, backlit subjects & high-DR scenes)
         shadows_adj = 0.0
         smart_lighting = 0.0
-        if is_backlit_face and self.face_luma is not None:
-            deficit = max(0.0, 0.44 - self.face_luma)
-            smart_lighting = round(min(55.0, 24.0 + deficit * 115.0), 1)
-            shadows_adj = round(min(42.0, 14.0 + deficit * 90.0), 1)
+        if is_backlit_face or has_harsh_face_shadows:
+            worst_face = (
+                self.face_min_luma
+                if self.face_min_luma is not None
+                else (self.face_luma if self.face_luma is not None else 0.35)
+            )
+            face_deficit = max(0.0, 0.44 - worst_face)
+            shadow_depth = max(0.0, 0.22 - (self.face_shadow_p15 if self.face_shadow_p15 is not None else 0.22))
+            split_bonus = max(0.0, self.face_contrast_span - 0.26) * 55.0
+            smart_lighting = round(min(62.0, 26.0 + face_deficit * 110.0 + shadow_depth * 95.0 + split_bonus), 1)
+            shadows_adj = round(min(48.0, 16.0 + face_deficit * 85.0 + shadow_depth * 110.0 + split_bonus * 0.6), 1)
+        elif is_backlit_center:
+            deficit = max(0.0, 0.45 - self.center_luma)
+            gap = max(0.0, self.border_luma - self.center_luma)
+            smart_lighting = round(min(48.0, 20.0 + deficit * 95.0 + gap * 70.0), 1)
+            shadows_adj = round(min(34.0, 12.0 + deficit * 80.0 + gap * 45.0), 1)
         elif is_high_dr:
-            smart_lighting = round(min(46.0, 18.0 + (dr_span - 0.75) * 85.0 + self.highlights * 40.0), 1)
-            if self.p10 < 0.15:
+            smart_lighting = round(min(46.0, 16.0 + max(0.0, dr_span - 0.70) * 85.0 + self.highlights * 40.0), 1)
+            if self.p10 < 0.16:
                 shadows_adj = round(min(34.0, (0.17 - self.p10) * 195.0), 1)
-        elif self.p10 < 0.12 and self.mean < 0.42:
-            smart_lighting = round(min(32.0, 12.0 + (0.14 - self.p10) * 130.0), 1)
-            shadows_adj = round(min(26.0, (0.14 - self.p10) * 160.0), 1)
+        elif self.p10 < 0.14 and self.mean < 0.44:
+            smart_lighting = round(min(32.0, 12.0 + (0.15 - self.p10) * 130.0), 1)
+            shadows_adj = round(min(26.0, (0.15 - self.p10) * 160.0), 1)
 
-        # 4. Whites & Blacks endpoints (anchor crisp tonal range without clipping)
+        # 4. Whites & Blacks endpoints (protect blown highlights; lift crushed eye/face blacks gently)
         whites_adj = 0.0
-        if self.p98 < 0.86 and self.highlights < 0.02 and exposure_ev < 0.5:
-            whites_adj = round(min(24.0, (0.88 - self.p98) * 85.0), 1)
+        if self.blown_highlights >= 0.015 or (
+            self.face_highlight_p95 is not None and self.face_highlight_p95 >= 0.93
+        ):
+            whites_adj = -round(min(18.0, 6.0 + self.blown_highlights * 180.0), 1)
         elif self.highlights > 0.16:
             whites_adj = -round(min(18.0, (self.highlights - 0.12) * 75.0), 1)
+        elif self.p98 < 0.86 and not has_blown_highlights and exposure_ev < 0.5:
+            whites_adj = round(min(24.0, (0.88 - self.p98) * 85.0), 1)
 
         blacks_adj = 0.0
-        if self.p02 > 0.10 and self.p10 > 0.18:
+        if has_harsh_face_shadows and self.face_shadow_p15 is not None and self.face_shadow_p15 < 0.11:
+            blacks_adj = round(min(12.0, 4.0 + (0.11 - self.face_shadow_p15) * 90.0), 1)
+        elif self.p02 > 0.10 and self.p10 > 0.18:
             # Lifted/milky blacks -> gently anchor true black
             blacks_adj = -round(min(22.0, (self.p02 - 0.06) * 135.0), 1)
         elif self.p02 < 0.015 and self.p10 < 0.07:
             blacks_adj = round(min(14.0, (0.08 - self.p10) * 160.0), 1)
 
-        # 5. Contrast (subtle when Smart Lighting already balances tonal separation)
+        # 5. Contrast (soften harsh split-lit portraits; restrain when Smart Lighting already balances DR)
         contrast_adj = round(depth_step * 3.5, 1)
-        if smart_lighting >= 25.0 and contrast_adj > 8.0:
+        if has_harsh_face_shadows and self.face_contrast_span >= 0.36:
+            contrast_adj = min(contrast_adj, -4.0)
+        elif smart_lighting >= 25.0 and contrast_adj > 8.0:
             contrast_adj = round(contrast_adj * 0.7, 1)
 
         # 6. Full 2-Axis White Balance (Temp + Tint for indoor LED / fluorescent casts)
@@ -343,11 +472,17 @@ class PhotoLight:
     def reason_for_lut(self, lut_id: str | None, smart_adj: dict[str, float] | None = None) -> str:
         """Return a concise human-readable reason explaining the primary improvement."""
         exp_step, depth_step, bal_step, _ = self.raw_steps()
-        if exp_step >= 2.0:
-            return "More light"
-        if exp_step <= -2.0:
-            return "Less light"
         if smart_adj is not None:
+            fixed_face_shadows = self._has_harsh_face_shadows() and smart_adj.get("smart_lighting", 0.0) >= 24.0
+            fixed_blown_hi = self._has_blown_highlights() and smart_adj.get("highlights", 0.0) <= -16.0
+            if fixed_face_shadows and fixed_blown_hi:
+                return "Smart Lighting (face shadows + highlights)"
+            if fixed_face_shadows:
+                return "Smart Lighting (lifted face shadows)"
+            if fixed_blown_hi:
+                return "Recovered blown highlights"
+            if self._is_backlit_center_subject() and smart_adj.get("smart_lighting", 0.0) >= 20.0:
+                return "Smart Lighting (backlit subject)"
             if self.face_count > 0 and smart_adj.get("smart_lighting", 0.0) >= 24.0:
                 return "Smart Lighting (face-balanced)"
             if smart_adj.get("clearview_plus", 0.0) >= 18.0:
@@ -358,6 +493,10 @@ class PhotoLight:
                 return "Highlight recovery"
             if abs(smart_adj.get("tint", 0.0)) >= 6.0 or abs(bal_step) >= 2.0:
                 return "Cleaner white balance"
+        if exp_step >= 2.0:
+            return "More light"
+        if exp_step <= -2.0:
+            return "Less light"
         if depth_step >= 2.0:
             return "More contrast"
         if depth_step <= -2.0:
@@ -378,6 +517,7 @@ class PhotoLight:
             "chroma": round(self.chroma, 4),
             "clipped": round(self.clipped, 4),
             "highlights": round(self.highlights, 4),
+            "blown_highlights": round(self.blown_highlights, 4),
             "neutral_cast": round(self.neutral_cast, 4),
             "neutral_tint": round(self.neutral_tint, 4),
             "haze_score": round(self.haze_score, 4),
@@ -388,31 +528,54 @@ class PhotoLight:
         if self.face_luma is not None:
             out["face_luma"] = round(self.face_luma, 4)
             out["face_count"] = float(self.face_count)
+        if self.face_min_luma is not None:
+            out["face_min_luma"] = round(self.face_min_luma, 4)
+        if self.face_shadow_p15 is not None:
+            out["face_shadow_p15"] = round(self.face_shadow_p15, 4)
+        if self.face_highlight_p95 is not None:
+            out["face_highlight_p95"] = round(self.face_highlight_p95, 4)
         return out
 
 
 def _load_preview_rgb_384(image_path: Path, *, is_raw: bool = False) -> np.ndarray:
-    """Load a <=384px RGB preview quickly (uses rawpy embedded JPEG thumb for RAW files in <15ms!)."""
+    """Load a <=384px upright RGB preview quickly (uses rawpy embedded JPEG thumb in <15ms!)."""
+    from PIL import ImageOps
+
     if is_raw:
         with contextlib.suppress(Exception):
             import rawpy  # type: ignore[import-not-found]
 
             with rawpy.imread(str(image_path)) as raw:
+                flip = int(getattr(getattr(raw, "sizes", None), "flip", 0) or 0)
                 thumb = raw.extract_thumb()
                 if thumb.format == rawpy.ThumbFormat.JPEG:
                     with Image.open(io.BytesIO(thumb.data)) as im:
-                        rgb = im.convert("RGB")
+                        exif_orient = int(im.getexif().get(274, 1) or 1)
+                        rgb = ImageOps.exif_transpose(im).convert("RGB")
+                        if exif_orient <= 1 and flip in (3, 5, 6):
+                            if flip == 3:
+                                rgb = rgb.transpose(Image.Transpose.ROTATE_180)
+                            elif flip == 5:
+                                rgb = rgb.transpose(Image.Transpose.ROTATE_90)
+                            elif flip == 6:
+                                rgb = rgb.transpose(Image.Transpose.ROTATE_270)
                         if max(rgb.width, rgb.height) > _CANDIDATE_EDGE:
                             rgb.thumbnail((_CANDIDATE_EDGE, _CANDIDATE_EDGE), Image.Resampling.BILINEAR)
                         return np.ascontiguousarray(np.asarray(rgb, dtype=np.uint8))
                 if thumb.format == rawpy.ThumbFormat.BITMAP:
                     im = Image.fromarray(np.asarray(thumb.data, dtype=np.uint8)).convert("RGB")
+                    if flip == 3:
+                        im = im.transpose(Image.Transpose.ROTATE_180)
+                    elif flip == 5:
+                        im = im.transpose(Image.Transpose.ROTATE_90)
+                    elif flip == 6:
+                        im = im.transpose(Image.Transpose.ROTATE_270)
                     if max(im.width, im.height) > _CANDIDATE_EDGE:
                         im.thumbnail((_CANDIDATE_EDGE, _CANDIDATE_EDGE), Image.Resampling.BILINEAR)
                     return np.ascontiguousarray(np.asarray(im, dtype=np.uint8))
 
     with Image.open(image_path) as im:
-        rgb = im.convert("RGB")
+        rgb = ImageOps.exif_transpose(im).convert("RGB")
         if max(rgb.width, rgb.height) > _CANDIDATE_EDGE:
             rgb.thumbnail((_CANDIDATE_EDGE, _CANDIDATE_EDGE), Image.Resampling.BILINEAR)
         return np.ascontiguousarray(np.asarray(rgb, dtype=np.uint8))
@@ -501,9 +664,18 @@ def suggest_recipe_from_rgb(
         if exp_step <= -2.0 and adjusted.mean >= light.mean:
             continue
 
-        # If newly clipped highlights appeared, back off whites/exposure gently and re-accept cleanly
-        if adjusted.clipped > light.clipped + 0.025 and cand_recipe.whites > 0.0:
-            cand_recipe = cand_recipe.model_copy(update={"whites": 0.0})
+        # If newly clipped/blown highlights appeared, pull whites back and add highlight recovery
+        if (
+            adjusted.clipped > light.clipped + 0.025
+            or adjusted.blown_highlights > light.blown_highlights + 0.015
+        ):
+            updates: dict[str, Any] = {}
+            if cand_recipe.whites > 0.0:
+                updates["whites"] = 0.0
+            if adjusted.blown_highlights > light.blown_highlights + 0.015:
+                updates["highlights"] = max(-60.0, cand_recipe.highlights - 15.0)
+            if updates:
+                cand_recipe = cand_recipe.model_copy(update=updates)
 
         delta_aest = 0.0
         if baseline_aesthetic is not None and aesthetic_scorer is not None:

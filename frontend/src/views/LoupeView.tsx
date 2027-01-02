@@ -1974,6 +1974,9 @@ export function LoupeView({
       history.pushSnapshot(nextRecipe, 'Reverted to Original');
       setEditsData((prev) => (prev ? { ...prev, active_stack: res.active_stack } : prev));
       setAutoSaveState('saved');
+      setAutoDevelopReason(null);
+      setTasteExplanation(null);
+      setTasteConfidence(null);
       setEditNotice('Reverted to original');
     } catch (err) {
       autoCommitBlockedByErrorRef.current = true;

@@ -896,7 +896,7 @@ def _load_asset_info(db: Database, asset_id: int) -> dict[str, Any]:
             SELECT
                 a.id, a.library_id, a.rel_path, a.media_type, a.is_raw, a.mtime_ns,
                 a.duration_ms, a.dhash_64, a.phash_64, a.sharpness_score, a.width, a.height,
-                a.luma_hist_16,
+                a.luma_hist_16, a.edit_proxy_rev,
                 l.root_path
             FROM assets a
             JOIN libraries l ON l.id = a.library_id
@@ -933,6 +933,25 @@ def _best_effort_touch_proxy(db: Database, asset_id: int, tier: str) -> None:
         raise
 
 
+def _raw_proxy_orientation_mismatched(
+    *,
+    is_raw: bool,
+    edit_proxy_rev: int,
+    asset_w: int | None,
+    asset_h: int | None,
+    proxy_w: int | None,
+    proxy_h: int | None,
+) -> bool:
+    """Return True when an unedited RAW proxy was generated sideways relative to outer EXIF orientation."""
+    if not is_raw or int(edit_proxy_rev or 0) > 0:
+        return False
+    if not asset_w or not asset_h or not proxy_w or not proxy_h:
+        return False
+    if asset_w == asset_h or proxy_w == proxy_h:
+        return False
+    return (asset_w < asset_h and proxy_w > proxy_h) or (asset_w > asset_h and proxy_w < proxy_h)
+
+
 def ensure_proxy(
     db: Database,
     config: BootstrapConfig,
@@ -952,24 +971,38 @@ def ensure_proxy(
 
     asset = _load_asset_info(db, asset_id)
     source_mtime_ns = int(asset["mtime_ns"])
+    is_raw = bool(asset["is_raw"])
+    edit_proxy_rev = int(asset.get("edit_proxy_rev") or 0)
 
     # Fast-path check for existing valid cached proxy
     with db.read_conn() as rconn:
         existing = rconn.execute(
             """
-            SELECT rel_path, source_mtime_ns
+            SELECT rel_path, source_mtime_ns, width, height
             FROM asset_proxies
             WHERE asset_id = ? AND tier = ?
             """,
             (asset_id, tier),
         ).fetchone()
 
+    repaired_orientation = False
     if existing is not None and int(existing["source_mtime_ns"]) == source_mtime_ns:
-        cached_path = config.proxies_dir / str(existing["rel_path"])
-        if cached_path.is_file() and cached_path.stat().st_size > 0:
-            if touch_lru:
-                _best_effort_touch_proxy(db, asset_id, tier)
-            return cached_path
+        orient_bad = _raw_proxy_orientation_mismatched(
+            is_raw=is_raw,
+            edit_proxy_rev=edit_proxy_rev,
+            asset_w=asset.get("width"),
+            asset_h=asset.get("height"),
+            proxy_w=existing["width"],
+            proxy_h=existing["height"],
+        )
+        if orient_bad:
+            repaired_orientation = True
+        else:
+            cached_path = config.proxies_dir / str(existing["rel_path"])
+            if cached_path.is_file() and cached_path.stat().st_size > 0:
+                if touch_lru:
+                    _best_effort_touch_proxy(db, asset_id, tier)
+                return cached_path
 
     # On-disk fast-path for extended tiers (e.g. grid_1280 on schemas whose asset_proxies CHECK
     # only lists the original 4 tiers)
@@ -987,16 +1020,27 @@ def ensure_proxy(
         with db.read_conn() as rconn:
             existing = rconn.execute(
                 """
-                SELECT rel_path, source_mtime_ns
+                SELECT rel_path, source_mtime_ns, width, height
                 FROM asset_proxies
                 WHERE asset_id = ? AND tier = ?
                 """,
                 (asset_id, tier),
             ).fetchone()
         if existing is not None and int(existing["source_mtime_ns"]) == source_mtime_ns:
-            cached_path = config.proxies_dir / str(existing["rel_path"])
-            if cached_path.is_file() and cached_path.stat().st_size > 0:
-                return cached_path
+            orient_bad = _raw_proxy_orientation_mismatched(
+                is_raw=is_raw,
+                edit_proxy_rev=edit_proxy_rev,
+                asset_w=asset.get("width"),
+                asset_h=asset.get("height"),
+                proxy_w=existing["width"],
+                proxy_h=existing["height"],
+            )
+            if orient_bad:
+                repaired_orientation = True
+            else:
+                cached_path = config.proxies_dir / str(existing["rel_path"])
+                if cached_path.is_file() and cached_path.stat().st_size > 0:
+                    return cached_path
 
         src_path = Path(str(asset["root_path"])).expanduser().resolve() / str(asset["rel_path"])
         if not src_path.is_file():
@@ -1103,6 +1147,17 @@ def ensure_proxy(
                     # `asset_proxies.tier` retains the original 4-tier CHECK constraint.
                     if tier != "grid_1280":
                         raise
+                if repaired_orientation:
+                    # Bust browser 24h proxy cache so grid thumbnails immediately show upright proxy
+                    wconn.execute(
+                        """
+                        UPDATE assets
+                        SET edit_proxy_rev = COALESCE(edit_proxy_rev, 0) + 1,
+                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        WHERE id = ?
+                        """,
+                        (asset_id,),
+                    )
                 if (
                     (computed_hashes and dhash_64 is not None and phash_64 is not None)
                     or (computed_sharpness and sharpness_score is not None)
