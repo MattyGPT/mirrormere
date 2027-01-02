@@ -30,8 +30,9 @@ services:
       - MIRRORMERE_RP_ID=${MIRRORMERE_RP_ID:-mirrormere.app}
       - MIRRORMERE_PUBLIC_ORIGIN=${MIRRORMERE_PUBLIC_ORIGIN:-https://mirrormere.app}
       - MIRRORMERE_TOTP_KEY=${MIRRORMERE_TOTP_KEY:-}
+      - MIRRORMERE_SHARE_COOKIE_SECRET=${MIRRORMERE_SHARE_COOKIE_SECRET:-}
     volumes:
-      - /opt/mirrormere-edge/data:/data
+      - /opt/mirrormere-edge/data:/data:ro
       - /opt/mirrormere-edge/cache:/cache:ro
       - /opt/mirrormere-edge/shares:/shares:ro
     networks:

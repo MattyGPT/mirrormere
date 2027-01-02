@@ -555,7 +555,7 @@ def test_live_share_links_album_password_isolation_revocation_and_expiry(tmp_pat
             # Still never leaks unshared assets even when unlocked!
             assert client.get(f"/s/{pw_token}/media/{unshared_id}").status_code == 404
 
-            # Verify HTML form unlock and ?p= query unlock on a fresh client without cookies
+            # Verify HTML form unlock works, while insecure ?p= query param is strictly ignored
             with TestClient(app) as fresh_client:
                 form_unlock = fresh_client.post(
                     f"/s/{pw_token}/unlock",
@@ -569,8 +569,10 @@ def test_live_share_links_album_password_isolation_revocation_and_expiry(tmp_pat
             with TestClient(app) as query_client:
                 q_page = query_client.get(f"/s/{pw_token}?p=correct-horse-battery")
                 assert q_page.status_code == 200
-                assert f"/s/{pw_token}/media/{shared_id}" in q_page.text
-                assert cookie_name in q_page.cookies
+                assert "password-protected" in q_page.text
+                assert f"/s/{pw_token}/media/{shared_id}" not in q_page.text
+                assert cookie_name not in q_page.cookies
+                assert query_client.get(f"/s/{pw_token}/media/{shared_id}?p=correct-horse-battery").status_code == 401
 
             # 6. Expiry check
             exp_resp = client.post(
@@ -798,6 +800,7 @@ def test_create_app_wiring_remote_auth_public_share_and_resilio_guard(tmp_path: 
         config=cfg,
         db=db,
         csrf_token=csrf_token,
+        allow_test_hosts=True,
         bearer_token=remote_token,
         enable_theme_watcher=False,
         allow_hyprctl=False,
@@ -1116,9 +1119,12 @@ def test_oci_edge_editorial_gallery_slug_og_zip_favorites_video_and_readonly_sta
 
             rev = client.delete(f"/api/share/links/{link['id']}")
             assert rev.status_code == 200
-            assert oci_client.get("/s/demich-visit-nov-14").status_code == 410
-            assert oci_client.get(f"/s/demich-visit-nov-14/media/{a_portrait}?tier=640").status_code == 410
-            assert oci_client.get("/s/demich-visit-nov-14/download.zip").status_code == 410
+            # Revoking removes the vanity slug from _slugs.json and marks the token bundle 410 Gone
+            assert oci_client.get(f"/s/{link['token']}").status_code == 410
+            assert oci_client.get(f"/s/{link['token']}/media/{a_portrait}?tier=640").status_code == 410
+            assert oci_client.get(f"/s/{link['token']}/download.zip").status_code == 410
+            assert oci_client.get("/s/demich-visit-nov-14").status_code == 404
+            assert client.get("/s/demich-visit-nov-14").status_code == 410
     finally:
         db.close()
         standby_db.close()
@@ -1203,13 +1209,21 @@ def test_public_homepage_screenshots_and_remote_root_behavior(tmp_path: Path) ->
             assert "MIRRORMERE_SPA_ROOT" in remote_app.text
 
             # 5. Once authenticated on mirrormere.app, / serves the SPA directly!
-            st = client.get("/api/auth/status", headers={"Host": "mirrormere.app"}).json()
+            #    (Bootstrap initial owner account on loopback, then sign in on mirrormere.app.)
+            st = client.get("/api/auth/status", headers={"Host": "127.0.0.1:8742"}).json()
             setup = client.post(
                 "/api/auth/setup",
-                headers={"Host": "mirrormere.app", "X-Mirrormere-CSRF": st["csrf_token"]},
+                headers={"Host": "127.0.0.1:8742", "X-Mirrormere-CSRF": st["csrf_token"]},
                 json={"username": "matt", "display_name": "Matt", "password": "super-secret-password-123"},
             )
             assert setup.status_code == 200
+
+            login = client.post(
+                "/api/auth/login",
+                headers={"Host": "mirrormere.app", "X-Mirrormere-CSRF": st["csrf_token"]},
+                json={"username": "matt", "password": "super-secret-password-123"},
+            )
+            assert login.status_code == 200
 
             remote_root_authed = client.get("/", headers={"Host": "mirrormere.app"})
             assert remote_root_authed.status_code == 200

@@ -17,7 +17,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Install lightweight API + Auth + SQLite-vec dependencies only (no GPU/OCR/Whisper bloat)
+# Install lightweight API + Auth + SQLite-vec dependencies only (no GPU/OCR/Whisper/GenAI bloat).
+# Note: cryptography is declared explicitly for TOTP Fernet encryption and AES-GCM helpers.
+# watchdog, opencv-python-headless, and reportlab are currently still imported transitively at
+# module import time via mirrormere.api.theme and mirrormere.worker.handlers.__init__ until
+# worker handlers are decoupled from API startup.
 RUN pip install --no-cache-dir \
       "fastapi>=0.115.0" \
       "uvicorn[standard]>=0.32.0" \
@@ -28,11 +32,11 @@ RUN pip install --no-cache-dir \
       "platformdirs>=4.3.0" \
       "tomli-w>=1.1.0" \
       "keyring>=25.5.0" \
+      "cryptography>=43.0.0" \
       "watchdog>=5.0.0" \
       "pillow>=11.0.0" \
       "pyvips>=2.2.3" \
       "opencv-python-headless>=4.10.0" \
-      "google-genai>=1.0.0" \
       "imagehash>=4.3.1" \
       "reportlab>=4.2.0" \
       "numpy>=1.26.0" \

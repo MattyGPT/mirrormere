@@ -17,13 +17,21 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
+import tempfile
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-import cv2
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 import numpy as np
 from PIL import Image, ImageOps
 
@@ -32,29 +40,101 @@ from mirrormere.db.connection import Database
 from mirrormere.db.queries import settings as settings_q
 from mirrormere.db.queries import sharing as sharing_q
 from mirrormere.db.queries.edits_cloud import get_active_edit_stack
-from mirrormere.worker.handlers.edit_renderer import (
-    _load_fullres_rgb_readonly,
-    apply_parametric_recipe_fullres,
-    sanitize_filename_stem,
-)
-from mirrormere.worker.handlers.share_renderer import (
-    SHARE_SIZE_PRESETS,
-    ShareSizePreset,
-    _decode_rgb_readonly,
-    _encode_stripped_rgb,
-    _encode_with_preserved_exif,
-    _extract_safe_exif_bytes_readonly,
-    _resize_long_edge,
-    _write_bytes_atomic,
-)
 
 logger = logging.getLogger(__name__)
 
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
+_SAFE_OCI_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+(@[A-Za-z0-9._:-]+)?$")
+_SAFE_POSIX_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
+_UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
 _SLUGS_INDEX_FILENAME = "_slugs.json"
+_SLUGS_LOCK_FILENAME = ".slugs.lock"
+_AUTH_METADATA_FILENAME = ".auth.json"
+_PENDING_REVOCATIONS_FILENAME = ".pending_revocations.json"
+_PENDING_REVOCATIONS_LOCK_FILENAME = ".pending_revocations.lock"
 
 OG_WIDTH = 1200
 OG_HEIGHT = 630
+
+
+def _sanitize_stem(stem: str) -> str:
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", (stem or "").strip()).strip(" ._")
+    return cleaned[:140] or "photo"
+
+
+def _write_bytes_atomic_local(target: Path, data: bytes, *, mode: int | None = None) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".tmp.{target.name}.{os.getpid()}.{threading.get_ident()}.",
+        dir=str(target.parent),
+    )
+    try:
+        if mode is not None:
+            os.chmod(tmp_name, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp_name, mode)
+        os.replace(tmp_name, target)
+        if mode is not None:
+            os.chmod(target, mode)
+    except Exception:
+        if os.path.exists(tmp_name):
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+        raise
+
+
+def _write_secret_bytes_atomic(target: Path, data: bytes) -> None:
+    _write_bytes_atomic_local(target, data, mode=stat.S_IRUSR | stat.S_IWUSR)
+
+
+def validate_oci_host(raw_host: str) -> str:
+    """Strictly validate an SSH/rsync destination host against option injection and shell metachars."""
+    if not isinstance(raw_host, str) or not raw_host:
+        raise ValueError("OCI host must not be empty")
+    if raw_host != raw_host.strip() or any(ch.isspace() for ch in raw_host):
+        raise ValueError("OCI host must not contain whitespace")
+    if raw_host.startswith("-"):
+        raise ValueError("OCI host must not start with '-'")
+    if not _SAFE_OCI_HOST_RE.fullmatch(raw_host):
+        raise ValueError(f"OCI host contains unsafe characters: {raw_host!r}")
+    if "@" in raw_host:
+        user_part, host_part = raw_host.split("@", 1)
+        if not user_part or not host_part or user_part.startswith("-") or host_part.startswith("-"):
+            raise ValueError(f"Invalid OCI user@host specification: {raw_host!r}")
+    return raw_host
+
+
+def validate_oci_shares_dir(raw_dir: str) -> str:
+    """Strictly validate a remote OCI shares directory as an absolute safe POSIX path."""
+    if not isinstance(raw_dir, str) or not raw_dir:
+        raise ValueError("OCI shares directory must not be empty")
+    if "\x00" in raw_dir or any(ch.isspace() for ch in raw_dir):
+        raise ValueError("OCI shares directory must not contain whitespace or NUL bytes")
+    if not raw_dir.startswith("/") or not _SAFE_POSIX_PATH_RE.fullmatch(raw_dir):
+        raise ValueError(f"OCI shares directory must be an absolute safe POSIX path: {raw_dir!r}")
+    posix = PurePosixPath(raw_dir)
+    if ".." in posix.parts or len(posix.parts) < 2:
+        raise ValueError(f"OCI shares directory must not be root or contain '..': {raw_dir!r}")
+    return raw_dir.rstrip("/")
+
+
+def validate_oci_ssh_key(raw_key: str) -> str:
+    """Validate an SSH identity file path against option injection and control characters."""
+    if not isinstance(raw_key, str) or not raw_key.strip():
+        raise ValueError("OCI SSH key path must not be empty")
+    if "\x00" in raw_key or "\n" in raw_key or "\r" in raw_key:
+        raise ValueError("OCI SSH key path contains invalid control characters")
+    cleaned = raw_key.strip()
+    if cleaned.startswith("-"):
+        raise ValueError("OCI SSH key path must not start with '-'")
+    expanded = str(Path(cleaned).expanduser())
+    if expanded.startswith("-"):
+        raise ValueError("Expanded OCI SSH key path must not start with '-'")
+    return expanded
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,48 +146,80 @@ class OciEdgeConfig:
 
     @property
     def is_push_configured(self) -> bool:
-        return bool(self.oci_host and self.oci_shares_dir)
+        if not self.oci_host or not self.oci_shares_dir:
+            return False
+        try:
+            validate_oci_host(self.oci_host)
+            validate_oci_shares_dir(self.oci_shares_dir)
+            if self.oci_ssh_key:
+                validate_oci_ssh_key(self.oci_ssh_key)
+        except ValueError:
+            return False
+        return True
 
 
 def get_oci_edge_config(db: Database | None = None) -> OciEdgeConfig:
-    """Resolve OCI edge publishing & public origin config from env vars with DB settings fallback."""
+    """Resolve OCI edge publishing config strictly from MIRRORMERE_OCI_* env vars.
+
+    Never reads SSH host, remote directory, or SSH key paths from mutable SQLite app_settings.
+    """
     env_origin = os.environ.get("MIRRORMERE_PUBLIC_ORIGIN", "").strip().rstrip("/") or None
-    env_host = os.environ.get("MIRRORMERE_OCI_HOST", "").strip() or None
-    env_dir = os.environ.get("MIRRORMERE_OCI_SHARES_DIR", "").strip() or None
-    env_key = os.environ.get("MIRRORMERE_OCI_SSH_KEY", "").strip() or None
+    raw_host = os.environ.get("MIRRORMERE_OCI_HOST", "").strip()
+    raw_dir = os.environ.get("MIRRORMERE_OCI_SHARES_DIR", "").strip()
+    raw_key = os.environ.get("MIRRORMERE_OCI_SSH_KEY", "").strip()
 
     db_origin: str | None = None
-    db_host: str | None = None
-    db_dir: str | None = None
-    db_key: str | None = None
     if db is not None:
         with contextlib.suppress(Exception), db.read_conn() as rconn:
             raw_o = settings_q.get_setting(rconn, "share_public_origin")
             if isinstance(raw_o, str) and raw_o.strip():
                 db_origin = raw_o.strip().rstrip("/")
-            raw_h = settings_q.get_setting(rconn, "oci_share_host")
-            if isinstance(raw_h, str) and raw_h.strip():
-                db_host = raw_h.strip()
-            raw_d = settings_q.get_setting(rconn, "oci_share_dir")
-            if isinstance(raw_d, str) and raw_d.strip():
-                db_dir = raw_d.strip()
-            raw_k = settings_q.get_setting(rconn, "oci_share_ssh_key")
-            if isinstance(raw_k, str) and raw_k.strip():
-                db_key = raw_k.strip()
+
+    oci_host: str | None = None
+    if raw_host:
+        try:
+            oci_host = validate_oci_host(raw_host)
+        except ValueError as exc:
+            logger.warning("Ignoring invalid MIRRORMERE_OCI_HOST: %s", exc)
+            oci_host = None
+
+    oci_shares_dir = "/opt/mirrormere-edge/shares"
+    if raw_dir:
+        try:
+            oci_shares_dir = validate_oci_shares_dir(raw_dir)
+        except ValueError as exc:
+            logger.warning("Ignoring invalid MIRRORMERE_OCI_SHARES_DIR: %s", exc)
+            oci_shares_dir = ""
+            oci_host = None
+
+    oci_ssh_key: str | None = None
+    if raw_key:
+        try:
+            oci_ssh_key = validate_oci_ssh_key(raw_key)
+        except ValueError as exc:
+            logger.warning("Ignoring invalid MIRRORMERE_OCI_SSH_KEY: %s", exc)
+            oci_ssh_key = None
+            oci_host = None
 
     return OciEdgeConfig(
         public_origin=env_origin or db_origin,
-        oci_host=env_host or db_host,
-        oci_shares_dir=env_dir or db_dir or "/opt/mirrormere-edge/shares",
-        oci_ssh_key=env_key or db_key,
+        oci_host=oci_host,
+        oci_shares_dir=oci_shares_dir,
+        oci_ssh_key=oci_ssh_key,
     )
 
 
 def _compute_dominant_hex(rgb_u8: np.ndarray) -> str:
     """Compute a pleasant muted dominant placeholder hex color for zero-flash gallery loading."""
     try:
-        small = cv2.resize(rgb_u8, (16, 16), interpolation=cv2.INTER_AREA)
-        mean_rgb = small.reshape(-1, 3).mean(axis=0)
+        try:
+            import cv2
+
+            small = cv2.resize(rgb_u8, (16, 16), interpolation=cv2.INTER_AREA)
+            mean_rgb = small.reshape(-1, 3).mean(axis=0)
+        except ImportError:
+            small_im = Image.fromarray(rgb_u8).resize((16, 16), Image.Resampling.BILINEAR)
+            mean_rgb = np.asarray(small_im, dtype=np.float32).reshape(-1, 3).mean(axis=0)
         # Keep placeholder gently muted so it blends smoothly into gallery tiles
         r, g, b = (int(max(12, min(230, round(float(c))))) for c in mean_rgb)
         return f"#{r:02x}{g:02x}{b:02x}"
@@ -117,6 +229,8 @@ def _compute_dominant_hex(rgb_u8: np.ndarray) -> str:
 
 def _make_og_cover_jpeg(rgb_u8: np.ndarray) -> bytes:
     """Render a crisp 1200x630 center-cropped JPEG for OpenGraph / iMessage / WhatsApp cards."""
+    from mirrormere.worker.handlers.share_renderer import _encode_stripped_rgb
+
     h, w = int(rgb_u8.shape[0]), int(rgb_u8.shape[1])
     if h <= 0 or w <= 0:
         canvas = np.full((OG_HEIGHT, OG_WIDTH, 3), 24, dtype=np.uint8)
@@ -135,8 +249,14 @@ def _make_og_cover_jpeg(rgb_u8: np.ndarray) -> bytes:
         y0 = max(0, min(h - crop_h, int(round((h - crop_h) * 0.35))))
         cropped = rgb_u8[y0 : y0 + crop_h, :]
 
-    interp = cv2.INTER_AREA if cropped.shape[1] >= OG_WIDTH else cv2.INTER_CUBIC
-    resized = cv2.resize(cropped, (OG_WIDTH, OG_HEIGHT), interpolation=interp)
+    try:
+        import cv2
+
+        interp = cv2.INTER_AREA if cropped.shape[1] >= OG_WIDTH else cv2.INTER_CUBIC
+        resized = cv2.resize(cropped, (OG_WIDTH, OG_HEIGHT), interpolation=interp)
+    except ImportError:
+        resized_im = Image.fromarray(cropped).resize((OG_WIDTH, OG_HEIGHT), Image.Resampling.LANCZOS)
+        resized = np.asarray(resized_im, dtype=np.uint8)
     return _encode_stripped_rgb(np.ascontiguousarray(resized, dtype=np.uint8), "jpeg", 86)
 
 
@@ -221,6 +341,8 @@ def _extract_video_poster_rgb(
     db: Database,
 ) -> np.ndarray:
     """Extract a clean RGB poster frame for a video, preferring existing proxies or ffmpeg."""
+    from mirrormere.worker.handlers.share_renderer import _decode_rgb_readonly
+
     # 1. Try existing pre-rendered loupe/grid proxy first (instant!)
     with db.read_conn() as rconn:
         rows = rconn.execute(
@@ -279,7 +401,7 @@ def _prepare_web_video(
     orig_path: Path,
     dest_mp4: Path,
     *,
-    size_preset: ShareSizePreset,
+    size_preset: str,
     strip_metadata: bool,
 ) -> bool:
     """Create a browser-playable faststart MP4 copy for shared gallery streaming."""
@@ -332,7 +454,7 @@ def _prepare_web_video(
 
     # Fallback: direct read-only copy if already MP4
     if orig_path.is_file() and orig_path.suffix.lower() in (".mp4", ".m4v"):
-        _write_bytes_atomic(dest_mp4, orig_path.read_bytes())
+        _write_bytes_atomic_local(dest_mp4, orig_path.read_bytes())
         return True
     return False
 
@@ -345,12 +467,26 @@ def _render_single_bundle_asset(
     bundle_dir: Path,
     strip_metadata: bool,
     bake_edits: bool,
-    size_preset: ShareSizePreset,
+    size_preset: str,
 ) -> tuple[dict[str, Any], np.ndarray | None]:
     """Render tiered WebP + download asset for one album item in a single decode pass."""
+    from mirrormere.worker.handlers.edit_renderer import (
+        _load_fullres_rgb_readonly,
+        apply_parametric_recipe_fullres,
+    )
+    from mirrormere.worker.handlers.share_renderer import (
+        SHARE_SIZE_PRESETS,
+        _decode_rgb_readonly,
+        _encode_stripped_rgb,
+        _encode_with_preserved_exif,
+        _extract_safe_exif_bytes_readonly,
+        _resize_long_edge,
+        _write_bytes_atomic,
+    )
+
     aid = int(asset_row["id"])
     media_type = str(asset_row.get("media_type") or "photo")
-    stem = sanitize_filename_stem(str(asset_row.get("stem") or f"photo_{aid}"))
+    stem = _sanitize_stem(str(asset_row.get("stem") or f"photo_{aid}"))
 
     with db.read_conn() as rconn:
         src_row = rconn.execute(
@@ -489,7 +625,7 @@ def _render_single_bundle_asset(
     dominant = _compute_dominant_hex(rgb_u8)
 
     # Download copy respects size_preset & strip_metadata
-    dl_rgb = _resize_long_edge(rgb_u8, SHARE_SIZE_PRESETS[size_preset])
+    dl_rgb = _resize_long_edge(rgb_u8, SHARE_SIZE_PRESETS[size_preset])  # type: ignore[index]
     dl_h, dl_w = int(dl_rgb.shape[0]), int(dl_rgb.shape[1])
     if strip_metadata:
         dl_bytes = _encode_stripped_rgb(dl_rgb, "jpeg", 92)
@@ -557,25 +693,229 @@ def _pick_auto_cover_asset_id(
     return int(best["id"])
 
 
+@contextlib.contextmanager
+def _exclusive_file_lock(lock_path: Path):
+    """Acquire an advisory POSIX exclusive file lock around JSON index read-modify-writes."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 def _update_slugs_index(shares_dir: Path, *, slug: str | None, token: str, remove: bool = False) -> None:
-    if not slug:
+    if not remove and not slug:
         return
     shares_dir.mkdir(parents=True, exist_ok=True)
     idx_path = shares_dir / _SLUGS_INDEX_FILENAME
-    mapping: dict[str, str] = {}
-    if idx_path.is_file():
+    lock_path = shares_dir / _SLUGS_LOCK_FILENAME
+    with _exclusive_file_lock(lock_path):
+        mapping: dict[str, str] = {}
+        if idx_path.is_file():
+            with contextlib.suppress(OSError, json.JSONDecodeError):
+                parsed = json.loads(idx_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    mapping = {str(k): str(v) for k, v in parsed.items()}
+        if remove:
+            if slug:
+                mapping.pop(slug.strip().lower(), None)
+            stale_keys = [k for k, v in mapping.items() if v == token]
+            for k in stale_keys:
+                mapping.pop(k, None)
+        else:
+            assert slug is not None
+            clean_slug = slug.strip().lower()
+            stale_keys = [k for k, v in mapping.items() if v == token and k != clean_slug]
+            for k in stale_keys:
+                mapping.pop(k, None)
+            mapping[clean_slug] = token
+        _write_bytes_atomic_local(
+            idx_path,
+            json.dumps(mapping, indent=2, sort_keys=True).encode("utf-8"),
+        )
+
+
+def record_pending_edge_revocation(
+    shares_dir: Path,
+    *,
+    link_id: int,
+    token: str,
+    slug: str | None,
+    error: str,
+) -> dict[str, Any]:
+    """Durably persist a failed OCI revocation so it can be retried until confirmed synced."""
+    root = shares_dir.expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    pending_path = root / _PENDING_REVOCATIONS_FILENAME
+    lock_path = root / _PENDING_REVOCATIONS_LOCK_FILENAME
+    now_iso = sharing_q.utc_now_iso()
+    with _exclusive_file_lock(lock_path):
+        entries: dict[str, dict[str, Any]] = {}
+        if pending_path.is_file():
+            with contextlib.suppress(OSError, json.JSONDecodeError):
+                parsed = json.loads(pending_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    entries = {str(k): dict(v) for k, v in parsed.items() if isinstance(v, dict)}
+        prev = entries.get(token, {})
+        record = {
+            "link_id": int(link_id),
+            "token": token,
+            "slug": slug,
+            "error": str(error)[:240],
+            "first_failed_at": str(prev.get("first_failed_at") or now_iso),
+            "last_attempt_at": now_iso,
+            "attempts": int(prev.get("attempts") or 0) + 1,
+        }
+        entries[token] = record
+        _write_secret_bytes_atomic(
+            pending_path,
+            json.dumps(entries, indent=2, sort_keys=True).encode("utf-8"),
+        )
+        return record
+
+
+def clear_pending_edge_revocation(shares_dir: Path, token: str) -> bool:
+    """Remove a token from the durable pending OCI revocations file once confirmed synced."""
+    root = shares_dir.expanduser().resolve()
+    pending_path = root / _PENDING_REVOCATIONS_FILENAME
+    if not pending_path.is_file():
+        return False
+    lock_path = root / _PENDING_REVOCATIONS_LOCK_FILENAME
+    with _exclusive_file_lock(lock_path):
+        entries: dict[str, dict[str, Any]] = {}
         with contextlib.suppress(OSError, json.JSONDecodeError):
-            parsed = json.loads(idx_path.read_text(encoding="utf-8"))
+            parsed = json.loads(pending_path.read_text(encoding="utf-8"))
             if isinstance(parsed, dict):
-                mapping = {str(k): str(v) for k, v in parsed.items()}
-    if remove:
-        mapping.pop(slug.lower(), None)
-    else:
-        mapping[slug.lower()] = token
-    _write_bytes_atomic(
-        idx_path,
-        json.dumps(mapping, indent=2, sort_keys=True).encode("utf-8"),
-    )
+                entries = {str(k): dict(v) for k, v in parsed.items() if isinstance(v, dict)}
+        if token not in entries:
+            return False
+        entries.pop(token, None)
+        _write_secret_bytes_atomic(
+            pending_path,
+            json.dumps(entries, indent=2, sort_keys=True).encode("utf-8"),
+        )
+        return True
+
+
+def list_pending_edge_revocations(shares_dir: Path) -> list[dict[str, Any]]:
+    """List all durably persisted pending OCI edge revocations."""
+    root = shares_dir.expanduser().resolve()
+    pending_path = root / _PENDING_REVOCATIONS_FILENAME
+    if not pending_path.is_file():
+        return []
+    lock_path = root / _PENDING_REVOCATIONS_LOCK_FILENAME
+    with _exclusive_file_lock(lock_path):
+        try:
+            parsed = json.loads(pending_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        if not isinstance(parsed, dict):
+            return []
+        return [dict(v) for v in parsed.values() if isinstance(v, dict)]
+
+
+def retry_pending_edge_revocations(
+    db: Database,
+    config: BootstrapConfig,
+    *,
+    edge_cfg: OciEdgeConfig | None = None,
+    publisher: Callable[[BootstrapConfig, str], tuple[bool, str] | bool] | None = None,
+) -> dict[str, Any]:
+    """Retry all pending OCI revocations from durable disk markers and SQLite state."""
+    shares_dir = config.shares_dir.expanduser().resolve()
+    pending_by_token: dict[str, dict[str, Any]] = {}
+
+    for entry in list_pending_edge_revocations(shares_dir):
+        tok = str(entry.get("token") or "").strip()
+        if tok and _SAFE_TOKEN_RE.fullmatch(tok):
+            pending_by_token[tok] = {
+                "link_id": entry.get("link_id"),
+                "token": tok,
+                "slug": entry.get("slug"),
+            }
+
+    with contextlib.suppress(Exception), db.read_conn() as rconn:
+        for row in sharing_q.list_pending_revoke_shared_links(rconn):
+            tok = str(row["token"])
+            pending_by_token.setdefault(
+                tok,
+                {
+                    "link_id": int(row["id"]),
+                    "token": tok,
+                    "slug": row.get("slug"),
+                },
+            )
+
+    resolved_cfg = edge_cfg if edge_cfg is not None else get_oci_edge_config(db)
+    attempted = 0
+    succeeded = 0
+    failed = 0
+    still_pending: list[str] = []
+
+    for tok, info in pending_by_token.items():
+        attempted += 1
+        link_id_raw = info.get("link_id")
+        slug = info.get("slug")
+        mark_bundle_revoked_locally(config, token=tok, slug=slug)
+
+        ok = False
+        msg = "OCI Edge push not configured"
+        try:
+            if publisher is not None:
+                res = publisher(config, tok)
+                if isinstance(res, tuple) and len(res) == 2:
+                    ok, msg = bool(res[0]), str(res[1])
+                else:
+                    ok, msg = bool(res), "Synced via edge publisher hook"
+            elif resolved_cfg.is_push_configured:
+                ok, msg = sync_share_bundle_to_oci(config, token=tok, edge_cfg=resolved_cfg)
+        except Exception as exc:
+            ok = False
+            msg = str(exc) or exc.__class__.__name__
+
+        if ok:
+            succeeded += 1
+            clear_pending_edge_revocation(shares_dir, tok)
+            if link_id_raw is not None:
+                with contextlib.suppress(Exception), db.write_tx() as wconn:
+                    sharing_q.update_shared_link_edge_state(
+                        wconn,
+                        int(link_id_raw),
+                        edge_status="synced",
+                        edge_synced_at=sharing_q.utc_now_iso(),
+                        edge_error=None,
+                    )
+        else:
+            failed += 1
+            still_pending.append(tok)
+            record_pending_edge_revocation(
+                shares_dir,
+                link_id=int(link_id_raw) if link_id_raw is not None else 0,
+                token=tok,
+                slug=slug,
+                error=msg,
+            )
+            if link_id_raw is not None:
+                with contextlib.suppress(Exception), db.write_tx() as wconn:
+                    sharing_q.update_shared_link_edge_state(
+                        wconn,
+                        int(link_id_raw),
+                        edge_status="error",
+                        edge_error=f"pending_revoke: {msg[:200]}",
+                    )
+
+    return {
+        "attempted": attempted,
+        "succeeded": succeeded,
+        "failed": failed,
+        "pending_tokens": still_pending,
+    }
 
 
 def build_share_bundle(
@@ -600,7 +940,7 @@ def build_share_bundle(
     cover_asset_id = _pick_auto_cover_asset_id(link, asset_rows)
     strip_metadata = bool(link["strip_metadata"])
     bake_edits = bool(link["bake_edits"])
-    size_preset: ShareSizePreset = link["size_preset"]  # type: ignore[assignment]
+    size_preset = str(link["size_preset"])
 
     workers = min(4, max(1, os.cpu_count() or 2), max(1, len(asset_rows)))
     rendered_map: dict[int, tuple[dict[str, Any], np.ndarray | None]] = {}
@@ -647,7 +987,24 @@ def build_share_bundle(
 
     if cover_rgb is not None:
         og_bytes = _make_og_cover_jpeg(cover_rgb)
-        _write_bytes_atomic(bundle_dir / "og_cover.jpg", og_bytes)
+        _write_bytes_atomic_local(bundle_dir / "og_cover.jpg", og_bytes)
+
+    # Store password_hash strictly in 0600 sibling .auth.json, NEVER inside world-readable manifest.json
+    auth_path = bundle_dir / _AUTH_METADATA_FILENAME
+    password_hash = link.get("password_hash")
+    if password_hash:
+        auth_payload = {
+            "schema_version": 1,
+            "token": token,
+            "password_hash": str(password_hash),
+        }
+        _write_secret_bytes_atomic(
+            auth_path,
+            json.dumps(auth_payload, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+    elif auth_path.exists():
+        with contextlib.suppress(OSError):
+            auth_path.unlink()
 
     bundle_version = str(link.get("bundle_version") or sharing_q.utc_now_iso().replace(":", ""))
     manifest: dict[str, Any] = {
@@ -665,7 +1022,6 @@ def build_share_bundle(
         "allow_download": bool(link["allow_download"]),
         "allow_favorites": bool(link.get("allow_favorites", True)),
         "has_password": bool(link["has_password"]),
-        "password_hash": link.get("password_hash"),
         "expires_at": link.get("expires_at"),
         "created_at": str(link["created_at"]),
         "revoked_at": link.get("revoked_at"),
@@ -675,7 +1031,7 @@ def build_share_bundle(
         "asset_count": len(items),
         "items": items,
     }
-    _write_bytes_atomic(
+    _write_bytes_atomic_local(
         bundle_dir / "manifest.json",
         json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
     )
@@ -689,41 +1045,65 @@ def mark_bundle_revoked_locally(
     token: str,
     slug: str | None = None,
 ) -> Path | None:
-    """Purge media files from local bundle and mark manifest.json as revoked for instant 410 Gone."""
+    """Purge media & auth files from local bundle, remove revoked slug, and mark manifest.json as revoked."""
+    if not _SAFE_TOKEN_RE.fullmatch(token.strip()):
+        return None
     shares_dir = config.shares_dir.expanduser().resolve()
     bundle_dir = (shares_dir / token).resolve()
-    if not bundle_dir.is_relative_to(shares_dir) or not bundle_dir.is_dir():
+    if not bundle_dir.is_relative_to(shares_dir):
+        return None
+
+    existing_slug: str | None = None
+    existing_manifest: dict[str, Any] | None = None
+    manifest_path = bundle_dir / "manifest.json"
+    if bundle_dir.is_dir() and manifest_path.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                existing_manifest = parsed
+                raw_slug = parsed.get("slug")
+                if isinstance(raw_slug, str) and raw_slug.strip():
+                    existing_slug = raw_slug.strip()
+
+    if shares_dir.is_dir():
+        _update_slugs_index(
+            shares_dir,
+            slug=slug or existing_slug,
+            token=token,
+            remove=True,
+        )
+
+    if not bundle_dir.is_dir():
         return None
 
     for sub in ("m", "d", "v"):
         sub_path = bundle_dir / sub
         if sub_path.is_dir():
             shutil.rmtree(sub_path, ignore_errors=True)
-    og_path = bundle_dir / "og_cover.jpg"
-    if og_path.is_file():
-        with contextlib.suppress(OSError):
-            og_path.unlink()
+    for fname in ("og_cover.jpg", _AUTH_METADATA_FILENAME):
+        fpath = bundle_dir / fname
+        if fpath.is_file():
+            with contextlib.suppress(OSError):
+                fpath.unlink()
 
-    manifest_path = bundle_dir / "manifest.json"
     manifest: dict[str, Any] = {
         "schema_version": 1,
         "token": token,
-        "slug": slug,
+        "slug": slug or existing_slug,
         "status": "revoked",
         "revoked_at": sharing_q.utc_now_iso(),
         "items": [],
     }
-    if manifest_path.is_file():
-        with contextlib.suppress(OSError, json.JSONDecodeError):
-            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(existing, dict):
-                manifest = {
-                    **existing,
-                    "status": "revoked",
-                    "revoked_at": sharing_q.utc_now_iso(),
-                    "items": [],
-                }
-    _write_bytes_atomic(
+    if existing_manifest is not None:
+        manifest = {
+            **existing_manifest,
+            "status": "revoked",
+            "revoked_at": sharing_q.utc_now_iso(),
+            "items": [],
+        }
+        manifest.pop("password_hash", None)
+
+    _write_bytes_atomic_local(
         manifest_path,
         json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
     )
@@ -759,7 +1139,7 @@ def resolve_edge_bundle_dir(shares_dir: Path, token_or_slug: str) -> Path | None
 
 
 def load_edge_manifest(shares_dir: Path, token_or_slug: str) -> tuple[dict[str, Any], Path] | None:
-    """Load and normalize an on-disk share bundle manifest (works 100% read-only on OCI)."""
+    """Load and normalize an on-disk share bundle manifest + sibling .auth.json (read-only safe)."""
     bundle_dir = resolve_edge_bundle_dir(shares_dir, token_or_slug)
     if bundle_dir is None:
         return None
@@ -770,6 +1150,14 @@ def load_edge_manifest(shares_dir: Path, token_or_slug: str) -> tuple[dict[str, 
             return None
     except (OSError, json.JSONDecodeError):
         return None
+
+    # Load password_hash from restricted sibling .auth.json (fallback to legacy manifest field if present)
+    auth_path = bundle_dir / _AUTH_METADATA_FILENAME
+    if auth_path.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            auth_raw = json.loads(auth_path.read_text(encoding="utf-8"))
+            if isinstance(auth_raw, dict) and isinstance(auth_raw.get("password_hash"), str):
+                raw["password_hash"] = auth_raw["password_hash"]
 
     status = str(raw.get("status") or "active")
     if status == "active" and sharing_q.is_timestamp_expired(raw.get("expires_at")):
@@ -784,9 +1172,19 @@ def sync_share_bundle_to_oci(
     edge_cfg: OciEdgeConfig,
     timeout_sec: int = 120,
 ) -> tuple[bool, str]:
-    """Push a single share bundle (+ _slugs.json) directly to the OCI Edge VPS via rsync over SSH."""
-    if not edge_cfg.is_push_configured or not edge_cfg.oci_host:
+    """Atomically push a single share bundle (+ _slugs.json) to OCI Edge via staging dir + SSH mv."""
+    if not token or not _SAFE_TOKEN_RE.fullmatch(token):
+        return False, "Invalid share token"
+
+    if not edge_cfg.oci_host:
         return False, "OCI Edge push host not configured"
+
+    try:
+        oci_host = validate_oci_host(edge_cfg.oci_host)
+        remote_base = validate_oci_shares_dir(edge_cfg.oci_shares_dir)
+        oci_ssh_key = validate_oci_ssh_key(edge_cfg.oci_ssh_key) if edge_cfg.oci_ssh_key else None
+    except ValueError as exc:
+        return False, f"Invalid OCI configuration: {exc}"
 
     shares_dir = config.shares_dir.expanduser().resolve()
     bundle_dir = (shares_dir / token).resolve()
@@ -807,37 +1205,62 @@ def sync_share_bundle_to_oci(
         "-o",
         "StrictHostKeyChecking=accept-new",
     ]
-    if edge_cfg.oci_ssh_key:
-        ssh_args.extend(["-i", str(Path(edge_cfg.oci_ssh_key).expanduser())])
+    if oci_ssh_key:
+        ssh_args.extend(["-i", oci_ssh_key])
 
-    remote_base = edge_cfg.oci_shares_dir.rstrip("/")
+    pid = os.getpid()
+    remote_staging = f"{remote_base}/.tmp.{token}.{pid}"
     remote_bundle = f"{remote_base}/{token}"
+    remote_old = f"{remote_base}/.old.{token}.{pid}"
+    ssh_cmd_str = shlex.join(ssh_args)
+
+    def _cleanup_remote_staging() -> None:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                [
+                    *ssh_args,
+                    "--",
+                    oci_host,
+                    f"rm -rf {shlex.quote(remote_staging)}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
 
     try:
-        # Ensure remote bundle directory exists
+        # 1. Prepare clean remote staging directory (never mutates live {token}/ during transfer)
+        prep_cmd = (
+            f"mkdir -p {shlex.quote(remote_base)} && "
+            f"rm -rf {shlex.quote(remote_staging)} && "
+            f"mkdir -p {shlex.quote(remote_staging)}"
+        )
         mk_proc = subprocess.run(
-            [*ssh_args, edge_cfg.oci_host, f"mkdir -p {shlex.quote(remote_bundle)}"],
+            [*ssh_args, "--", oci_host, prep_cmd],
             capture_output=True,
             text=True,
             timeout=20,
             check=False,
         )
         if mk_proc.returncode != 0:
-            err = (mk_proc.stderr or mk_proc.stdout or "SSH mkdir failed").strip()
+            err = (mk_proc.stderr or mk_proc.stdout or "SSH staging mkdir failed").strip()
             return False, f"OCI SSH error: {err[:240]}"
 
-        # Rsync bundle atomically with --delete and world-readable perms for UID 10004 standby container
-        ssh_cmd_str = shlex.join(ssh_args)
+        # 2. Rsync public bundle files into remote staging (excluding restricted .auth.json)
         push_proc = subprocess.run(
             [
                 rsync_bin,
                 "-az",
                 "--delete",
+                "--exclude",
+                _AUTH_METADATA_FILENAME,
                 "--chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r",
                 "-e",
                 ssh_cmd_str,
+                "--",
                 f"{bundle_dir}/",
-                f"{edge_cfg.oci_host}:{remote_bundle}/",
+                f"{oci_host}:{remote_staging}/",
             ],
             capture_output=True,
             text=True,
@@ -845,29 +1268,83 @@ def sync_share_bundle_to_oci(
             check=False,
         )
         if push_proc.returncode != 0:
+            _cleanup_remote_staging()
             err = (push_proc.stderr or push_proc.stdout or "rsync failed").strip()
             return False, f"OCI rsync error: {err[:240]}"
 
-        # Also sync _slugs.json if present
-        slugs_path = shares_dir / _SLUGS_INDEX_FILENAME
-        if slugs_path.is_file():
-            subprocess.run(
+        # 3. Sync sibling .auth.json (if present) with restricted 0640 perms (never world-readable)
+        auth_path = bundle_dir / _AUTH_METADATA_FILENAME
+        if auth_path.is_file():
+            auth_proc = subprocess.run(
                 [
                     rsync_bin,
                     "-az",
-                    "--chmod=Fu=rw,Fg=r,Fo=r",
+                    "--chmod=Fu=rw,Fg=r,Fo=",
                     "-e",
                     ssh_cmd_str,
-                    str(slugs_path),
-                    f"{edge_cfg.oci_host}:{remote_base}/{_SLUGS_INDEX_FILENAME}",
+                    "--",
+                    str(auth_path),
+                    f"{oci_host}:{remote_staging}/{_AUTH_METADATA_FILENAME}",
                 ],
                 capture_output=True,
                 text=True,
                 timeout=20,
                 check=False,
             )
-        return True, f"Synced directly to OCI Edge ({edge_cfg.oci_host}:{remote_bundle})"
+            if auth_proc.returncode != 0:
+                _cleanup_remote_staging()
+                err = (auth_proc.stderr or auth_proc.stdout or "auth rsync failed").strip()
+                return False, f"OCI auth rsync error: {err[:240]}"
+
+        # 4. Atomically swap staging -> live {oci_shares_dir}/{token} (with rollback if rename fails)
+        q_stage = shlex.quote(remote_staging)
+        q_dest = shlex.quote(remote_bundle)
+        q_old = shlex.quote(remote_old)
+        swap_cmd = (
+            f"rm -rf {q_old} && "
+            f"(if [ -e {q_dest} ]; then mv {q_dest} {q_old}; fi) && "
+            f"(mv {q_stage} {q_dest} || (if [ -e {q_old} ] && [ ! -e {q_dest} ]; then mv {q_old} {q_dest}; fi; exit 1)) && "
+            f"rm -rf {q_old}"
+        )
+        swap_proc = subprocess.run(
+            [*ssh_args, "--", oci_host, swap_cmd],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if swap_proc.returncode != 0:
+            _cleanup_remote_staging()
+            err = (swap_proc.stderr or swap_proc.stdout or "atomic swap failed").strip()
+            return False, f"OCI atomic swap error: {err[:240]}"
+
+        # 5. Sync _slugs.json index (rsync defaults to temp-file + rename atomic replace)
+        slugs_path = shares_dir / _SLUGS_INDEX_FILENAME
+        if slugs_path.is_file():
+            slug_proc = subprocess.run(
+                [
+                    rsync_bin,
+                    "-az",
+                    "--chmod=Fu=rw,Fg=r,Fo=r",
+                    "-e",
+                    ssh_cmd_str,
+                    "--",
+                    str(slugs_path),
+                    f"{oci_host}:{remote_base}/{_SLUGS_INDEX_FILENAME}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            if slug_proc.returncode != 0:
+                err = (slug_proc.stderr or slug_proc.stdout or "slugs rsync failed").strip()
+                return False, f"OCI slugs sync error: {err[:240]}"
+
+        return True, f"Synced atomically to OCI Edge ({oci_host}:{remote_bundle})"
     except subprocess.TimeoutExpired:
+        _cleanup_remote_staging()
         return False, "OCI sync timed out"
     except OSError as exc:
+        _cleanup_remote_staging()
         return False, f"OCI sync failed: {exc}"
