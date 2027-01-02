@@ -21,6 +21,7 @@ try:
 except ImportError:  # pragma: no cover - optional in lightweight read-only standby container
     ort = None  # type: ignore[assignment]
 
+from mirrormere import models_manager as mm
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries.faces import (
@@ -51,6 +52,7 @@ logger = logging.getLogger(__name__)
 
 PET_DEFAULT_MODEL_ID = "mirrormere/pet_clip_reid_v1"
 PET_YOLO_MODEL_ID = "onnx/yolo_pet_clip_v1"
+PET_MEGADESCRIPTOR_MODEL_ID = "onnx/megadescriptor_pet_reid_v1"
 PET_EMBEDDING_DIM = FACE_EMBEDDING_DIM  # 512-d float32 (shared vec_face_embeddings, entity_type='pet')
 _COCO_CAT_CLASS_ID = 15
 _COCO_DOG_CLASS_ID = 16
@@ -101,6 +103,8 @@ PET_TAG_KEYWORDS: frozenset[str] = frozenset(
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _YOLO_LOCK = threading.Lock()
 _YOLO_CACHE: dict[str, ort.InferenceSession] = {}
+_REID_LOCK = threading.Lock()
+_REID_CACHE: dict[str, ort.InferenceSession] = {}
 
 
 def is_pet_tag_list(tags: Sequence[str]) -> bool:
@@ -135,18 +139,94 @@ class PetEngine(Protocol):
     def detect_pets(self, rgb_image: np.ndarray) -> list[DetectedPet]: ...
 
 
-def _find_optional_pet_onnx_model(models_dir: Path) -> Path | None:
-    """Locate an optional CPU ONNX YOLO pet detector under DATA_DIR/models/pets/."""
+def _find_optional_pet_onnx_model(
+    models_dir: Path,
+    *,
+    data_dir: Path | None = None,
+) -> Path | None:
+    """Locate an optional CPU ONNX YOLO pet detector via models_manager or DATA_DIR/models/pets/."""
+    if data_dir is not None:
+        managed = mm.get_model_path(data_dir, "yolo11n-pet")
+        if managed is not None:
+            return managed
     if not models_dir.is_dir():
         return None
-    for preferred in ("pet_det.onnx", "yolov8n.onnx", "yolo11n.onnx"):
+    for preferred in ("yolo11n_pet.onnx", "pet_det.onnx", "yolov8n.onnx", "yolo11n.onnx"):
         candidate = models_dir / preferred
         if candidate.is_file() and candidate.stat().st_size > 0:
             return candidate
     for candidate in sorted(models_dir.glob("*.onnx")):
+        low = candidate.name.lower()
+        if "megadescriptor" in low or "reid" in low:
+            continue
         if candidate.is_file() and candidate.stat().st_size > 0:
             return candidate
     return None
+
+
+def _find_optional_megadescriptor_model(data_dir: Path) -> Path | None:
+    """Locate optional MegaDescriptor pet Re-ID ONNX model via models_manager."""
+    return mm.get_model_path(data_dir, "megadescriptor-pet")
+
+
+def _get_reid_session(model_path: Path, cpu_threads: int = 4) -> Any | None:
+    if ort is None or not model_path.is_file():
+        return None
+    key = str(model_path.resolve())
+    with _REID_LOCK:
+        cached = _REID_CACHE.get(key)
+        if cached is not None:
+            return cached
+        try:
+            opts, providers = build_cpu_session_options(intra_op_threads=cpu_threads)
+            sess = ort.InferenceSession(key, sess_options=opts, providers=providers)
+            _REID_CACHE[key] = sess
+            return sess
+        except Exception as exc:
+            logger.warning("Failed to load MegaDescriptor ONNX model %s: %s", model_path.name, exc)
+            return None
+
+
+def _embed_pet_crop_megadescriptor(
+    crop_pil: Image.Image,
+    model_path: Path,
+    *,
+    cpu_threads: int = 4,
+) -> tuple[np.ndarray, bytes] | None:
+    """Compute a 512-d L2-normalized pet Re-ID embedding via MegaDescriptor ONNX (0 MiB VRAM)."""
+    sess = _get_reid_session(model_path, cpu_threads=cpu_threads)
+    if sess is None:
+        return None
+    try:
+        in_meta = sess.get_inputs()[0]
+        in_shape = in_meta.shape
+        in_h = int(in_shape[2]) if len(in_shape) >= 4 and isinstance(in_shape[2], int) and in_shape[2] > 0 else 224
+        in_w = int(in_shape[3]) if len(in_shape) >= 4 and isinstance(in_shape[3], int) and in_shape[3] > 0 else 224
+
+        resized = crop_pil.resize((in_w, in_h), Image.Resampling.BILINEAR)
+        arr = np.asarray(resized, dtype=np.float32) * (1.0 / 255.0)
+        mean = np.array([0.5, 0.5, 0.5], dtype=np.float32)
+        std = np.array([0.5, 0.5, 0.5], dtype=np.float32)
+        blob = ((arr - mean) / std).transpose(2, 0, 1)[None, ...].astype(np.float32)
+
+        raw = np.asarray(sess.run(None, {in_meta.name: blob})[0], dtype=np.float32).reshape(-1)
+        if raw.size == 0:
+            return None
+        if raw.size == PET_EMBEDDING_DIM:
+            vec = raw
+        elif raw.size > PET_EMBEDDING_DIM:
+            # Deterministic folded projection into 512-d preserving full energy across channels
+            padded_len = ((raw.size + PET_EMBEDDING_DIM - 1) // PET_EMBEDDING_DIM) * PET_EMBEDDING_DIM
+            padded = np.zeros(padded_len, dtype=np.float32)
+            padded[: raw.size] = raw
+            vec = padded.reshape(-1, PET_EMBEDDING_DIM).mean(axis=0)
+        else:
+            vec = np.zeros(PET_EMBEDDING_DIM, dtype=np.float32)
+            vec[: raw.size] = raw
+        return _normalize_visual_vec(vec)
+    except Exception as exc:
+        logger.warning("MegaDescriptor ONNX inference failed, falling back to CLIP: %s", exc)
+        return None
 
 
 def _get_yolo_session(model_path: Path, cpu_threads: int = 4) -> ort.InferenceSession:
@@ -349,8 +429,16 @@ def _embed_pet_crop(
     *,
     image_embedder: Callable[[Path], Any] | None = None,
     visual_model_id: str = DEFAULT_VISUAL_IMAGE_MODEL,
+    cpu_threads: int = 4,
 ) -> tuple[np.ndarray, bytes]:
-    """Compute a 512-d L2-normalized CPU CLIP embedding for a pet crop (0 MiB VRAM)."""
+    """Compute a 512-d L2-normalized CPU pet Re-ID embedding (MegaDescriptor ONNX or CLIP, 0 MiB VRAM)."""
+    if image_embedder is None:
+        mega_path = _find_optional_megadescriptor_model(config.data_dir)
+        if mega_path is not None:
+            mega_res = _embed_pet_crop_megadescriptor(crop_pil, mega_path, cpu_threads=cpu_threads)
+            if mega_res is not None:
+                return mega_res
+
     tmp_dir = config.cache_dir / "faces" / ".tmp_pets"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     tmp_path = tmp_dir / f"pet_crop_{os.getpid()}_{threading.get_ident()}.webp"
@@ -465,7 +553,10 @@ def process_pet_detect(
     if pet_engine is not None:
         engine = pet_engine
     else:
-        yolo_path = _find_optional_pet_onnx_model(config.data_dir / "models" / "pets")
+        yolo_path = _find_optional_pet_onnx_model(
+            config.data_dir / "models" / "pets",
+            data_dir=config.data_dir,
+        )
         if yolo_path is not None:
             engine = ONNXYoloPetEngine(yolo_path, cpu_threads=thresholds["cpu_threads"])
         else:
@@ -496,6 +587,7 @@ def process_pet_detect(
                 config,
                 image_embedder=image_embedder,
                 visual_model_id=thresholds["visual_model"],
+                cpu_threads=thresholds["cpu_threads"],
             )
 
         quality_score, pixel_size, cluster_eligible = _compute_pet_quality(rgb_np, det)
