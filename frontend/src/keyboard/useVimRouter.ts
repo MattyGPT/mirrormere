@@ -54,6 +54,36 @@ export interface VimRouterCallbacks {
   onEscape?: () => void;
 }
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  'range',
+  'checkbox',
+  'radio',
+  'button',
+  'submit',
+  'reset',
+  'color',
+  'file',
+]);
+
+export function isTextInputElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === 'TEXTAREA' || tag === 'SELECT') {
+    return true;
+  }
+  if (tag === 'INPUT') {
+    const inputType = ((target as HTMLInputElement).type || 'text').toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+  if (target.isContentEditable) {
+    return true;
+  }
+  if (target.closest('[contenteditable="true"], [contenteditable=""]')) {
+    return true;
+  }
+  return false;
+}
+
 export function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;

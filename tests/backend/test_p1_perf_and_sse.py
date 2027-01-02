@@ -1439,11 +1439,14 @@ async def test_media_proxy_semaphore_video_proxy_and_motion_video_o_rdonly(
 
                 gen_calls = 0
 
-                def _fake_generate_video_proxy(_db: Any, _cfg: Any, aid: int) -> dict[str, Any]:
+                def _fake_generate_video_proxy(
+                    _db: Any, _cfg: Any, aid: int, *, fmt: str = "mp4"
+                ) -> dict[str, Any]:
                     nonlocal gen_calls
                     gen_calls += 1
                     time.sleep(0.05)
-                    rel = f"{aid % 256:02x}/{aid}.mp4"
+                    ext = "webm" if fmt == "webm" else "mp4"
+                    rel = f"{aid % 256:02x}/{aid}.{ext}"
                     out_file = _cfg.cache_dir / "video_proxies" / rel
                     out_file.parent.mkdir(parents=True, exist_ok=True)
                     out_file.write_bytes(vid_proxy_bytes)

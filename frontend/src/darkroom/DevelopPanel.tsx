@@ -868,8 +868,8 @@ export function DevelopPanel({
 
   return (
     <div className="space-y-3 text-xs">
-      {/* Top Bar: Title, Version, Auto-Save Pill, Undo/Redo, Export XMP */}
-      <div className="flex items-center justify-between gap-1.5">
+      {/* Top Bar: Sticky Title, Version, Auto-Save Pill, Undo/Redo, Export XMP */}
+      <div className="sticky top-0 z-10 -mx-3 -mt-3 px-3 py-2 bg-[var(--mm-bg-elevated)] border-b border-[var(--mm-border)]/70 flex items-center justify-between gap-1.5">
         <div className="flex items-center gap-1.5 min-w-0">
           <SlidersHorizontal className="w-4 h-4 text-[var(--mm-accent)] shrink-0" />
           <h2 className="text-sm font-semibold truncate">Edit Photo</h2>

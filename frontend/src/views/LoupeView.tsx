@@ -86,7 +86,7 @@ import {
   appendWebmFormatQuery,
   getSessionPreferWebmVideo,
 } from '../darkroom/ZoomPanViewport';
-import { isEditableElement } from '../keyboard/useVimRouter';
+import { isEditableElement, isTextInputElement } from '../keyboard/useVimRouter';
 import { formatCloudProvider, formatMaskType } from '../utils/labels';
 
 export interface LoupeViewProps {
@@ -590,17 +590,22 @@ export function LoupeView({
     setInternalCompareMode('original');
   }, [summary.id, activeBurstFrameId]);
 
-  // Keyboard shortcuts: '\' Compare, 'J' Clipping Zebras, Ctrl+Z / Ctrl+Shift+Z Undo/Redo
+  const historyInitializedAssetRef = useRef<number | null>(null);
+  const editsHydratedAssetRef = useRef<number | null>(null);
+
+  // Keyboard shortcuts: '\' Compare, 'J' Clipping Zebras, Ctrl+Z / Cmd+Z / Ctrl+Shift+Z Undo/Redo
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
-
       // Ctrl+Z / Cmd+Z (Undo) & Ctrl+Shift+Z / Cmd+Shift+Z / Ctrl+Y (Redo)
+      // Must work even when a range slider or checkbox in DevelopPanel has focus;
+      // only yield inside genuine text-entry inputs / textareas / selects.
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (isTextInputElement(e.target) || isTextInputElement(document.activeElement)) return;
         const lower = e.key.toLowerCase();
         if (lower === 'z' && !e.shiftKey) {
           if (history.canUndo) {
             e.preventDefault();
+            e.stopPropagation();
             handleUndoEdit();
           }
           return;
@@ -608,11 +613,14 @@ export function LoupeView({
         if ((lower === 'z' && e.shiftKey) || lower === 'y') {
           if (history.canRedo) {
             e.preventDefault();
+            e.stopPropagation();
             handleRedoEdit();
           }
           return;
         }
       }
+
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
 
       if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
 
@@ -904,13 +912,22 @@ export function LoupeView({
     setCleanupPollState(null);
     setLastAppliedProposalTitle(null);
     setSaveVersionModalOpen(false);
-    setEditsData(null);
-    setTasteExplanation(null);
-    setTasteConfidence(null);
-    setTasteError(null);
+    const isNewAsset = historyInitializedAssetRef.current !== summary.id;
     const initialRecipe = normalizeRecipe(detail?.active_edit_stack?.recipe);
-    setRecipeDraft(initialRecipe);
-    history.reset(initialRecipe, 'Initial State');
+    if (isNewAsset) {
+      historyInitializedAssetRef.current = summary.id;
+      editsHydratedAssetRef.current = null;
+      setEditsData(null);
+      setTasteExplanation(null);
+      setTasteConfidence(null);
+      setTasteError(null);
+      setRecipeDraft(initialRecipe);
+      history.reset(initialRecipe, 'Initial State');
+    } else if (history.entries.length <= 1 && detail?.active_edit_stack?.recipe) {
+      // Initial detail arrived before the user made any edits -> sync baseline cleanly
+      setRecipeDraft(initialRecipe);
+      history.reset(initialRecipe, `Loaded v${detail.active_edit_stack.version}`);
+    }
     const firstVariant = detail?.variants?.[0];
     setSelectedVariantId(initialVariantId ?? (firstVariant ? firstVariant.id : null));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -949,7 +966,10 @@ export function LoupeView({
         if (cancelled) return;
         setEditsData(res);
         setActiveCloudJobs(res.active_cloud_jobs ?? []);
-        if (res.active_stack?.recipe) {
+        const shouldHydrateBaseline =
+          editsHydratedAssetRef.current !== summary.id && history.entries.length <= 1;
+        editsHydratedAssetRef.current = summary.id;
+        if (shouldHydrateBaseline && res.active_stack?.recipe) {
           const loaded = normalizeRecipe(res.active_stack.recipe);
           setRecipeDraft(loaded);
           history.reset(loaded, `Loaded v${res.active_stack.version}`);

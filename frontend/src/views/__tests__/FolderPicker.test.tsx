@@ -479,7 +479,9 @@ describe('Visual Folder Picker & Local AI Model Selection', () => {
     fireEvent.click(screen.getByTestId('library-browse-button'));
     expect(await screen.findByTestId('folder-picker-modal')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId('folder-picker-new-folder-btn'));
+    const newFolderBtn = screen.getByTestId('folder-picker-new-folder-btn');
+    await waitFor(() => expect(newFolderBtn).toBeEnabled());
+    fireEvent.click(newFolderBtn);
     const input = await screen.findByTestId('folder-picker-new-folder-input');
     fireEvent.change(input, { target: { value: 'RAW Imports' } });
     fireEvent.click(screen.getByTestId('folder-picker-new-folder-submit'));
