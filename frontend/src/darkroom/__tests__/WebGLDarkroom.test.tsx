@@ -1133,4 +1133,80 @@ describe('V5 Develop Accordions, History Stack, Auto-Commit & Viewport Features'
     fireEvent.keyDown(window, { key: 'Enter' });
     expect(screen.queryByTestId('crop-straighten-hud')).not.toBeInTheDocument();
   });
+
+  it('reflects live Reject and Pick flag updates in Loupe toolbar and stage badge even on Burst group photos', async () => {
+    stubCommonDarkroomApis();
+    const baseProps = makeLoupeProps();
+    const burstSummary: AssetSummary = {
+      ...baseProps.summary,
+      burst_group_id: 77,
+      burst_count: 2,
+      flag: 'none',
+    };
+    const burstDetail: AssetDetail = {
+      ...baseProps.detail!,
+      burst_group_id: 77,
+      burst_count: 2,
+      flag: 'none',
+    };
+
+    vi.spyOn(apiClient, 'getBurstGroup').mockResolvedValue({
+      group: {
+        id: 77,
+        best_asset_id: 950,
+        frame_count: 2,
+        captured_start_utc: '2026-12-12T19:27:33Z',
+        captured_end_utc: '2026-12-12T19:27:34Z',
+        selection_source: 'heuristic',
+        gemini_rationale: null,
+      },
+      frames: [
+        { ...burstSummary, id: 950, flag: 'none', rating: 0, is_best: true },
+        { ...burstSummary, id: 951, filename: 'DSC_0951.ARW', flag: 'none', rating: 0, is_best: false },
+      ],
+    });
+
+    const onFlag = vi.fn();
+    const { rerender } = render(
+      <LoupeView {...baseProps} summary={burstSummary} detail={burstDetail} onFlag={onFlag} />,
+    );
+
+    // Wait until burst group snapshot is loaded (this previously shadowed live baseAsset.flag!)
+    await waitFor(() => {
+      expect(apiClient.getBurstGroup).toHaveBeenCalledWith(77);
+    });
+
+    const rejectBtn = screen.getByTestId('loupe-reject-btn');
+    expect(rejectBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.queryByTestId('loupe-flag-badge')).not.toBeInTheDocument();
+
+    // Clicking Reject triggers onFlag('reject') and parent prop update immediately turns button red + shows REJECTED pill
+    fireEvent.click(rejectBtn);
+    expect(onFlag).toHaveBeenCalledWith('reject');
+
+    rerender(
+      <LoupeView
+        {...baseProps}
+        summary={{ ...burstSummary, flag: 'reject' }}
+        detail={{ ...burstDetail, flag: 'reject' }}
+        onFlag={onFlag}
+      />,
+    );
+
+    expect(screen.getByTestId('loupe-reject-btn')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('loupe-flag-badge')).toHaveTextContent(/Rejected/i);
+
+    // Switching to Pick updates button & badge immediately too
+    rerender(
+      <LoupeView
+        {...baseProps}
+        summary={{ ...burstSummary, flag: 'pick' }}
+        detail={{ ...burstDetail, flag: 'pick' }}
+        onFlag={onFlag}
+      />,
+    );
+    expect(screen.getByTestId('loupe-pick-btn')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('loupe-reject-btn')).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByTestId('loupe-flag-badge')).toHaveTextContent(/Picked/i);
+  });
 });

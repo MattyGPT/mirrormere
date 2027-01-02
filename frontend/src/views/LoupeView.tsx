@@ -431,8 +431,75 @@ export function LoupeView({
       ? (activeBurst.frames.find((f) => f.id === activeBurstFrameId) ?? null)
       : null;
 
-  const asset = activeBurstFrame ?? baseAsset;
+  const asset = useMemo(() => {
+    if (!activeBurstFrame) return baseAsset;
+    if (activeBurstFrame.id === baseAsset.id) {
+      // Live rating/flag from baseAsset (updated via hotkeys, toolbar clicks, and SSE)
+      // must always win over the burst-group fetch snapshot.
+      return {
+        ...activeBurstFrame,
+        rating: baseAsset.rating,
+        flag: baseAsset.flag,
+      };
+    }
+    return activeBurstFrame;
+  }, [activeBurstFrame, baseAsset]);
   const isVideo = asset.media_type === 'video';
+
+  // Keep fetchedBurst.frames synced whenever baseAsset rating/flag changes (e.g. via X/P/U/0-5)
+  useEffect(() => {
+    setFetchedBurst((prev) => {
+      if (!prev) return prev;
+      let changed = false;
+      const frames = prev.frames.map((f) => {
+        if (f.id !== baseAsset.id) return f;
+        if (f.flag === baseAsset.flag && f.rating === baseAsset.rating) return f;
+        changed = true;
+        return { ...f, flag: baseAsset.flag, rating: baseAsset.rating };
+      });
+      return changed ? { ...prev, frames } : prev;
+    });
+  }, [baseAsset.id, baseAsset.flag, baseAsset.rating]);
+
+  const handleLoupeRate = useCallback(
+    (rating: number) => {
+      const targetId = asset.id;
+      setFetchedBurst((prev) =>
+        prev
+          ? {
+              ...prev,
+              frames: prev.frames.map((f) => (f.id === targetId ? { ...f, rating } : f)),
+            }
+          : prev,
+      );
+      if (targetId === summary.id) {
+        onRate(rating);
+      } else {
+        void apiClient.patchAsset(targetId, { rating }).catch(() => {});
+      }
+    },
+    [asset.id, summary.id, onRate],
+  );
+
+  const handleLoupeFlag = useCallback(
+    (flag: AssetFlag) => {
+      const targetId = asset.id;
+      setFetchedBurst((prev) =>
+        prev
+          ? {
+              ...prev,
+              frames: prev.frames.map((f) => (f.id === targetId ? { ...f, flag } : f)),
+            }
+          : prev,
+      );
+      if (targetId === summary.id) {
+        onFlag(flag);
+      } else {
+        void apiClient.patchAsset(targetId, { flag }).catch(() => {});
+      }
+    },
+    [asset.id, summary.id, onFlag],
+  );
 
   // Live / Motion Photo URL resolution (Android Motion Photo + Apple Live Photo)
   const liveMotionUrl = useMemo(() => {
@@ -2319,7 +2386,7 @@ export function LoupeView({
                 <button
                   key={star}
                   type="button"
-                  onClick={() => onRate(asset.rating === star ? 0 : star)}
+                  onClick={() => handleLoupeRate(asset.rating === star ? 0 : star)}
                   aria-label={`Rate ${star} stars`}
                   className="p-0.5 hover:scale-110 transition-transform"
                 >
@@ -2337,12 +2404,14 @@ export function LoupeView({
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                onClick={() => onFlag(asset.flag === 'pick' ? 'none' : 'pick')}
+                data-testid="loupe-pick-btn"
+                onClick={() => handleLoupeFlag(asset.flag === 'pick' ? 'none' : 'pick')}
                 aria-label="Flag as Pick"
+                aria-pressed={asset.flag === 'pick'}
                 title="Pick (p)"
                 className={`px-1.5 xl:px-2 py-1 text-xs border mm-radius flex items-center gap-1 transition-colors ${
                   asset.flag === 'pick'
-                    ? 'border-[var(--mm-success)] bg-[var(--mm-success)]/20 text-[var(--mm-success)]'
+                    ? 'border-[var(--mm-success)] bg-[var(--mm-success)]/25 text-[var(--mm-success)] font-semibold'
                     : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
                 }`}
               >
@@ -2351,12 +2420,14 @@ export function LoupeView({
               </button>
               <button
                 type="button"
-                onClick={() => onFlag(asset.flag === 'reject' ? 'none' : 'reject')}
+                data-testid="loupe-reject-btn"
+                onClick={() => handleLoupeFlag(asset.flag === 'reject' ? 'none' : 'reject')}
                 aria-label="Flag as Reject"
+                aria-pressed={asset.flag === 'reject'}
                 title="Reject (x)"
                 className={`px-1.5 xl:px-2 py-1 text-xs border mm-radius flex items-center gap-1 transition-colors ${
                   asset.flag === 'reject'
-                    ? 'border-[var(--mm-danger)] bg-[var(--mm-danger)]/20 text-[var(--mm-danger)]'
+                    ? 'border-[var(--mm-danger)] bg-[var(--mm-danger)]/28 text-[var(--mm-danger)] font-semibold'
                     : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
                 }`}
               >

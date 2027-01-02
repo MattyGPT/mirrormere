@@ -591,8 +591,26 @@ export function ZoomPanViewport({
         </div>
       )}
 
-      {/* Active Mode Badges (Parametric Original/Edited, Sharpening Mask, Clipping Zebras) */}
+      {/* Active Mode Badges (Pick/Reject Flag, Parametric Original/Edited, Sharpening Mask, Clipping Zebras) */}
       <div className="absolute top-3 left-3 z-20 flex items-center gap-1.5">
+        {asset.flag === 'reject' && (
+          <span
+            data-testid="loupe-flag-badge"
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider rounded-full shadow-lg bg-[var(--mm-danger)]/90 text-white border border-white/20"
+          >
+            <X className="w-3 h-3" />
+            <span>Rejected</span>
+          </span>
+        )}
+        {asset.flag === 'pick' && (
+          <span
+            data-testid="loupe-flag-badge"
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider rounded-full shadow-lg bg-[var(--mm-success)]/90 text-[#11121a] border border-white/20"
+          >
+            <Check className="w-3 h-3" />
+            <span>Picked</span>
+          </span>
+        )}
         {!isVideo &&
           !playingLive &&
           !activeVariant &&
