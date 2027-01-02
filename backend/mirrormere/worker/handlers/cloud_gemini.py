@@ -30,6 +30,7 @@ from mirrormere.db.queries.assets import sync_asset_search_doc
 from mirrormere.db.queries.books import replace_book_spreads_from_curation
 from mirrormere.db.queries.edits_cloud import (
     DEFAULT_OPENAI_COMPAT_BASE_URL,
+    MAX_CLOUD_BOOK_CURATE_CANDIDATES,
     MAX_CLOUD_PROXY_LONG_EDGE,
     CloudGuardrailError,
     compute_cloud_text_cost_usd,
@@ -1506,8 +1507,13 @@ def execute_cloud_job(
         active_transport = build_cloud_transport(provider, api_key, base_url=base_url)
 
     # Layer 5: Load strictly EXIF/GPS-stripped resized proxies (NEVER originals)
+    # For cloud_book_curate, support up to 250 pre-filtered candidates in rich metadata
+    # while attaching up to 60 micro_320 proxy thumbnails to respect multimodal limits.
+    if job_type == "cloud_book_curate" and len(asset_ids) > MAX_CLOUD_BOOK_CURATE_CANDIDATES:
+        asset_ids = asset_ids[:MAX_CLOUD_BOOK_CURATE_CANDIDATES]
+    proxy_target_ids = asset_ids[:60] if job_type == "cloud_book_curate" else asset_ids
     proxy_blobs: list[tuple[int, bytes, int, int, str]] = []
-    for aid in asset_ids:
+    for aid in proxy_target_ids:
         img_bytes, pw, ph, mime = load_stripped_proxy_bytes(
             db,
             config,

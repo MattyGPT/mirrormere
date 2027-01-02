@@ -60,6 +60,7 @@ DEFAULT_OPENAI_COMPAT_OUTPUT_PRICE_PER_M = 1.60
 DEFAULT_BULK_TAG_BATCH_LIMIT = 500
 MAX_BULK_TAG_BATCH_LIMIT = 500_000
 ESTIMATE_MAX_RETURNED_ASSET_IDS = 1_000
+MAX_CLOUD_BOOK_CURATE_CANDIDATES = 250
 BULK_ENQUEUE_TX_CHUNK_SIZE = 2_500
 
 # Thread-safe bounded cache of parsed asset_ids sets for large approvals (>16 KB JSON)
@@ -1268,7 +1269,9 @@ def _resolve_book_asset_ids(conn: sqlite3.Connection, book_id: int) -> list[int]
     if book is not None and book["collection_id"] is not None:
         from mirrormere.db.queries.collections import get_collection_assets
 
-        col_page = get_collection_assets(conn, int(book["collection_id"]), limit=150)
+        col_page = get_collection_assets(
+            conn, int(book["collection_id"]), limit=MAX_CLOUD_BOOK_CURATE_CANDIDATES
+        )
         if col_page is not None:
             return [item.id for item in col_page.items]
     return []
@@ -1382,9 +1385,29 @@ def estimate_cloud_operation(
                 collection_id=req.collection_id,
             )
     else:
-        if not raw_ids and req.operation_type == "cloud_book_curate" and req.book_id is not None:
-            raw_ids = _resolve_book_asset_ids(conn, req.book_id)
-        unique_ids = list(dict.fromkeys(int(aid) for aid in raw_ids))
+        if req.operation_type == "cloud_book_curate":
+            if not raw_ids and req.book_id is not None:
+                raw_ids = _resolve_book_asset_ids(conn, req.book_id)
+            elif not raw_ids and req.collection_id is not None:
+                from mirrormere.db.queries.collections import get_collection_assets
+
+                col_page = get_collection_assets(
+                    conn, int(req.collection_id), limit=MAX_CLOUD_BOOK_CURATE_CANDIDATES
+                )
+                if col_page is not None:
+                    raw_ids = [item.id for item in col_page.items]
+            unique_ids = list(dict.fromkeys(int(aid) for aid in raw_ids))
+            if len(unique_ids) > MAX_CLOUD_BOOK_CURATE_CANDIDATES:
+                from mirrormere.worker.handlers.print_curator import prefilter_book_candidate_ids
+
+                unique_ids = prefilter_book_candidate_ids(
+                    conn,
+                    unique_ids,
+                    prompt=req.instruction or "",
+                    max_candidates=MAX_CLOUD_BOOK_CURATE_CANDIDATES,
+                )
+        else:
+            unique_ids = list(dict.fromkeys(int(aid) for aid in raw_ids))
         asset_count = len(unique_ids)
 
     if not asset_count and req.operation_type not in ("cloud_ask", "cloud_vlm_tag"):
