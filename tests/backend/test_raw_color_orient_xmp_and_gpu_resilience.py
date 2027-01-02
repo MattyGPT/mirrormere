@@ -601,3 +601,49 @@ def test_auto_enhance_resolves_blown_highlights_and_harsh_face_shadows_together(
     assert recipe.shadows >= 20.0, f"Expected Shadows >= 20, got {recipe.shadows}"
     assert recipe.exposure_ev <= 0.15, f"Exposure must stay highlight-safe, got {recipe.exposure_ev}"
     assert "face shadows" in reason.lower() and "highlights" in reason.lower()
+
+
+def test_geo_tagger_xmp_sidecar_preserves_western_and_southern_hemispheres(tmp_path: Path) -> None:
+    import shutil
+
+    from mirrormere.worker.handlers.geo_tagger import write_gps_exif, write_gps_exif_batch
+
+    if not shutil.which("exiftool"):
+        pytest.skip("exiftool not installed")
+
+    # 1. Existing companion .xmp sidecar (including repairing previously East-flipped tag)
+    arw_path = tmp_path / "DSC02414.ARW"
+    arw_path.write_bytes(b"fake-raw")
+    xmp_path = tmp_path / "DSC02414.xmp"
+    xmp_path.write_text(
+        '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+        '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        '<rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/">'
+        "<exif:GPSLatitude>40,26.76654N</exif:GPSLatitude>"
+        "<exif:GPSLongitude>80,0.73734E</exif:GPSLongitude>"
+        "</rdf:Description>"
+        "</rdf:RDF></x:xmpmeta><?xpacket end='w'?>",
+        encoding="utf-8",
+    )
+
+    # Pittsburgh, PA (Western Hemisphere: negative longitude MUST stay West, never East/China!)
+    write_gps_exif(arw_path, lat=40.446109, lon=-80.012289, raw_mode="sidecar_xmp")
+    parsed_pgh = meta_h.parse_xmp_sidecar(xmp_path)
+    assert parsed_pgh["gps_lat"] == pytest.approx(40.446109, abs=1e-4)
+    assert parsed_pgh["gps_lon"] == pytest.approx(-80.012289, abs=1e-4)
+
+    # Buenos Aires (Southern + Western Hemisphere)
+    write_gps_exif(arw_path, lat=-34.603722, lon=-58.381592, raw_mode="sidecar_xmp")
+    parsed_ba = meta_h.parse_xmp_sidecar(xmp_path)
+    assert parsed_ba["gps_lat"] == pytest.approx(-34.603722, abs=1e-4)
+    assert parsed_ba["gps_lon"] == pytest.approx(-58.381592, abs=1e-4)
+
+    # 2. Batch creation of a brand-new .xmp sidecar (-o %d%f.xmp) on a TIFF-based RAW
+    arw_new = tmp_path / "DSC02415.ARW"
+    Image.new("RGB", (16, 16), (60, 80, 100)).save(arw_new, "TIFF")
+    ok, failed = write_gps_exif_batch([(1, arw_new)], lat=40.446109, lon=-80.012289)
+    assert len(ok) == 1 and not failed
+    parsed_new = meta_h.parse_xmp_sidecar(tmp_path / "DSC02415.xmp")
+    assert parsed_new["gps_lat"] == pytest.approx(40.446109, abs=1e-4)
+    assert parsed_new["gps_lon"] == pytest.approx(-80.012289, abs=1e-4)

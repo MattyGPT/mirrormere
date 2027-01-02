@@ -646,48 +646,14 @@ def write_gps_exif(
     is_video = ext in VIDEO_EXTENSIONS
     use_sidecar = is_raw and raw_mode == "sidecar_xmp"
 
-    tag_args: list[str] = []
-    if clear:
-        tag_args.extend(
-            [
-                "-GPSLatitude=",
-                "-GPSLatitudeRef=",
-                "-GPSLongitude=",
-                "-GPSLongitudeRef=",
-                "-GPSAltitude=",
-                "-GPSAltitudeRef=",
-            ]
-        )
-        if is_video:
-            tag_args.extend(["-Keys:GPSCoordinates=", "-UserData:GPSCoordinates="])
-    else:
-        assert lat is not None and lon is not None
-        lat_ref = "N" if lat >= 0 else "S"
-        lon_ref = "E" if lon >= 0 else "W"
-        tag_args.extend(
-            [
-                "-n",
-                f"-GPSLatitude={abs(lat):.7f}",
-                f"-GPSLatitudeRef={lat_ref}",
-                f"-GPSLongitude={abs(lon):.7f}",
-                f"-GPSLongitudeRef={lon_ref}",
-            ]
-        )
-        if altitude is not None:
-            tag_args.extend(
-                [
-                    f"-GPSAltitude={abs(altitude):.2f}",
-                    f"-GPSAltitudeRef={1 if altitude < 0 else 0}",
-                ]
-            )
-        if is_video:
-            alt_val = altitude if altitude is not None else 0.0
-            tag_args.extend(
-                [
-                    f"-Keys:GPSCoordinates={lat:.7f} {lon:.7f} {alt_val:.2f}",
-                    f"-UserData:GPSCoordinates={lat:.7f} {lon:.7f} {alt_val:.2f}",
-                ]
-            )
+    tag_args = _gps_exif_tag_args(
+        lat=lat,
+        lon=lon,
+        altitude=altitude,
+        is_video=is_video,
+        use_sidecar=use_sidecar,
+        clear=clear,
+    )
 
     if use_sidecar:
         sidecar_path = source_path.with_suffix(".xmp")
@@ -731,20 +697,40 @@ def _gps_exif_tag_args(
     lon: float | None,
     altitude: float | None = None,
     is_video: bool = False,
+    use_sidecar: bool = False,
     clear: bool = False,
 ) -> list[str]:
+    """Build ExifTool GPS write arguments with exact N/S/E/W hemisphere preservation for EXIF & XMP.
+
+    IMPORTANT: XMP `exif:GPSLatitude` / `exif:GPSLongitude` are single signed tags (e.g. `80,0.737W`)
+    and IGNORE `EXIF:GPSLongitudeRef`! Passing `abs(lon)` with `-GPSLongitudeRef=W` writes `E`
+    (flipping Western Hemisphere coordinates into China!). Always pass signed `-XMP:GPSLatitude`
+    and `-XMP:GPSLongitude` for XMP sidecars and XMP blocks.
+    """
     tag_args: list[str] = []
     if clear:
-        tag_args.extend(
-            [
-                "-GPSLatitude=",
-                "-GPSLatitudeRef=",
-                "-GPSLongitude=",
-                "-GPSLongitudeRef=",
-                "-GPSAltitude=",
-                "-GPSAltitudeRef=",
-            ]
-        )
+        if use_sidecar:
+            tag_args.extend(
+                [
+                    "-XMP:GPSLatitude=",
+                    "-XMP:GPSLongitude=",
+                    "-XMP:GPSAltitude=",
+                    "-XMP:GPSAltitudeRef=",
+                ]
+            )
+        else:
+            tag_args.extend(
+                [
+                    "-GPSLatitude=",
+                    "-GPSLatitudeRef=",
+                    "-GPSLongitude=",
+                    "-GPSLongitudeRef=",
+                    "-XMP:GPSLatitude=",
+                    "-XMP:GPSLongitude=",
+                    "-GPSAltitude=",
+                    "-GPSAltitudeRef=",
+                ]
+            )
         if is_video:
             tag_args.extend(["-Keys:GPSCoordinates=", "-UserData:GPSCoordinates="])
         return tag_args
@@ -752,30 +738,64 @@ def _gps_exif_tag_args(
     assert lat is not None and lon is not None
     lat_ref = "N" if lat >= 0 else "S"
     lon_ref = "E" if lon >= 0 else "W"
-    tag_args.extend(
-        [
-            "-n",
-            f"-GPSLatitude={abs(lat):.7f}",
-            f"-GPSLatitudeRef={lat_ref}",
-            f"-GPSLongitude={abs(lon):.7f}",
-            f"-GPSLongitudeRef={lon_ref}",
-        ]
-    )
-    if altitude is not None:
+    if use_sidecar:
         tag_args.extend(
             [
-                f"-GPSAltitude={abs(altitude):.2f}",
-                f"-GPSAltitudeRef={1 if altitude < 0 else 0}",
+                "-n",
+                f"-XMP:GPSLatitude={lat:.7f}",
+                f"-XMP:GPSLongitude={lon:.7f}",
             ]
         )
-    if is_video:
+        if altitude is not None:
+            tag_args.extend(
+                [
+                    f"-XMP:GPSAltitude={abs(altitude):.2f}",
+                    f"-XMP:GPSAltitudeRef={1 if altitude < 0 else 0}",
+                ]
+            )
+    elif is_video:
         alt_val = altitude if altitude is not None else 0.0
         tag_args.extend(
             [
+                "-n",
+                f"-GPSLatitude={abs(lat):.7f}",
+                f"-GPSLatitudeRef={lat_ref}",
+                f"-GPSLongitude={abs(lon):.7f}",
+                f"-GPSLongitudeRef={lon_ref}",
+                f"-XMP:GPSLatitude={lat:.7f}",
+                f"-XMP:GPSLongitude={lon:.7f}",
                 f"-Keys:GPSCoordinates={lat:.7f} {lon:.7f} {alt_val:.2f}",
                 f"-UserData:GPSCoordinates={lat:.7f} {lon:.7f} {alt_val:.2f}",
             ]
         )
+        if altitude is not None:
+            tag_args.extend(
+                [
+                    f"-GPSAltitude={abs(altitude):.2f}",
+                    f"-GPSAltitudeRef={1 if altitude < 0 else 0}",
+                ]
+            )
+    else:
+        tag_args.extend(
+            [
+                "-n",
+                f"-EXIF:GPSLatitude={abs(lat):.7f}",
+                f"-EXIF:GPSLatitudeRef={lat_ref}",
+                f"-EXIF:GPSLongitude={abs(lon):.7f}",
+                f"-EXIF:GPSLongitudeRef={lon_ref}",
+                f"-XMP:GPSLatitude={lat:.7f}",
+                f"-XMP:GPSLongitude={lon:.7f}",
+            ]
+        )
+        if altitude is not None:
+            tag_args.extend(
+                [
+                    f"-EXIF:GPSAltitude={abs(altitude):.2f}",
+                    f"-EXIF:GPSAltitudeRef={1 if altitude < 0 else 0}",
+                    f"-XMP:GPSAltitude={abs(altitude):.2f}",
+                    f"-XMP:GPSAltitudeRef={1 if altitude < 0 else 0}",
+                ]
+            )
     return tag_args
 
 
@@ -875,7 +895,9 @@ def write_gps_exif_batch(
     _run_in_place_chunks(in_place_videos, is_video=True)
 
     # Batch existing RAW XMP sidecars
-    sc_tags = _gps_exif_tag_args(lat=lat, lon=lon, altitude=altitude, is_video=False, clear=clear)
+    sc_tags = _gps_exif_tag_args(
+        lat=lat, lon=lon, altitude=altitude, is_video=False, use_sidecar=True, clear=clear
+    )
     for i in range(0, len(sidecar_existing), chunk_size):
         chunk = sidecar_existing[i : i + chunk_size]
         cmd = [
