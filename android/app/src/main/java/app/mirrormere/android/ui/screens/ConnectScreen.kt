@@ -67,7 +67,7 @@ fun ConnectScreen(
     var mfaRequired by remember { mutableStateOf(false) }
     var manualToken by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(prefs.secureStorageError) }
 
     // Keep cookie jar & CSRF across the login -> MFA -> mint device token handshake
     var loginApiHolder by remember {
@@ -92,6 +92,8 @@ fun ConnectScreen(
         val minted = api.createDeviceToken(csrf, CreateTokenRequest(name = deviceLabel, scopes = "full"))
         prefs.serverUrl = url
         prefs.bearerToken = minted.token
+        prefs.deviceTokenId = minted.id
+        prefs.clearSecureStorageError()
         onConnected()
     }
 
@@ -217,11 +219,23 @@ fun ConnectScreen(
                             error = null
                             try {
                                 val url = normalizeUrl(serverUrl)
+                                val trimmedToken = manualToken.trim()
                                 prefs.serverUrl = url
-                                prefs.bearerToken = manualToken.trim()
+                                prefs.bearerToken = trimmedToken
+                                prefs.deviceTokenId = null
                                 val client = ApiClientFactory.buildOkHttpClient(prefs)
                                 val api = ApiClientFactory.buildApi(url, client)
                                 api.getCapabilities()
+                                runCatching {
+                                    val matchedId = api.listDeviceTokens().items
+                                        .filter { !it.revoked && it.tokenPrefix.isNotBlank() && trimmedToken.startsWith(it.tokenPrefix) }
+                                        .singleOrNull()
+                                        ?.id
+                                    if (matchedId != null) {
+                                        prefs.deviceTokenId = matchedId
+                                    }
+                                }
+                                prefs.clearSecureStorageError()
                                 onConnected()
                             } catch (e: Exception) {
                                 prefs.bearerToken = null

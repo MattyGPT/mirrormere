@@ -5,6 +5,8 @@ import app.mirrormere.android.data.model.AskResponse
 import app.mirrormere.android.data.model.AssetListResponse
 import app.mirrormere.android.data.model.AssetPatchRequest
 import app.mirrormere.android.data.model.CloudApproveRequest
+import app.mirrormere.android.data.model.DeleteAssetRequest
+import app.mirrormere.android.data.model.DeviceTokenListResponse
 import app.mirrormere.android.data.model.GeoSearchResponse
 import app.mirrormere.android.data.model.InboxIgnoreRequest
 import app.mirrormere.android.data.model.InboxOverviewResponse
@@ -158,5 +160,37 @@ class ApiModelsTest {
         assertTrue(patchJson.contains("\"rating\":5"))
         assertFalse(patchJson.contains("\"flag\""))
         assertFalse(patchJson.contains("\"user_caption\""))
+    }
+
+    @Test
+    fun encodesDeleteAssetRequestMatchingBackendSchema() {
+        val trashJson = ApiClientFactory.json.encodeToString(DeleteAssetRequest())
+        assertTrue(trashJson.contains("\"confirm\":true"))
+        assertTrue(trashJson.contains("\"mode\":\"trash\""))
+        assertFalse(trashJson.contains("\"permanent\""))
+
+        val permanentJson = ApiClientFactory.json.encodeToString(
+            DeleteAssetRequest(confirm = true, mode = "permanent"),
+        )
+        assertTrue(permanentJson.contains("\"confirm\":true"))
+        assertTrue(permanentJson.contains("\"mode\":\"permanent\""))
+    }
+
+    @Test
+    fun parsesDeviceTokenListResponse() {
+        val raw = """
+            {
+              "items": [
+                {"id": 7, "name": "Pixel 9 (Android)", "token_prefix": "mmt_abc12345", "scopes": "full", "revoked": false},
+                {"id": 8, "name": "Old Phone", "token_prefix": "mmt_old99999", "scopes": "read", "revoked": true}
+              ]
+            }
+        """.trimIndent()
+        val parsed = ApiClientFactory.json.decodeFromString<DeviceTokenListResponse>(raw)
+        assertEquals(2, parsed.items.size)
+        assertEquals(7, parsed.items[0].id)
+        assertEquals("mmt_abc12345", parsed.items[0].tokenPrefix)
+        assertFalse(parsed.items[0].revoked)
+        assertTrue(parsed.items[1].revoked)
     }
 }

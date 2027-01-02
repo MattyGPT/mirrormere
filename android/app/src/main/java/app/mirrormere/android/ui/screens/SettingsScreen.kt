@@ -29,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,18 +39,27 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.mirrormere.android.data.api.MirrormereApi
 import app.mirrormere.android.data.prefs.AppPrefs
 import app.mirrormere.android.sync.CameraBackupWorker
 import app.mirrormere.android.ui.theme.MirrormereColors
+import coil3.SingletonImageLoader
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 @Composable
 fun SettingsScreen(
     prefs: AppPrefs,
+    api: MirrormereApi,
     readOnly: Boolean,
+    onBiometricLockChanged: (Boolean) -> Unit = {},
     onSignOut: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     // Strictly opt-in: autoSyncEnabled defaults to FALSE until explicitly toggled on by the user
     var autoSync by remember { mutableStateOf(prefs.autoSyncEnabled) }
     var wifiOnly by remember { mutableStateOf(prefs.syncWifiOnly) }
@@ -58,6 +68,7 @@ fun SettingsScreen(
     var biometricLock by remember { mutableStateOf(prefs.biometricLockEnabled) }
     var lastSync by remember { mutableStateOf(prefs.lastSyncSummary) }
     var pendingSyncAction by remember { mutableStateOf<String?>(null) }
+    var signingOut by remember { mutableStateOf(false) }
 
     val mediaPermissions = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -91,6 +102,18 @@ fun SettingsScreen(
             }
         }
         pendingSyncAction = null
+    }
+
+    suspend fun wipeImageCaches() {
+        runCatching {
+            val loader = SingletonImageLoader.get(context)
+            loader.memoryCache?.clear()
+            withContext(Dispatchers.IO) {
+                runCatching { loader.diskCache?.clear() }
+                File(context.cacheDir, "mirrormere_image_cache").deleteRecursively()
+                File(context.cacheDir, "shared").deleteRecursively()
+            }
+        }
     }
 
     Column(
@@ -196,28 +219,63 @@ fun SettingsScreen(
         SettingsCard(title = "Security & Storage") {
             ToggleRow(
                 label = "Biometric App Lock",
-                subtitle = "Require fingerprint / face unlock when opening Mirrormere",
+                subtitle = "Require fingerprint / face unlock & hide Recents previews",
                 checked = biometricLock,
                 onCheckedChange = {
                     biometricLock = it
                     prefs.biometricLockEnabled = it
+                    onBiometricLockChanged(it)
                 },
             )
             OutlinedButton(
+                enabled = !signingOut,
                 onClick = {
-                    File(context.cacheDir, "mirrormere_image_cache").deleteRecursively()
-                    File(context.cacheDir, "shared").deleteRecursively()
-                    Toast.makeText(context, "Offline thumbnail cache cleared", Toast.LENGTH_SHORT).show()
+                    scope.launch {
+                        wipeImageCaches()
+                        Toast.makeText(context, "Offline thumbnail cache cleared", Toast.LENGTH_SHORT).show()
+                    }
                 },
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("Clear Offline Thumbnail Cache")
             }
             Button(
+                enabled = !signingOut,
                 onClick = {
-                    prefs.clearSession()
-                    CameraBackupWorker.syncScheduleWithPrefs(context, prefs)
-                    onSignOut()
+                    signingOut = true
+                    scope.launch {
+                        // 1. Best-effort server-side revocation of this device's bearer token
+                        if (!readOnly) {
+                            withTimeoutOrNull(4_000L) {
+                                runCatching {
+                                    val knownId = prefs.deviceTokenId
+                                    val targetId = knownId ?: run {
+                                        val rawToken = prefs.bearerToken
+                                        if (!rawToken.isNullOrBlank()) {
+                                            api.listDeviceTokens().items
+                                                .filter { !it.revoked && it.tokenPrefix.isNotBlank() && rawToken.startsWith(it.tokenPrefix) }
+                                                .singleOrNull()
+                                                ?.id
+                                        } else {
+                                            null
+                                        }
+                                    }
+                                    if (targetId != null) {
+                                        api.revokeDeviceToken(targetId)
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Wipe Coil memory + disk image caches and temporary shared files
+                        wipeImageCaches()
+
+                        // 3. Clear local encrypted session credentials & cancel background sync
+                        prefs.clearSession()
+                        CameraBackupWorker.syncScheduleWithPrefs(context, prefs)
+                        onBiometricLockChanged(false)
+                        onSignOut()
+                    }
                 },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MirrormereColors.Danger,
@@ -225,7 +283,10 @@ fun SettingsScreen(
                 ),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Disconnect & Sign Out", fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (signingOut) "Signing Out…" else "Disconnect & Sign Out",
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
         }
     }
