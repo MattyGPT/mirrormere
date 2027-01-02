@@ -382,7 +382,7 @@ export function LeftNavRail({
       {/* Mobile Overflow Sheet (< 768px) */}
       {mobileMoreOpen && (
         <div
-          className="md:hidden fixed inset-0 z-40 bg-[var(--mm-scrim)] backdrop-blur-xs flex items-end"
+          className="md:hidden fixed inset-0 z-40 bg-[var(--mm-scrim)] flex items-end"
           onClick={() => setMobileMoreOpen(false)}
           data-testid="mobile-more-sheet"
         >

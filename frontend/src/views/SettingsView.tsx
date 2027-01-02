@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Cloud,
@@ -181,7 +181,7 @@ function strSetting(settings: Record<string, string>, key: string, fallback: str
   return raw;
 }
 
-export function SettingsView({
+export const SettingsView = memo(function SettingsView({
   open,
   initialTab = 0,
   libraries,
@@ -392,6 +392,29 @@ export function SettingsView({
     };
   }, [isVisible, activeTab]);
 
+  const applySelectedLibraryFolder = useCallback(
+    (selectedPath: string, suggestedName?: string | null) => {
+      setNewLibPath(selectedPath);
+      setNewLibName((prev) => {
+        if (prev.trim()) return prev;
+        return suggestedName?.trim() || deriveFolderName(selectedPath) || '';
+      });
+    },
+    [],
+  );
+
+  const handleFolderPickerSelect = useCallback(
+    (selectedPath: string, suggestedName?: string | null) => {
+      applySelectedLibraryFolder(selectedPath, suggestedName);
+      setFolderPickerOpen(false);
+    },
+    [applySelectedLibraryFolder],
+  );
+
+  const handleFolderPickerClose = useCallback(() => {
+    setFolderPickerOpen(false);
+  }, []);
+
   if (!isVisible) return null;
 
   const settings = { ...(data?.settings ?? {}), ...sliderDrafts };
@@ -488,16 +511,6 @@ export function SettingsView({
       showNotice('err', `Could not delete destination: ${String(err)}`);
     } finally {
       setSavingKey(null);
-    }
-  };
-
-  const applySelectedLibraryFolder = (selectedPath: string, suggestedName?: string | null) => {
-    setNewLibPath(selectedPath);
-    if (!newLibName.trim()) {
-      const candidate = suggestedName?.trim() || deriveFolderName(selectedPath) || '';
-      if (candidate) {
-        setNewLibName(candidate);
-      }
     }
   };
 
@@ -777,8 +790,8 @@ export function SettingsView({
     <div
       className={
         isFullPage
-          ? 'w-full h-full flex flex-col bg-[var(--mm-bg-elevated)] overflow-hidden'
-          : 'w-full max-w-4xl h-[min(740px,90vh)] border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius flex flex-col overflow-hidden'
+          ? 'w-full h-full flex flex-col bg-[var(--mm-bg-elevated)] overflow-hidden isolate [contain:layout_paint]'
+          : 'w-full max-w-4xl h-[min(740px,90vh)] border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius flex flex-col overflow-hidden isolate [contain:layout_paint]'
       }
       onClick={isFullPage ? undefined : (e) => e.stopPropagation()}
     >
@@ -826,7 +839,7 @@ export function SettingsView({
         <nav
           role="tablist"
           aria-label="Settings sections"
-          className="w-56 shrink-0 border-r border-[var(--mm-border)] bg-[var(--mm-bg)]/55 p-2 space-y-1 overflow-y-auto"
+          className="w-56 shrink-0 border-r border-[var(--mm-border)] bg-[var(--mm-bg)]/55 p-2 space-y-1 overflow-y-auto overscroll-contain [contain:layout_paint]"
         >
           {TABS.map((tab) => {
             const Icon = tab.icon;
@@ -856,7 +869,7 @@ export function SettingsView({
         </nav>
 
         {/* Tab Panel Content */}
-        <div className="flex-1 overflow-y-auto p-5 text-xs space-y-5">
+        <div className="flex-1 overflow-y-auto overscroll-contain [contain:layout_paint] p-5 text-xs space-y-5">
           {loading && !data ? (
             <div className="py-10 text-center text-[var(--mm-fg-muted)] font-mono-tabular">
               Loading settings…
@@ -3915,7 +3928,7 @@ export function SettingsView({
         </div>
       ) : (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
           role="dialog"
           aria-modal="true"
           aria-label="Settings"
@@ -3932,12 +3945,9 @@ export function SettingsView({
         title="Choose Photo Library Folder"
         initialPath={newLibPath.trim() || undefined}
         selectLabel="Select Folder"
-        onSelect={(selectedPath, suggestedName) => {
-          applySelectedLibraryFolder(selectedPath, suggestedName);
-          setFolderPickerOpen(false);
-        }}
-        onClose={() => setFolderPickerOpen(false)}
+        onSelect={handleFolderPickerSelect}
+        onClose={handleFolderPickerClose}
       />
     </>
   );
-}
+});

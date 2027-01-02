@@ -342,7 +342,7 @@ export function FaceContextModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-black/80 backdrop-blur-sm text-[var(--mm-fg)]"
+      className="fixed inset-0 z-50 flex flex-col bg-black/80 text-[var(--mm-fg)]"
       role="dialog"
       aria-modal="true"
       aria-label={`${groupLabel} · Face ${activeIndex + 1} of ${faces.length}`}

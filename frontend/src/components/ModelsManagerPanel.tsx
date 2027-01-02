@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -128,7 +128,7 @@ async function copyText(text: string): Promise<boolean> {
   return false;
 }
 
-export function ModelsManagerPanel({
+export const ModelsManagerPanel = memo(function ModelsManagerPanel({
   offlineMode = false,
   onModelsChanged,
 }: ModelsManagerPanelProps) {
@@ -717,4 +717,4 @@ export function ModelsManagerPanel({
       </div>
     </div>
   );
-}
+});

@@ -202,7 +202,7 @@ export function EditDateModal({ open, assets, onClose, onUpdated }: EditDateModa
       aria-modal="true"
       aria-labelledby="edit-date-modal-title"
       data-testid="edit-date-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
       onClick={() => {
         if (!saving) onClose();
       }}

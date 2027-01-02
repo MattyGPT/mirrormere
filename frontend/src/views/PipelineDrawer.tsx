@@ -408,7 +408,7 @@ export function PipelineDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex justify-end bg-black/50 backdrop-blur-[1px]"
+      className="fixed inset-0 z-40 flex justify-end bg-black/50"
       role="dialog"
       aria-modal="true"
       aria-label="Background Tasks"

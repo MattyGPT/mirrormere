@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
   ChevronRight,
@@ -86,7 +86,7 @@ function quickLinkIcon(link: FsQuickLink) {
   return Folder;
 }
 
-export function FolderPickerModal({
+export const FolderPickerModal = memo(function FolderPickerModal({
   open,
   title = 'Choose Folder',
   initialPath,
@@ -279,7 +279,7 @@ export function FolderPickerModal({
 
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4"
       role="dialog"
       aria-modal="true"
       aria-label={title}
@@ -290,7 +290,7 @@ export function FolderPickerModal({
       }}
     >
       <div
-        className="w-full max-w-3xl h-[min(580px,85vh)] border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius flex flex-col overflow-hidden text-xs"
+        className="w-full max-w-3xl h-[min(580px,85vh)] border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius flex flex-col overflow-hidden isolate [contain:layout_paint] text-xs"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -418,7 +418,7 @@ export function FolderPickerModal({
           <aside
             aria-label="Quick Places"
             data-testid="folder-picker-quick-links"
-            className="w-48 shrink-0 border-r border-[var(--mm-border)] bg-[var(--mm-bg)]/55 p-2 space-y-1 overflow-y-auto"
+            className="w-48 shrink-0 border-r border-[var(--mm-border)] bg-[var(--mm-bg)]/55 p-2 space-y-1 overflow-y-auto overscroll-contain [contain:layout_paint]"
           >
             <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
               Quick Places
@@ -458,7 +458,7 @@ export function FolderPickerModal({
             role="listbox"
             aria-label="Subfolders"
             data-testid="folder-picker-entries"
-            className="flex-1 min-w-0 overflow-y-auto p-2 space-y-0.5"
+            className="flex-1 min-w-0 overflow-y-auto overscroll-contain [contain:layout_paint] p-2 space-y-0.5"
           >
             {loading && !browseData ? (
               <div className="py-12 text-center text-[var(--mm-fg-muted)] font-mono-tabular">
@@ -580,4 +580,4 @@ export function FolderPickerModal({
       </div>
     </div>
   );
-}
+});

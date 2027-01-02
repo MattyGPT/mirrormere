@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
@@ -991,18 +992,31 @@ def _discover_quick_links(home: Path) -> list[FsQuickLink]:
     return links
 
 
+_MAX_CHILD_SCAN_ENTRIES = 256
+
+
 def _inspect_child_dir(path: str, *, show_hidden: bool) -> tuple[bool, bool]:
-    """Return (readable, has_children) for a subdirectory strictly read-only."""
+    """Return (readable, has_children) for a subdirectory strictly read-only.
+
+    Uses zero-stat `d_type` checks (`follow_symlinks=False`) first and bounds scan
+    count so huge flat photo folders on SMB/NFS/HDD mounts never stall directory browsing.
+    """
     try:
         with os.scandir(path) as it:
+            scanned = 0
             for sub in it:
                 if not show_hidden and sub.name.startswith("."):
                     continue
+                scanned += 1
                 try:
-                    if sub.is_dir(follow_symlinks=True):
+                    if sub.is_dir(follow_symlinks=False):
+                        return True, True
+                    if sub.is_symlink() and sub.is_dir(follow_symlinks=True):
                         return True, True
                 except OSError:
                     continue
+                if scanned >= _MAX_CHILD_SCAN_ENTRIES:
+                    break
         return True, False
     except OSError:
         return False, False
@@ -1057,18 +1071,30 @@ def _browse_directory_sync(
 
     dirs.sort(key=lambda item: (item[0].casefold(), item[0]))
 
-    entries: list[FsDirectoryEntry] = []
-    for name, full_path in dirs:
-        readable, has_children = _inspect_child_dir(full_path, show_hidden=show_hidden)
-        entries.append(
-            FsDirectoryEntry(
-                name=name,
-                path=full_path,
-                is_dir=True,
-                readable=readable,
-                has_children=has_children,
+    if len(dirs) > 4:
+        max_workers = min(8, len(dirs))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            inspected = list(
+                pool.map(
+                    lambda item: _inspect_child_dir(item[1], show_hidden=show_hidden),
+                    dirs,
+                )
             )
+    else:
+        inspected = [
+            _inspect_child_dir(full_path, show_hidden=show_hidden) for _, full_path in dirs
+        ]
+
+    entries: list[FsDirectoryEntry] = [
+        FsDirectoryEntry(
+            name=name,
+            path=full_path,
+            is_dir=True,
+            readable=readable,
+            has_children=has_children,
         )
+        for (name, full_path), (readable, has_children) in zip(dirs, inspected, strict=True)
+    ]
 
     parent_path = str(target.parent) if target.parent != target else None
     quick_links = _discover_quick_links(home)

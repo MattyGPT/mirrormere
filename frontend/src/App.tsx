@@ -1864,6 +1864,68 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
     refreshBuckets,
   ]);
 
+  const handleSettingsLibrariesChanged = useCallback(async () => {
+    await refreshLibraries();
+    await fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
+    await refreshBuckets(effectiveFilters.libraryId);
+  }, [refreshLibraries, fetchFirstPage, effectiveFilters, hybridSearch, collapseBursts, refreshBuckets]);
+
+  const handleSettingsChanged = useCallback(
+    (updated: Record<string, string>) => {
+      if (updated.offline_mode !== undefined) {
+        setOfflineMode(updated.offline_mode === 'true' || updated.offline_mode === '1');
+      }
+      if (updated.map_online_tiles !== undefined) {
+        setMapOnlineTiles(
+          updated.map_online_tiles === 'true' || updated.map_online_tiles === '1',
+        );
+      }
+      if (updated.likeness_refs_default !== undefined) {
+        setLikenessRefsDefault(
+          updated.likeness_refs_default === 'true' || updated.likeness_refs_default === '1',
+        );
+      }
+      if (updated.cloud_provider !== undefined) {
+        setCloudProvider(
+          updated.cloud_provider === 'openai_compat' ? 'openai_compat' : 'gemini',
+        );
+      }
+      if (updated.cloud_provider_tagging !== undefined) {
+        const v = updated.cloud_provider_tagging.trim();
+        setCloudProviderTagging(v === 'openai_compat' || v === 'gemini' ? v : '');
+      }
+      if (updated.cloud_provider_reasoning !== undefined) {
+        const v = updated.cloud_provider_reasoning.trim();
+        setCloudProviderReasoning(v === 'openai_compat' || v === 'gemini' ? v : '');
+      }
+      if (updated.cloud_model_reasoning !== undefined) {
+        setCloudReasoningModel(updated.cloud_model_reasoning || 'gemini-4-neon');
+      }
+      if (updated.cloud_tag_model !== undefined) {
+        setCloudTagModel(updated.cloud_tag_model || 'gemini-3.8-flash');
+      }
+      if (updated.openai_compat_model !== undefined) {
+        setOpenAiCompatModel(updated.openai_compat_model);
+      }
+      if (updated.openai_compat_reasoning_model !== undefined) {
+        setOpenAiCompatReasoningModel(updated.openai_compat_reasoning_model);
+      }
+      void refreshPipeline();
+    },
+    [refreshPipeline],
+  );
+
+  const handleSettingsSecretsChanged = useCallback(
+    (secrets: {
+      gemini_api_key?: { configured?: boolean };
+      openai_compat_api_key?: { configured?: boolean };
+    }) => {
+      setGeminiConfigured(Boolean(secrets.gemini_api_key?.configured));
+      setOpenAiCompatConfigured(Boolean(secrets.openai_compat_api_key?.configured));
+    },
+    [],
+  );
+
   const effectiveReasoningProvider: CloudProvider = cloudProviderReasoning || cloudProvider;
 
   const bulkXmpAllowInPlace = useMemo(() => {
@@ -2470,56 +2532,9 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
             initialTab={settingsInitialTab}
             libraries={libraries}
             onClose={closeSettings}
-            onLibrariesChanged={async () => {
-              await refreshLibraries();
-              await fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
-              await refreshBuckets(effectiveFilters.libraryId);
-            }}
-            onSettingsChanged={(updated) => {
-              if (updated.offline_mode !== undefined) {
-                setOfflineMode(updated.offline_mode === 'true' || updated.offline_mode === '1');
-              }
-              if (updated.map_online_tiles !== undefined) {
-                setMapOnlineTiles(
-                  updated.map_online_tiles === 'true' || updated.map_online_tiles === '1',
-                );
-              }
-              if (updated.likeness_refs_default !== undefined) {
-                setLikenessRefsDefault(
-                  updated.likeness_refs_default === 'true' || updated.likeness_refs_default === '1',
-                );
-              }
-              if (updated.cloud_provider !== undefined) {
-                setCloudProvider(
-                  updated.cloud_provider === 'openai_compat' ? 'openai_compat' : 'gemini',
-                );
-              }
-              if (updated.cloud_provider_tagging !== undefined) {
-                const v = updated.cloud_provider_tagging.trim();
-                setCloudProviderTagging(v === 'openai_compat' || v === 'gemini' ? v : '');
-              }
-              if (updated.cloud_provider_reasoning !== undefined) {
-                const v = updated.cloud_provider_reasoning.trim();
-                setCloudProviderReasoning(v === 'openai_compat' || v === 'gemini' ? v : '');
-              }
-              if (updated.cloud_model_reasoning !== undefined) {
-                setCloudReasoningModel(updated.cloud_model_reasoning || 'gemini-4-neon');
-              }
-              if (updated.cloud_tag_model !== undefined) {
-                setCloudTagModel(updated.cloud_tag_model || 'gemini-3.8-flash');
-              }
-              if (updated.openai_compat_model !== undefined) {
-                setOpenAiCompatModel(updated.openai_compat_model);
-              }
-              if (updated.openai_compat_reasoning_model !== undefined) {
-                setOpenAiCompatReasoningModel(updated.openai_compat_reasoning_model);
-              }
-              void refreshPipeline();
-            }}
-            onSecretsChanged={(secrets) => {
-              setGeminiConfigured(Boolean(secrets.gemini_api_key?.configured));
-              setOpenAiCompatConfigured(Boolean(secrets.openai_compat_api_key?.configured));
-            }}
+            onLibrariesChanged={handleSettingsLibrariesChanged}
+            onSettingsChanged={handleSettingsChanged}
+            onSecretsChanged={handleSettingsSecretsChanged}
           />
         </Suspense>
       )}

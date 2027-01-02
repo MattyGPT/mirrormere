@@ -131,7 +131,7 @@ export function Dialog({
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex items-center justify-center bg-[var(--mm-scrim)] backdrop-blur-xs p-4 ${overlayClassName}`}
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-[var(--mm-scrim)] p-4 ${overlayClassName}`}
       role="dialog"
       aria-modal="true"
       aria-label={ariaLabel}
@@ -144,7 +144,7 @@ export function Dialog({
       <div
         ref={panelRef}
         tabIndex={-1}
-        className={`outline-none ${className}`}
+        className={`outline-none isolate [contain:layout_paint] ${className}`}
         onClick={(e) => e.stopPropagation()}
       >
         {children}

@@ -761,7 +761,7 @@ export function TripsView({ onOpenLoupeWithAssets, onShareAssets }: TripsViewPro
       {/* Import GPX Track Modal */}
       {gpxModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
           role="dialog"
           aria-modal="true"
           aria-label="Import GPX Track"
@@ -957,7 +957,7 @@ export function TripsView({ onOpenLoupeWithAssets, onShareAssets }: TripsViewPro
       {/* Camera-to-Phone Mirrorless GPS Bridge Modal */}
       {bridgeModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
           role="dialog"
           aria-modal="true"
           aria-label="Bridge Mirrorless GPS from Phone"

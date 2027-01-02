@@ -460,7 +460,7 @@ export function GeoTagModal({
       aria-modal="true"
       aria-labelledby="geotag-modal-title"
       data-testid="geotag-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-3 md:p-6"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 md:p-6"
       onClick={() => {
         if (!saving && !clearing) onClose();
       }}
@@ -1252,7 +1252,7 @@ export function GeoTagModal({
       {lightbox && lightbox.items[lightbox.index] && (
         <div
           data-testid="geotag-photo-lightbox"
-          className="fixed inset-0 z-[70] bg-black/90 backdrop-blur-sm flex flex-col p-4"
+          className="fixed inset-0 z-[70] bg-black/90 flex flex-col p-4"
           onClick={(e) => {
             e.stopPropagation();
             setLightbox(null);

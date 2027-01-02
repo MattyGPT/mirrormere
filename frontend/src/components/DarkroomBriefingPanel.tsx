@@ -70,7 +70,7 @@ export function DarkroomBriefingPanel({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-xs p-3 sm:p-5"
+      className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-3 sm:p-5"
       role="dialog"
       aria-modal="true"
       aria-label="Darkroom Briefing"
