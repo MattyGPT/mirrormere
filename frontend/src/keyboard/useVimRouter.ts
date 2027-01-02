@@ -14,7 +14,8 @@ export type NavView =
   | 'books'
   | 'on_this_day'
   | 'duplicates'
-  | 'shared_links';
+  | 'shared_links'
+  | 'help';
 
 export interface VimRouterCallbacks {
   mode: RouterMode;

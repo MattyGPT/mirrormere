@@ -21,6 +21,7 @@ from mirrormere.api.routes import (
     assets,
     books,
     bursts_duplicates,
+    calendars,
     cloud,
     collections_memories,
     creative_ask,
@@ -50,7 +51,8 @@ from mirrormere.api.security import (
     is_request_remote,
 )
 from mirrormere.api.theme import OmarchyThemeWatcher, load_theme
-from mirrormere.config import BootstrapConfig, get_repo_root, load_bootstrap_config
+from mirrormere.config import BootstrapConfig, load_bootstrap_config
+from mirrormere.resources import get_frontend_dist_dir
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import libraries as libs_q
 from mirrormere.db.queries import settings as settings_q
@@ -59,16 +61,7 @@ from mirrormere.models import BootstrapResponse, ThemeResponse
 
 def resolve_static_dir(explicit: Path | None = None) -> Path | None:
     """Locate the built frontend SPA directory (packaged static/ or frontend/dist/)."""
-    candidates: list[Path] = []
-    if explicit is not None:
-        candidates.append(Path(explicit).expanduser().resolve())
-    candidates.append(Path(__file__).resolve().parents[1] / "static")
-    candidates.append(get_repo_root() / "frontend" / "dist")
-
-    for candidate in candidates:
-        if candidate.is_dir() and (candidate / "index.html").is_file():
-            return candidate
-    return None
+    return get_frontend_dist_dir(explicit)
 
 
 def create_app(
@@ -255,6 +248,7 @@ def create_app(
     app.include_router(creative_ask.router)
     app.include_router(frontier.router)
     app.include_router(books.router)
+    app.include_router(calendars.router)
     app.include_router(ops.router)
     app.include_router(media.router)
     app.include_router(media.api_router)

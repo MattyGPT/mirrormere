@@ -60,6 +60,9 @@ import { type TimelineFilterState, TimelineView } from './views/TimelineView';
 const CollectionsView = lazy(() =>
   import('./views/CollectionsView').then((m) => ({ default: m.CollectionsView })),
 );
+const HelpView = lazy(() =>
+  import('./views/HelpView').then((m) => ({ default: m.HelpView })),
+);
 const SettingsView = lazy(() =>
   import('./views/SettingsView').then((m) => ({ default: m.SettingsView })),
 );
@@ -123,6 +126,7 @@ const VIEW_TO_PATH: Record<NavView, string> = {
   books: '/books',
   duplicates: '/cleanup',
   shared_links: '/shares',
+  help: '/help',
 };
 
 export function navViewToPath(view: NavView): string {
@@ -150,6 +154,7 @@ export function parseAppRoute(pathname: string): ParsedAppRoute {
     return { view: 'duplicates', isSettings: false, photoId: null };
   }
   if (clean === '/shares') return { view: 'shared_links', isSettings: false, photoId: null };
+  if (clean === '/help') return { view: 'help', isSettings: false, photoId: null };
   if (clean === '/settings') return { view: null, isSettings: true, photoId: null };
 
   const photoMatch = /^\/photo\/(\d+)$/.exec(clean);
@@ -276,6 +281,8 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
   } | null>(null);
   const [initialMapFocus, setInitialMapFocus] = useState<MapFocusTarget | null>(null);
   const [initialBookId, setInitialBookId] = useState<number | null>(null);
+  const [initialBookMode, setInitialBookMode] = useState<'books' | 'calendars'>('books');
+  const [initialCalendarId, setInitialCalendarId] = useState<number | null>(null);
   const [askGridOverride, setAskGridOverride] = useState<{
     title: string;
     assets: AssetSummary[];
@@ -2108,7 +2115,29 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
 
         {activeView === 'shared_links' && (
           <Suspense fallback={<ViewLoadingFallback label="Loading Shared Links…" />}>
-            <SharedLinksView onBack={() => navigateToView('timeline')} />
+            <SharedLinksView
+              onBack={() => navigateToView('timeline')}
+              onOpenBook={(bookId) => {
+                setInitialBookMode('books');
+                setInitialBookId(bookId);
+                navigateToView('books');
+              }}
+              onCreatedBook={(book) => {
+                setInitialBookMode('books');
+                setInitialBookId(book.id);
+                navigateToView('books');
+              }}
+              onOpenCalendar={(calendarId) => {
+                setInitialBookMode('calendars');
+                setInitialCalendarId(calendarId);
+                navigateToView('books');
+              }}
+              onCreatedCalendar={(calendar) => {
+                setInitialBookMode('calendars');
+                setInitialCalendarId(calendar.id);
+                navigateToView('books');
+              }}
+            />
           </Suspense>
         )}
 
@@ -2181,6 +2210,9 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
               cloudProvider={effectiveReasoningProvider}
               initialBookId={initialBookId}
               onConsumedInitialBook={() => setInitialBookId(null)}
+              initialMode={initialBookMode}
+              initialCalendarId={initialCalendarId}
+              onConsumedInitialCalendar={() => setInitialCalendarId(null)}
               onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
             />
           </Suspense>
@@ -2197,6 +2229,18 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
             <DuplicatesView
               onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
               onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+            />
+          </Suspense>
+        )}
+
+        {activeView === 'help' && (
+          <Suspense fallback={<ViewLoadingFallback label="Loading Help & Reference…" />}>
+            <HelpView
+              onClose={() => navigateToView('timeline')}
+              onNavigateView={(view) => navigateToView(view as NavView)}
+              onOpenSettings={handleOpenSettings}
+              onOpenCardImport={() => setCardImportOpen(true)}
+              onOpenShortcuts={() => setHelpOpen(true)}
             />
           </Suspense>
         )}
@@ -2497,7 +2541,14 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
             </Suspense>
           )}
 
-      <ShortcutOverlay open={helpOpen} onClose={() => setHelpOpen(false)} />
+      <ShortcutOverlay
+        open={helpOpen}
+        onClose={() => setHelpOpen(false)}
+        onOpenHelpGuide={() => {
+          setHelpOpen(false);
+          navigateToView('help');
+        }}
+      />
 
       {briefingOpen && (
         <Suspense fallback={null}>

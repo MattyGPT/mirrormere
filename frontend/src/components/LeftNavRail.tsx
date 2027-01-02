@@ -333,6 +333,21 @@ export function LeftNavRail({
           </button>
           <button
             type="button"
+            onClick={() => onSelectView('help')}
+            aria-label="Help and Reference"
+            aria-current={activeView === 'help' ? 'page' : undefined}
+            title="Help & Reference Guide (/help)"
+            data-testid="nav-help-guide"
+            className={`w-9 h-8 flex items-center justify-center mm-radius border transition-colors ${
+              activeView === 'help'
+                ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/18 text-[var(--mm-accent)]'
+                : 'border-transparent hover:border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+            }`}
+          >
+            <BookOpen className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
             onClick={onOpenHelp}
             aria-label="Shortcuts Guide"
             title="Shortcuts (?)"
@@ -481,6 +496,19 @@ export function LeftNavRail({
               >
                 <Activity className="w-4 h-4" />
                 <span>Tasks</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="mobile-nav-help"
+                onClick={() => {
+                  setMobileMoreOpen(false);
+                  onSelectView('help');
+                }}
+                className="py-2.5 px-2 flex flex-col items-center justify-center gap-1 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 text-[var(--mm-fg)] mm-radius mm-text-xs"
+              >
+                <HelpCircle className="w-4 h-4" />
+                <span>Help</span>
               </button>
 
               <button

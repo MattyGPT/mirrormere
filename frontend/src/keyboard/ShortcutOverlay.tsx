@@ -4,6 +4,7 @@ import { Dialog } from '../components/Dialog';
 interface ShortcutOverlayProps {
   open: boolean;
   onClose: () => void;
+  onOpenHelpGuide?: () => void;
 }
 
 interface ShortcutGroup {
@@ -77,7 +78,7 @@ const GROUPS: ShortcutGroup[] = [
   },
 ];
 
-export function ShortcutOverlay({ open, onClose }: ShortcutOverlayProps) {
+export function ShortcutOverlay({ open, onClose, onOpenHelpGuide }: ShortcutOverlayProps) {
   return (
     <Dialog
       open={open}
@@ -93,14 +94,26 @@ export function ShortcutOverlay({ open, onClose }: ShortcutOverlayProps) {
             Shortcuts pause while typing or inside modals
           </span>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close shortcuts"
-          className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] transition-colors"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-2">
+          {onOpenHelpGuide && (
+            <button
+              type="button"
+              onClick={onOpenHelpGuide}
+              data-testid="shortcuts-open-help-guide"
+              className="px-2.5 py-1 mm-text-xs font-medium mm-radius border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)] hover:text-[var(--mm-accent-fg)] transition-colors"
+            >
+              Open Full Help Guide →
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close shortcuts"
+            className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-4 max-h-[78vh] overflow-y-auto">
