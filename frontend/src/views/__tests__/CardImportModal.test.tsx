@@ -1,5 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { apiClient } from '../../api/client';
+import { foldersApi } from '../../api/folders';
 import { studioApi } from '../../api/studio';
 import type {
   EditPresetOut,
@@ -353,5 +355,233 @@ describe('CardImportModal', () => {
     expect(screen.queryByText('MVI_0003.MP4')).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId('card-import-toggle-date-2026-10-15'));
     expect(screen.getByText('MVI_0003.MP4')).toBeInTheDocument();
+  });
+
+  it('shows Main and Inbox libraries, supports + Add Library, Browse Server, and optional Target Subfolder with Direct filing', async () => {
+    vi.spyOn(studioApi, 'listImportVolumes').mockResolvedValue({ volumes: [] });
+    vi.spyOn(studioApi, 'listEditPresets').mockResolvedValue([]);
+    vi.spyOn(foldersApi, 'getFolderTree').mockResolvedValue({
+      libraries: [
+        {
+          library_id: 1,
+          library_name: 'Main Archive',
+          root_path: '/photos/main',
+          direct_count: 0,
+          total_count: 10,
+          cover_asset_id: null,
+          children: [
+            {
+              path: '2026/Trips',
+              name: 'Trips',
+              direct_count: 5,
+              total_count: 10,
+              cover_asset_id: null,
+              children: [],
+            },
+          ],
+        },
+      ],
+    });
+    vi.spyOn(apiClient, 'browseDirectory').mockResolvedValue({
+      current_path: '/run/media/matt',
+      parent_path: '/run/media',
+      home_path: '/home/matt',
+      quick_links: [],
+      entries: [
+        {
+          name: 'EOS_CARD',
+          path: '/run/media/matt/EOS_CARD',
+          is_dir: true,
+          has_children: true,
+          readable: true,
+        },
+      ],
+      native_picker_available: false,
+    });
+    const scanSpy = vi.spyOn(studioApi, 'scanImportSource').mockResolvedValue(SCAN_RESPONSE);
+    const executeSpy = vi.spyOn(studioApi, 'executeCardImport').mockResolvedValue({
+      import_id: 'imp-sub',
+      source_dir: SCAN_RESPONSE.source_dir,
+      target_library_id: 2,
+      imported_count: 3,
+      skipped_duplicate_count: 1,
+      failed_count: 0,
+      preset_applied_count: 0,
+      horizon_adjusted_count: 0,
+      denoise_queued_count: 0,
+      bytes_copied: 110_000_000,
+      imported_asset_ids: [901],
+      items: [{ asset_id: 901, target_rel_path: '2026/Trips/IMG_0001.CR3' }],
+      errors: [],
+    });
+
+    const onOpenSettings = vi.fn();
+
+    render(
+      <CardImportModal
+        open={true}
+        onClose={vi.fn()}
+        libraries={LIBRARIES}
+        onOpenSettings={onOpenSettings}
+      />,
+    );
+
+    // Target library select exposes BOTH Main and Inbox libraries
+    const libSelect = await screen.findByTestId('card-import-library-select');
+    expect(libSelect).toHaveTextContent('Main Archive');
+    expect(libSelect).toHaveTextContent('Phone Inbox (Inbox)');
+
+    // "+ Add Library" jumps to Settings tab 0
+    fireEvent.click(screen.getByTestId('card-import-add-library-btn'));
+    expect(onOpenSettings).toHaveBeenCalledWith(0);
+
+    // Browse Server opens FolderPickerModal and scans the chosen folder
+    fireEvent.click(screen.getByTestId('card-import-browse-server-btn'));
+    expect(await screen.findByText('Browse Server Folder to Import')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Scan This Folder' }));
+    await waitFor(() =>
+      expect(scanSpy).toHaveBeenCalledWith({
+        source_dir: '/run/media/matt',
+        include_videos: true,
+      }),
+    );
+
+    // Choose optional Target Subfolder via LibraryFolderPickerModal + Direct template
+    fireEvent.click(screen.getByTestId('card-import-choose-subfolder-btn'));
+    expect(await screen.findByText('Choose Destination Subfolder')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Trips'));
+    fireEvent.click(screen.getByRole('button', { name: 'Use This Folder' }));
+
+    expect(screen.getByTestId('card-import-target-subfolder-value')).toHaveTextContent(
+      '2026/Trips',
+    );
+    fireEvent.change(screen.getByTestId('card-import-folder-template'), {
+      target: { value: '' },
+    });
+    expect(screen.getByTestId('card-import-folder-preview')).toHaveTextContent(
+      'Main Archive / 2026/Trips',
+    );
+
+    // Execute passes target_subfolder and empty folder_template
+    fireEvent.click(screen.getByTestId('card-import-execute-btn'));
+    await waitFor(() =>
+      expect(executeSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          target_library_id: 1,
+          target_subfolder: '2026/Trips',
+          folder_template: '',
+        }),
+      ),
+    );
+  });
+
+  it('imports a browser-selected local SD card folder with dedup, streaming upload, and Batch Develop finalize', async () => {
+    vi.spyOn(studioApi, 'listImportVolumes').mockResolvedValue({ volumes: [] });
+    vi.spyOn(studioApi, 'listEditPresets').mockResolvedValue(PRESETS);
+    vi.spyOn(foldersApi, 'getFolderTree').mockResolvedValue({ libraries: [] });
+
+    const checkDupSpy = vi
+      .spyOn(studioApi, 'checkLocalImportDuplicates')
+      .mockResolvedValue({
+        duplicates: {
+          'EOS_DIGITAL/DCIM/IMG_0002.JPG': {
+            existing_asset_id: 77,
+            existing_rel_path: '2026/IMG_0002.JPG',
+          },
+        },
+      });
+    const uploadSpy = vi
+      .spyOn(studioApi, 'uploadLocalImportFile')
+      .mockResolvedValueOnce({
+        status: 'imported',
+        asset_id: 501,
+        existing_rel_path: null,
+        target_rel_path: '2026/2026-12-31 NYE/IMG_0001.CR3',
+        target_folder: '2026/2026-12-31 NYE',
+        byte_size: 16,
+        is_raw: true,
+        iso: 6400,
+        media_type: 'photo',
+      })
+      .mockResolvedValueOnce({
+        status: 'imported',
+        asset_id: 502,
+        existing_rel_path: null,
+        target_rel_path: '2026/2026-12-31 NYE/IMG_0001.JPG',
+        target_folder: '2026/2026-12-31 NYE',
+        byte_size: 12,
+        is_raw: false,
+        iso: 6400,
+        media_type: 'photo',
+      });
+    const finalizeSpy = vi.spyOn(studioApi, 'finalizeLocalImport').mockResolvedValue({
+      preset_applied_count: 2,
+      horizon_adjusted_count: 1,
+      denoise_queued_count: 1,
+      processed_count: 2,
+    });
+
+    const onOpenImportedFolder = vi.fn();
+    render(
+      <CardImportModal
+        open={true}
+        onClose={vi.fn()}
+        libraries={LIBRARIES}
+        onOpenImportedFolder={onOpenImportedFolder}
+      />,
+    );
+
+    const makeCardFile = (name: string, relPath: string, bytes: string) => {
+      const f = new File([bytes], name, { lastModified: Date.UTC(2026, 11, 31, 20, 0, 0) });
+      Object.defineProperty(f, 'webkitRelativePath', { value: relPath });
+      return f;
+    };
+
+    const rawFile = makeCardFile('IMG_0001.CR3', 'EOS_DIGITAL/DCIM/IMG_0001.CR3', 'raw-bytes-123456');
+    const jpgFile = makeCardFile('IMG_0001.JPG', 'EOS_DIGITAL/DCIM/IMG_0001.JPG', 'jpg-bytes-12');
+    const dupFile = makeCardFile('IMG_0002.JPG', 'EOS_DIGITAL/DCIM/IMG_0002.JPG', 'dup-jpg-file');
+    const junkFile = makeCardFile('._IMG_0001.CR3', 'EOS_DIGITAL/DCIM/._IMG_0001.CR3', 'junk');
+
+    const input = screen.getByTestId('card-import-local-folder-input');
+    fireEvent.change(input, {
+      target: { files: [rawFile, jpgFile, dupFile, junkFile] },
+    });
+
+    const preview = await screen.findByTestId('card-import-scan-preview');
+    expect(checkDupSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('card-import-local-badge')).toHaveTextContent('EOS_DIGITAL');
+    expect(preview).toHaveTextContent('1 RAW');
+    expect(preview).toHaveTextContent('2 JPEG');
+    expect(screen.getByTestId('card-import-pair-count')).toHaveTextContent('1 RAW+JPEG pairs');
+    expect(preview).toHaveTextContent('Skip already imported duplicates (1)');
+
+    // Enable House Style + RAW AI Denoise and upload
+    fireEvent.change(screen.getByTestId('card-import-shoot-name'), {
+      target: { value: 'NYE' },
+    });
+    fireEvent.change(screen.getByTestId('card-import-preset-select'), {
+      target: { value: 'house_style' },
+    });
+    fireEvent.click(screen.getByTestId('card-import-ai-denoise'));
+
+    const execBtn = screen.getByTestId('card-import-execute-btn');
+    expect(execBtn).toHaveTextContent('Import 2 Files');
+    fireEvent.click(execBtn);
+
+    const summary = await screen.findByTestId('card-import-summary');
+    expect(uploadSpy).toHaveBeenCalledTimes(2);
+    expect(finalizeSpy).toHaveBeenCalledWith({
+      asset_ids: [501, 502],
+      preset_id: null,
+      apply_house_style: true,
+      auto_horizon: false,
+      enqueue_ai_denoise: true,
+      min_denoise_iso: 1600,
+    });
+    expect(summary).toHaveTextContent('Import Complete — 2 Files Imported');
+    expect(screen.getByTestId('card-import-summary-denoise')).toHaveTextContent('1');
+
+    fireEvent.click(screen.getByTestId('card-import-open-folder-btn'));
+    expect(onOpenImportedFolder).toHaveBeenCalledWith(1, '2026/2026-12-31 NYE');
   });
 });

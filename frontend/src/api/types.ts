@@ -2058,6 +2058,7 @@ export interface SdImportExecuteRequest {
   target_library_id: number;
   selected_rel_paths?: string[] | null;
   skip_duplicates?: boolean;
+  target_subfolder?: string;
   folder_template?: string;
   shoot_name?: string;
   normalize_filenames?: boolean;
@@ -2070,6 +2071,67 @@ export interface SdImportExecuteRequest {
   min_denoise_iso?: number;
   denoise_model_id?: string | null;
   enqueue_downstream?: boolean;
+}
+
+export interface LocalDupCandidateIn {
+  rel_path: string;
+  filename: string;
+  file_size: number;
+}
+
+export interface LocalDupCheckRequest {
+  items: LocalDupCandidateIn[];
+}
+
+export interface LocalDupHit {
+  existing_asset_id: number;
+  existing_rel_path: string;
+}
+
+export interface LocalDupCheckResponse {
+  duplicates: Record<string, LocalDupHit>;
+}
+
+export interface LocalUploadFileRequest {
+  file: File;
+  target_library_id: number;
+  target_subfolder?: string;
+  folder_template?: string;
+  shoot_name?: string;
+  normalize_filenames?: boolean;
+  last_modified_ms?: number;
+  skip_duplicates?: boolean;
+  enqueue_downstream?: boolean;
+}
+
+export interface LocalUploadFileResponse {
+  status: 'imported' | 'skipped_duplicate';
+  asset_id: number | null;
+  existing_rel_path: string | null;
+  target_rel_path: string;
+  target_folder: string;
+  byte_size: number;
+  is_raw: boolean;
+  iso: number | null;
+  media_type: string;
+}
+
+export interface LocalImportFinalizeRequest {
+  asset_ids: number[];
+  preset_id?: number | null;
+  preset_slug?: string | null;
+  apply_house_style?: boolean;
+  auto_horizon?: boolean;
+  enqueue_ai_denoise?: boolean;
+  min_denoise_iso?: number;
+  denoise_model_id?: string | null;
+}
+
+export interface LocalImportFinalizeResponse {
+  preset_applied_count: number;
+  horizon_adjusted_count: number;
+  denoise_queued_count: number;
+  processed_count: number;
 }
 
 export interface SdImportExecuteResponse {

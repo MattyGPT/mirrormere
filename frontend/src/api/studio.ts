@@ -13,7 +13,13 @@ import type {
   EditPresetOut,
   ExportLinearDngRequest,
   ExportLinearDngResponse,
+  LocalDupCheckRequest,
+  LocalDupCheckResponse,
+  LocalImportFinalizeRequest,
+  LocalImportFinalizeResponse,
   LocalModelOut,
+  LocalUploadFileRequest,
+  LocalUploadFileResponse,
   LutInfoOut,
   ModelRemoveResponse,
   ModelsListResponse,
@@ -215,6 +221,53 @@ export const studioApi = {
 
   async executeCardImport(payload: SdImportExecuteRequest): Promise<SdImportExecuteResponse> {
     return apiRequest<SdImportExecuteResponse>('/api/import/execute', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async checkLocalImportDuplicates(
+    payload: LocalDupCheckRequest,
+  ): Promise<LocalDupCheckResponse> {
+    return apiRequest<LocalDupCheckResponse>('/api/import/check-local-duplicates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async uploadLocalImportFile(
+    payload: LocalUploadFileRequest,
+  ): Promise<LocalUploadFileResponse> {
+    const params = new URLSearchParams();
+    params.set('filename', payload.file.name);
+    params.set('target_library_id', String(payload.target_library_id));
+    params.set('target_subfolder', payload.target_subfolder ?? '');
+    params.set('folder_template', payload.folder_template ?? '');
+    params.set('shoot_name', payload.shoot_name ?? '');
+    params.set('normalize_filenames', payload.normalize_filenames ? 'true' : 'false');
+    if (
+      typeof payload.last_modified_ms === 'number' &&
+      Number.isFinite(payload.last_modified_ms) &&
+      payload.last_modified_ms > 0
+    ) {
+      params.set('last_modified_ms', String(Math.round(payload.last_modified_ms)));
+    }
+    params.set('skip_duplicates', payload.skip_duplicates === false ? 'false' : 'true');
+    params.set('enqueue_downstream', payload.enqueue_downstream === false ? 'false' : 'true');
+    return apiRequest<LocalUploadFileResponse>(
+      `/api/import/upload-file?${params.toString()}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: payload.file,
+      },
+    );
+  },
+
+  async finalizeLocalImport(
+    payload: LocalImportFinalizeRequest,
+  ): Promise<LocalImportFinalizeResponse> {
+    return apiRequest<LocalImportFinalizeResponse>('/api/import/finalize-local', {
       method: 'POST',
       body: JSON.stringify(payload),
     });

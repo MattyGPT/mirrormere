@@ -8,6 +8,10 @@ Self-contained Pydantic v2 DTOs (keeps `models.py` conflict-free). Coordinator r
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
+import tempfile
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
@@ -23,7 +27,10 @@ from mirrormere.models import AssetMaskOut, MaskType
 from mirrormere.worker.handlers.masking import generate_point_mask
 from mirrormere.worker.handlers.sd_importer import (
     SdImportRequest,
+    check_local_duplicates,
     execute_card_import,
+    finalize_imported_assets,
+    import_uploaded_card_file,
     list_removable_volumes,
     scan_import_source,
 )
@@ -166,7 +173,8 @@ class SdImportExecuteRequest(BaseModel):
     target_library_id: int = Field(ge=1)
     selected_rel_paths: list[str] | None = None
     skip_duplicates: bool = True
-    folder_template: str = Field(default="{YYYY}/{MM}/{YYYY}-{MM}-{DD}", min_length=1, max_length=300)
+    target_subfolder: str = Field(default="", max_length=500)
+    folder_template: str = Field(default="{YYYY}/{MM}/{YYYY}-{MM}-{DD}", max_length=300)
     shoot_name: str = Field(default="", max_length=120)
     normalize_filenames: bool = False
     include_videos: bool = True
@@ -178,6 +186,50 @@ class SdImportExecuteRequest(BaseModel):
     min_denoise_iso: int = Field(default=1600, ge=0, le=1_024_000)
     denoise_model_id: str | None = None
     enqueue_downstream: bool = True
+
+
+class LocalDupCandidateIn(BaseModel):
+    rel_path: str = Field(min_length=1, max_length=1000)
+    filename: str = Field(min_length=1, max_length=500)
+    file_size: int = Field(ge=0)
+
+
+class LocalDupCheckRequest(BaseModel):
+    items: list[LocalDupCandidateIn] = Field(default_factory=list, max_length=5000)
+
+
+class LocalDupCheckResponse(BaseModel):
+    duplicates: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+class LocalUploadFileResponse(BaseModel):
+    status: Literal["imported", "skipped_duplicate"]
+    asset_id: int | None = None
+    existing_rel_path: str | None = None
+    target_rel_path: str
+    target_folder: str = ""
+    byte_size: int = 0
+    is_raw: bool = False
+    iso: int | None = None
+    media_type: str = "photo"
+
+
+class LocalImportFinalizeRequest(BaseModel):
+    asset_ids: list[int] = Field(default_factory=list, max_length=5000)
+    preset_id: int | None = None
+    preset_slug: str | None = None
+    apply_house_style: bool = False
+    auto_horizon: bool = False
+    enqueue_ai_denoise: bool = False
+    min_denoise_iso: int = Field(default=1600, ge=0, le=1_024_000)
+    denoise_model_id: str | None = None
+
+
+class LocalImportFinalizeResponse(BaseModel):
+    preset_applied_count: int = 0
+    horizon_adjusted_count: int = 0
+    denoise_queued_count: int = 0
+    processed_count: int = 0
 
 
 class SdImportExecuteResponse(BaseModel):
@@ -366,6 +418,7 @@ async def execute_card_import_endpoint(
         target_library_id=body.target_library_id,
         selected_rel_paths=body.selected_rel_paths,
         skip_duplicates=body.skip_duplicates,
+        target_subfolder=body.target_subfolder,
         folder_template=body.folder_template,
         shoot_name=body.shoot_name,
         normalize_filenames=body.normalize_filenames,
@@ -391,6 +444,140 @@ async def execute_card_import_endpoint(
         raise  # pragma: no cover
 
     return SdImportExecuteResponse(**result)
+
+
+@router.post("/api/import/check-local-duplicates", response_model=LocalDupCheckResponse)
+async def check_local_import_duplicates_endpoint(
+    request: Request,
+    body: LocalDupCheckRequest,
+) -> LocalDupCheckResponse:
+    """Fast pre-upload duplicate check for browser-selected local SD card / camera folders."""
+    _require_admin(request)
+    db: Database = request.app.state.db
+    raw_items = [it.model_dump() for it in body.items]
+    dups = await asyncio.to_thread(check_local_duplicates, db, raw_items)
+    return LocalDupCheckResponse(duplicates=dups)
+
+
+_MAX_LOCAL_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB cap per uploaded camera file
+
+
+@router.post("/api/import/upload-file", response_model=LocalUploadFileResponse)
+async def upload_local_import_file_endpoint(
+    request: Request,
+    filename: str = Query(..., min_length=1, max_length=500),
+    target_library_id: int = Query(..., ge=1),
+    target_subfolder: str = Query("", max_length=500),
+    folder_template: str = Query("{YYYY}/{YYYY}-{MM}-{DD} {Shoot}", max_length=300),
+    shoot_name: str = Query("", max_length=120),
+    normalize_filenames: bool = Query(False),
+    last_modified_ms: int | None = Query(None),
+    skip_duplicates: bool = Query(True),
+    enqueue_downstream: bool = Query(True),
+) -> LocalUploadFileResponse:
+    """Stream-upload a single browser-selected SD card / local folder file into the target library."""
+    _require_admin(request)
+    if getattr(request.app.state, "read_only_mode", False):
+        raise HTTPException(status_code=503, detail="Mirrormere is currently in read-only mode.")
+
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    orig_name = filename.strip() or "upload.bin"
+
+    tmp_dir = config.cache_dir / "import_uploads"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    suffix = Path(orig_name).suffix[:16]
+    tmp_fd, tmp_str = tempfile.mkstemp(prefix="sd_up_", suffix=suffix, dir=str(tmp_dir))
+    tmp_path = Path(tmp_str)
+
+    def _write_chunk(data: bytes) -> None:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(tmp_fd, view[written:])
+
+    total_bytes = 0
+    try:
+        try:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total_bytes += len(chunk)
+                if total_bytes > _MAX_LOCAL_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Uploaded file exceeds 2 GiB per-file limit.",
+                    )
+                await asyncio.to_thread(_write_chunk, chunk)
+        finally:
+            await asyncio.to_thread(os.close, tmp_fd)
+
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file body is empty.")
+
+        result = await asyncio.to_thread(
+            import_uploaded_card_file,
+            db,
+            config,
+            tmp_upload_path=tmp_path,
+            original_filename=orig_name,
+            target_library_id=target_library_id,
+            target_subfolder=target_subfolder,
+            folder_template=folder_template,
+            shoot_name=shoot_name,
+            normalize_filenames=normalize_filenames,
+            last_modified_ms=last_modified_ms,
+            skip_duplicates=skip_duplicates,
+            enqueue_downstream=enqueue_downstream,
+        )
+    except HTTPException:
+        raise
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        _raise_for_value_error(exc)
+        raise  # pragma: no cover
+    finally:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+
+    return LocalUploadFileResponse(**result)
+
+
+@router.post("/api/import/finalize-local", response_model=LocalImportFinalizeResponse)
+async def finalize_local_import_endpoint(
+    request: Request,
+    body: LocalImportFinalizeRequest,
+) -> LocalImportFinalizeResponse:
+    """Apply House Style/Preset, Auto-Horizon, and RAW AI Denoise to browser-uploaded shoot assets."""
+    _require_admin(request)
+    if getattr(request.app.state, "read_only_mode", False):
+        raise HTTPException(status_code=503, detail="Mirrormere is currently in read-only mode.")
+
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    hub: EventHub | None = getattr(request.app.state, "event_hub", None)
+    try:
+        result = await asyncio.to_thread(
+            finalize_imported_assets,
+            db,
+            config,
+            asset_ids=body.asset_ids,
+            preset_id=body.preset_id,
+            preset_slug=body.preset_slug,
+            apply_house_style=body.apply_house_style,
+            auto_horizon=body.auto_horizon,
+            enqueue_ai_denoise=body.enqueue_ai_denoise,
+            min_denoise_iso=body.min_denoise_iso,
+            denoise_model_id=body.denoise_model_id,
+            event_hub=hub,
+        )
+    except ValueError as exc:
+        _raise_for_value_error(exc)
+        raise  # pragma: no cover
+    return LocalImportFinalizeResponse(**result)
 
 
 # ============================================================================

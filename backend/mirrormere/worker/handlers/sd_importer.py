@@ -79,6 +79,7 @@ class SdImportRequest:
     target_library_id: int
     selected_rel_paths: list[str] | None = None
     skip_duplicates: bool = True
+    target_subfolder: str = ""
     folder_template: str = "{YYYY}/{MM}/{YYYY}-{MM}-{DD}"
     shoot_name: str = ""
     normalize_filenames: bool = False
@@ -723,6 +724,34 @@ def expand_import_folder_template(
     return validate_relative_target_folder(candidate)
 
 
+def resolve_import_destination_folder(
+    target_subfolder: str,
+    folder_template: str,
+    *,
+    captured_dt: datetime,
+    shoot_name: str = "",
+) -> str:
+    """Combine optional base target_subfolder and optional folder_template safely.
+
+    If `folder_template` is empty, files are placed directly into `target_subfolder`
+    (or library root if both are empty).
+    """
+    base_clean = (target_subfolder or "").strip().replace("\\", "/").strip("/")
+    validated_base = validate_relative_target_folder(base_clean) if base_clean else ""
+    tpl_clean = (folder_template or "").strip()
+    expanded_tpl = (
+        expand_import_folder_template(
+            tpl_clean,
+            captured_dt=captured_dt,
+            shoot_name=shoot_name,
+        )
+        if tpl_clean
+        else ""
+    )
+    combined = "/".join(p for p in (validated_base, expanded_tpl) if p)
+    return validate_relative_target_folder(combined) if combined else ""
+
+
 def _atomic_copy_readonly_source(src_path: Path, dest_path: Path) -> int:
     """Copy a file opening source strictly O_RDONLY -> atomic `.tmp` -> `shutil.copystat` -> `os.replace`."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -849,8 +878,9 @@ def execute_card_import(
     if not target_root.is_dir():
         raise FileNotFoundError(f"Target library root directory does not exist: {target_root}")
 
-    # Validate template early before iterating
-    expand_import_folder_template(
+    # Validate base subfolder & template early before iterating
+    resolve_import_destination_folder(
+        parsed.target_subfolder,
         parsed.folder_template,
         captured_dt=datetime.now(UTC),
         shoot_name=parsed.shoot_name,
@@ -925,7 +955,8 @@ def execute_card_import(
             dt = datetime.now(UTC)
 
         try:
-            rel_folder = expand_import_folder_template(
+            rel_folder = resolve_import_destination_folder(
+                parsed.target_subfolder,
                 parsed.folder_template,
                 captured_dt=dt,
                 shoot_name=parsed.shoot_name,
@@ -1055,6 +1086,8 @@ def execute_card_import(
                 {
                     "source_rel_path": rel_src,
                     "dest_rel_path": dest_rel,
+                    "target_rel_path": dest_rel,
+                    "target_folder": rel_folder,
                     "asset_id": int(asset_id),
                     "status": "imported",
                     "bytes_copied": copied_sz,
@@ -1130,4 +1163,335 @@ def execute_card_import(
         "imported_asset_ids": imported_asset_ids,
         "items": results_items,
         "errors": errors,
+    }
+
+
+# ============================================================================
+# 4. Browser Local Folder / Client SD Card Import (Check Dedup, Stream Upload, Finalize)
+# ============================================================================
+
+
+def check_local_duplicates(
+    db: Database,
+    items: Sequence[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Fast pre-upload duplicate check matching `(file_size, LOWER(filename))` against active catalog assets."""
+    if not items:
+        return {}
+    unique_sizes = sorted({int(it["file_size"]) for it in items if int(it.get("file_size", 0)) > 0})
+    if not unique_sizes:
+        return {}
+
+    size_name_hits: dict[tuple[int, str], tuple[int, str]] = {}
+    with db.read_conn() as rconn:
+        for start in range(0, len(unique_sizes), _SQLITE_IN_CHUNK):
+            chunk = unique_sizes[start : start + _SQLITE_IN_CHUNK]
+            ph = ",".join("?" for _ in chunk)
+            rows = rconn.execute(
+                f"""
+                SELECT file_size, LOWER(filename) AS lname, MIN(id) AS asset_id, MIN(rel_path) AS rel_path
+                FROM assets
+                WHERE status = 'active'
+                  AND file_size IN ({ph})
+                GROUP BY file_size, LOWER(filename)
+                """,
+                chunk,
+            ).fetchall()
+            for row in rows:
+                size_name_hits[(int(row["file_size"]), str(row["lname"]))] = (
+                    int(row["asset_id"]),
+                    str(row["rel_path"]),
+                )
+
+    matched: dict[str, dict[str, Any]] = {}
+    for it in items:
+        rel_path = str(it.get("rel_path") or it.get("filename") or "")
+        fname = Path(str(it.get("filename") or rel_path)).name.lower()
+        fsize = int(it.get("file_size") or 0)
+        hit = size_name_hits.get((fsize, fname))
+        if hit is not None:
+            matched[rel_path] = {
+                "existing_asset_id": hit[0],
+                "existing_rel_path": hit[1],
+            }
+    return matched
+
+
+def import_uploaded_card_file(
+    db: Database,
+    config: BootstrapConfig,
+    *,
+    tmp_upload_path: Path,
+    original_filename: str,
+    target_library_id: int,
+    target_subfolder: str = "",
+    folder_template: str = "{YYYY}/{YYYY}-{MM}-{DD} {Shoot}",
+    shoot_name: str = "",
+    normalize_filenames: bool = False,
+    last_modified_ms: int | None = None,
+    skip_duplicates: bool = True,
+    enqueue_downstream: bool = True,
+) -> dict[str, Any]:
+    """Safely ingest a single browser-uploaded SD card / local folder file into the target library."""
+    safe_orig_name = Path(original_filename.replace("\\", "/")).name.strip()
+    if not safe_orig_name or safe_orig_name in (".", "..") or "\x00" in safe_orig_name:
+        raise ValueError("Invalid uploaded filename")
+    if is_ignored_file_name(safe_orig_name):
+        raise ValueError(f"Ignored system file: {safe_orig_name}")
+
+    ext = Path(safe_orig_name).suffix.lower().lstrip(".")
+    classified = classify_extension(ext)
+    if classified is None:
+        raise ValueError(f"Unsupported media file extension: .{ext or '(none)'}")
+    media_type, _mime_type, is_raw = classified
+
+    with db.read_conn() as rconn:
+        lib_row = rconn.execute(
+            "SELECT id, name, root_path FROM libraries WHERE id = ?",
+            (int(target_library_id),),
+        ).fetchone()
+        if lib_row is None:
+            raise ValueError(f"Target library {target_library_id} not found")
+    target_root = Path(str(lib_row["root_path"])).expanduser().resolve()
+    if not target_root.is_dir():
+        raise FileNotFoundError(f"Target library root directory does not exist: {target_root}")
+
+    file_size = int(tmp_upload_path.stat().st_size)
+    if file_size <= 0:
+        raise ValueError(f"Uploaded file {safe_orig_name} is empty")
+
+    qhash = compute_quick_hash_64(tmp_upload_path, file_size)
+    if skip_duplicates:
+        with db.read_conn() as rconn:
+            dup_map = _lookup_existing_duplicates(rconn, [(file_size, qhash)])
+        dup_hit = dup_map.get((file_size, qhash))
+        if dup_hit is not None:
+            return {
+                "status": "skipped_duplicate",
+                "asset_id": dup_hit[0],
+                "existing_rel_path": dup_hit[1],
+                "target_rel_path": dup_hit[1],
+                "target_folder": str(Path(dup_hit[1]).parent).replace("\\", "/")
+                if "/" in dup_hit[1]
+                else "",
+                "byte_size": file_size,
+                "is_raw": is_raw,
+                "iso": None,
+                "media_type": media_type,
+            }
+
+    # Probe EXIF from uploaded temp file before placing into folder template
+    dt_utc: datetime | None = None
+    camera_make: str | None = None
+    camera_model: str | None = None
+    iso_val: int | None = None
+    if media_type == "photo":
+        dt_utc, camera_make, camera_model, iso_val = _fast_probe_exif_readonly(tmp_upload_path)
+
+    if dt_utc is None:
+        dt_utc = parse_timestamp_from_filename(safe_orig_name)
+    if dt_utc is None and last_modified_ms is not None and last_modified_ms > 0:
+        with contextlib.suppress(OSError, OverflowError, ValueError):
+            dt_utc = datetime.fromtimestamp(float(last_modified_ms) / 1000.0, tz=UTC)
+    if dt_utc is None:
+        dt_utc = datetime.now(UTC)
+
+    captured_iso = format_utc_iso(dt_utc)
+    rel_folder = resolve_import_destination_folder(
+        target_subfolder,
+        folder_template,
+        captured_dt=dt_utc,
+        shoot_name=shoot_name,
+    )
+    dest_dir = (target_root / rel_folder).resolve() if rel_folder else target_root
+    if dest_dir != target_root and not dest_dir.is_relative_to(target_root):
+        raise ValueError("Expanded destination folder escapes target library root")
+
+    desired_name = (
+        build_normalized_filename(
+            captured_at_utc=captured_iso,
+            camera_model=camera_model,
+            camera_make=camera_make,
+            original_filename=safe_orig_name,
+        )
+        if normalize_filenames
+        else safe_orig_name
+    )
+    dest_path = _allocate_dest_path(dest_dir, desired_name)
+    if not dest_path.resolve().is_relative_to(target_root):
+        raise ValueError("Destination file path escapes target library root")
+
+    if last_modified_ms is not None and last_modified_ms > 0:
+        with contextlib.suppress(OSError, ValueError):
+            ts = float(last_modified_ms) / 1000.0
+            os.utime(tmp_upload_path, (ts, ts))
+
+    copied_sz = _atomic_copy_readonly_source(tmp_upload_path, dest_path)
+    asset_id = ingest_single_path(
+        db,
+        int(target_library_id),
+        dest_path,
+        enqueue_downstream=enqueue_downstream,
+    )
+    if asset_id is None:
+        raise RuntimeError(f"Catalog ingest declined imported file: {dest_path.name}")
+
+    if iso_val is not None or camera_make or camera_model:
+        with db.write_tx() as wconn:
+            wconn.execute(
+                """
+                INSERT INTO asset_metadata (
+                    asset_id, camera_make, camera_model, iso, raw_exif_json, extractor_version
+                )
+                VALUES (?, ?, ?, ?, '{}', 'sd_importer_v1')
+                ON CONFLICT(asset_id) DO UPDATE SET
+                    camera_make = COALESCE(asset_metadata.camera_make, excluded.camera_make),
+                    camera_model = COALESCE(asset_metadata.camera_model, excluded.camera_model),
+                    iso = COALESCE(asset_metadata.iso, excluded.iso)
+                """,
+                (int(asset_id), camera_make, camera_model, int(iso_val) if iso_val is not None else None),
+            )
+
+    dest_rel = dest_path.relative_to(target_root).as_posix()
+    return {
+        "status": "imported",
+        "asset_id": int(asset_id),
+        "existing_rel_path": None,
+        "target_rel_path": dest_rel,
+        "target_folder": rel_folder,
+        "byte_size": copied_sz,
+        "is_raw": is_raw,
+        "iso": iso_val,
+        "media_type": media_type,
+    }
+
+
+def finalize_imported_assets(
+    db: Database,
+    config: BootstrapConfig,
+    *,
+    asset_ids: Sequence[int],
+    preset_id: int | None = None,
+    preset_slug: str | None = None,
+    apply_house_style: bool = False,
+    auto_horizon: bool = False,
+    enqueue_ai_denoise: bool = False,
+    min_denoise_iso: int = 1600,
+    denoise_model_id: str | None = None,
+    event_hub: Any | None = None,
+) -> dict[str, Any]:
+    """Apply post-import Batch Develop (House Style/Preset, Auto-Horizon, RAW AI Denoise) to uploaded assets."""
+    clean_ids = sorted({int(aid) for aid in asset_ids if int(aid) > 0})
+    if not clean_ids:
+        return {
+            "preset_applied_count": 0,
+            "horizon_adjusted_count": 0,
+            "denoise_queued_count": 0,
+            "processed_count": 0,
+        }
+
+    with db.read_conn() as rconn:
+        resolved_preset = _resolve_import_preset(
+            rconn,
+            preset_id=preset_id,
+            preset_slug=preset_slug,
+            apply_house_style=apply_house_style,
+        )
+        ph = ",".join("?" for _ in clean_ids)
+        rows = rconn.execute(
+            f"""
+            SELECT a.id, a.rel_path, a.filename, a.media_type, l.root_path, m.iso
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            LEFT JOIN asset_metadata m ON m.asset_id = a.id
+            WHERE a.id IN ({ph})
+            """,
+            clean_ids,
+        ).fetchall()
+
+    preset_applied_count = 0
+    horizon_adjusted_count = 0
+    denoise_queued_count = 0
+
+    for row in rows:
+        aid = int(row["id"])
+        media_type = str(row["media_type"] or "")
+        ext = Path(str(row["filename"] or "")).suffix.lower().lstrip(".")
+        classified = classify_extension(ext)
+        is_raw = bool(classified[2]) if classified else False
+        iso_val = int(row["iso"]) if row["iso"] is not None else None
+        abs_path = Path(str(row["root_path"])).expanduser().resolve() / str(row["rel_path"])
+
+        applied_recipe: ParametricRecipe | None = None
+        if resolved_preset is not None and media_type == "photo":
+            preset_name, preset_recipe = resolved_preset
+            with db.write_tx() as wconn:
+                edits_q.save_edit_stack(
+                    wconn,
+                    aid,
+                    preset_recipe,
+                    source="preset",
+                    note=f"Import preset: {preset_name}",
+                )
+            applied_recipe = preset_recipe
+            preset_applied_count += 1
+
+        if auto_horizon and media_type == "photo" and not is_raw and abs_path.is_file():
+            with contextlib.suppress(Exception):
+                hres = detect_horizon_for_path(abs_path)
+                if abs(hres.angle_deg) >= 0.25 and hres.confidence >= 0.35:
+                    base_rec = (
+                        applied_recipe.model_copy(deep=True)
+                        if applied_recipe is not None
+                        else ParametricRecipe()
+                    )
+                    merged_rec = base_rec.model_copy(update={"straighten_deg": hres.angle_deg})
+                    with db.write_tx() as wconn:
+                        edits_q.save_edit_stack(
+                            wconn,
+                            aid,
+                            merged_rec,
+                            source="local_auto",
+                            note=f"Auto-horizon ({hres.angle_deg:+.2f} deg)",
+                        )
+                    horizon_adjusted_count += 1
+
+        if enqueue_ai_denoise and is_raw:
+            iso_ok = (iso_val is not None and iso_val >= int(min_denoise_iso)) or int(min_denoise_iso) <= 0
+            if iso_ok:
+                with db.write_tx() as wconn:
+                    enqueue_job(
+                        wconn,
+                        lane="thumbs",
+                        job_type="raw_ai_denoise",
+                        dedupe_key=f"raw_ai_denoise:{aid}",
+                        priority=60,
+                        asset_id=aid,
+                        payload={
+                            "asset_id": aid,
+                            "model_id": denoise_model_id,
+                            "device": "auto",
+                            "iso": iso_val,
+                            "source": "sd_import_browser",
+                        },
+                    )
+                denoise_queued_count += 1
+
+    _emit_import_journal_event(
+        db,
+        {
+            "phase": "completed",
+            "source": "browser_sd_import",
+            "imported_count": len(rows),
+            "preset_applied_count": preset_applied_count,
+            "horizon_adjusted_count": horizon_adjusted_count,
+            "denoise_queued_count": denoise_queued_count,
+        },
+        event_hub=event_hub,
+    )
+    return {
+        "preset_applied_count": preset_applied_count,
+        "horizon_adjusted_count": horizon_adjusted_count,
+        "denoise_queued_count": denoise_queued_count,
+        "processed_count": len(rows),
     }

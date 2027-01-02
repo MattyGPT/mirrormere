@@ -2532,6 +2532,10 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
                 onClose={() => setCardImportOpen(false)}
                 libraries={libraries}
                 onImportComplete={handleCardImportComplete}
+                onOpenSettings={(tab) => {
+                  setCardImportOpen(false);
+                  handleOpenSettings(tab ?? 0);
+                }}
                 onOpenImportedFolder={(libraryId, folderPath) => {
                   setCardImportOpen(false);
                   setInitialFolderTarget({ libraryId, folderPath });

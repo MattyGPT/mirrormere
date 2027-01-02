@@ -162,11 +162,14 @@ export function buildAssetImageUrls(asset: AssetSummary): {
   return { src };
 }
 
-export function formatDaySectionHeader(iso: string | null | undefined): {
+export function formatDaySectionHeader(
+  iso: string | null | undefined,
+  datePrecision?: 'year' | 'month' | 'day' | 'time' | null,
+): {
   dateKey: string;
   label: string;
 } {
-  const parts = parseCaptureWallClock(iso);
+  const parts = parseCaptureWallClock(iso, datePrecision);
   if (!parts) {
     return { dateKey: 'undated', label: 'Undated' };
   }
@@ -370,7 +373,7 @@ export function buildGridVirtualRows(options: {
 
   for (let i = 0; i < assets.length; i += 1) {
     const asset = assets[i]!;
-    const { dateKey, label } = formatDaySectionHeader(asset.captured_at);
+    const { dateKey, label } = formatDaySectionHeader(asset.captured_at, asset.date_precision);
     const prev = sections[sections.length - 1];
     if (prev && prev.dateKey === dateKey) {
       prev.entries.push({ asset, index: i });
