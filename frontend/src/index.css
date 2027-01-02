@@ -1,16 +1,37 @@
 @import "tailwindcss";
 
 :root {
+  color-scheme: dark;
+
+  /* Core Omarchy / Tokyo Night semantic tokens */
   --mm-bg: #1a1b26;
   --mm-bg-elevated: #24283b;
   --mm-fg: #c0caf5;
   --mm-fg-muted: #7882b0;
   --mm-accent: #7aa2f7;
+  --mm-accent-fg: #11121a;
   --mm-border: #2f3549;
   --mm-danger: #f7768e;
+  --mm-danger-fg: #11121a;
   --mm-warning: #e0af68;
+  --mm-warning-fg: #11121a;
   --mm-success: #9ece6a;
+  --mm-success-fg: #11121a;
+  --mm-scrim: rgba(0, 0, 0, 0.72);
   --mm-radius: 6px;
+
+  /* Semantic rem-based typography scale (replaces 9px/10px/11px micro clutter) */
+  --mm-text-xs: 0.75rem;
+  --mm-text-sm: 0.8125rem;
+  --mm-text-base: 0.875rem;
+  --mm-text-md: 1rem;
+  --mm-text-lg: 1.125rem;
+  --mm-text-xl: 1.375rem;
+}
+
+html.light,
+html:not(.dark) {
+  color-scheme: light;
 }
 
 * {
@@ -29,6 +50,8 @@ body,
   padding: 0;
   background-color: var(--mm-bg);
   color: var(--mm-fg);
+  font-size: 16px;
+  line-height: 1.45;
   font-family:
     "Inter",
     "SF Pro Text",
@@ -38,6 +61,36 @@ body,
     Roboto,
     sans-serif;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+.mm-text-xs {
+  font-size: var(--mm-text-xs);
+  line-height: 1.35;
+}
+
+.mm-text-sm {
+  font-size: var(--mm-text-sm);
+  line-height: 1.4;
+}
+
+.mm-text-base {
+  font-size: var(--mm-text-base);
+  line-height: 1.45;
+}
+
+.mm-text-md {
+  font-size: var(--mm-text-md);
+  line-height: 1.4;
+}
+
+.mm-text-lg {
+  font-size: var(--mm-text-lg);
+  line-height: 1.35;
+}
+
+.mm-text-xl {
+  font-size: var(--mm-text-xl);
+  line-height: 1.25;
 }
 
 .font-mono-tabular {
@@ -55,6 +108,11 @@ body,
 
 .mm-radius {
   border-radius: var(--mm-radius);
+}
+
+/* Light-mode safety for legacy Tailwind white-text-on-dark badges outside photo overlays */
+html.light .mm-surface-text {
+  color: var(--mm-fg);
 }
 
 /* Tasteful live progress number flash */
@@ -119,19 +177,23 @@ body,
   background: color-mix(in srgb, var(--mm-fg-muted) 60%, transparent);
 }
 
-/* Dark theme Leaflet overrides (prevents bright #ddd poles & bright attribution bar) */
+/* Theme-aware Leaflet overrides (dark & light) */
 .leaflet-container {
-  background: #0e1320 !important;
+  background: var(--mm-bg) !important;
   font-family: inherit;
 }
 
+html.dark .leaflet-container {
+  background: #0e1320 !important;
+}
+
 .leaflet-control-attribution {
-  background: rgba(15, 17, 26, 0.78) !important;
-  color: #7882b0 !important;
-  font-size: 10px !important;
+  background: color-mix(in srgb, var(--mm-bg-elevated) 86%, transparent) !important;
+  color: var(--mm-fg-muted) !important;
+  font-size: var(--mm-text-xs) !important;
   border-top-left-radius: 4px;
 }
 
 .leaflet-control-attribution a {
-  color: #7aa2f7 !important;
+  color: var(--mm-accent) !important;
 }

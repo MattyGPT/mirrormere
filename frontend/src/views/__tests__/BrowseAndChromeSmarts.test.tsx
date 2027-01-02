@@ -284,7 +284,12 @@ describe('Browse & Chrome UX Smarts (Wave 1 Worker 4)', () => {
   });
 
   it('TimelineView supports multi-select Shift+click, Ctrl+click, hover checkbox, and Bulk Action Bar operations', async () => {
-    const patchSpy = vi.spyOn(apiClient, 'patchAsset').mockResolvedValue({} as never);
+    const batchPatchSpy = vi.spyOn(apiClient, 'batchPatchAssets').mockResolvedValue({
+      updated_ids: [101, 103],
+      updated_count: 2,
+      rating: 5,
+      flag: null,
+    });
     const addColSpy = vi.spyOn(apiClient, 'addCollectionItems').mockResolvedValue(undefined);
     const onBulkExportXmp = vi.fn();
     const onBulkRetag = vi.fn().mockResolvedValue(undefined);
@@ -328,18 +333,22 @@ describe('Browse & Chrome UX Smarts (Wave 1 Worker 4)', () => {
     fireEvent.click(screen.getByTestId('asset-tile-102'), { ctrlKey: true });
     expect(screen.getByTestId('bulk-selected-count')).toHaveTextContent('2 selected');
 
-    // Bulk rate 5 stars
+    // Bulk rate 5 stars (single atomic batch PATCH request)
     fireEvent.click(screen.getByTestId('bulk-rate-5'));
     await waitFor(() => {
-      expect(patchSpy).toHaveBeenCalledWith(101, { rating: 5 });
-      expect(patchSpy).toHaveBeenCalledWith(103, { rating: 5 });
+      expect(batchPatchSpy).toHaveBeenCalledWith({
+        asset_ids: expect.arrayContaining([101, 103]),
+        rating: 5,
+      });
     });
 
-    // Bulk pick flag
+    // Bulk pick flag (single atomic batch PATCH request)
     fireEvent.click(screen.getByTestId('bulk-flag-pick'));
     await waitFor(() => {
-      expect(patchSpy).toHaveBeenCalledWith(101, { flag: 'pick' });
-      expect(patchSpy).toHaveBeenCalledWith(103, { flag: 'pick' });
+      expect(batchPatchSpy).toHaveBeenCalledWith({
+        asset_ids: expect.arrayContaining([101, 103]),
+        flag: 'pick',
+      });
     });
 
     // Add to Collection popover

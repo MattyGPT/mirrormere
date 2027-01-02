@@ -1,5 +1,8 @@
-import { render, fireEvent } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { useState } from 'react';
+import { render, fireEvent, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Dialog } from '../../components/Dialog';
+import { resetAppStore, useAppStore } from '../../stores/appStore';
 import { type RouterMode, useVimRouter, type VimRouterCallbacks } from '../useVimRouter';
 
 function RouterHarness({
@@ -243,5 +246,107 @@ describe('useVimRouter', () => {
       window.dispatchEvent(ev);
       expect(ev.defaultPrevented).toBe(false);
     }
+  });
+
+  afterEach(() => {
+    resetAppStore();
+  });
+
+  it('handles V (layout toggle), Shift+J (badge overlay cycle without colliding with j down), and Ctrl+A / Cmd+A (select all)', () => {
+    const cbs = {
+      onMoveDown: vi.fn(),
+      onToggleGridLayout: vi.fn(),
+      onCycleBadgeOverlay: vi.fn(),
+      onSelectAll: vi.fn(),
+    };
+
+    render(<RouterHarness mode="grid" callbacks={cbs} />);
+
+    fireEvent.keyDown(window, { key: 'v' });
+    fireEvent.keyDown(window, { key: 'V', shiftKey: true });
+    fireEvent.keyDown(window, { key: 'j' });
+    fireEvent.keyDown(window, { key: 'J', shiftKey: true });
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    fireEvent.keyDown(window, { key: 'a', metaKey: true });
+
+    expect(cbs.onToggleGridLayout).toHaveBeenCalledTimes(2);
+    expect(cbs.onMoveDown).toHaveBeenCalledTimes(1);
+    expect(cbs.onCycleBadgeOverlay).toHaveBeenCalledTimes(1);
+    expect(cbs.onSelectAll).toHaveBeenCalledTimes(2);
+  });
+
+  it('guarantees zero hotkey leaks while Dialog is open, traps Tab focus, and closes Dialog on Escape', () => {
+    const cbs = {
+      onMoveLeft: vi.fn(),
+      onMoveRight: vi.fn(),
+      onRate: vi.fn(),
+      onFlag: vi.fn(),
+      onToggleGridLayout: vi.fn(),
+      onCycleBadgeOverlay: vi.fn(),
+      onSelectAll: vi.fn(),
+      onNavigateView: vi.fn(),
+    };
+
+    function DialogRouterHarness() {
+      const [open, setOpen] = useState(true);
+      useVimRouter({ mode: 'grid', pipelineOpen: false, ...cbs });
+      return (
+        <div>
+          <button type="button" data-testid="outside-btn" onClick={() => setOpen(true)}>
+            Open
+          </button>
+          <Dialog open={open} onClose={() => setOpen(false)} ariaLabel="Test Dialog">
+            <button type="button" data-testid="dlg-first">
+              First
+            </button>
+            <button type="button" data-testid="dlg-last">
+              Last
+            </button>
+          </Dialog>
+        </div>
+      );
+    }
+
+    render(<DialogRouterHarness />);
+
+    expect(useAppStore.getState().openDialogCount).toBe(1);
+    expect(screen.getByRole('dialog', { name: 'Test Dialog' })).toHaveAttribute('aria-modal', 'true');
+
+    // Every bare/chord/grid shortcut MUST NOT fire while Dialog is open
+    for (const key of ['h', 'l', '5', 'p', 'x', 'u', 'v', 'J']) {
+      fireEvent.keyDown(window, { key });
+    }
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    fireEvent.keyDown(window, { key: 'g' });
+    fireEvent.keyDown(window, { key: 'c' });
+
+    expect(cbs.onMoveLeft).not.toHaveBeenCalled();
+    expect(cbs.onMoveRight).not.toHaveBeenCalled();
+    expect(cbs.onRate).not.toHaveBeenCalled();
+    expect(cbs.onFlag).not.toHaveBeenCalled();
+    expect(cbs.onToggleGridLayout).not.toHaveBeenCalled();
+    expect(cbs.onCycleBadgeOverlay).not.toHaveBeenCalled();
+    expect(cbs.onSelectAll).not.toHaveBeenCalled();
+    expect(cbs.onNavigateView).not.toHaveBeenCalled();
+
+    // Tab wraps from last focusable back to first inside Dialog
+    const first = screen.getByTestId('dlg-first');
+    const last = screen.getByTestId('dlg-last');
+    last.focus();
+    fireEvent.keyDown(last, { key: 'Tab' });
+    expect(document.activeElement).toBe(first);
+
+    // Shift+Tab wraps from first back to last
+    fireEvent.keyDown(first, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(last);
+
+    // Escape closes Dialog and decrements openDialogCount back to 0
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'Test Dialog' })).not.toBeInTheDocument();
+    expect(useAppStore.getState().openDialogCount).toBe(0);
+
+    // Shortcuts resume cleanly once Dialog closes
+    fireEvent.keyDown(window, { key: '4' });
+    expect(cbs.onRate).toHaveBeenCalledWith(4);
   });
 });

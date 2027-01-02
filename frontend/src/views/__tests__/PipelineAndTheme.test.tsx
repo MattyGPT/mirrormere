@@ -2,9 +2,17 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../App';
 import { apiClient } from '../../api/client';
+import { MirrormereEventBus } from '../../api/events';
 import type { PipelineStatusResponse } from '../../api/types';
 import { FlashNumber } from '../../components/FlashNumber';
-import { ThemeProvider, useTheme } from '../../theme/ThemeProvider';
+import {
+  computeContrastingForeground,
+  contrastRatio,
+  LIGHT_FALLBACK,
+  ThemeProvider,
+  TOKYO_NIGHT_FALLBACK,
+  useTheme,
+} from '../../theme/ThemeProvider';
 import { PipelineDrawer } from '../PipelineDrawer';
 
 const SAMPLE_PIPELINE: PipelineStatusResponse = {
@@ -1235,5 +1243,161 @@ describe('PipelineDrawer & ThemeProvider', () => {
     expect(
       within(vlmCard).queryByTestId('pipeline-lane-vlm_local-cloud-covered-notice'),
     ).not.toBeInTheDocument();
+  });
+
+  it('computes WCAG AA --mm-accent-fg contrast and toggles html.dark + color-scheme between dark and light themes', () => {
+    function ModeToggleProbe() {
+      const { setThemeMode, isLightTheme, accentFg } = useTheme();
+      return (
+        <div>
+          <span data-testid="probe-scheme">{isLightTheme ? 'light' : 'dark'}</span>
+          <span data-testid="probe-accent-fg">{accentFg}</span>
+          <button type="button" onClick={() => setThemeMode('light')}>
+            Switch Light
+          </button>
+          <button type="button" onClick={() => setThemeMode('dark')}>
+            Switch Dark
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <ThemeProvider initialMode="dark">
+        <ModeToggleProbe />
+      </ThemeProvider>,
+    );
+
+    // Dark mode: html.dark present, color-scheme dark, dark foreground on bright Tokyo Night accent
+    expect(document.documentElement.classList.contains('dark')).toBe(true);
+    expect(document.documentElement.style.colorScheme).toBe('dark');
+    expect(document.documentElement.style.getPropertyValue('--mm-accent-fg')).toBe('#11121a');
+    expect(
+      contrastRatio(
+        TOKYO_NIGHT_FALLBACK.accent,
+        computeContrastingForeground(TOKYO_NIGHT_FALLBACK.accent),
+      ),
+    ).toBeGreaterThanOrEqual(4.5);
+
+    // Switch to Light mode: html.dark removed, color-scheme light, white foreground on deep blue accent
+    fireEvent.click(screen.getByRole('button', { name: 'Switch Light' }));
+    expect(screen.getByTestId('probe-scheme')).toHaveTextContent('light');
+    expect(document.documentElement.classList.contains('dark')).toBe(false);
+    expect(document.documentElement.classList.contains('light')).toBe(true);
+    expect(document.documentElement.style.colorScheme).toBe('light');
+    expect(document.documentElement.style.getPropertyValue('--mm-accent-fg')).toBe('#ffffff');
+    expect(
+      contrastRatio(
+        LIGHT_FALLBACK.accent,
+        computeContrastingForeground(LIGHT_FALLBACK.accent),
+      ),
+    ).toBeGreaterThanOrEqual(4.5);
+
+    // Switch back to Dark mode
+    fireEvent.click(screen.getByRole('button', { name: 'Switch Dark' }));
+    expect(document.documentElement.classList.contains('dark')).toBe(true);
+    expect(document.documentElement.style.colorScheme).toBe('dark');
+  });
+
+  it('MirrormereEventBus tracks Last-Event-ID on reconnect and shares SSE across tabs via BroadcastChannel', () => {
+    vi.useFakeTimers();
+    try {
+      window.localStorage.clear();
+      window.sessionStorage.clear();
+    } catch {
+      // ignore
+    }
+
+    const openedUrls: string[] = [];
+    const esInstances: Array<{
+      url: string;
+      listeners: Map<string, Array<(ev: MessageEvent<string>) => void>>;
+      onopen: (() => void) | null;
+      onerror: (() => void) | null;
+      closed: boolean;
+      close: () => void;
+    }> = [];
+
+    class TrackingEventSource {
+      url: string;
+      listeners = new Map<string, Array<(ev: MessageEvent<string>) => void>>();
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      closed = false;
+      constructor(url: string) {
+        this.url = url;
+        openedUrls.push(url);
+        esInstances.push(this);
+      }
+      addEventListener(type: string, cb: (ev: MessageEvent<string>) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(cb);
+        this.listeners.set(type, list);
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+
+    const channels = new Set<MockBroadcastChannel>();
+    class MockBroadcastChannel {
+      name: string;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(name: string) {
+        this.name = name;
+        channels.add(this);
+      }
+      postMessage(data: unknown) {
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name && ch.onmessage) {
+            ch.onmessage({ data } as MessageEvent);
+          }
+        }
+      }
+      close() {
+        channels.delete(this);
+      }
+    }
+
+    vi.stubGlobal('EventSource', TrackingEventSource);
+    vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
+
+    const bus1 = new MirrormereEventBus('/api/events');
+    const bus2 = new MirrormereEventBus('/api/events');
+    const received1: unknown[] = [];
+    const received2: unknown[] = [];
+    bus1.on('asset_updated', (p) => received1.push(p));
+    bus2.on('asset_updated', (p) => received2.push(p));
+
+    // Tab 1 becomes leader and opens 1 EventSource
+    bus1.connect();
+    expect(esInstances).toHaveLength(1);
+    expect(bus1.isTabLeader()).toBe(true);
+
+    // Tab 2 sees active leader lease and joins as shared follower (ZERO second EventSource!)
+    bus2.connect();
+    expect(esInstances).toHaveLength(1);
+    expect(bus2.isTabLeader()).toBe(false);
+    expect(bus2.getStatus()).toBe('shared');
+
+    // Leader receives SSE frame with id=42 -> both tabs receive payload and record Last-Event-ID
+    for (const cb of esInstances[0]!.listeners.get('asset_updated') ?? []) {
+      cb({
+        data: JSON.stringify({ id: 99, rating: 5 }),
+        lastEventId: '42',
+      } as MessageEvent<string>);
+    }
+
+    expect(received1).toEqual([{ id: 99, rating: 5 }]);
+    expect(received2).toEqual([{ id: 99, rating: 5 }]);
+    expect(bus1.getLastEventId()).toBe('42');
+    expect(bus2.getLastEventId()).toBe('42');
+
+    // Leader disconnects -> follower automatically promotes and reconnects with ?last_event_id=42
+    bus1.disconnect();
+    expect(bus2.isTabLeader()).toBe(true);
+    expect(openedUrls[openedUrls.length - 1]).toBe('/api/events?last_event_id=42');
+
+    bus2.disconnect();
   });
 });

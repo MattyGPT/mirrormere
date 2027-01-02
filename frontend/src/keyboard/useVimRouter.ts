@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import type { AssetFlag } from '../api/types';
+import { useAppStore } from '../stores/appStore';
 
 export type RouterMode = 'grid' | 'loupe' | 'settings' | 'help' | 'search' | 'ask';
 export type NavView =
@@ -18,6 +19,7 @@ export type NavView =
 export interface VimRouterCallbacks {
   mode: RouterMode;
   pipelineOpen: boolean;
+  hasOpenModal?: boolean;
   onMoveLeft?: () => void;
   onMoveRight?: () => void;
   onMoveUp?: () => void;
@@ -41,6 +43,9 @@ export interface VimRouterCallbacks {
   onToggleFacesZoom?: () => void;
   onToggleEdit?: () => void;
   onToggleCompare?: () => void;
+  onToggleGridLayout?: () => void;
+  onCycleBadgeOverlay?: () => void;
+  onSelectAll?: () => void;
   onUndo?: () => void;
   onBurstPrev?: () => void;
   onBurstNext?: () => void;
@@ -63,6 +68,23 @@ export function isEditableElement(target: EventTarget | null): boolean {
   return false;
 }
 
+/**
+ * Returns true if any accessible dialog, modal, or drawer is currently open in
+ * either Zustand store state or the live DOM, guaranteeing zero hotkey leaks.
+ */
+export function hasBlockingDialogOpen(): boolean {
+  const state = useAppStore.getState();
+  if (state.openDialogCount > 0 || state.cardImportOpen) {
+    return true;
+  }
+  if (typeof document !== 'undefined') {
+    if (document.querySelector('[role="dialog"], [aria-modal="true"]') !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const CHORD_TIMEOUT_MS = 650;
 
 export function useVimRouter(callbacks: VimRouterCallbacks): void {
@@ -77,27 +99,51 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) {
+        return;
+      }
+
       const cb = cbRef.current;
       const inEditable =
         isEditableElement(event.target) || isEditableElement(document.activeElement);
+      const modalBlocked =
+        Boolean(cb.hasOpenModal) || Boolean(cb.pipelineOpen) || hasBlockingDialogOpen();
 
-      // Ctrl+, / Cmd+, works globally to toggle Settings
+      // Help overlay active: only ? or Esc closes it
+      if (cb.mode === 'help') {
+        if (event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          event.preventDefault();
+          clearPrefix();
+          cb.onToggleHelp?.();
+        } else if (event.key === 'Escape') {
+          event.preventDefault();
+          clearPrefix();
+          cb.onEscape?.();
+        }
+        return;
+      }
+
+      // Ctrl+, / Cmd+, toggles Settings (allowed globally unless another modal is blocking)
       if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === ',') {
-        event.preventDefault();
-        clearPrefix();
-        cb.onToggleSettings?.();
+        if (!modalBlocked || cb.mode === 'settings') {
+          event.preventDefault();
+          clearPrefix();
+          cb.onToggleSettings?.();
+        }
         return;
       }
 
-      // Ctrl+K / Cmd+K works globally to toggle Hybrid Search Command Bar
+      // Ctrl+K / Cmd+K toggles Hybrid Search Command Bar (allowed globally unless another modal is blocking)
       if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'k') {
-        event.preventDefault();
-        clearPrefix();
-        cb.onToggleCommandSearch?.();
+        if (!modalBlocked || cb.mode === 'search') {
+          event.preventDefault();
+          clearPrefix();
+          cb.onToggleCommandSearch?.();
+        }
         return;
       }
 
-      // Escape inside search or ask drawer closes it cleanly even when input is focused
+      // Escape inside editable elements
       if (inEditable) {
         if (event.key === 'Escape') {
           clearPrefix();
@@ -113,12 +159,48 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         return;
       }
 
+      const key = event.key;
+
+      // Global Escape closes active drawers/modals/loupe when not already handled by Dialog
+      if (key === 'Escape' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        clearPrefix();
+        cb.onEscape?.();
+        return;
+      }
+
+      // Settings, Search, Ask, Pipeline, or ANY open modal/dialog blocks all Vim/curation hotkeys
+      if (
+        modalBlocked ||
+        cb.mode === 'settings' ||
+        cb.mode === 'search' ||
+        cb.mode === 'ask'
+      ) {
+        clearPrefix();
+        return;
+      }
+
+      // Ctrl+A / Cmd+A selects all loaded items in grid mode
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        key.toLowerCase() === 'a'
+      ) {
+        if (cb.mode === 'grid' && cb.onSelectAll) {
+          event.preventDefault();
+          clearPrefix();
+          cb.onSelectAll();
+          return;
+        }
+      }
+
       // Ctrl+Z / Cmd+Z (outside text inputs) triggers transactional Undo (e.g. PeopleView)
       if (
         (event.ctrlKey || event.metaKey) &&
         !event.altKey &&
         !event.shiftKey &&
-        event.key.toLowerCase() === 'z'
+        key.toLowerCase() === 'z'
       ) {
         if (cb.onUndo && cb.mode === 'grid') {
           event.preventDefault();
@@ -128,34 +210,9 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
         }
       }
 
-      // Ignore modified combos (except Shift for ? and G)
+      // Ignore other modified combos (allow Shift for ?, G, J, V)
       if (event.ctrlKey || event.metaKey || event.altKey) {
         clearPrefix();
-        return;
-      }
-
-      const key = event.key;
-
-      // Global Escape
-      if (key === 'Escape') {
-        event.preventDefault();
-        clearPrefix();
-        cb.onEscape?.();
-        return;
-      }
-
-      // Help overlay active: only ? or Esc closes it
-      if (cb.mode === 'help') {
-        if (key === '?') {
-          event.preventDefault();
-          clearPrefix();
-          cb.onToggleHelp?.();
-        }
-        return;
-      }
-
-      // Settings, Search, or Ask drawer active: disable bare keys so modal interactions remain clean
-      if (cb.mode === 'settings' || cb.mode === 'search' || cb.mode === 'ask') {
         return;
       }
 
@@ -329,6 +386,19 @@ export function useVimRouter(callbacks: VimRouterCallbacks): void {
             if (cb.onJumpBottom) {
               event.preventDefault();
               cb.onJumpBottom();
+            }
+            return;
+          case 'v':
+          case 'V':
+            if (cb.onToggleGridLayout) {
+              event.preventDefault();
+              cb.onToggleGridLayout();
+            }
+            return;
+          case 'J':
+            if (cb.onCycleBadgeOverlay) {
+              event.preventDefault();
+              cb.onCycleBadgeOverlay();
             }
             return;
           case 'Enter':

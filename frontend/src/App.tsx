@@ -1,4 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  lazy,
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { QueryClientContext, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter, useInRouterContext, useLocation, useNavigate } from 'react-router';
 import { AlertTriangle, CheckCircle2, Columns2, Loader2, Lock, Sparkles, X } from 'lucide-react';
 import { type AuthStatusResponse, getAuthStatus, logoutSession } from './api/auth';
 import { apiClient, CSRF_HEADER, getCsrfToken } from './api/client';
@@ -20,7 +31,6 @@ import type {
   ThemeResponse,
   TimelineBucket,
 } from './api/types';
-import { AskDrawer } from './components/AskDrawer';
 import { AuthGate } from './components/AuthGate';
 import { BestShotReviewModal } from './components/BestShotReviewModal';
 import {
@@ -29,9 +39,6 @@ import {
   type CloudApprovalResult,
 } from './components/CloudApprovalModal';
 import { CompareSelectedModal } from './components/CompareSelectedModal';
-import { DarkroomBriefingPanel } from './components/DarkroomBriefingPanel';
-import { EditDateModal } from './components/EditDateModal';
-import { GeoTagModal } from './components/GeoTagModal';
 import { LeftNavRail } from './components/LeftNavRail';
 import {
   type ActiveHybridSearch,
@@ -39,26 +46,130 @@ import {
   hasActiveHybridCriteria,
   SearchCommandBar,
 } from './components/SearchCommandBar';
-import { ShareModal } from './components/ShareModal';
-import { SimilarPhotosModal } from './components/SimilarPhotosModal';
-import { XmpExportModal } from './components/XmpExportModal';
 import { ShortcutOverlay } from './keyboard/ShortcutOverlay';
 import { type NavView, type RouterMode, useVimRouter } from './keyboard/useVimRouter';
+import { useAppStore } from './stores/appStore';
+import { LazyLoupeView } from './stores/loupeChunk';
+import { createAppQueryClient } from './stores/queryClient';
 import { ThemeProvider, useTheme } from './theme/ThemeProvider';
-import { CollectionsView } from './views/CollectionsView';
-import { DuplicatesView } from './views/DuplicatesView';
-import { FoldersView } from './views/FoldersView';
-import { InboxView } from './views/InboxView';
-import { LoupeView } from './views/LoupeView';
-import { type MapFocusTarget, MapView } from './views/MapView';
-import { OnThisDayView } from './views/OnThisDayView';
-import { PeopleView } from './views/PeopleView';
-import { PhotoBookView } from './views/PhotoBookView';
+import type { MapFocusTarget } from './views/MapView';
 import { PipelineDrawer } from './views/PipelineDrawer';
-import { SettingsView } from './views/SettingsView';
-import { SharedLinksView } from './views/SharedLinksView';
 import { type TimelineFilterState, TimelineView } from './views/TimelineView';
-import { TripsView } from './views/TripsView';
+
+// Code-split heavy views & on-demand overlays via React.lazy
+const CollectionsView = lazy(() =>
+  import('./views/CollectionsView').then((m) => ({ default: m.CollectionsView })),
+);
+const SettingsView = lazy(() =>
+  import('./views/SettingsView').then((m) => ({ default: m.SettingsView })),
+);
+const PhotoBookView = lazy(() =>
+  import('./views/PhotoBookView').then((m) => ({ default: m.PhotoBookView })),
+);
+const MapView = lazy(() => import('./views/MapView').then((m) => ({ default: m.MapView })));
+const PeopleView = lazy(() =>
+  import('./views/PeopleView').then((m) => ({ default: m.PeopleView })),
+);
+const FoldersView = lazy(() =>
+  import('./views/FoldersView').then((m) => ({ default: m.FoldersView })),
+);
+const InboxView = lazy(() => import('./views/InboxView').then((m) => ({ default: m.InboxView })));
+const DuplicatesView = lazy(() =>
+  import('./views/DuplicatesView').then((m) => ({ default: m.DuplicatesView })),
+);
+const SharedLinksView = lazy(() =>
+  import('./views/SharedLinksView').then((m) => ({ default: m.SharedLinksView })),
+);
+const TripsView = lazy(() => import('./views/TripsView').then((m) => ({ default: m.TripsView })));
+const OnThisDayView = lazy(() =>
+  import('./views/OnThisDayView').then((m) => ({ default: m.OnThisDayView })),
+);
+const AskDrawer = lazy(() =>
+  import('./components/AskDrawer').then((m) => ({ default: m.AskDrawer })),
+);
+const DarkroomBriefingPanel = lazy(() =>
+  import('./components/DarkroomBriefingPanel').then((m) => ({
+    default: m.DarkroomBriefingPanel,
+  })),
+);
+const EditDateModal = lazy(() =>
+  import('./components/EditDateModal').then((m) => ({ default: m.EditDateModal })),
+);
+const GeoTagModal = lazy(() =>
+  import('./components/GeoTagModal').then((m) => ({ default: m.GeoTagModal })),
+);
+const ShareModal = lazy(() =>
+  import('./components/ShareModal').then((m) => ({ default: m.ShareModal })),
+);
+const SimilarPhotosModal = lazy(() =>
+  import('./components/SimilarPhotosModal').then((m) => ({ default: m.SimilarPhotosModal })),
+);
+const XmpExportModal = lazy(() =>
+  import('./components/XmpExportModal').then((m) => ({ default: m.XmpExportModal })),
+);
+
+const VIEW_TO_PATH: Record<NavView, string> = {
+  timeline: '/',
+  inbox: '/inbox',
+  folders: '/folders',
+  people: '/people',
+  map: '/map',
+  collections: '/collections',
+  on_this_day: '/memories',
+  trips: '/trips',
+  books: '/books',
+  duplicates: '/cleanup',
+  shared_links: '/shares',
+};
+
+export function navViewToPath(view: NavView): string {
+  return VIEW_TO_PATH[view] ?? '/';
+}
+
+export interface ParsedAppRoute {
+  view: NavView | null;
+  isSettings: boolean;
+  photoId: number | null;
+}
+
+export function parseAppRoute(pathname: string): ParsedAppRoute {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean === '/') return { view: 'timeline', isSettings: false, photoId: null };
+  if (clean === '/inbox') return { view: 'inbox', isSettings: false, photoId: null };
+  if (clean === '/folders') return { view: 'folders', isSettings: false, photoId: null };
+  if (clean === '/people') return { view: 'people', isSettings: false, photoId: null };
+  if (clean === '/map') return { view: 'map', isSettings: false, photoId: null };
+  if (clean === '/collections') return { view: 'collections', isSettings: false, photoId: null };
+  if (clean === '/memories') return { view: 'on_this_day', isSettings: false, photoId: null };
+  if (clean === '/trips') return { view: 'trips', isSettings: false, photoId: null };
+  if (clean === '/books') return { view: 'books', isSettings: false, photoId: null };
+  if (clean === '/cleanup' || clean === '/duplicates') {
+    return { view: 'duplicates', isSettings: false, photoId: null };
+  }
+  if (clean === '/shares') return { view: 'shared_links', isSettings: false, photoId: null };
+  if (clean === '/settings') return { view: null, isSettings: true, photoId: null };
+
+  const photoMatch = /^\/photo\/(\d+)$/.exec(clean);
+  if (photoMatch) {
+    const id = Number(photoMatch[1]);
+    if (Number.isFinite(id) && id > 0) {
+      return { view: null, isSettings: false, photoId: id };
+    }
+  }
+  return { view: 'timeline', isSettings: false, photoId: null };
+}
+
+function ViewLoadingFallback({ label = 'Loading view…' }: { label?: string }) {
+  return (
+    <div
+      data-testid="view-loading-fallback"
+      className="flex-1 h-full w-full flex items-center justify-center bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] mm-text-xs gap-2"
+    >
+      <Loader2 className="w-4 h-4 animate-spin text-[var(--mm-accent)]" />
+      <span>{label}</span>
+    </div>
+  );
+}
 
 function buildAssetQuery(
   filters: TimelineFilterState,
@@ -115,9 +226,7 @@ interface NanoToastState {
 const NANO_POLL_INTERVAL_MS = 2000;
 const NANO_POLL_TIMEOUT_MS = 120_000;
 
-function isCloudImageResult(
-  res: unknown,
-): res is CloudImageGenerationResult {
+function isCloudImageResult(res: unknown): res is CloudImageGenerationResult {
   return (
     typeof res === 'object' &&
     res !== null &&
@@ -126,11 +235,32 @@ function isCloudImageResult(
   );
 }
 
-function MirrormereShell() {
-  const { setServerTheme } = useTheme();
+export interface CardImportSlotProps {
+  open: boolean;
+  onClose: () => void;
+  libraries: Library[];
+  onImportComplete: () => void;
+}
 
-  // Active primary view
-  const [activeView, setActiveView] = useState<NavView>('timeline');
+export interface AppProps {
+  /** Optional slot for mounting CardImportModal once merged into the main integration branch. */
+  renderCardImportModal?: (props: CardImportSlotProps) => React.ReactNode;
+}
+
+function MirrormereShell({ renderCardImportModal }: AppProps) {
+  const { setServerTheme } = useTheme();
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  // Shared Zustand store slices
+  const cardImportOpen = useAppStore((s) => s.cardImportOpen);
+  const setCardImportOpen = useAppStore((s) => s.setCardImportOpen);
+  const setSseStatus = useAppStore((s) => s.setSseStatus);
+
+  // Active primary view initialized from current route
+  const initialRoute = useMemo(() => parseAppRoute(location.pathname), []);
+  const [activeView, setActiveView] = useState<NavView>(initialRoute.view ?? 'timeline');
+  const returnPathRef = useRef<string>(navViewToPath(initialRoute.view ?? 'timeline'));
 
   // Core catalog state
   const [libraries, setLibraries] = useState<Library[]>([]);
@@ -213,6 +343,7 @@ function MirrormereShell() {
   // Grid & Loupe selection state
   const [columns, setColumns] = useState(5);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [timelineSelectedIds, setTimelineSelectedIds] = useState<Set<number>>(() => new Set());
   const [loupeSourceAssets, setLoupeSourceAssets] = useState<AssetSummary[] | null>(null);
   const [loupeIndex, setLoupeIndex] = useState<number | null>(null);
   const [loupeDetail, setLoupeDetail] = useState<AssetDetail | null>(null);
@@ -256,7 +387,7 @@ function MirrormereShell() {
   const [askInitialPrompt, setAskInitialPrompt] = useState<string | null>(null);
   const [briefingOpen, setBriefingOpen] = useState(false);
   const [pipelineOpen, setPipelineOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(initialRoute.isSettings);
   const [settingsInitialTab, setSettingsInitialTab] = useState(0);
   const [helpOpen, setHelpOpen] = useState(false);
 
@@ -266,6 +397,92 @@ function MirrormereShell() {
   const pendingNanoJobsRef = useRef<PendingNanoJob[]>(pendingNanoJobs);
   pendingNanoJobsRef.current = pendingNanoJobs;
   const nanoInFlightRef = useRef<Set<number>>(new Set());
+
+  // Unified view navigation helper keeping URL & state synchronized
+  const navigateToView = useCallback(
+    (view: NavView, options?: { replace?: boolean }) => {
+      const targetPath = navViewToPath(view);
+      returnPathRef.current = targetPath;
+      setLoupeIndex(null);
+      setLoupeSourceAssets(null);
+      setLoupeInitialVariantId(null);
+      setCompareMode('original');
+      setSettingsOpen(false);
+      setActiveView(view);
+      if (location.pathname !== targetPath) {
+        navigate(targetPath, { replace: options?.replace });
+      }
+    },
+    [location.pathname, navigate],
+  );
+
+  const closeLoupe = useCallback(() => {
+    setLoupeIndex(null);
+    setLoupeSourceAssets(null);
+    setLoupeInitialVariantId(null);
+    setCompareMode('original');
+    if (location.pathname.startsWith('/photo/')) {
+      navigate(returnPathRef.current || navViewToPath(activeView), { replace: true });
+    }
+  }, [location.pathname, navigate, activeView]);
+
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    if (location.pathname === '/settings') {
+      navigate(returnPathRef.current || navViewToPath(activeView), { replace: true });
+    }
+  }, [location.pathname, navigate, activeView]);
+
+  // Sync route changes (browser Back/Forward or direct URL entry) -> app view / settings / /photo/:id
+  const assetsRef = useRef<AssetSummary[]>(assets);
+  assetsRef.current = assets;
+  const activeLoupeIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const parsed = parseAppRoute(location.pathname);
+
+    if (parsed.isSettings) {
+      setSettingsOpen(true);
+      return;
+    }
+
+    if (parsed.photoId !== null) {
+      const targetId = parsed.photoId;
+      if (activeLoupeIdRef.current === targetId) return;
+      const idx = assetsRef.current.findIndex((a) => a.id === targetId);
+      if (idx >= 0) {
+        setLoupeSourceAssets(null);
+        setSelectedIndex(idx);
+        setLoupeIndex(idx);
+        return;
+      }
+      let cancelled = false;
+      void apiClient
+        .getAsset(targetId)
+        .then((detail) => {
+          if (cancelled) return;
+          setLoupeSourceAssets([detail]);
+          setLoupeIndex(0);
+          setLoupeDetail(detail);
+        })
+        .catch(() => {
+          // photo not found or unauthorized
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // Standard view route
+    if (parsed.view) {
+      returnPathRef.current = navViewToPath(parsed.view);
+      setActiveView(parsed.view);
+      if (settingsOpen && location.pathname !== '/settings') {
+        setSettingsOpen(false);
+      }
+    }
+    return undefined;
+  }, [location.pathname]);
 
   // Debounce inline search text
   useEffect(() => {
@@ -470,7 +687,6 @@ function MirrormereShell() {
         }
         setAuthGateActive(false);
       } catch {
-        // Older mocked test environments may not stub /api/auth/status; proceed to bootstrap
         if (!cancelled) setAuthGateActive(false);
       }
 
@@ -616,11 +832,24 @@ function MirrormereShell() {
     void refreshBuckets(effectiveFilters.libraryId);
   }, [bootstrapping, effectiveFilters.libraryId, refreshBuckets]);
 
-  // Loupe active list (either timeline assets or a view-specific list from Collections/Trips/Memories)
+  // Loupe active list
   const displayedTimelineAssets = askGridOverride ? askGridOverride.assets : assets;
   const displayedTimelineTotal = askGridOverride ? askGridOverride.assets.length : totalCount;
   const activeLoupeList = loupeSourceAssets ?? displayedTimelineAssets;
   const activeLoupeSummary = loupeIndex !== null ? (activeLoupeList[loupeIndex] ?? null) : null;
+  activeLoupeIdRef.current = activeLoupeSummary?.id ?? null;
+
+  // Keep `/photo/:id` URL synced whenever Loupe opens or steps between photos
+  useEffect(() => {
+    if (!activeLoupeSummary) return;
+    const expectedPath = `/photo/${activeLoupeSummary.id}`;
+    if (location.pathname !== expectedPath) {
+      if (!location.pathname.startsWith('/photo/')) {
+        returnPathRef.current = location.pathname;
+      }
+      navigate(expectedPath, { replace: location.pathname.startsWith('/photo/') });
+    }
+  }, [activeLoupeSummary?.id]);
 
   // Auto-paginate Timeline assets while stepping near the end in Loupe
   useEffect(() => {
@@ -671,9 +900,11 @@ function MirrormereShell() {
     };
   }, [activeLoupeSummary?.id]);
 
-  // SSE Live Event Bus
+  // SSE Live Event Bus with BroadcastChannel multi-tab sharing + status tracking
   useEffect(() => {
     const bus = new MirrormereEventBus('/api/events');
+    const unsubStatus =
+      typeof bus.onStatusChange === 'function' ? bus.onStatusChange(setSseStatus) : () => {};
     bus.connect();
 
     const unsubTheme = bus.on<ThemeResponse>('theme_updated', (payload) => {
@@ -807,6 +1038,7 @@ function MirrormereShell() {
     );
 
     return () => {
+      unsubStatus();
       unsubTheme();
       unsubPipeline();
       unsubAsset();
@@ -819,6 +1051,7 @@ function MirrormereShell() {
     };
   }, [
     setServerTheme,
+    setSseStatus,
     refreshPipeline,
     refreshBuckets,
     refreshLibraries,
@@ -870,6 +1103,25 @@ function MirrormereShell() {
     [],
   );
 
+  const handleAssetsEdited = useCallback((assetIds: number[]) => {
+    if (assetIds.length === 0) return;
+    const idSet = new Set(assetIds);
+    const bump = (list: AssetSummary[]) =>
+      list.map((item) =>
+        idSet.has(item.id)
+          ? { ...item, edit_proxy_rev: (item.edit_proxy_rev ?? 0) + 1 }
+          : item,
+      );
+    setAssets(bump);
+    setLoupeSourceAssets((prev) => (prev ? bump(prev) : prev));
+    setAskGridOverride((prev) => (prev ? { ...prev, assets: bump(prev.assets) } : prev));
+    setLoupeDetail((prev) =>
+      prev && idSet.has(prev.id)
+        ? { ...prev, edit_proxy_rev: (prev.edit_proxy_rev ?? 0) + 1 }
+        : prev,
+    );
+  }, []);
+
   const handleBulkPatchAssets = useCallback(
     async (assetIds: number[], patch: { rating?: number; flag?: AssetFlag }) => {
       if (assetIds.length === 0) return;
@@ -879,7 +1131,7 @@ function MirrormereShell() {
       }
       applyAssetsPatchLocal(assetIds, patch);
       try {
-        await Promise.all(assetIds.map((id) => apiClient.patchAsset(id, patch)));
+        await apiClient.batchPatchAssets({ asset_ids: assetIds, ...patch });
       } catch (err) {
         if (prevById.size > 0) {
           setAssets((prev) => prev.map((item) => prevById.get(item.id) ?? item));
@@ -937,16 +1189,22 @@ function MirrormereShell() {
     setShareModalState({ open: true, assetIds, defaultTitle });
   }, []);
 
-  // Router Mode Resolution
+  // Comprehensive modal/drawer focus guard — guarantees ZERO hotkey leaks
+  const anyModalOpen =
+    settingsOpen ||
+    shareModalState.open ||
+    cloudApprovalLaunch !== null ||
+    bestShotReview !== null ||
+    compareAssets !== null ||
+    briefingOpen ||
+    bulkXmpAssetIds !== null ||
+    geoTagTarget !== null ||
+    editDateTarget !== null ||
+    cardImportOpen;
+
   const routerMode: RouterMode = helpOpen
     ? 'help'
-    : settingsOpen ||
-        shareModalState.open ||
-        cloudApprovalLaunch !== null ||
-        bestShotReview !== null ||
-        compareAssets !== null ||
-        briefingOpen ||
-        bulkXmpAssetIds !== null
+    : anyModalOpen
       ? 'settings'
       : askOpen
         ? 'ask'
@@ -961,6 +1219,7 @@ function MirrormereShell() {
   useVimRouter({
     mode: routerMode,
     pipelineOpen,
+    hasOpenModal: anyModalOpen || similarTargetAsset !== null,
     onMoveLeft:
       loupeIndex !== null || activeView === 'timeline'
         ? () => {
@@ -1036,14 +1295,36 @@ function MirrormereShell() {
         : undefined,
     onRate: canMutateWithHotkeys
       ? (rating) => {
-          void mutateActiveAsset({ rating });
+          if (loupeIndex === null && activeView === 'timeline' && timelineSelectedIds.size > 0) {
+            void handleBulkPatchAssets(Array.from(timelineSelectedIds), { rating });
+          } else {
+            void mutateActiveAsset({ rating });
+          }
         }
       : undefined,
     onFlag: canMutateWithHotkeys
       ? (flag) => {
-          void mutateActiveAsset({ flag });
+          if (loupeIndex === null && activeView === 'timeline' && timelineSelectedIds.size > 0) {
+            void handleBulkPatchAssets(Array.from(timelineSelectedIds), { flag });
+          } else {
+            void mutateActiveAsset({ flag });
+          }
         }
       : undefined,
+    onToggleGridLayout: () => {
+      useAppStore.getState().toggleGridLayoutMode();
+    },
+    onCycleBadgeOverlay: () => {
+      useAppStore.getState().cycleBadgeOverlayMode();
+    },
+    onSelectAll:
+      activeView === 'timeline'
+        ? () => {
+            if (displayedTimelineAssets.length > 0) {
+              setTimelineSelectedIds(new Set(displayedTimelineAssets.map((a) => a.id)));
+            }
+          }
+        : undefined,
     onFocusSearch: () => {
       if (activeView === 'timeline' && searchInputRef.current) {
         searchInputRef.current.focus();
@@ -1062,9 +1343,7 @@ function MirrormereShell() {
       setBriefingOpen((prev) => !prev);
     },
     onNavigateView: (view) => {
-      setLoupeIndex(null);
-      setLoupeSourceAssets(null);
-      setActiveView(view);
+      navigateToView(view);
     },
     onTogglePipeline: () => {
       setPipelineOpen((prev) => {
@@ -1074,7 +1353,11 @@ function MirrormereShell() {
       });
     },
     onToggleSettings: () => {
-      setSettingsOpen((prev) => !prev);
+      if (settingsOpen) {
+        closeSettings();
+      } else {
+        setSettingsOpen(true);
+      }
     },
     onToggleHelp: () => {
       setHelpOpen((prev) => !prev);
@@ -1114,6 +1397,12 @@ function MirrormereShell() {
     onEscape: () => {
       if (helpOpen) {
         setHelpOpen(false);
+      } else if (cardImportOpen) {
+        setCardImportOpen(false);
+      } else if (geoTagTarget !== null) {
+        setGeoTagTarget(null);
+      } else if (editDateTarget !== null) {
+        setEditDateTarget(null);
       } else if (shareModalState.open) {
         setShareModalState((prev) => ({ ...prev, open: false }));
       } else if (bulkXmpAssetIds !== null) {
@@ -1133,14 +1422,13 @@ function MirrormereShell() {
       } else if (commandSearchOpen) {
         setCommandSearchOpen(false);
       } else if (settingsOpen) {
-        setSettingsOpen(false);
+        closeSettings();
       } else if (pipelineOpen) {
         setPipelineOpen(false);
       } else if (loupeIndex !== null) {
-        setLoupeIndex(null);
-        setLoupeSourceAssets(null);
-        setLoupeInitialVariantId(null);
-        setCompareMode('original');
+        closeLoupe();
+      } else if (timelineSelectedIds.size > 0) {
+        setTimelineSelectedIds(new Set());
       }
     },
   });
@@ -1155,7 +1443,7 @@ function MirrormereShell() {
     preview?: SearchResponse | null,
   ) => {
     setAskGridOverride(null);
-    setActiveView('timeline');
+    navigateToView('timeline');
     setHybridSearch(next);
     if (preview && hasActiveHybridCriteria(next)) {
       setAssets(preview.items);
@@ -1190,8 +1478,7 @@ function MirrormereShell() {
       setCompareMode('original');
 
       if (nextLoupeList.length === 0) {
-        setLoupeIndex(null);
-        setLoupeSourceAssets(null);
+        closeLoupe();
         setLoupeDetail(null);
       } else if (loupeIndex !== null) {
         const nextIdx = Math.min(loupeIndex, nextLoupeList.length - 1);
@@ -1224,6 +1511,7 @@ function MirrormereShell() {
       effectiveFilters.libraryId,
       refreshBuckets,
       refreshLibraries,
+      closeLoupe,
     ],
   );
 
@@ -1420,8 +1708,7 @@ function MirrormereShell() {
     }) => {
       const baseTitle =
         opts.operationType === 'cloud_synthesize_best' ? 'Best Take Ready' : 'AI Cleanup Ready';
-      const dims =
-        opts.width && opts.height ? ` (${opts.width}×${opts.height})` : '';
+      const dims = opts.width && opts.height ? ` (${opts.width}×${opts.height})` : '';
       setNanoToast({
         id: Date.now(),
         tone: 'success',
@@ -1520,8 +1807,7 @@ function MirrormereShell() {
 
   const handleViewAskAssetsInGrid = async (assetIds: number[], title: string) => {
     setAskOpen(false);
-    setLoupeIndex(null);
-    setLoupeSourceAssets(null);
+    closeLoupe();
     if (assetIds.length === 0) return;
 
     const byId = new Map<number, AssetSummary>();
@@ -1543,9 +1829,25 @@ function MirrormereShell() {
     if (ordered.length > 0) {
       setAskGridOverride({ title, assets: ordered });
       setSelectedIndex(0);
-      setActiveView('timeline');
+      navigateToView('timeline');
     }
   };
+
+  const handleCardImportComplete = useCallback(() => {
+    setCardImportOpen(false);
+    void refreshLibraries();
+    void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
+    void refreshBuckets(effectiveFilters.libraryId);
+    setFoldersRefreshSeq((s) => s + 1);
+  }, [
+    setCardImportOpen,
+    refreshLibraries,
+    fetchFirstPage,
+    effectiveFilters,
+    hybridSearch,
+    collapseBursts,
+    refreshBuckets,
+  ]);
 
   const effectiveReasoningProvider: CloudProvider = cloudProviderReasoning || cloudProvider;
 
@@ -1611,7 +1913,7 @@ function MirrormereShell() {
         }}
       />
       {bootstrapError && (
-        <div className="fixed bottom-3 left-16 z-50 px-3 py-2 text-xs border border-[var(--mm-danger)]/50 bg-[var(--mm-bg-elevated)] text-[var(--mm-danger)] mm-radius shadow-lg">
+        <div className="fixed bottom-3 left-16 z-50 px-3 py-2 mm-text-xs border border-[var(--mm-danger)]/50 bg-[var(--mm-bg-elevated)] text-[var(--mm-danger)] mm-radius shadow-lg">
           Cannot reach Mirrormere server ({bootstrapError})
         </div>
       )}
@@ -1619,11 +1921,7 @@ function MirrormereShell() {
       {/* Compact Left Navigation Rail */}
       <LeftNavRail
         activeView={activeView}
-        onSelectView={(v) => {
-          setLoupeIndex(null);
-          setLoupeSourceAssets(null);
-          setActiveView(v);
-        }}
+        onSelectView={(v) => navigateToView(v)}
         onOpenCommandSearch={() => setCommandSearchOpen(true)}
         onOpenAsk={() => setAskOpen(true)}
         onOpenPipeline={() => {
@@ -1632,6 +1930,7 @@ function MirrormereShell() {
         }}
         onOpenHelp={() => setHelpOpen(true)}
         onOpenSettings={() => handleOpenSettings(0)}
+        onOpenCardImport={() => setCardImportOpen(true)}
         pipelineActiveCount={pipelineActiveCount}
         inboxCount={inboxCount}
         isRemote={isRemoteMode}
@@ -1645,10 +1944,10 @@ function MirrormereShell() {
         {readOnlyMode && (
           <div
             data-testid="read-only-standby-banner"
-            className="shrink-0 px-3 py-1.5 border-b border-amber-400/35 bg-amber-500/12 flex items-center justify-between gap-2 text-xs text-amber-200"
+            className="shrink-0 px-3 py-1.5 border-b border-[var(--mm-warning)]/40 bg-[var(--mm-warning)]/12 flex items-center justify-between gap-2 mm-text-xs text-[var(--mm-warning)]"
           >
             <div className="flex items-center gap-2 min-w-0">
-              <Lock className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              <Lock className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate">
                 Home PC offline — browsing cached OCI standby library (read-only)
               </span>
@@ -1658,7 +1957,7 @@ function MirrormereShell() {
         {activeView === 'timeline' && askGridOverride && (
           <div
             data-testid="ask-cited-grid-banner"
-            className="shrink-0 px-3 py-1.5 border-b border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/12 flex items-center justify-between gap-2 text-xs"
+            className="shrink-0 px-3 py-1.5 border-b border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/12 flex items-center justify-between gap-2 mm-text-xs"
           >
             <div className="flex items-center gap-2 min-w-0">
               <Sparkles className="w-3.5 h-3.5 text-[var(--mm-accent)] shrink-0" />
@@ -1672,7 +1971,7 @@ function MirrormereShell() {
               type="button"
               data-testid="ask-cited-grid-clear"
               onClick={() => setAskGridOverride(null)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] hover:border-[var(--mm-accent)] mm-radius shrink-0"
+              className="inline-flex items-center gap-1 px-2 py-0.5 mm-text-xs font-medium border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] hover:border-[var(--mm-accent)] mm-radius shrink-0"
             >
               <X className="w-3 h-3" />
               <span>Return to Timeline</span>
@@ -1689,6 +1988,8 @@ function MirrormereShell() {
               loadingMore={askGridOverride ? false : loadingMore}
               hasMore={askGridOverride ? false : Boolean(nextCursor)}
               selectedIndex={selectedIndex}
+              selectedIds={timelineSelectedIds}
+              onSelectedIdsChange={setTimelineSelectedIds}
               columns={columns}
               onColumnsChange={setColumns}
               onSelectIndex={setSelectedIndex}
@@ -1740,6 +2041,7 @@ function MirrormereShell() {
               onBulkAddToCollection={handleBulkAddToCollection}
               onBulkPatchAssets={handleBulkPatchAssets}
               onAssetsPatched={applyAssetsPatchLocal}
+              onAssetsEdited={handleAssetsEdited}
               onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
               onBulkRetag={handleBulkRetag}
               onShareAssets={openShareModal}
@@ -1757,284 +2059,298 @@ function MirrormereShell() {
         )}
 
         {activeView === 'folders' && (
-          <FoldersView
-            onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
-            onOpenSettings={handleOpenSettings}
-            initialLibraryId={initialFolderTarget?.libraryId ?? null}
-            initialFolderPath={initialFolderTarget?.folderPath ?? null}
-            onConsumedInitialFolder={() => setInitialFolderTarget(null)}
-            manualCollections={manualCollections}
-            onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
-            onBulkRetag={handleBulkRetag}
-            onShareAssets={openShareModal}
-            onSetLocation={(chosen) => openGeoTagModal(chosen)}
-            onEditDate={openEditDateModal}
-            onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
-            onCompareAssets={(selected) => setCompareAssets(selected)}
-            refreshSignal={foldersRefreshSeq}
-          />
+          <Suspense fallback={<ViewLoadingFallback label="Loading Folders…" />}>
+            <FoldersView
+              onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+              onOpenSettings={handleOpenSettings}
+              initialLibraryId={initialFolderTarget?.libraryId ?? null}
+              initialFolderPath={initialFolderTarget?.folderPath ?? null}
+              onConsumedInitialFolder={() => setInitialFolderTarget(null)}
+              manualCollections={manualCollections}
+              onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
+              onBulkRetag={handleBulkRetag}
+              onShareAssets={openShareModal}
+              onSetLocation={(chosen) => openGeoTagModal(chosen)}
+              onEditDate={openEditDateModal}
+              onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+              onCompareAssets={(selected) => setCompareAssets(selected)}
+              refreshSignal={foldersRefreshSeq}
+            />
+          </Suspense>
         )}
 
         {activeView === 'inbox' && (
-          <InboxView
-            refreshSignal={inboxRefreshSeq}
-            onOpenAsset={(asset, list) => {
-              const targetList = list.length > 0 ? list : [asset];
-              const idx = Math.max(
-                0,
-                targetList.findIndex((a) => a.id === asset.id),
-              );
-              handleOpenLoupeWithAssets(targetList, idx);
-            }}
-            onShareAssets={openShareModal}
-            onSetLocation={(chosen) => openGeoTagModal(chosen)}
-            onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
-            onLibraryChanged={() => {
-              void refreshLibraries();
-              void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
-              void refreshBuckets(effectiveFilters.libraryId);
-            }}
-          />
+          <Suspense fallback={<ViewLoadingFallback label="Loading Inbox…" />}>
+            <InboxView
+              refreshSignal={inboxRefreshSeq}
+              onOpenAsset={(asset, list) => {
+                const targetList = list.length > 0 ? list : [asset];
+                const idx = Math.max(
+                  0,
+                  targetList.findIndex((a) => a.id === asset.id),
+                );
+                handleOpenLoupeWithAssets(targetList, idx);
+              }}
+              onShareAssets={openShareModal}
+              onSetLocation={(chosen) => openGeoTagModal(chosen)}
+              onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+              onLibraryChanged={() => {
+                void refreshLibraries();
+                void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
+                void refreshBuckets(effectiveFilters.libraryId);
+              }}
+            />
+          </Suspense>
         )}
 
         {activeView === 'shared_links' && (
-          <SharedLinksView onBack={() => setActiveView('timeline')} />
+          <Suspense fallback={<ViewLoadingFallback label="Loading Shared Links…" />}>
+            <SharedLinksView onBack={() => navigateToView('timeline')} />
+          </Suspense>
         )}
 
         {activeView === 'people' && (
-          <PeopleView
-            initialPersonId={focusedPersonId}
-            undoSignal={peopleUndoSignal}
-            refreshSignal={peopleRefreshSeq}
-            onConsumedInitialPerson={() => setFocusedPersonId(null)}
-            onClearInitialPerson={() => setFocusedPersonId(null)}
-            onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
-            onPeopleChanged={setPeopleList}
-            manualCollections={manualCollections}
-            onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
-            onBulkRetag={handleBulkRetag}
-            onShareAssets={openShareModal}
-            onSetLocation={(chosen) => openGeoTagModal(chosen)}
-            onEditDate={openEditDateModal}
-            onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
-            onCompareAssets={(selected) => setCompareAssets(selected)}
-          />
+          <Suspense fallback={<ViewLoadingFallback label="Loading People…" />}>
+            <PeopleView
+              initialPersonId={focusedPersonId}
+              undoSignal={peopleUndoSignal}
+              refreshSignal={peopleRefreshSeq}
+              onConsumedInitialPerson={() => setFocusedPersonId(null)}
+              onClearInitialPerson={() => setFocusedPersonId(null)}
+              onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+              onPeopleChanged={setPeopleList}
+              manualCollections={manualCollections}
+              onBulkExportXmp={(ids) => setBulkXmpAssetIds(ids)}
+              onBulkRetag={handleBulkRetag}
+              onShareAssets={openShareModal}
+              onSetLocation={(chosen) => openGeoTagModal(chosen)}
+              onEditDate={openEditDateModal}
+              onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+              onCompareAssets={(selected) => setCompareAssets(selected)}
+            />
+          </Suspense>
         )}
 
         {activeView === 'collections' && (
-          <CollectionsView
-            onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
-            refreshSignal={collectionsRefreshSeq}
-            onShareAssets={openShareModal}
-          />
+          <Suspense fallback={<ViewLoadingFallback label="Loading Collections…" />}>
+            <CollectionsView
+              onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+              refreshSignal={collectionsRefreshSeq}
+              onShareAssets={openShareModal}
+              onCompareAssets={(selected) => setCompareAssets(selected)}
+            />
+          </Suspense>
         )}
 
         {activeView === 'trips' && (
-          <TripsView
-            onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
-            onShareAssets={openShareModal}
-          />
+          <Suspense fallback={<ViewLoadingFallback label="Loading Trips…" />}>
+            <TripsView
+              onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+              onShareAssets={openShareModal}
+            />
+          </Suspense>
         )}
 
         {activeView === 'map' && (
-          <MapView
-            libraries={libraries}
-            offlineMode={offlineMode}
-            mapOnlineTiles={mapOnlineTiles}
-            onEnableOnlineTiles={handleEnableOnlineMapTiles}
-            initialFocus={initialMapFocus}
-            onConsumedInitialFocus={() => setInitialMapFocus(null)}
-            onFilterByBbox={(bbox) => {
-              setAskGridOverride(null);
-              setHybridSearch({ ...EMPTY_HYBRID_SEARCH, bbox });
-              setActiveView('timeline');
-            }}
-            onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
-            onSavedSmartCollection={() => setCollectionsRefreshSeq((s) => s + 1)}
-            onAssetsGeoTagged={handleAssetsGeoTagged}
-          />
+          <Suspense fallback={<ViewLoadingFallback label="Loading Map…" />}>
+            <MapView
+              libraries={libraries}
+              offlineMode={offlineMode}
+              mapOnlineTiles={mapOnlineTiles}
+              onEnableOnlineTiles={handleEnableOnlineMapTiles}
+              initialFocus={initialMapFocus}
+              onConsumedInitialFocus={() => setInitialMapFocus(null)}
+              onFilterByBbox={(bbox) => {
+                setAskGridOverride(null);
+                setHybridSearch({ ...EMPTY_HYBRID_SEARCH, bbox });
+                navigateToView('timeline');
+              }}
+              onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+              onSavedSmartCollection={() => setCollectionsRefreshSeq((s) => s + 1)}
+              onAssetsGeoTagged={handleAssetsGeoTagged}
+            />
+          </Suspense>
         )}
 
         {activeView === 'books' && (
-          <PhotoBookView
-            cloudProvider={effectiveReasoningProvider}
-            initialBookId={initialBookId}
-            onConsumedInitialBook={() => setInitialBookId(null)}
-            onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
-          />
+          <Suspense fallback={<ViewLoadingFallback label="Loading Print Studio…" />}>
+            <PhotoBookView
+              cloudProvider={effectiveReasoningProvider}
+              initialBookId={initialBookId}
+              onConsumedInitialBook={() => setInitialBookId(null)}
+              onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+            />
+          </Suspense>
         )}
 
         {activeView === 'on_this_day' && (
-          <OnThisDayView onOpenLoupeWithAssets={handleOpenLoupeWithAssets} />
+          <Suspense fallback={<ViewLoadingFallback label="Loading Memories…" />}>
+            <OnThisDayView onOpenLoupeWithAssets={handleOpenLoupeWithAssets} />
+          </Suspense>
         )}
 
         {activeView === 'duplicates' && (
-          <DuplicatesView
-            onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
-            onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
-          />
+          <Suspense fallback={<ViewLoadingFallback label="Loading Clean Up…" />}>
+            <DuplicatesView
+              onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+              onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+            />
+          </Suspense>
         )}
       </main>
 
-      {/* Fullscreen Loupe Overlay */}
+      {/* Fullscreen Loupe Overlay (code-split via React.lazy in production) */}
       {activeLoupeSummary && loupeIndex !== null && (
-        <LoupeView
-          summary={activeLoupeSummary}
-          detail={loupeDetail}
-          loadingDetail={loadingDetail}
-          index={loupeIndex}
-          totalCount={loupeSourceAssets ? activeLoupeList.length : displayedTimelineTotal}
-          hasPrev={loupeIndex > 0}
-          hasNext={loupeIndex < activeLoupeList.length - 1}
-          inspectorOpen={inspectorOpen}
-          playToggleSeq={playToggleSeq}
-          onClose={() => {
-            setLoupeIndex(null);
-            setLoupeSourceAssets(null);
-            setLoupeInitialVariantId(null);
-            setCompareMode('original');
+        <Suspense fallback={<ViewLoadingFallback label="Opening Loupe…" />}>
+          <LazyLoupeView
+            summary={activeLoupeSummary}
+            detail={loupeDetail}
+            loadingDetail={loadingDetail}
+            index={loupeIndex}
+            totalCount={loupeSourceAssets ? activeLoupeList.length : displayedTimelineTotal}
+            hasPrev={loupeIndex > 0}
+            hasNext={loupeIndex < activeLoupeList.length - 1}
+            inspectorOpen={inspectorOpen}
+            playToggleSeq={playToggleSeq}
+            onClose={closeLoupe}
+            onPrev={() => {
+              if (loupeIndex > 0) {
+                setLoupeInitialVariantId(null);
+                setLoupeIndex(loupeIndex - 1);
+                if (!loupeSourceAssets) setSelectedIndex(loupeIndex - 1);
+              }
+            }}
+            onNext={() => {
+              if (loupeIndex < activeLoupeList.length - 1) {
+                setLoupeInitialVariantId(null);
+                setLoupeIndex(loupeIndex + 1);
+                if (!loupeSourceAssets) setSelectedIndex(loupeIndex + 1);
+              }
+            }}
+            onToggleInspector={() => setInspectorOpen((prev) => !prev)}
+            onRate={(rating) => void mutateActiveAsset({ rating })}
+            onFlag={(flag) => void mutateActiveAsset({ flag })}
+            onSaveCaption={(caption) => mutateActiveAsset({ user_caption: caption })}
+            onRetagVlm={async (assetId) => {
+              await apiClient.retagAssetVlm(assetId);
+              void refreshPipeline();
+            }}
+            burstStepSignal={burstStepSignal}
+            burstPickSignal={burstPickSignal}
+            manualCollections={manualCollections}
+            onAddToCollection={handleAddToCollection}
+            facesOverlayOpen={facesOverlayOpen}
+            onToggleFacesOverlay={() => setFacesOverlayOpen((prev) => !prev)}
+            peopleList={peopleList}
+            onViewPerson={(personId) => {
+              setFocusedPersonId(personId);
+              navigateToView('people');
+            }}
+            onOpenPerson={(personId) => {
+              setFocusedPersonId(personId);
+              navigateToView('people');
+            }}
+            onFilterTimeline={(patch) => {
+              setAskGridOverride(null);
+              setHybridSearch({
+                ...EMPTY_HYBRID_SEARCH,
+                tag: patch.tag ?? null,
+                camera: patch.camera ?? null,
+                lens: patch.lens ?? null,
+                country: patch.country ?? null,
+                city: patch.city ?? null,
+                year_min: patch.year ?? null,
+                year_max: patch.year ?? null,
+              });
+              navigateToView('timeline');
+            }}
+            onOpenInFolders={(libraryId, folderPath) => {
+              setInitialFolderTarget({ libraryId, folderPath });
+              navigateToView('folders');
+            }}
+            onOpenOnMap={(lat, lon, assetId) => {
+              setInitialMapFocus({ lat, lon, assetId });
+              navigateToView('map');
+            }}
+            onFacesChanged={() => {
+              void refreshPeopleList();
+            }}
+            editModeOpen={editModeOpen}
+            onToggleEditMode={() => setEditModeOpen((prev) => !prev)}
+            compareMode={compareMode}
+            onSetCompareMode={setCompareMode}
+            initialVariantId={loupeInitialVariantId}
+            managedNanoPolling={true}
+            allowInPlaceXmp={Boolean(
+              libraries.find((l) => l.id === activeLoupeSummary.library_id)?.allow_in_place_xmp,
+            )}
+            cloudProvider={effectiveReasoningProvider}
+            lastCloudApproval={lastCloudApproval}
+            onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+            facesZoomToggleSeq={facesZoomToggleSeq}
+            onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
+            onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+            onShareAssets={openShareModal}
+            onAssetDeleted={handleLoupeAssetDeleted}
+            offlineMode={offlineMode}
+            mapOnlineTiles={mapOnlineTiles}
+            onSetLocation={openGeoTagModal}
+            onEditDate={openEditDateModal}
+            onBurstUpdated={() => {
+              if (collapseBursts) {
+                void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
+              }
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* Hybrid Search Command Bar (Ctrl+K) */}
+      {commandSearchOpen && (
+        <SearchCommandBar
+          open={commandSearchOpen}
+          initialSearch={hybridSearch}
+          libraryId={filters.libraryId}
+          onClose={() => setCommandSearchOpen(false)}
+          onApplySearch={handleApplyHybridSearch}
+          onSavedSmartCollection={() => {
+            setCollectionsRefreshSeq((s) => s + 1);
           }}
-          onPrev={() => {
-            if (loupeIndex > 0) {
-              setLoupeInitialVariantId(null);
-              setLoupeIndex(loupeIndex - 1);
-              if (!loupeSourceAssets) setSelectedIndex(loupeIndex - 1);
-            }
-          }}
-          onNext={() => {
-            if (loupeIndex < activeLoupeList.length - 1) {
-              setLoupeInitialVariantId(null);
-              setLoupeIndex(loupeIndex + 1);
-              if (!loupeSourceAssets) setSelectedIndex(loupeIndex + 1);
-            }
-          }}
-          onToggleInspector={() => setInspectorOpen((prev) => !prev)}
-          onRate={(rating) => void mutateActiveAsset({ rating })}
-          onFlag={(flag) => void mutateActiveAsset({ flag })}
-          onSaveCaption={(caption) => mutateActiveAsset({ user_caption: caption })}
-          onRetagVlm={async (assetId) => {
-            await apiClient.retagAssetVlm(assetId);
-            void refreshPipeline();
-          }}
-          burstStepSignal={burstStepSignal}
-          burstPickSignal={burstPickSignal}
-          manualCollections={manualCollections}
-          onAddToCollection={handleAddToCollection}
-          facesOverlayOpen={facesOverlayOpen}
-          onToggleFacesOverlay={() => setFacesOverlayOpen((prev) => !prev)}
-          peopleList={peopleList}
-          onViewPerson={(personId) => {
-            setLoupeIndex(null);
-            setLoupeSourceAssets(null);
-            setFocusedPersonId(personId);
-            setActiveView('people');
-          }}
-          onOpenPerson={(personId) => {
-            setLoupeIndex(null);
-            setLoupeSourceAssets(null);
-            setFocusedPersonId(personId);
-            setActiveView('people');
-          }}
-          onFilterTimeline={(patch) => {
-            setLoupeIndex(null);
-            setLoupeSourceAssets(null);
-            setAskGridOverride(null);
-            setHybridSearch({
-              ...EMPTY_HYBRID_SEARCH,
-              tag: patch.tag ?? null,
-              camera: patch.camera ?? null,
-              lens: patch.lens ?? null,
-              country: patch.country ?? null,
-              city: patch.city ?? null,
-              year_min: patch.year ?? null,
-              year_max: patch.year ?? null,
-            });
-            setActiveView('timeline');
-          }}
-          onOpenInFolders={(libraryId, folderPath) => {
-            setLoupeIndex(null);
-            setLoupeSourceAssets(null);
-            setInitialFolderTarget({ libraryId, folderPath });
-            setActiveView('folders');
-          }}
-          onOpenOnMap={(lat, lon, assetId) => {
-            setLoupeIndex(null);
-            setLoupeSourceAssets(null);
-            setInitialMapFocus({ lat, lon, assetId });
-            setActiveView('map');
-          }}
-          onFacesChanged={() => {
-            void refreshPeopleList();
-          }}
-          editModeOpen={editModeOpen}
-          onToggleEditMode={() => setEditModeOpen((prev) => !prev)}
-          compareMode={compareMode}
-          onSetCompareMode={setCompareMode}
-          initialVariantId={loupeInitialVariantId}
-          managedNanoPolling={true}
-          allowInPlaceXmp={Boolean(
-            libraries.find((l) => l.id === activeLoupeSummary.library_id)?.allow_in_place_xmp,
-          )}
-          cloudProvider={effectiveReasoningProvider}
-          lastCloudApproval={lastCloudApproval}
-          onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
-          facesZoomToggleSeq={facesZoomToggleSeq}
-          onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
-          onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
-          onShareAssets={openShareModal}
-          onAssetDeleted={handleLoupeAssetDeleted}
-          offlineMode={offlineMode}
-          mapOnlineTiles={mapOnlineTiles}
-          onSetLocation={openGeoTagModal}
-          onEditDate={openEditDateModal}
-          onBurstUpdated={() => {
-            if (collapseBursts) {
-              void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
-            }
+          onOpenAsk={(prompt) => {
+            if (prompt) setAskInitialPrompt(prompt);
+            setAskOpen(true);
           }}
         />
       )}
 
-      {/* Hybrid Search Command Bar (Ctrl+K) */}
-      <SearchCommandBar
-        open={commandSearchOpen}
-        initialSearch={hybridSearch}
-        libraryId={filters.libraryId}
-        onClose={() => setCommandSearchOpen(false)}
-        onApplySearch={handleApplyHybridSearch}
-        onSavedSmartCollection={() => {
-          setCollectionsRefreshSeq((s) => s + 1);
-        }}
-        onOpenAsk={(prompt) => {
-          if (prompt) setAskInitialPrompt(prompt);
-          setAskOpen(true);
-        }}
-      />
-
       {/* Ask Mirrormere Conversational Drawer (a) */}
-      <AskDrawer
-        open={askOpen}
-        cloudProvider={effectiveReasoningProvider}
-        onClose={() => setAskOpen(false)}
-        onOpenAsset={(list, idx) => {
-          setAskOpen(false);
-          handleOpenLoupeWithAssets(list, idx);
-        }}
-        onViewAssetsInGrid={(assetIds, title) => {
-          void handleViewAskAssetsInGrid(assetIds, title);
-        }}
-        onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
-        onSavedSmartCollection={() => {
-          setCollectionsRefreshSeq((s) => s + 1);
-        }}
-        onCreatedBook={(bookId) => {
-          setAskOpen(false);
-          if (bookId != null) setInitialBookId(bookId);
-          setActiveView('books');
-        }}
-        initialPrompt={askInitialPrompt}
-        onConsumeInitialPrompt={() => setAskInitialPrompt(null)}
-      />
+      {askOpen && (
+        <Suspense fallback={null}>
+          <AskDrawer
+            open={askOpen}
+            cloudProvider={effectiveReasoningProvider}
+            onClose={() => setAskOpen(false)}
+            onOpenAsset={(list, idx) => {
+              setAskOpen(false);
+              handleOpenLoupeWithAssets(list, idx);
+            }}
+            onViewAssetsInGrid={(assetIds, title) => {
+              void handleViewAskAssetsInGrid(assetIds, title);
+            }}
+            onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+            onSavedSmartCollection={() => {
+              setCollectionsRefreshSeq((s) => s + 1);
+            }}
+            onCreatedBook={(bookId) => {
+              setAskOpen(false);
+              if (bookId != null) setInitialBookId(bookId);
+              navigateToView('books');
+            }}
+            initialPrompt={askInitialPrompt}
+            onConsumeInitialPrompt={() => setAskInitialPrompt(null)}
+          />
+        </Suspense>
+      )}
 
       <PipelineDrawer
         open={pipelineOpen}
@@ -2087,76 +2403,89 @@ function MirrormereShell() {
         }}
       />
 
-      <SettingsView
-        open={settingsOpen}
-        initialTab={settingsInitialTab}
-        libraries={libraries}
-        onClose={() => setSettingsOpen(false)}
-        onLibrariesChanged={async () => {
-          await refreshLibraries();
-          await fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
-          await refreshBuckets(effectiveFilters.libraryId);
-        }}
-        onSettingsChanged={(updated) => {
-          if (updated.offline_mode !== undefined) {
-            setOfflineMode(updated.offline_mode === 'true' || updated.offline_mode === '1');
-          }
-          if (updated.map_online_tiles !== undefined) {
-            setMapOnlineTiles(
-              updated.map_online_tiles === 'true' || updated.map_online_tiles === '1',
-            );
-          }
-          if (updated.likeness_refs_default !== undefined) {
-            setLikenessRefsDefault(
-              updated.likeness_refs_default === 'true' || updated.likeness_refs_default === '1',
-            );
-          }
-          if (updated.cloud_provider !== undefined) {
-            setCloudProvider(
-              updated.cloud_provider === 'openai_compat' ? 'openai_compat' : 'gemini',
-            );
-          }
-          if (updated.cloud_provider_tagging !== undefined) {
-            const v = updated.cloud_provider_tagging.trim();
-            setCloudProviderTagging(v === 'openai_compat' || v === 'gemini' ? v : '');
-          }
-          if (updated.cloud_provider_reasoning !== undefined) {
-            const v = updated.cloud_provider_reasoning.trim();
-            setCloudProviderReasoning(v === 'openai_compat' || v === 'gemini' ? v : '');
-          }
-          if (updated.cloud_model_reasoning !== undefined) {
-            setCloudReasoningModel(updated.cloud_model_reasoning || 'gemini-4-neon');
-          }
-          if (updated.cloud_tag_model !== undefined) {
-            setCloudTagModel(updated.cloud_tag_model || 'gemini-3.8-flash');
-          }
-          if (updated.openai_compat_model !== undefined) {
-            setOpenAiCompatModel(updated.openai_compat_model);
-          }
-          if (updated.openai_compat_reasoning_model !== undefined) {
-            setOpenAiCompatReasoningModel(updated.openai_compat_reasoning_model);
-          }
-          void refreshPipeline();
-        }}
-        onSecretsChanged={(secrets) => {
-          setGeminiConfigured(Boolean(secrets.gemini_api_key?.configured));
-          setOpenAiCompatConfigured(Boolean(secrets.openai_compat_api_key?.configured));
-        }}
-      />
+      {/* Lazy-loaded SettingsView (mounted only when open to avoid loading on initial paint) */}
+      {settingsOpen && (
+        <Suspense fallback={<ViewLoadingFallback label="Loading Settings…" />}>
+          <SettingsView
+            open={settingsOpen}
+            initialTab={settingsInitialTab}
+            libraries={libraries}
+            onClose={closeSettings}
+            onLibrariesChanged={async () => {
+              await refreshLibraries();
+              await fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
+              await refreshBuckets(effectiveFilters.libraryId);
+            }}
+            onSettingsChanged={(updated) => {
+              if (updated.offline_mode !== undefined) {
+                setOfflineMode(updated.offline_mode === 'true' || updated.offline_mode === '1');
+              }
+              if (updated.map_online_tiles !== undefined) {
+                setMapOnlineTiles(
+                  updated.map_online_tiles === 'true' || updated.map_online_tiles === '1',
+                );
+              }
+              if (updated.likeness_refs_default !== undefined) {
+                setLikenessRefsDefault(
+                  updated.likeness_refs_default === 'true' || updated.likeness_refs_default === '1',
+                );
+              }
+              if (updated.cloud_provider !== undefined) {
+                setCloudProvider(
+                  updated.cloud_provider === 'openai_compat' ? 'openai_compat' : 'gemini',
+                );
+              }
+              if (updated.cloud_provider_tagging !== undefined) {
+                const v = updated.cloud_provider_tagging.trim();
+                setCloudProviderTagging(v === 'openai_compat' || v === 'gemini' ? v : '');
+              }
+              if (updated.cloud_provider_reasoning !== undefined) {
+                const v = updated.cloud_provider_reasoning.trim();
+                setCloudProviderReasoning(v === 'openai_compat' || v === 'gemini' ? v : '');
+              }
+              if (updated.cloud_model_reasoning !== undefined) {
+                setCloudReasoningModel(updated.cloud_model_reasoning || 'gemini-4-neon');
+              }
+              if (updated.cloud_tag_model !== undefined) {
+                setCloudTagModel(updated.cloud_tag_model || 'gemini-3.8-flash');
+              }
+              if (updated.openai_compat_model !== undefined) {
+                setOpenAiCompatModel(updated.openai_compat_model);
+              }
+              if (updated.openai_compat_reasoning_model !== undefined) {
+                setOpenAiCompatReasoningModel(updated.openai_compat_reasoning_model);
+              }
+              void refreshPipeline();
+            }}
+            onSecretsChanged={(secrets) => {
+              setGeminiConfigured(Boolean(secrets.gemini_api_key?.configured));
+              setOpenAiCompatConfigured(Boolean(secrets.openai_compat_api_key?.configured));
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* CardImportModal Mount Slot (driven by useAppStore.cardImportOpen) */}
+      {renderCardImportModal?.({
+        open: cardImportOpen,
+        onClose: () => setCardImportOpen(false),
+        libraries,
+        onImportComplete: handleCardImportComplete,
+      })}
 
       <ShortcutOverlay open={helpOpen} onClose={() => setHelpOpen(false)} />
 
-      <DarkroomBriefingPanel
-        open={briefingOpen}
-        onClose={() => setBriefingOpen(false)}
-        onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
-        onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
-        onNavigateView={(view) => {
-          setLoupeIndex(null);
-          setLoupeSourceAssets(null);
-          setActiveView(view);
-        }}
-      />
+      {briefingOpen && (
+        <Suspense fallback={null}>
+          <DarkroomBriefingPanel
+            open={briefingOpen}
+            onClose={() => setBriefingOpen(false)}
+            onOpenLoupeWithAssets={handleOpenLoupeWithAssets}
+            onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
+            onNavigateView={(view) => navigateToView(view)}
+          />
+        </Suspense>
+      )}
 
       <CloudApprovalModal
         launch={cloudApprovalLaunch}
@@ -2256,10 +2585,7 @@ function MirrormereShell() {
           bestShotReview?.onStageOthersForTrash?.(otherIds, winnerId);
         }}
         onSynthesizeBest={(winner, allShots, bgId) => {
-          const ordered = [
-            winner,
-            ...allShots.filter((s) => s.id !== winner.id),
-          ].slice(0, 6);
+          const ordered = [winner, ...allShots.filter((s) => s.id !== winner.id)].slice(0, 6);
           setCloudApprovalLaunch({
             operationType: 'cloud_synthesize_best',
             assets: ordered,
@@ -2285,12 +2611,10 @@ function MirrormereShell() {
           handleOpenLoupeWithAssets(ordered, idx);
         }}
         onPickWinner={async (winnerId, otherIds, rejectOrTrashOthers) => {
-          await Promise.all([
-            apiClient.patchAsset(winnerId, { flag: 'pick' }),
-            ...(rejectOrTrashOthers
-              ? otherIds.map((id) => apiClient.patchAsset(id, { flag: 'reject' }))
-              : []),
-          ]);
+          await apiClient.batchPatchAssets({ asset_ids: [winnerId], flag: 'pick' });
+          if (rejectOrTrashOthers && otherIds.length > 0) {
+            await apiClient.batchPatchAssets({ asset_ids: otherIds, flag: 'reject' });
+          }
           applyAssetsPatchLocal([winnerId], { flag: 'pick' });
           if (rejectOrTrashOthers && otherIds.length > 0) {
             applyAssetsPatchLocal(otherIds, { flag: 'reject' });
@@ -2341,71 +2665,85 @@ function MirrormereShell() {
         }}
       />
 
-      <SimilarPhotosModal
-        open={similarTargetAsset !== null}
-        sourceAsset={similarTargetAsset}
-        onClose={() => setSimilarTargetAsset(null)}
-        onOpenAsset={(list, idx) => {
-          handleOpenLoupeWithAssets(list, idx);
-        }}
-      />
+      {similarTargetAsset !== null && (
+        <Suspense fallback={null}>
+          <SimilarPhotosModal
+            open={true}
+            sourceAsset={similarTargetAsset}
+            onClose={() => setSimilarTargetAsset(null)}
+            onOpenAsset={(list, idx) => {
+              handleOpenLoupeWithAssets(list, idx);
+            }}
+          />
+        </Suspense>
+      )}
 
-      <XmpExportModal
-        open={bulkXmpAssetIds !== null}
-        assetIds={bulkXmpAssetIds ?? []}
-        allowInPlaceXmp={bulkXmpAllowInPlace}
-        onClose={() => setBulkXmpAssetIds(null)}
-      />
+      {bulkXmpAssetIds !== null && (
+        <Suspense fallback={null}>
+          <XmpExportModal
+            open={true}
+            assetIds={bulkXmpAssetIds}
+            allowInPlaceXmp={bulkXmpAllowInPlace}
+            onClose={() => setBulkXmpAssetIds(null)}
+          />
+        </Suspense>
+      )}
 
-      <ShareModal
-        isOpen={shareModalState.open}
-        assetIds={shareModalState.assetIds}
-        defaultTitle={shareModalState.defaultTitle}
-        onClose={() => setShareModalState((prev) => ({ ...prev, open: false }))}
-        onOpenSharedLinks={() => {
-          setShareModalState((prev) => ({ ...prev, open: false }));
-          setLoupeIndex(null);
-          setLoupeSourceAssets(null);
-          setActiveView('shared_links');
-        }}
-      />
+      {shareModalState.open && (
+        <Suspense fallback={null}>
+          <ShareModal
+            isOpen={shareModalState.open}
+            assetIds={shareModalState.assetIds}
+            defaultTitle={shareModalState.defaultTitle}
+            onClose={() => setShareModalState((prev) => ({ ...prev, open: false }))}
+            onOpenSharedLinks={() => {
+              setShareModalState((prev) => ({ ...prev, open: false }));
+              navigateToView('shared_links');
+            }}
+          />
+        </Suspense>
+      )}
 
       {geoTagTarget && (
-        <GeoTagModal
-          open={true}
-          assets={geoTagTarget.assets}
-          initialLat={geoTagTarget.initialLat}
-          initialLon={geoTagTarget.initialLon}
-          initialPlaceName={geoTagTarget.initialPlaceName}
-          offlineMode={offlineMode}
-          mapOnlineTiles={mapOnlineTiles}
-          onEnableOnlineTiles={handleEnableOnlineMapTiles}
-          onClose={() => setGeoTagTarget(null)}
-          onTagged={handleAssetsGeoTagged}
-          onCleared={(clearedIds) => {
-            const idSet = new Set(clearedIds);
-            setAssets((prev) =>
-              prev.map((a) => (idSet.has(a.id) ? { ...a, location_short: null } : a)),
-            );
-            if (loupeDetail && idSet.has(loupeDetail.id)) {
-              void apiClient.getAsset(loupeDetail.id).then(setLoupeDetail).catch(() => {});
-            }
-            setNanoToast({
-              id: Date.now(),
-              tone: 'success',
-              title: `Cleared GPS from ${clearedIds.length} ${clearedIds.length === 1 ? 'photo' : 'photos'}`,
-            });
-          }}
-        />
+        <Suspense fallback={null}>
+          <GeoTagModal
+            open={true}
+            assets={geoTagTarget.assets}
+            initialLat={geoTagTarget.initialLat}
+            initialLon={geoTagTarget.initialLon}
+            initialPlaceName={geoTagTarget.initialPlaceName}
+            offlineMode={offlineMode}
+            mapOnlineTiles={mapOnlineTiles}
+            onEnableOnlineTiles={handleEnableOnlineMapTiles}
+            onClose={() => setGeoTagTarget(null)}
+            onTagged={handleAssetsGeoTagged}
+            onCleared={(clearedIds) => {
+              const idSet = new Set(clearedIds);
+              setAssets((prev) =>
+                prev.map((a) => (idSet.has(a.id) ? { ...a, location_short: null } : a)),
+              );
+              if (loupeDetail && idSet.has(loupeDetail.id)) {
+                void apiClient.getAsset(loupeDetail.id).then(setLoupeDetail).catch(() => {});
+              }
+              setNanoToast({
+                id: Date.now(),
+                tone: 'success',
+                title: `Cleared GPS from ${clearedIds.length} ${clearedIds.length === 1 ? 'photo' : 'photos'}`,
+              });
+            }}
+          />
+        </Suspense>
       )}
 
       {editDateTarget && (
-        <EditDateModal
-          open={true}
-          assets={editDateTarget}
-          onClose={() => setEditDateTarget(null)}
-          onUpdated={handleAssetsDateUpdated}
-        />
+        <Suspense fallback={null}>
+          <EditDateModal
+            open={true}
+            assets={editDateTarget}
+            onClose={() => setEditDateTarget(null)}
+            onUpdated={handleAssetsDateUpdated}
+          />
+        </Suspense>
       )}
 
       {/* Global Background EXIF & Nano Banana Live Progress Pills */}
@@ -2415,7 +2753,7 @@ function MirrormereShell() {
             <div
               role="status"
               data-testid="exif-queue-pill"
-              className={`pointer-events-auto flex items-center gap-2 px-3 py-2 text-xs border shadow-xl mm-radius ${
+              className={`pointer-events-auto flex items-center gap-2 px-3 py-2 mm-text-xs border shadow-xl mm-radius ${
                 exifQueuePill.active
                   ? 'border-[var(--mm-accent)]/60 bg-[var(--mm-bg-elevated)]/96 text-[var(--mm-fg)]'
                   : exifQueuePill.failed > 0
@@ -2455,12 +2793,10 @@ function MirrormereShell() {
               data-testid="nano-pending-pill"
               role="status"
               aria-live="polite"
-              className="pointer-events-auto inline-flex items-center gap-2 px-3 py-2 text-xs border border-[var(--mm-accent)]/50 bg-[var(--mm-bg-elevated)]/95 backdrop-blur-sm text-[var(--mm-fg)] shadow-xl rounded-full"
+              className="pointer-events-auto inline-flex items-center gap-2 px-3 py-2 mm-text-xs border border-[var(--mm-accent)]/50 bg-[var(--mm-bg-elevated)]/95 backdrop-blur-sm text-[var(--mm-fg)] shadow-xl rounded-full"
             >
               <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--mm-accent)] shrink-0" />
-              <span className="font-medium">
-                Nano Banana 3 is generating {job.label}…
-              </span>
+              <span className="font-medium">Nano Banana 3 is generating {job.label}…</span>
             </div>
           ))}
 
@@ -2469,7 +2805,7 @@ function MirrormereShell() {
               data-testid="nano-ready-toast"
               role="status"
               aria-live="polite"
-              className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2.5 text-xs border border-[var(--mm-success)]/50 bg-[var(--mm-bg-elevated)]/95 backdrop-blur-sm text-[var(--mm-fg)] shadow-2xl mm-radius"
+              className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2.5 mm-text-xs border border-[var(--mm-success)]/50 bg-[var(--mm-bg-elevated)]/95 backdrop-blur-sm text-[var(--mm-fg)] shadow-2xl mm-radius"
             >
               <CheckCircle2 className="w-4 h-4 text-[var(--mm-success)] shrink-0" />
               <span className="font-medium">{nanoToast.title}</span>
@@ -2483,7 +2819,7 @@ function MirrormereShell() {
                       nanoToast.variantId ?? null,
                     );
                   }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 mm-radius shrink-0"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 mm-text-xs font-medium bg-[var(--mm-accent)] text-[var(--mm-accent-fg)] hover:opacity-90 mm-radius shrink-0"
                 >
                   <Columns2 className="w-3 h-3" />
                   <span>View Before / After</span>
@@ -2504,13 +2840,13 @@ function MirrormereShell() {
             <div
               data-testid="nano-error-toast"
               role="alert"
-              className="pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 text-xs border border-[var(--mm-danger)]/50 bg-[var(--mm-bg-elevated)]/95 backdrop-blur-sm text-[var(--mm-danger)] shadow-2xl mm-radius"
+              className="pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 mm-text-xs border border-[var(--mm-danger)]/50 bg-[var(--mm-bg-elevated)]/95 backdrop-blur-sm text-[var(--mm-danger)] shadow-2xl mm-radius"
             >
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <div className="space-y-0.5 min-w-0">
                 <div className="font-medium">{nanoToast.title}</div>
                 {nanoToast.detail && (
-                  <div className="text-[11px] text-[var(--mm-fg-muted)] break-words">
+                  <div className="mm-text-xs text-[var(--mm-fg-muted)] break-words">
                     {nanoToast.detail}
                   </div>
                 )}
@@ -2531,12 +2867,31 @@ function MirrormereShell() {
   );
 }
 
-export function App() {
-  return (
+/**
+ * Root App component. Transparently provides fallback `QueryClientProvider` and
+ * `MemoryRouter` when mounted standalone in tests without `main.tsx` wrappers.
+ */
+export function App(props: AppProps = {}) {
+  const inRouter = useInRouterContext();
+  const existingQueryClient = useContext(QueryClientContext);
+  const fallbackQueryClient = useMemo(
+    () => (existingQueryClient ? null : createAppQueryClient()),
+    [existingQueryClient],
+  );
+
+  const shell = (
     <ThemeProvider>
-      <MirrormereShell />
+      <MirrormereShell {...props} />
     </ThemeProvider>
   );
+
+  const routed = inRouter ? shell : <MemoryRouter initialEntries={['/']}>{shell}</MemoryRouter>;
+
+  if (existingQueryClient) {
+    return routed;
+  }
+
+  return <QueryClientProvider client={fallbackQueryClient!}>{routed}</QueryClientProvider>;
 }
 
 export default App;
