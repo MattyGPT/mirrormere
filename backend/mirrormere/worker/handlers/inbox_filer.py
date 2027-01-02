@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import calendar
 import hashlib
+import logging
 import math
 import os
 import re
@@ -11,6 +12,7 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
+import sys
 from collections import Counter
 from collections.abc import Callable
 from contextlib import suppress
@@ -23,6 +25,8 @@ from urllib.parse import quote
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import folders as folders_q
 from mirrormere.db.queries import inbox as inbox_q
+
+logger = logging.getLogger(__name__)
 
 _YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
 _FULL_MONTH_NAMES = [calendar.month_name[m] for m in range(1, 13)]
@@ -1068,10 +1072,33 @@ def _trash_file_xdg(
     trash_fn: Callable[[Path], str] | None = None,
     trash_dir: Path | None = None,
 ) -> str:
+    """Move a file to OS-native Trash (send2trash -> gio trash -> Freedesktop Trash fallback)."""
     if trash_fn is not None:
         return str(trash_fn(source_path))
     if trash_dir is not None:
         return move_file_to_freedesktop_trash(source_path, trash_dir)
+
+    try:
+        from send2trash import send2trash as _send2trash
+    except ImportError:
+        _send2trash = None
+
+    if _send2trash is not None:
+        try:
+            _send2trash(str(source_path))
+            if sys.platform == "darwin":
+                return str(Path.home() / ".Trash" / source_path.name)
+            if sys.platform == "win32":
+                return f"Recycle Bin/{source_path.name}"
+            return str(_default_xdg_trash_dir() / "files" / source_path.name)
+        except Exception as exc:
+            if not sys.platform.startswith("linux"):
+                raise OSError(f"Failed to move {source_path} to OS Trash: {exc}") from exc
+            logger.warning(
+                "send2trash failed for %s (%s); falling back to gio/Freedesktop Trash",
+                source_path,
+                exc,
+            )
 
     gio_bin = shutil.which("gio")
     if gio_bin:
@@ -1085,6 +1112,9 @@ def _trash_file_xdg(
             return str(_default_xdg_trash_dir() / "files" / source_path.name)
 
     return move_file_to_freedesktop_trash(source_path, _default_xdg_trash_dir())
+
+
+move_file_to_os_trash = _trash_file_xdg
 
 
 def trash_inbox_assets(

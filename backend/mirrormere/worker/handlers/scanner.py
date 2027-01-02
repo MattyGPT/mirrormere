@@ -40,6 +40,7 @@ VIDEO_EXTS = frozenset({"mov", "mp4", "m4v", "avi", "3gp", "mkv", "webm"})
 LIVE_PHOTO_STILL_EXTS = frozenset({"jpg", "jpeg", "heic", "heif"})
 
 ALLOWED_EXTS = PHOTO_EXTS | ANIMATED_EXTS | VIDEO_EXTS
+SIDECAR_EXTS = frozenset({"xmp", "aae", "dop"})
 
 IGNORED_DIR_NAMES = frozenset(
     {
@@ -156,6 +157,17 @@ class DiscoveredFile:
     ctime_ns: int | None
     dev_id: int | None
     inode: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredSidecar:
+    rel_path: str
+    dir_path: str
+    filename: str
+    ext: str
+    abs_path: Path
+    file_size: int
+    mtime_ns: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,10 +388,13 @@ def scan_directory_tree(
     ignore_globs: list[str] | None = None,
     settle_seconds: float = 0.0,
     now_epoch: float | None = None,
+    sidecars_out: list[DiscoveredSidecar] | None = None,
 ) -> tuple[list[DiscoveredFile], int]:
     """Iteratively walk root_path with os.scandir(), returning (media_files, dir_count)."""
     resolved_root = root_path.expanduser().resolve()
     globs = ignore_globs or []
+    sidecar_ext_globs = {f"**/*.{ext}" for ext in SIDECAR_EXTS} | {f"*.{ext}" for ext in SIDECAR_EXTS}
+    sidecar_globs = [g for g in globs if g.lower() not in sidecar_ext_globs]
     discovered: list[DiscoveredFile] = []
     dir_count = 0
     settle_s = max(0.0, float(settle_seconds))
@@ -431,12 +446,34 @@ def scan_directory_tree(
             if not stem:
                 continue
 
+            ext_lower = ext.lower()
+            rel_path = f"{rel_dir}/{name}" if rel_dir else name
+
+            if sidecars_out is not None and ext_lower in SIDECAR_EXTS:
+                if not _matches_ignore_globs(rel_path, sidecar_globs):
+                    try:
+                        sc_st = entry.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        logger.warning("Cannot stat sidecar %s: %s", entry.path, exc)
+                    else:
+                        sidecars_out.append(
+                            DiscoveredSidecar(
+                                rel_path=rel_path,
+                                dir_path=rel_dir,
+                                filename=name,
+                                ext=ext_lower,
+                                abs_path=Path(entry.path),
+                                file_size=int(sc_st.st_size),
+                                mtime_ns=int(sc_st.st_mtime_ns),
+                            )
+                        )
+                continue
+
             classified = classify_extension(ext, include_videos=include_videos)
             if classified is None:
                 continue
             media_type, mime_type, is_raw = classified
 
-            rel_path = f"{rel_dir}/{name}" if rel_dir else name
             if _matches_ignore_globs(rel_path, globs):
                 continue
 
@@ -584,6 +621,254 @@ def detect_pairs_for_library(conn: sqlite3.Connection, library_id: int) -> int:
             _record_pair(int(raws[0]["id"]), int(jpegs[0]["id"]), "raw_jpeg", False)
 
     return created
+
+
+_SIDECAR_MAX_SHA256_BYTES = 4 * 1024 * 1024
+
+
+def _classify_sidecar_type(ext: str, *, matched_full_filename: bool) -> str:
+    low = ext.lower()
+    if low == "xmp":
+        return "xmp_darktable" if matched_full_filename else "xmp_adobe"
+    if low == "aae":
+        return "apple_aae"
+    if low == "dop":
+        return "dxo_dop"
+    return "other"
+
+
+def _match_sidecar_to_asset(
+    sidecar: DiscoveredSidecar,
+    dir_assets: list[sqlite3.Row],
+) -> tuple[sqlite3.Row, str] | None:
+    """Match a discovered companion sidecar to its owning active asset in the same directory."""
+    if not dir_assets:
+        return None
+    suffix_len = len(sidecar.ext) + 1
+    if len(sidecar.filename) <= suffix_len:
+        return None
+    base_lower = sidecar.filename[:-suffix_len].lower()
+
+    # 1. Exact full-filename match (e.g., IMG_1234.ARW.xmp, IMG_1234.ARW.dop, IMG_1234.JPG.aae)
+    for asset in dir_assets:
+        if str(asset["filename"]).lower() == base_lower:
+            return asset, _classify_sidecar_type(sidecar.ext, matched_full_filename=True)
+
+    # 2. Stem match (e.g., IMG_1234.xmp, IMG_1234.aae, IMG_1234.dop)
+    stem_matches = [a for a in dir_assets if str(a["stem"]).lower() == base_lower]
+    if not stem_matches:
+        return None
+
+    if sidecar.ext in ("xmp", "dop"):
+        # Prefer primary/RAW photos over secondary JPEG/Live Photo motion clips
+        stem_matches.sort(
+            key=lambda a: (
+                0 if int(a["is_raw"]) == 1 else 1,
+                0 if a["primary_asset_id"] is None else 1,
+                0 if str(a["media_type"]) == "photo" else 1,
+                int(a["id"]),
+            )
+        )
+    else:
+        # Apple .aae applies to primary still photo (non-motion)
+        stem_matches.sort(
+            key=lambda a: (
+                0 if a["primary_asset_id"] is None else 1,
+                0 if str(a["media_type"]) == "photo" else 1,
+                0 if int(a["is_raw"]) == 0 else 1,
+                int(a["id"]),
+            )
+        )
+    return stem_matches[0], _classify_sidecar_type(sidecar.ext, matched_full_filename=False)
+
+
+def sync_external_sidecars(
+    conn: sqlite3.Connection,
+    library_id: int,
+    discovered_sidecars: list[DiscoveredSidecar],
+    *,
+    sha256_by_rel: dict[str, str | None] | None = None,
+    enqueue_xmp_refresh: bool = False,
+    already_queued_asset_ids: set[int] | None = None,
+) -> int:
+    """Reconcile companion .xmp/.aae/.dop files into asset_external_sidecars for a library."""
+    asset_rows = conn.execute(
+        """
+        SELECT id, dir_path, filename, stem, is_raw, media_type, primary_asset_id, captured_at_utc
+        FROM assets
+        WHERE library_id = ?
+          AND status = 'active'
+        ORDER BY id ASC
+        """,
+        (library_id,),
+    ).fetchall()
+    assets_by_dir: dict[str, list[sqlite3.Row]] = {}
+    for r in asset_rows:
+        assets_by_dir.setdefault(str(r["dir_path"]), []).append(r)
+
+    existing_rows = conn.execute(
+        """
+        SELECT id, asset_id, rel_path, sidecar_type, file_size, mtime_ns, sha256
+        FROM asset_external_sidecars
+        WHERE library_id = ?
+        """,
+        (library_id,),
+    ).fetchall()
+    existing_by_rel: dict[str, sqlite3.Row] = {str(r["rel_path"]): r for r in existing_rows}
+
+    queued_ids = set(already_queued_asset_ids or ())
+    seen_rels: set[str] = set()
+    upserted = 0
+
+    for sc in discovered_sidecars:
+        matched = _match_sidecar_to_asset(sc, assets_by_dir.get(sc.dir_path, []))
+        if matched is None:
+            continue
+        asset_row, sidecar_type = matched
+        asset_id = int(asset_row["id"])
+        seen_rels.add(sc.rel_path)
+
+        prev = existing_by_rel.get(sc.rel_path)
+        changed = (
+            prev is None
+            or int(prev["asset_id"]) != asset_id
+            or str(prev["sidecar_type"]) != sidecar_type
+            or int(prev["file_size"]) != sc.file_size
+            or int(prev["mtime_ns"]) != sc.mtime_ns
+        )
+        if not changed:
+            continue
+
+        sha = (sha256_by_rel or {}).get(sc.rel_path)
+        if sha is None and sc.file_size <= _SIDECAR_MAX_SHA256_BYTES:
+            try:
+                sha = compute_sha256(sc.abs_path)
+            except OSError:
+                sha = None
+
+        conn.execute(
+            """
+            INSERT INTO asset_external_sidecars (
+                asset_id, library_id, rel_path, sidecar_type,
+                file_size, mtime_ns, sha256
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(library_id, rel_path) DO UPDATE SET
+                asset_id      = excluded.asset_id,
+                sidecar_type  = excluded.sidecar_type,
+                file_size     = excluded.file_size,
+                mtime_ns      = excluded.mtime_ns,
+                sha256        = COALESCE(excluded.sha256, asset_external_sidecars.sha256),
+                discovered_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            """,
+            (asset_id, library_id, sc.rel_path, sidecar_type, sc.file_size, sc.mtime_ns, sha),
+        )
+        upserted += 1
+
+        if enqueue_xmp_refresh and sc.ext == "xmp" and asset_id not in queued_ids:
+            prio = newest_first_priority(str(asset_row["captured_at_utc"]))
+            enqueue_job(
+                conn,
+                lane="ingest_fast",
+                job_type="exif_extract",
+                dedupe_key=f"exif_extract:{asset_id}",
+                priority=prio,
+                asset_id=asset_id,
+            )
+            queued_ids.add(asset_id)
+
+    stale_rels = [rel for rel in existing_by_rel if rel not in seen_rels]
+    if stale_rels:
+        conn.executemany(
+            "DELETE FROM asset_external_sidecars WHERE library_id = ? AND rel_path = ?",
+            [(library_id, rel) for rel in stale_rels],
+        )
+
+    return upserted
+
+
+def _sync_companion_sidecars_for_asset(
+    conn: sqlite3.Connection,
+    library_id: int,
+    root_path: Path,
+    asset_id: int,
+    item: DiscoveredFile,
+) -> int:
+    """Discover and record any companion .xmp/.aae/.dop files next to a single ingested asset."""
+    parent_dir = item.abs_path.parent
+    if not parent_dir.is_dir():
+        return 0
+    candidate_bases = {item.stem.lower(), item.filename.lower()}
+    found: list[tuple[DiscoveredSidecar, bool]] = []
+    try:
+        with os.scandir(parent_dir) as it:
+            for entry in it:
+                name = entry.name
+                if is_ignored_file_name(name) or "." not in name:
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                base, ext = name.rsplit(".", 1)
+                ext_low = ext.lower()
+                if ext_low not in SIDECAR_EXTS or base.lower() not in candidate_bases:
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                sc_path = Path(entry.path)
+                try:
+                    rel_path = sc_path.relative_to(root_path).as_posix()
+                except ValueError:
+                    continue
+                found.append(
+                    (
+                        DiscoveredSidecar(
+                            rel_path=rel_path,
+                            dir_path=item.dir_path,
+                            filename=name,
+                            ext=ext_low,
+                            abs_path=sc_path,
+                            file_size=int(st.st_size),
+                            mtime_ns=int(st.st_mtime_ns),
+                        ),
+                        base.lower() == item.filename.lower(),
+                    )
+                )
+    except OSError:
+        return 0
+
+    recorded = 0
+    for sc, is_full_name in found:
+        sidecar_type = _classify_sidecar_type(sc.ext, matched_full_filename=is_full_name)
+        sha: str | None = None
+        if sc.file_size <= _SIDECAR_MAX_SHA256_BYTES:
+            try:
+                sha = compute_sha256(sc.abs_path)
+            except OSError:
+                sha = None
+        conn.execute(
+            """
+            INSERT INTO asset_external_sidecars (
+                asset_id, library_id, rel_path, sidecar_type,
+                file_size, mtime_ns, sha256
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(library_id, rel_path) DO UPDATE SET
+                asset_id      = excluded.asset_id,
+                sidecar_type  = excluded.sidecar_type,
+                file_size     = excluded.file_size,
+                mtime_ns      = excluded.mtime_ns,
+                sha256        = COALESCE(excluded.sha256, asset_external_sidecars.sha256),
+                discovered_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            """,
+            (asset_id, library_id, sc.rel_path, sidecar_type, sc.file_size, sc.mtime_ns, sha),
+        )
+        recorded += 1
+    return recorded
 
 
 def _enqueue_post_ingest_jobs(
@@ -793,15 +1078,17 @@ def reconcile_library(
         )
 
     # Fast read-only os.scandir() walk outside any SQLite transaction
+    discovered_sidecars: list[DiscoveredSidecar] = []
     discovered_files, _dir_count = scan_directory_tree(
         root_path,
         include_videos=include_videos,
         ignore_globs=ignore_globs,
         settle_seconds=float(inbox_settle_seconds),
+        sidecars_out=discovered_sidecars,
     )
     disk_by_rel: dict[str, DiscoveredFile] = {f.rel_path: f for f in discovered_files}
 
-    # Load existing assets for this library
+    # Load existing assets & sidecars for this library
     with db.read_conn() as rconn:
         existing_rows = rconn.execute(
             """
@@ -814,6 +1101,29 @@ def reconcile_library(
             """,
             (library_id,),
         ).fetchall()
+        existing_sidecar_rows = rconn.execute(
+            """
+            SELECT rel_path, file_size, mtime_ns
+            FROM asset_external_sidecars
+            WHERE library_id = ?
+            """,
+            (library_id,),
+        ).fetchall()
+
+    existing_sidecar_meta: dict[str, tuple[int, int]] = {
+        str(r["rel_path"]): (int(r["file_size"]), int(r["mtime_ns"]))
+        for r in existing_sidecar_rows
+    }
+    sidecar_sha256_by_rel: dict[str, str | None] = {}
+    for sc in discovered_sidecars:
+        prev_meta = existing_sidecar_meta.get(sc.rel_path)
+        if prev_meta == (sc.file_size, sc.mtime_ns):
+            continue
+        if sc.file_size <= _SIDECAR_MAX_SHA256_BYTES:
+            try:
+                sidecar_sha256_by_rel[sc.rel_path] = compute_sha256(sc.abs_path)
+            except OSError:
+                sidecar_sha256_by_rel[sc.rel_path] = None
 
     existing_by_rel: dict[str, dict[str, Any]] = {str(r["rel_path"]): dict(r) for r in existing_rows}
     prev_active_rows = [dict(r) for r in existing_rows if str(r["status"]) == "active"]
@@ -1007,6 +1317,8 @@ def reconcile_library(
                 [(aid,) for aid in unchanged_ids],
             )
 
+        queued_exif_asset_ids: set[int] = set()
+
         # 2. Restore assets that reappeared at the same rel_path
         for aid, item, changed, qhash, sha in returning_prepared:
             if changed:
@@ -1040,6 +1352,7 @@ def reconcile_library(
                         str(existing_by_rel[item.rel_path]["captured_at_utc"]),
                         need_sha256=(sha is None),
                     )
+                    queued_exif_asset_ids.add(aid)
             else:
                 wconn.execute(
                     """
@@ -1083,6 +1396,7 @@ def reconcile_library(
                     str(existing_by_rel[item.rel_path]["captured_at_utc"]),
                     need_sha256=(sha is None),
                 )
+                queued_exif_asset_ids.add(aid)
 
         # 4. Re-attach moved/renamed assets in place (preserving id, ratings, VLM annotations, etc.)
         for aid, item, qhash, sha in moved_matches:
@@ -1099,6 +1413,7 @@ def reconcile_library(
                 _enqueue_post_ingest_jobs(
                     wconn, aid, captured_at_utc, need_sha256=(sha is None)
                 )
+                queued_exif_asset_ids.add(aid)
 
         # 6. Soft-mark individually missing assets (never hard-delete automatically)
         if missing_active_ids:
@@ -1116,6 +1431,16 @@ def reconcile_library(
 
         # 7. Detect Live Photo and RAW+JPEG pairs
         pairs_created = detect_pairs_for_library(wconn, library_id)
+
+        # 8. Reconcile companion external sidecars (.xmp, .aae, .dop)
+        sync_external_sidecars(
+            wconn,
+            library_id,
+            discovered_sidecars,
+            sha256_by_rel=sidecar_sha256_by_rel,
+            enqueue_xmp_refresh=enqueue_downstream,
+            already_queued_asset_ids=queued_exif_asset_ids,
+        )
 
         touch_library_scan(wconn, library_id)
         wconn.execute(
@@ -1287,6 +1612,7 @@ def ingest_single_path(
                         wconn, aid, str(existing["captured_at_utc"]), need_sha256=(sha is None)
                     )
             detect_pairs_for_library(wconn, library_id)
+            _sync_companion_sidecars_for_asset(wconn, library_id, root_path, aid, item)
             return aid
 
         # Attempt move re-attachment against missing assets before inserting new row
@@ -1304,6 +1630,7 @@ def ingest_single_path(
                 aid = int(moved["id"])
                 _reattach_moved_asset(wconn, aid, item, quick_hash_64=qhash, sha256=sha)
                 detect_pairs_for_library(wconn, library_id)
+                _sync_companion_sidecars_for_asset(wconn, library_id, root_path, aid, item)
                 return aid
 
         if sha is not None:
@@ -1322,6 +1649,7 @@ def ingest_single_path(
                 aid = int(moved_hash["id"])
                 _reattach_moved_asset(wconn, aid, item, quick_hash_64=qhash, sha256=sha)
                 detect_pairs_for_library(wconn, library_id)
+                _sync_companion_sidecars_for_asset(wconn, library_id, root_path, aid, item)
                 return aid
 
         aid, captured_at_utc = _insert_new_asset(
@@ -1330,6 +1658,7 @@ def ingest_single_path(
         if enqueue_downstream:
             _enqueue_post_ingest_jobs(wconn, aid, captured_at_utc, need_sha256=(sha is None))
         detect_pairs_for_library(wconn, library_id)
+        _sync_companion_sidecars_for_asset(wconn, library_id, root_path, aid, item)
         return aid
 
 
