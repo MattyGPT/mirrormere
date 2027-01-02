@@ -16,6 +16,9 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import app.mirrormere.android.data.api.ApiClientFactory
 import app.mirrormere.android.data.api.MirrormereApi
+import app.mirrormere.android.data.local.MirrormereDatabase
+import app.mirrormere.android.data.local.RoomUploadSessionStore
+import app.mirrormere.android.data.local.UploadSessionStore
 import app.mirrormere.android.data.model.CheckHashesRequest
 import app.mirrormere.android.data.prefs.AppPrefs
 import kotlinx.serialization.Serializable
@@ -311,6 +314,9 @@ class CameraBackupWorker(
         }
 
         var state = CameraBackupBatchPlanner.decodeState(prefs.cameraBackupStateJson)
+        val sessionStore = RoomUploadSessionStore(
+            MirrormereDatabase.getInstance(applicationContext).uploadSessionDao(),
+        )
 
         // 1. Independently query & sync MediaStore.Images (bounded batch up to 200 images/run)
         val imageCollection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -323,6 +329,7 @@ class CameraBackupWorker(
             initialCursor = state.images,
             maxBatchSize = CameraBackupBatchPlanner.MAX_IMAGES_PER_RUN,
             api = api,
+            sessionStore = sessionStore,
             onCursorAdvanced = { nextImages ->
                 state = state.copy(images = nextImages)
                 prefs.cameraBackupStateJson = CameraBackupBatchPlanner.encodeState(state)
@@ -344,6 +351,7 @@ class CameraBackupWorker(
                 initialCursor = state.videos,
                 maxBatchSize = CameraBackupBatchPlanner.MAX_VIDEOS_PER_RUN,
                 api = api,
+                sessionStore = sessionStore,
                 onCursorAdvanced = { nextVideos ->
                     state = state.copy(videos = nextVideos)
                     prefs.cameraBackupStateJson = CameraBackupBatchPlanner.encodeState(state)
@@ -386,6 +394,7 @@ class CameraBackupWorker(
         initialCursor: StreamSyncCursor,
         maxBatchSize: Int,
         api: MirrormereApi,
+        sessionStore: UploadSessionStore,
         onCursorAdvanced: (StreamSyncCursor) -> Unit,
     ): StreamRunStats {
         val planned = queryPlannedBatch(collection, initialCursor, maxBatchSize)
@@ -460,6 +469,7 @@ class CameraBackupWorker(
                             explicitName = item.filename,
                             capturedAtIso = item.capturedAtIso(),
                             precomputedSha256 = sha,
+                            sessionStore = sessionStore,
                         )
                         if (res.status == "duplicate") skipped += 1 else uploaded += 1
                         succeededIds.add(item.id)

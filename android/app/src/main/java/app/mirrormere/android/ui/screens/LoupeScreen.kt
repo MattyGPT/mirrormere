@@ -55,9 +55,13 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.MotionPhotosOn
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -102,7 +106,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -112,24 +118,22 @@ import app.mirrormere.android.data.api.ApiClientFactory
 import app.mirrormere.android.data.api.MediaFileHelper
 import app.mirrormere.android.data.api.MirrormereApi
 import app.mirrormere.android.data.model.AssetDetail
-import app.mirrormere.android.data.model.AssetPatchRequest
 import app.mirrormere.android.data.model.AssetSummary
 import app.mirrormere.android.data.model.CloudApproveRequest
 import app.mirrormere.android.data.model.CloudEstimateRequest
 import app.mirrormere.android.data.model.CloudEstimateResponse
 import app.mirrormere.android.data.model.DateSuggestion
 import app.mirrormere.android.data.model.DateSuggestionsRequest
-import app.mirrormere.android.data.model.DeleteAssetRequest
 import app.mirrormere.android.data.model.GeoRecommendation
 import app.mirrormere.android.data.model.GeoRecommendationsRequest
 import app.mirrormere.android.data.model.GeoSearchResult
 import app.mirrormere.android.data.model.GeoTagRequest
 import app.mirrormere.android.data.model.SavedPlaceOut
-import app.mirrormere.android.data.model.ShareLinkCreateRequest
 import app.mirrormere.android.data.model.UpdateCaptureDateRequest
 import app.mirrormere.android.ui.components.BeforeAfterSlider
 import app.mirrormere.android.ui.components.InteractiveTileMap
 import app.mirrormere.android.ui.theme.MirrormereColors
+import app.mirrormere.android.ui.viewmodel.LoupeViewModel
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -142,25 +146,43 @@ import java.io.File
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun LoupeScreen(
-    assets: List<AssetSummary>,
-    initialIndex: Int,
+    viewModel: LoupeViewModel,
     api: MirrormereApi,
     okHttpClient: OkHttpClient,
     baseUrl: String,
     readOnly: Boolean,
     onClose: () -> Unit,
-    onMutated: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    val assets by viewModel.assets.collectAsStateWithLifecycle()
+    val savedPage by viewModel.currentPage.collectAsStateWithLifecycle()
+    val detailsById by viewModel.detailsById.collectAsStateWithLifecycle()
+    val ratingOverrides by viewModel.ratingOverrides.collectAsStateWithLifecycle()
+    val flagOverrides by viewModel.flagOverrides.collectAsStateWithLifecycle()
+    val preferOriginalVideoById by viewModel.preferOriginalVideoById.collectAsStateWithLifecycle()
+    val playingMotionAssetId by viewModel.playingMotionAssetId.collectAsStateWithLifecycle()
+
+    if (assets.isEmpty()) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.fillMaxSize().background(Color.Black),
+        ) {
+            CircularProgressIndicator(color = MirrormereColors.Accent)
+        }
+        return
+    }
+
     val pagerState = rememberPagerState(
-        initialPage = initialIndex.coerceIn(0, (assets.size - 1).coerceAtLeast(0)),
+        initialPage = savedPage.coerceIn(0, (assets.size - 1).coerceAtLeast(0)),
         pageCount = { assets.size },
     )
     val currentSummary = assets.getOrNull(pagerState.currentPage)
-    var detail by remember { mutableStateOf<AssetDetail?>(null) }
-    var currentRating by remember { mutableIntStateOf(currentSummary?.rating ?: 0) }
-    var currentFlag by remember { mutableStateOf(currentSummary?.flag ?: "none") }
+    val detail = currentSummary?.let { detailsById[it.id] }
+    val currentRating = currentSummary?.let { ratingOverrides[it.id] ?: detail?.rating ?: it.rating } ?: 0
+    val currentFlag = currentSummary?.let { flagOverrides[it.id] ?: detail?.flag ?: it.flag } ?: "none"
+
     var chromeVisible by remember { mutableStateOf(true) }
     var showInfoSheet by remember { mutableStateOf(false) }
     var showGpsSheet by remember { mutableStateOf(false) }
@@ -173,19 +195,8 @@ fun LoupeScreen(
         onClose()
     }
 
-    LaunchedEffect(currentSummary?.id) {
-        if (currentSummary != null) {
-            currentRating = currentSummary.rating
-            currentFlag = currentSummary.flag
-            detail = null
-            try {
-                val loaded = api.getAssetDetail(currentSummary.id)
-                detail = loaded
-                currentRating = loaded.rating
-                currentFlag = loaded.flag
-            } catch (_: Exception) {
-            }
-        }
+    LaunchedEffect(pagerState.currentPage, assets.size) {
+        viewModel.onPageChanged(pagerState.currentPage)
     }
 
     fun showToast(msg: String) {
@@ -197,11 +208,16 @@ fun LoupeScreen(
             busyAction = true
             try {
                 val isVideo = asset.mediaType == "video"
-                val url = ApiClientFactory.resolveMediaUrl(
-                    baseUrl,
-                    if (isVideo) (detail?.originalUrl ?: "/media/original/${asset.id}")
-                    else (detail?.loupeUrl ?: "/media/proxy/${asset.id}/loupe_2560"),
-                ) ?: return@launch
+                val rev = detail?.editProxyRev ?: asset.editProxyRev
+                val url = if (isVideo) {
+                    ApiClientFactory.resolveMediaUrl(baseUrl, detail?.originalUrl ?: "/media/original/${asset.id}")
+                } else {
+                    ApiClientFactory.resolveProxyUrl(
+                        baseUrl,
+                        detail?.loupeUrl ?: "/media/proxy/${asset.id}/loupe_2560",
+                        rev,
+                    )
+                } ?: return@launch
                 val (shareFile, mimeType) = withContext(Dispatchers.IO) {
                     val dir = File(context.cacheDir, "shared").apply { mkdirs() }
                     val req = Request.Builder().url(url).build()
@@ -344,101 +360,223 @@ fun LoupeScreen(
             .fillMaxSize()
             .background(Color.Black),
     ) {
-        // Full-Screen Swipeable Photo & Native ExoPlayer Video Pager
+        // Full-Screen Swipeable Photo & Native ExoPlayer Video / Motion Photo Pager
         HorizontalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
         ) { page ->
             val asset = assets[page]
             val isCurrentPage = page == pagerState.currentPage
+            val pageDetail = detailsById[asset.id]
+            val effectiveRev = pageDetail?.editProxyRev ?: asset.editProxyRev
 
             if (asset.mediaType == "video") {
+                val proxyPath = pageDetail?.videoProxyUrl ?: asset.videoProxyUrl
+                val originalPath = pageDetail?.originalUrl ?: "/media/original/${asset.id}"
+                val preferOriginal = preferOriginalVideoById[asset.id] ?: false
+                val selectedVideoPath = if (!preferOriginal && !proxyPath.isNullOrBlank()) {
+                    proxyPath
+                } else {
+                    originalPath
+                }
                 val videoUrl = ApiClientFactory.resolveMediaUrl(
                     baseUrl,
-                    if (isCurrentPage) (detail?.originalUrl ?: "/media/original/${asset.id}") else null,
+                    if (isCurrentPage) selectedVideoPath else null,
                 )
-                val posterUrl = ApiClientFactory.resolveMediaUrl(baseUrl, asset.gridUrl ?: asset.microUrl)
-                if (isCurrentPage && videoUrl != null) {
-                    NativeVideoPlayer(
-                        videoUrl = videoUrl,
-                        okHttpClient = okHttpClient,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else if (posterUrl != null) {
-                    AsyncImage(
-                        model = posterUrl,
-                        contentDescription = asset.filename,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                val posterUrl = ApiClientFactory.resolveProxyUrl(
+                    baseUrl,
+                    asset.gridUrl ?: asset.microUrl,
+                    effectiveRev,
+                )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (isCurrentPage && videoUrl != null) {
+                        NativeVideoPlayer(
+                            videoUrl = videoUrl,
+                            okHttpClient = okHttpClient,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else if (posterUrl != null) {
+                        AsyncImage(
+                            model = posterUrl,
+                            contentDescription = asset.filename,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
+                    // 720p Faststart Proxy vs Original quality switcher pill
+                    if (isCurrentPage && !proxyPath.isNullOrBlank() && chromeVisible) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .statusBarsPadding()
+                                .padding(top = 62.dp, end = 12.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.Black.copy(alpha = 0.72f))
+                                .border(
+                                    1.dp,
+                                    if (preferOriginal) MirrormereColors.Warning else MirrormereColors.Accent,
+                                    RoundedCornerShape(999.dp),
+                                )
+                                .clickable { viewModel.toggleVideoOriginal(asset.id) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Videocam,
+                                contentDescription = null,
+                                tint = if (preferOriginal) MirrormereColors.Warning else MirrormereColors.Accent,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = if (preferOriginal) "Original · Switch to 720p" else "720p Proxy · Original",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
                 }
             } else {
                 var scale by remember(asset.id) { mutableFloatStateOf(1f) }
                 var offset by remember(asset.id) { mutableStateOf(Offset.Zero) }
                 var dismissDragY by remember(asset.id) { mutableFloatStateOf(0f) }
 
-                val loupePath = if (isCurrentPage) detail?.loupeUrl else null
-                val imageUrl = ApiClientFactory.resolveMediaUrl(
-                    baseUrl,
-                    loupePath ?: asset.gridUrl ?: asset.microUrl,
+                val loupePath = if (isCurrentPage) pageDetail?.loupeUrl else null
+                val imageUrl = ApiClientFactory.resolveProxyUrl(
+                    baseUrl = baseUrl,
+                    relativeOrAbsolute = loupePath ?: asset.gridUrl ?: asset.microUrl,
+                    editProxyRev = effectiveRev,
                 )
+
+                val motionVideoPath = pageDetail?.motionVideoUrl ?: asset.motionVideoUrl
+                val liveVideoPath = pageDetail?.liveVideoUrl
+                val hasMotion = pageDetail?.hasMotionPhoto == true || asset.hasMotionPhoto || !motionVideoPath.isNullOrBlank()
+                val hasLive = pageDetail?.hasLivePhoto == true || asset.hasLivePhoto || !liveVideoPath.isNullOrBlank()
+                val playableMotionUrl = ApiClientFactory.resolveMediaUrl(baseUrl, motionVideoPath ?: liveVideoPath)
+                val isPlayingMotion = isCurrentPage && playingMotionAssetId == asset.id && playableMotionUrl != null
+
+                val activeMotionUrl = if (isPlayingMotion) playableMotionUrl else null
 
                 Box(
                     contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(asset.id) {
-                            detectTapGestures(
-                                onTap = { chromeVisible = !chromeVisible },
-                                onDoubleTap = {
-                                    if (scale > 1.1f) {
-                                        scale = 1f
-                                        offset = Offset.Zero
-                                    } else {
-                                        scale = 2.6f
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    if (activeMotionUrl != null) {
+                        NativeVideoPlayer(
+                            videoUrl = activeMotionUrl,
+                            okHttpClient = okHttpClient,
+                            loop = true,
+                            showController = false,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clickable { viewModel.stopMotionPlayback() },
+                        )
+                    } else {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(asset.id) {
+                                    detectTapGestures(
+                                        onTap = { chromeVisible = !chromeVisible },
+                                        onDoubleTap = {
+                                            if (scale > 1.1f) {
+                                                scale = 1f
+                                                offset = Offset.Zero
+                                            } else {
+                                                scale = 2.6f
+                                            }
+                                        },
+                                    )
+                                }
+                                .pointerInput(asset.id, scale) {
+                                    if (scale <= 1.05f) {
+                                        detectVerticalDragGestures(
+                                            onDragEnd = {
+                                                if (dismissDragY > 180f) {
+                                                    onClose()
+                                                }
+                                                dismissDragY = 0f
+                                            },
+                                            onDragCancel = { dismissDragY = 0f },
+                                            onVerticalDrag = { _, dragAmount ->
+                                                dismissDragY = (dismissDragY + dragAmount).coerceAtLeast(0f)
+                                            },
+                                        )
+                                    }
+                                }
+                                .pointerInput(asset.id) {
+                                    detectTransformGestures { _, pan, zoom, _ ->
+                                        val nextScale = (scale * zoom).coerceIn(1f, 5f)
+                                        scale = nextScale
+                                        offset = if (nextScale > 1.05f) offset + pan else Offset.Zero
                                     }
                                 },
-                            )
-                        }
-                        .pointerInput(asset.id, scale) {
-                            if (scale <= 1.05f) {
-                                detectVerticalDragGestures(
-                                    onDragEnd = {
-                                        if (dismissDragY > 180f) {
-                                            onClose()
-                                        }
-                                        dismissDragY = 0f
-                                    },
-                                    onDragCancel = { dismissDragY = 0f },
-                                    onVerticalDrag = { _, dragAmount ->
-                                        dismissDragY = (dismissDragY + dragAmount).coerceAtLeast(0f)
-                                    },
+                        ) {
+                            if (imageUrl != null) {
+                                AsyncImage(
+                                    model = imageUrl,
+                                    contentDescription = asset.filename,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer(
+                                            scaleX = scale,
+                                            scaleY = scale,
+                                            translationX = offset.x,
+                                            translationY = offset.y + dismissDragY,
+                                            alpha = (1f - (dismissDragY / 600f)).coerceIn(0.4f, 1f),
+                                        ),
                                 )
                             }
                         }
-                        .pointerInput(asset.id) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                val nextScale = (scale * zoom).coerceIn(1f, 5f)
-                                scale = nextScale
-                                offset = if (nextScale > 1.05f) offset + pan else Offset.Zero
-                            }
-                        },
-                ) {
-                    if (imageUrl != null) {
-                        AsyncImage(
-                            model = imageUrl,
-                            contentDescription = asset.filename,
-                            contentScale = ContentScale.Fit,
+                    }
+
+                    // Crisp Motion / Live Photo interactive badge & ExoPlayer toggle
+                    if (isCurrentPage && (hasMotion || hasLive) && playableMotionUrl != null && (chromeVisible || isPlayingMotion)) {
+                        val badgeLabel = when {
+                            isPlayingMotion -> "Stop ${if (hasMotion) "Motion" else "Live"}"
+                            hasMotion -> "Motion"
+                            else -> "Live"
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                             modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer(
-                                    scaleX = scale,
-                                    scaleY = scale,
-                                    translationX = offset.x,
-                                    translationY = offset.y + dismissDragY,
-                                    alpha = (1f - (dismissDragY / 600f)).coerceIn(0.4f, 1f),
-                                ),
-                        )
+                                .align(Alignment.TopStart)
+                                .statusBarsPadding()
+                                .padding(top = 62.dp, start = 12.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(
+                                    if (isPlayingMotion) MirrormereColors.Accent else Color.Black.copy(alpha = 0.74f),
+                                )
+                                .border(
+                                    1.dp,
+                                    if (isPlayingMotion) MirrormereColors.Accent else Color.White.copy(alpha = 0.35f),
+                                    RoundedCornerShape(999.dp),
+                                )
+                                .clickable { viewModel.toggleMotionPlayback(asset.id) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Icon(
+                                imageVector = when {
+                                    isPlayingMotion -> Icons.Filled.Stop
+                                    hasMotion -> Icons.Filled.MotionPhotosOn
+                                    else -> Icons.Filled.PlayArrow
+                                },
+                                contentDescription = badgeLabel,
+                                tint = if (isPlayingMotion) Color(0xFF11121A) else MirrormereColors.Warning,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = badgeLabel,
+                                color = if (isPlayingMotion) Color(0xFF11121A) else Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
                     }
                 }
             }
@@ -540,15 +678,7 @@ fun LoupeScreen(
                                     enabled = !readOnly,
                                     onClick = {
                                         val next = if (currentRating == star) 0 else star
-                                        currentRating = next
-                                        scope.launch {
-                                            try {
-                                                api.patchAsset(currentSummary.id, AssetPatchRequest(rating = next))
-                                                onMutated()
-                                            } catch (e: Exception) {
-                                                showToast("Rating failed: ${e.message}")
-                                            }
-                                        }
+                                        viewModel.setRating(currentSummary.id, next) { err -> showToast(err) }
                                     },
                                     modifier = Modifier.size(34.dp),
                                 ) {
@@ -568,15 +698,7 @@ fun LoupeScreen(
                                 enabled = !readOnly,
                                 onClick = {
                                     val next = if (currentFlag == "pick") "none" else "pick"
-                                    currentFlag = next
-                                    scope.launch {
-                                        try {
-                                            api.patchAsset(currentSummary.id, AssetPatchRequest(flag = next))
-                                            onMutated()
-                                        } catch (e: Exception) {
-                                            showToast("Flag failed: ${e.message}")
-                                        }
-                                    }
+                                    viewModel.setFlag(currentSummary.id, next) { err -> showToast(err) }
                                 },
                             ) {
                                 Icon(
@@ -589,15 +711,7 @@ fun LoupeScreen(
                                 enabled = !readOnly,
                                 onClick = {
                                     val next = if (currentFlag == "reject") "none" else "reject"
-                                    currentFlag = next
-                                    scope.launch {
-                                        try {
-                                            api.patchAsset(currentSummary.id, AssetPatchRequest(flag = next))
-                                            onMutated()
-                                        } catch (e: Exception) {
-                                            showToast("Flag failed: ${e.message}")
-                                        }
-                                    }
+                                    viewModel.setFlag(currentSummary.id, next) { err -> showToast(err) }
                                 },
                             ) {
                                 Icon(
@@ -609,22 +723,16 @@ fun LoupeScreen(
                             IconButton(
                                 enabled = !readOnly,
                                 onClick = {
-                                    scope.launch {
-                                        try {
-                                            val link = api.createShareLink(
-                                                ShareLinkCreateRequest(
-                                                    title = currentSummary.filename.ifBlank { "Shared Photo" },
-                                                    assetIds = listOf(currentSummary.id),
-                                                )
-                                            )
-                                            val fullUrl = ApiClientFactory.resolveMediaUrl(baseUrl, link.shareUrl) ?: link.shareUrl
+                                    viewModel.createShareLink(
+                                        asset = currentSummary,
+                                        baseUrl = baseUrl,
+                                        onSuccess = { fullUrl ->
                                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                             cm.setPrimaryClip(ClipData.newPlainText("Mirrormere Share Link", fullUrl))
                                             showToast("Share link copied!")
-                                        } catch (e: Exception) {
-                                            showToast("Share link failed: ${e.message}")
-                                        }
-                                    }
+                                        },
+                                        onError = { err -> showToast(err) },
+                                    )
                                 },
                             ) {
                                 Icon(Icons.Filled.Link, contentDescription = "Copy Share Link", tint = Color.White.copy(alpha = 0.85f))
@@ -656,16 +764,14 @@ fun LoupeScreen(
                 TextButton(
                     onClick = {
                         confirmDelete = false
-                        scope.launch {
-                            try {
-                                api.deleteAsset(currentSummary.id, DeleteAssetRequest(confirm = true, mode = "trash"))
+                        viewModel.deleteAsset(
+                            assetId = currentSummary.id,
+                            onSuccess = {
                                 showToast("Moved to Trash")
-                                onMutated()
                                 onClose()
-                            } catch (e: Exception) {
-                                showToast("Delete failed: ${ApiClientFactory.friendlyError(e)}")
-                            }
-                        }
+                            },
+                            onError = { err -> showToast(err) },
+                        )
                     },
                 ) { Text("Move to Trash", color = MirrormereColors.Danger) }
             },
@@ -733,14 +839,7 @@ fun LoupeScreen(
                 if (!readOnly) {
                     OutlinedButton(
                         onClick = {
-                            scope.launch {
-                                try {
-                                    api.retagAssetVlm(currentSummary.id)
-                                    showToast("Queued for AI re-tagging")
-                                } catch (e: Exception) {
-                                    showToast("Failed: ${e.message}")
-                                }
-                            }
+                            viewModel.retagVlm(currentSummary.id) { msg -> showToast(msg) }
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -766,7 +865,7 @@ fun LoupeScreen(
             onTagged = { path ->
                 showToast("GPS saved -> $path (EXIF queued)")
                 showGpsSheet = false
-                onMutated()
+                viewModel.notifyMetadataMutated(currentSummary.id)
             },
         )
     }
@@ -784,7 +883,7 @@ fun LoupeScreen(
                 onUpdated = { newDate ->
                     showToast("Date updated -> $newDate (EXIF queued)")
                     showDateSheet = false
-                    onMutated()
+                    viewModel.notifyMetadataMutated(currentSummary.id)
                 },
             )
         }
@@ -801,7 +900,7 @@ fun LoupeScreen(
                 detail = detail,
                 api = api,
                 baseUrl = baseUrl,
-                onFinished = { onMutated() },
+                onFinished = { viewModel.notifyMetadataMutated(currentSummary.id) },
             )
         }
     }
@@ -813,14 +912,17 @@ private fun NativeVideoPlayer(
     videoUrl: String,
     okHttpClient: OkHttpClient,
     modifier: Modifier = Modifier,
+    loop: Boolean = false,
+    showController: Boolean = true,
 ) {
     val context = LocalContext.current
-    val exoPlayer = remember(videoUrl) {
+    val exoPlayer = remember(videoUrl, loop) {
         val dataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
             .apply {
+                repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
                 setMediaItem(MediaItem.fromUri(Uri.parse(videoUrl)))
                 prepare()
                 playWhenReady = true
@@ -835,9 +937,13 @@ private fun NativeVideoPlayer(
         factory = { ctx ->
             PlayerView(ctx).apply {
                 player = exoPlayer
-                useController = true
+                useController = showController
                 setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
             }
+        },
+        update = { view ->
+            view.player = exoPlayer
+            view.useController = showController
         },
         modifier = modifier,
     )
@@ -1383,7 +1489,11 @@ private fun NanoBananaEditSheet(
     var variantUrl by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    val beforeUrl = ApiClientFactory.resolveMediaUrl(baseUrl, detail?.loupeUrl ?: asset.gridUrl ?: asset.microUrl)
+    val beforeUrl = ApiClientFactory.resolveProxyUrl(
+        baseUrl,
+        detail?.loupeUrl ?: asset.gridUrl ?: asset.microUrl,
+        detail?.editProxyRev ?: asset.editProxyRev,
+    )
 
     LaunchedEffect(asset.id) {
         try {

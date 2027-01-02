@@ -39,6 +39,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.mirrormere.android.MirrormereApp
 import app.mirrormere.android.data.api.MirrormereApi
 import app.mirrormere.android.data.prefs.AppPrefs
 import app.mirrormere.android.sync.CameraBackupWorker
@@ -112,6 +113,7 @@ fun SettingsScreen(
                 runCatching { loader.diskCache?.clear() }
                 File(context.cacheDir, "mirrormere_image_cache").deleteRecursively()
                 File(context.cacheDir, "shared").deleteRecursively()
+                (context.applicationContext as? MirrormereApp)?.clearLocalCaches()
             }
         }
     }

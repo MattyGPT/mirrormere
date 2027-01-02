@@ -188,6 +188,34 @@ object ApiClientFactory {
         val cleanPath = if (relativeOrAbsolute.startsWith("/")) relativeOrAbsolute else "/$relativeOrAbsolute"
         return "$cleanBase$cleanPath"
     }
+
+    /**
+     * Resolve a proxy image URL and append `?rev=<editProxyRev>` (or `&rev=<editProxyRev>`
+     * when query parameters are already present) whenever [editProxyRev] > 0 so Coil's
+     * 250 MB disk & memory caches automatically bust after non-destructive edits.
+     */
+    fun resolveProxyUrl(
+        baseUrl: String,
+        relativeOrAbsolute: String?,
+        editProxyRev: Int = 0,
+    ): String? {
+        val resolved = resolveMediaUrl(baseUrl, relativeOrAbsolute) ?: return null
+        return appendProxyRevision(resolved, editProxyRev)
+    }
+
+    fun appendProxyRevision(url: String, editProxyRev: Int): String {
+        if (editProxyRev <= 0) return url
+        val queryStart = url.indexOf('?')
+        if (queryStart >= 0) {
+            val query = url.substring(queryStart + 1)
+            val alreadyHasRev = query.split('&').any { param ->
+                param.substringBefore('=') == "rev"
+            }
+            if (alreadyHasRev) return url
+            return "$url&rev=$editProxyRev"
+        }
+        return "$url?rev=$editProxyRev"
+    }
 }
 
 /**

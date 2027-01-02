@@ -4,12 +4,20 @@ import app.mirrormere.android.data.model.AddCollectionItemsRequest
 import app.mirrormere.android.data.model.AskRequest
 import app.mirrormere.android.data.model.AskResponse
 import app.mirrormere.android.data.model.AssetDetail
+import app.mirrormere.android.data.model.AssetIdsResponse
 import app.mirrormere.android.data.model.AssetListResponse
 import app.mirrormere.android.data.model.AssetPatchRequest
 import app.mirrormere.android.data.model.AssetSummary
 import app.mirrormere.android.data.model.AuthStatusDto
+import app.mirrormere.android.data.model.BatchAssetPatchRequest
+import app.mirrormere.android.data.model.BatchAssetPatchResponse
 import app.mirrormere.android.data.model.CheckHashesRequest
 import app.mirrormere.android.data.model.CheckHashesResponse
+import app.mirrormere.android.data.model.ChunkedUploadAbortResponse
+import app.mirrormere.android.data.model.ChunkedUploadCompleteRequest
+import app.mirrormere.android.data.model.ChunkedUploadInitRequest
+import app.mirrormere.android.data.model.ChunkedUploadInitResponse
+import app.mirrormere.android.data.model.ChunkedUploadStatusResponse
 import app.mirrormere.android.data.model.CloudApprovalOut
 import app.mirrormere.android.data.model.CloudApprovalResultResponse
 import app.mirrormere.android.data.model.CloudApproveRequest
@@ -25,6 +33,7 @@ import app.mirrormere.android.data.model.DeviceTokenListResponse
 import app.mirrormere.android.data.model.FileAssetsRequest
 import app.mirrormere.android.data.model.FileAssetsResponse
 import app.mirrormere.android.data.model.FolderAssetsResponse
+import app.mirrormere.android.data.model.FolderSearchResponse
 import app.mirrormere.android.data.model.FolderTreeResponse
 import app.mirrormere.android.data.model.GeoIgnoreRequest
 import app.mirrormere.android.data.model.GeoRecommendationsRequest
@@ -41,6 +50,8 @@ import app.mirrormere.android.data.model.MapClustersResponse
 import app.mirrormere.android.data.model.MfaVerifyRequest
 import app.mirrormere.android.data.model.MobileCapabilities
 import app.mirrormere.android.data.model.MobileUploadResponse
+import app.mirrormere.android.data.model.MoveAssetsRequest
+import app.mirrormere.android.data.model.MoveAssetsResponse
 import app.mirrormere.android.data.model.OnThisDayResponse
 import app.mirrormere.android.data.model.PeopleOverviewResponse
 import app.mirrormere.android.data.model.SavedPlacesListResponse
@@ -113,6 +124,25 @@ interface MirrormereApi {
     @GET("api/assets/timeline-buckets")
     suspend fun getTimelineBuckets(): TimelineBucketsResponse
 
+    @GET("api/assets/ids")
+    suspend fun listAssetIds(
+        @Query("limit") limit: Int = 10_000,
+        @Query("library_id") libraryId: Int? = null,
+        @Query("media_type") mediaType: String? = null,
+        @Query("min_rating") minRating: Int? = null,
+        @Query("flag") flag: String? = null,
+        @Query("year") year: Int? = null,
+        @Query("month") month: Int? = null,
+        @Query("folder_path") folderPath: String? = null,
+        @Query("include_subfolders") includeSubfolders: Boolean = true,
+        @Query("collection_id") collectionId: Long? = null,
+    ): AssetIdsResponse
+
+    @PATCH("api/assets/batch")
+    suspend fun batchPatchAssets(
+        @Body payload: BatchAssetPatchRequest,
+    ): BatchAssetPatchResponse
+
     @GET("api/assets/{id}")
     suspend fun getAssetDetail(@Path("id") assetId: Long): AssetDetail
 
@@ -170,7 +200,8 @@ interface MirrormereApi {
 
     @GET("api/geo/untagged-groups")
     suspend fun getUntaggedGroups(
-        @Query("limit") limit: Int = 25,
+        @Query("limit") limit: Int = 40,
+        @Query("offset") offset: Int = 0,
         @Query("show_ignored") showIgnored: Boolean = false,
     ): UntaggedGroupsResponse
 
@@ -206,6 +237,13 @@ interface MirrormereApi {
     @GET("api/folders/tree")
     suspend fun getFolderTree(): FolderTreeResponse
 
+    @GET("api/folders/search")
+    suspend fun searchFolders(
+        @Query("q") query: String,
+        @Query("library_id") libraryId: Int? = null,
+        @Query("limit") limit: Int = 50,
+    ): FolderSearchResponse
+
     @GET("api/folders/assets")
     suspend fun getFolderAssets(
         @Query("library_id") libraryId: Int,
@@ -215,6 +253,11 @@ interface MirrormereApi {
         @Query("offset") offset: Int = 0,
     ): FolderAssetsResponse
 
+    @POST("api/folders/move-assets")
+    suspend fun moveAssetsToFolder(
+        @Body payload: MoveAssetsRequest,
+    ): MoveAssetsResponse
+
     @GET("api/collections")
     suspend fun getCollections(@Query("kind") kind: String? = null): CollectionListResponse
 
@@ -222,6 +265,7 @@ interface MirrormereApi {
     suspend fun getCollectionAssets(
         @Path("id") collectionId: Long,
         @Query("limit") limit: Int = 120,
+        @Query("cursor") cursor: String? = null,
     ): AssetListResponse
 
     @POST("api/collections/{id}/items")
@@ -237,7 +281,8 @@ interface MirrormereApi {
 
     @GET("api/inbox/items")
     suspend fun getInboxOverview(
-        @Query("limit") limit: Int = 60,
+        @Query("limit") limit: Int = 120,
+        @Query("offset") offset: Int = 0,
         @Query("show_ignored") showIgnored: Boolean = false,
     ): InboxOverviewResponse
 
@@ -295,4 +340,33 @@ interface MirrormereApi {
         @Header("X-Mirrormere-Captured-At") capturedAt: String?,
         @Body body: RequestBody,
     ): MobileUploadResponse
+
+    @POST("api/mobile/uploads/init")
+    suspend fun initChunkedUpload(
+        @Body payload: ChunkedUploadInitRequest,
+    ): ChunkedUploadInitResponse
+
+    @GET("api/mobile/uploads/{session_id}")
+    suspend fun getChunkedUploadStatus(
+        @Path("session_id") sessionId: String,
+    ): ChunkedUploadStatusResponse
+
+    @PATCH("api/mobile/uploads/{session_id}")
+    suspend fun uploadChunk(
+        @Path("session_id") sessionId: String,
+        @Query("offset") offset: Long,
+        @Header("X-Upload-Offset") offsetHeader: Long = offset,
+        @Body body: RequestBody,
+    ): ChunkedUploadStatusResponse
+
+    @POST("api/mobile/uploads/{session_id}/complete")
+    suspend fun completeChunkedUpload(
+        @Path("session_id") sessionId: String,
+        @Body payload: ChunkedUploadCompleteRequest = ChunkedUploadCompleteRequest(),
+    ): MobileUploadResponse
+
+    @DELETE("api/mobile/uploads/{session_id}")
+    suspend fun abortChunkedUpload(
+        @Path("session_id") sessionId: String,
+    ): ChunkedUploadAbortResponse
 }
