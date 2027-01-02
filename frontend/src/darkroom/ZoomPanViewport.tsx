@@ -28,6 +28,23 @@ import {
   WebGLDarkroomCanvas,
 } from './WebGLDarkroomCanvas';
 
+// Session memory: if this browser fails to decode H.264 MP4 (e.g. Linux Vivaldi/Chromium without
+// proprietary libffmpeg codecs), remember to go straight to royalty-free VP9/Opus WebM on subsequent videos.
+let sessionPreferWebmVideo = false;
+
+export function getSessionPreferWebmVideo(): boolean {
+  return sessionPreferWebmVideo;
+}
+
+export function setSessionPreferWebmVideo(prefer: boolean): void {
+  sessionPreferWebmVideo = prefer;
+}
+
+export function appendWebmFormatQuery(url: string): string {
+  if (url.includes('format=webm')) return url;
+  return url.includes('?') ? `${url}&format=webm` : `${url}?format=webm`;
+}
+
 export interface ZoomPanViewportProps {
   asset: AssetSummary;
   isVideo: boolean;
@@ -193,6 +210,7 @@ export function ZoomPanViewport({
   const [isPanning, setIsPanning] = useState(false);
   const [videoFallbackIdx, setVideoFallbackIdx] = useState(0);
   const [videoReady, setVideoReady] = useState(false);
+  const [liveForceWebm, setLiveForceWebm] = useState(false);
   const [originalFailedForAsset, setOriginalFailedForAsset] = useState<number | null>(null);
 
   const panStartRef = useRef<{ x: number; y: number; originX: number; originY: number } | null>(
@@ -204,10 +222,10 @@ export function ZoomPanViewport({
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const pinchStartRef = useRef<{ dist: number; initialZoom: number } | null>(null);
 
-  // Reset video fallback index and loading overlay on asset change
+  // Reset video fallback index when candidate list changes; reset loading pill only when activeVideoSrc changes
   useEffect(() => {
     setVideoFallbackIdx(0);
-    setVideoReady(false);
+    setLiveForceWebm(false);
   }, [asset.id, videoCandidates.join('|')]);
 
   // Measure Loupe stage dimensions via ResizeObserver for true viewport Fit sizing
@@ -271,6 +289,10 @@ export function ZoomPanViewport({
 
   const activeVideoSrc =
     videoCandidates[Math.min(videoFallbackIdx, Math.max(0, videoCandidates.length - 1))] ?? '';
+
+  useEffect(() => {
+    setVideoReady(false);
+  }, [activeVideoSrc]);
 
   const effectiveCompareOriginal = isParametricCompareOriginal || holdCompareOriginal;
   const bypassWebGL = isViewingRenderedExport || effectiveCompareOriginal;
@@ -598,7 +620,7 @@ export function ZoomPanViewport({
           className="w-full h-full flex items-center justify-center"
         >
           {isVideo ? (
-            <div className="relative max-w-full max-h-full flex items-center justify-center">
+            <div className="relative w-full h-full min-h-0 flex items-center justify-center">
               <video
                 ref={videoRef}
                 key={activeVideoSrc}
@@ -609,15 +631,58 @@ export function ZoomPanViewport({
                 preload="auto"
                 data-testid="loupe-video-player"
                 onLoadedMetadata={(e) => {
+                  const vid = e.currentTarget;
                   if (matchedTimestampSec !== null && matchedTimestampSec >= 0) {
-                    e.currentTarget.currentTime = matchedTimestampSec;
+                    vid.currentTime = matchedTimestampSec;
+                  }
+                  // Audio-only decode (video track unsupported, e.g. HEVC or missing H.264 codec): advance fallback
+                  if (
+                    Number.isFinite(vid.duration) &&
+                    vid.duration > 0 &&
+                    vid.videoWidth === 0 &&
+                    videoFallbackIdx + 1 < videoCandidates.length
+                  ) {
+                    const nextSrc = videoCandidates[videoFallbackIdx + 1] ?? '';
+                    if (
+                      activeVideoSrc.includes('/media/video-proxy/') &&
+                      !activeVideoSrc.includes('format=webm') &&
+                      nextSrc.includes('format=webm')
+                    ) {
+                      setSessionPreferWebmVideo(true);
+                    }
+                    setVideoReady(false);
+                    setVideoFallbackIdx((i) => i + 1);
                   }
                 }}
-                onLoadedData={() => setVideoReady(true)}
+                onLoadedData={(e) => {
+                  const vid = e.currentTarget;
+                  if (
+                    Number.isFinite(vid.duration) &&
+                    vid.duration > 0 &&
+                    vid.videoWidth === 0 &&
+                    videoFallbackIdx + 1 < videoCandidates.length
+                  ) {
+                    setVideoReady(false);
+                    setVideoFallbackIdx((i) => i + 1);
+                    return;
+                  }
+                  setVideoReady(true);
+                }}
                 onCanPlay={() => setVideoReady(true)}
                 onPlaying={() => setVideoReady(true)}
                 onError={() => {
                   if (videoFallbackIdx + 1 < videoCandidates.length) {
+                    const nextSrc = videoCandidates[videoFallbackIdx + 1] ?? '';
+                    if (
+                      activeVideoSrc.includes('/media/video-proxy/') &&
+                      !activeVideoSrc.includes('format=webm') &&
+                      nextSrc.includes('format=webm')
+                    ) {
+                      setSessionPreferWebmVideo(true);
+                    } else if (activeVideoSrc.includes('format=webm')) {
+                      setSessionPreferWebmVideo(false);
+                    }
+                    setVideoReady(false);
                     setVideoFallbackIdx((i) => i + 1);
                   } else {
                     setVideoReady(true);
@@ -637,12 +702,30 @@ export function ZoomPanViewport({
           ) : playingLive && liveMotionUrl ? (
             <video
               ref={videoRef}
-              key={liveMotionUrl}
-              src={liveMotionUrl}
+              key={
+                liveForceWebm && liveMotionUrl.includes('/media/video-proxy/')
+                  ? appendWebmFormatQuery(liveMotionUrl)
+                  : liveMotionUrl
+              }
+              src={
+                liveForceWebm && liveMotionUrl.includes('/media/video-proxy/')
+                  ? appendWebmFormatQuery(liveMotionUrl)
+                  : liveMotionUrl
+              }
               autoPlay
               loop
               playsInline
               controls
+              onError={() => {
+                if (
+                  !liveForceWebm &&
+                  liveMotionUrl.includes('/media/video-proxy/') &&
+                  !liveMotionUrl.includes('format=webm')
+                ) {
+                  setSessionPreferWebmVideo(true);
+                  setLiveForceWebm(true);
+                }
+              }}
               data-testid="loupe-motion-video-player"
               className="max-w-full max-h-full object-contain mm-radius shadow-2xl"
             />

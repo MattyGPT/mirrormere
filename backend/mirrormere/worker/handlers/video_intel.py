@@ -71,10 +71,11 @@ def clear_whisper_cache() -> int:
         return count
 
 
-def video_proxy_rel_path(asset_id: int) -> str:
+def video_proxy_rel_path(asset_id: int, fmt: str = "mp4") -> str:
     """Return canonical relative path under CACHE_DIR/video_proxies/."""
     shard = f"{int(asset_id) % 256:02x}"
-    return f"{shard}/{int(asset_id)}.mp4"
+    ext = "webm" if fmt == "webm" else "mp4"
+    return f"{shard}/{int(asset_id)}.{ext}"
 
 
 def generate_video_proxy(
@@ -83,12 +84,22 @@ def generate_video_proxy(
     asset_id: int,
     *,
     force: bool = False,
+    fmt: str = "mp4",
 ) -> dict[str, Any]:
-    """Transcode a browser-universal faststart 720p H.264/AAC MP4 proxy under CACHE_DIR/video_proxies/.
+    """Transcode a browser-universal 720p video proxy under CACHE_DIR/video_proxies/.
+
+    Supports:
+    - `fmt="mp4"` (default): H.264/AAC faststart MP4 (universal for Safari/iOS/Chrome/Edge).
+    - `fmt="webm"`: royalty-free VP9/Opus WebM (guaranteed playback in open-source Linux Chromium/Vivaldi
+      builds even without proprietary H.264 codecs).
 
     Opens original strictly read-only, writes atomically via temp file + `os.replace`,
-    records `assets.video_proxy_rel_path`, and emits an `asset_updated` journal event.
+    records `assets.video_proxy_rel_path` (for primary MP4), and emits an `asset_updated` event.
     """
+    clean_fmt = fmt.strip().lower()
+    if clean_fmt not in ("mp4", "webm"):
+        raise ValueError(f"Unsupported video proxy format: {fmt!r}")
+
     with db.read_conn() as rconn:
         row = rconn.execute(
             """
@@ -113,16 +124,17 @@ def generate_video_proxy(
             "byte_size": 0,
         }
 
-    rel_path = video_proxy_rel_path(int(asset_id))
+    rel_path = video_proxy_rel_path(int(asset_id), fmt=clean_fmt)
     proxy_root = config.cache_dir / "video_proxies"
     target_path = proxy_root / rel_path
 
-    if (
+    is_cached = (
         not force
-        and row["video_proxy_rel_path"] == rel_path
         and target_path.is_file()
         and target_path.stat().st_size > 0
-    ):
+        and (clean_fmt == "webm" or row["video_proxy_rel_path"] == rel_path)
+    )
+    if is_cached:
         return {
             "asset_id": int(asset_id),
             "skipped": False,
@@ -143,46 +155,95 @@ def generate_video_proxy(
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = (
         target_path.parent
-        / f".tmp.{int(asset_id)}.{os.getpid()}.{threading.get_ident()}.mp4"
+        / f".tmp.{int(asset_id)}.{os.getpid()}.{threading.get_ident()}.{clean_fmt}"
     )
     scale_filter = (
         f"scale='min({VIDEO_PROXY_MAX_WIDTH},iw)':'min({VIDEO_PROXY_MAX_HEIGHT},ih)':"
         "force_original_aspect_ratio=decrease,"
         "scale=trunc(iw/2)*2:trunc(ih/2)*2"
     )
-    cmd = [
-        ffmpeg,
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-i",
-        str(src_path),
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0?",
-        "-vf",
-        scale_filter,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "23",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        "-ac",
-        "2",
-        "-movflags",
-        "+faststart",
-        str(tmp_path),
-    ]
+    if clean_fmt == "webm":
+        cmd = [
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(src_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-vf",
+            scale_filter,
+            "-c:v",
+            "libvpx-vp9",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "8",
+            "-crf",
+            "32",
+            "-b:v",
+            "0",
+            "-row-mt",
+            "1",
+            "-tile-columns",
+            "2",
+            "-threads",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "128k",
+            "-ac",
+            "2",
+            str(tmp_path),
+        ]
+    else:
+        cmd = [
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(src_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-vf",
+            scale_filter,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ac",
+            "2",
+            "-movflags",
+            "+faststart",
+            str(tmp_path),
+        ]
     try:
         rc, stderr, timed_out = _run_ffmpeg(cmd, timeout=VIDEO_PROXY_TIMEOUT_SEC)
         if timed_out:
@@ -207,25 +268,26 @@ def generate_video_proxy(
                 tmp_path.unlink()
 
     byte_size = int(target_path.stat().st_size)
-    with db.write_tx() as wconn:
-        wconn.execute(
-            """
-            UPDATE assets
-            SET video_proxy_rel_path = ?,
-                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-            WHERE id = ?
-            """,
-            (rel_path, int(asset_id)),
-        )
-        record_journal_event(
-            wconn,
-            "asset_updated",
-            {
-                "asset_id": int(asset_id),
-                "action": "video_proxy_ready",
-                "video_proxy_rel_path": rel_path,
-            },
-        )
+    if clean_fmt == "mp4":
+        with db.write_tx() as wconn:
+            wconn.execute(
+                """
+                UPDATE assets
+                SET video_proxy_rel_path = ?,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE id = ?
+                """,
+                (rel_path, int(asset_id)),
+            )
+            record_journal_event(
+                wconn,
+                "asset_updated",
+                {
+                    "asset_id": int(asset_id),
+                    "action": "video_proxy_ready",
+                    "video_proxy_rel_path": rel_path,
+                },
+            )
 
     return {
         "asset_id": int(asset_id),

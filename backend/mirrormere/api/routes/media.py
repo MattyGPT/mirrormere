@@ -15,7 +15,7 @@ from datetime import UTC
 from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 
 from mirrormere.config import BootstrapConfig
@@ -52,7 +52,7 @@ _LOOP_VIDEO_PROXY_SEMAPHORES: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, asyncio.Semaphore
 ] = weakref.WeakKeyDictionary()
 _LOOP_VIDEO_PROXY_LOCKS: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, dict[int, asyncio.Lock]
+    asyncio.AbstractEventLoop, dict[tuple[int, str], asyncio.Lock]
 ] = weakref.WeakKeyDictionary()
 
 
@@ -82,21 +82,22 @@ def _get_video_proxy_gen_semaphore(request: Request) -> asyncio.Semaphore:
     return sem
 
 
-def _get_video_proxy_asset_lock(asset_id: int) -> asyncio.Lock:
-    """Return a per-(event-loop, asset_id) singleflight lock to deduplicate concurrent Range probes."""
+def _get_video_proxy_asset_lock(asset_id: int, fmt: str = "mp4") -> asyncio.Lock:
+    """Return a per-(event-loop, asset_id, fmt) singleflight lock to deduplicate concurrent Range probes."""
     loop = asyncio.get_running_loop()
     locks = _LOOP_VIDEO_PROXY_LOCKS.get(loop)
     if locks is None:
         locks = {}
         _LOOP_VIDEO_PROXY_LOCKS[loop] = locks
-    lock = locks.get(asset_id)
+    key = (int(asset_id), fmt)
+    lock = locks.get(key)
     if lock is None:
         if len(locks) > 512:
             # Prune unlocked entries so long-lived servers stay bounded in memory
             for k in [k for k, lk in list(locks.items()) if not lk.locked()]:
                 locks.pop(k, None)
         lock = asyncio.Lock()
-        locks[asset_id] = lock
+        locks[key] = lock
     return lock
 
 
@@ -724,23 +725,41 @@ def _lookup_video_proxy_asset(
 
 
 @router.api_route("/video-proxy/{asset_id}", methods=["GET", "HEAD"])
-async def get_media_video_proxy(request: Request, asset_id: int) -> Response:
-    """Serve cached H.264/AAC faststart video proxy, transcoding on-demand (singleflight) when absent."""
+async def get_media_video_proxy(
+    request: Request,
+    asset_id: int,
+    format: str = Query("mp4"),
+) -> Response:
+    """Serve cached video proxy (`mp4` H.264/AAC or `webm` VP9/Opus), transcoding on-demand when absent."""
+    fmt = format.strip().lower()
+    if fmt not in ("mp4", "webm"):
+        raise HTTPException(status_code=400, detail=f"Unsupported video proxy format: {format!r}")
+
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
     proxies_root = config.cache_dir / "video_proxies"
+    mime_type = "video/webm" if fmt == "webm" else "video/mp4"
 
     info = await asyncio.to_thread(_lookup_video_proxy_asset, db, asset_id)
     if info is None:
         raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
     media_type, status, rel_path = info
 
-    proxy_path: Path | None = None
-    if rel_path:
-        rel_clean = _strip_subdir_prefix(rel_path, "video_proxies")
-        candidate = _resolve_safe_path(proxies_root, rel_clean)
-        if candidate.is_file() and candidate.stat().st_size > 0:
-            proxy_path = candidate
+    def _resolve_cached_proxy(db_rel: str | None) -> Path | None:
+        if fmt == "webm":
+            shard = f"{int(asset_id) % 256:02x}"
+            cand = _resolve_safe_path(proxies_root, f"{shard}/{int(asset_id)}.webm")
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+            return None
+        if db_rel:
+            rel_clean = _strip_subdir_prefix(db_rel, "video_proxies")
+            cand = _resolve_safe_path(proxies_root, rel_clean)
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        return None
+
+    proxy_path = _resolve_cached_proxy(rel_path)
 
     if proxy_path is None:
         if (
@@ -753,15 +772,11 @@ async def get_media_video_proxy(request: Request, asset_id: int) -> Response:
                 detail=f"Video proxy for asset {asset_id} not found",
             )
 
-        asset_lock = _get_video_proxy_asset_lock(asset_id)
+        asset_lock = _get_video_proxy_asset_lock(asset_id, fmt)
         async with asset_lock:
             # Re-check disk cache in case a sibling Range request already finished transcoding
             refreshed = await asyncio.to_thread(_lookup_video_proxy_asset, db, asset_id)
-            if refreshed is not None and refreshed[2]:
-                rel_clean = _strip_subdir_prefix(refreshed[2], "video_proxies")
-                candidate = _resolve_safe_path(proxies_root, rel_clean)
-                if candidate.is_file() and candidate.stat().st_size > 0:
-                    proxy_path = candidate
+            proxy_path = _resolve_cached_proxy(refreshed[2] if refreshed is not None else None)
 
             if proxy_path is None:
                 try:
@@ -775,7 +790,7 @@ async def get_media_video_proxy(request: Request, asset_id: int) -> Response:
                 try:
                     async with _get_video_proxy_gen_semaphore(request):
                         result = await asyncio.to_thread(
-                            generate_video_proxy, db, config, asset_id
+                            generate_video_proxy, db, config, asset_id, fmt=fmt
                         )
                 except FileNotFoundError as exc:
                     raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -783,7 +798,8 @@ async def get_media_video_proxy(request: Request, asset_id: int) -> Response:
                     raise HTTPException(status_code=404, detail=str(exc)) from exc
                 except Exception as exc:
                     logger.warning(
-                        "On-demand video proxy transcode failed for asset %d: %s",
+                        "On-demand %s video proxy transcode failed for asset %d: %s",
+                        fmt,
                         asset_id,
                         exc,
                     )
@@ -810,7 +826,7 @@ async def get_media_video_proxy(request: Request, asset_id: int) -> Response:
     return _serve_file_slice_with_range(
         request,
         proxy_path,
-        mime_type="video/mp4",
+        mime_type=mime_type,
         cache_control=_proxy_cache_control(request),
         missing_detail="Video proxy file not found on disk",
     )

@@ -81,7 +81,11 @@ import {
   normalizeRecipe,
 } from '../darkroom/recipeUtils';
 import type { SampledPreviewPixels } from '../darkroom/WebGLDarkroomCanvas';
-import { ZoomPanViewport } from '../darkroom/ZoomPanViewport';
+import {
+  ZoomPanViewport,
+  appendWebmFormatQuery,
+  getSessionPreferWebmVideo,
+} from '../darkroom/ZoomPanViewport';
 import { isEditableElement } from '../keyboard/useVimRouter';
 import { formatCloudProvider, formatMaskType } from '../utils/labels';
 
@@ -418,10 +422,11 @@ export function LoupeView({
       return matchingDetail?.motion_video_url ?? asset.motion_video_url ?? `/media/motion-video/${asset.id}`;
     }
     if (asset.has_live_photo && matchingDetail?.live_video_url) {
-      // Route Apple HEVC Live Photo .MOV companions through on-demand H.264 video-proxy for universal browser playback
+      // Route Apple HEVC Live Photo .MOV companions through on-demand video-proxy for universal browser playback
       const origMatch = /^\/media\/original\/(\d+)$/.exec(matchingDetail.live_video_url);
       if (origMatch) {
-        return `/media/video-proxy/${origMatch[1]}`;
+        const base = `/media/video-proxy/${origMatch[1]}`;
+        return getSessionPreferWebmVideo() ? appendWebmFormatQuery(base) : base;
       }
       return matchingDetail.live_video_url;
     }
@@ -1901,13 +1906,18 @@ export function LoupeView({
     return null;
   }, [naturalRatio, asset.id, asset.aspect_ratio, asset.width, asset.height]);
 
-  // Browser-ready Video Proxy candidate chain: /media/video-proxy/{id} -> original_url -> loupe_url
+  // Browser-ready Video Proxy candidate chain:
+  // /media/video-proxy/{id} (H.264/AAC MP4) <-> /media/video-proxy/{id}?format=webm (royalty-free VP9/Opus WebM) -> original_url
   const videoCandidates = useMemo(() => {
-    const raw = [
-      matchingDetail?.video_proxy_url ?? summary.video_proxy_url ?? `/media/video-proxy/${asset.id}`,
-      matchingDetail?.original_url,
-      matchingDetail?.loupe_url,
-    ];
+    const mp4Proxy =
+      matchingDetail?.video_proxy_url ?? summary.video_proxy_url ?? `/media/video-proxy/${asset.id}`;
+    const webmProxy = mp4Proxy.includes('/media/video-proxy/')
+      ? appendWebmFormatQuery(mp4Proxy)
+      : null;
+    const preferWebm = getSessionPreferWebmVideo();
+    const raw = preferWebm
+      ? [webmProxy, mp4Proxy, matchingDetail?.original_url, matchingDetail?.loupe_url]
+      : [mp4Proxy, webmProxy, matchingDetail?.original_url, matchingDetail?.loupe_url];
     const seen = new Set<string>();
     const list: string[] = [];
     for (const u of raw) {

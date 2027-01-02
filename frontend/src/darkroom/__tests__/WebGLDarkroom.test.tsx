@@ -787,6 +787,10 @@ describe('V5 Develop Accordions, History Stack, Auto-Commit & Viewport Features'
     );
     let videoEl = screen.getByTestId('loupe-video-player') as HTMLVideoElement;
     expect(videoEl.src).toContain('/media/video-proxy/952');
+    expect(videoEl.src).not.toContain('format=webm');
+    fireEvent.error(videoEl);
+    videoEl = screen.getByTestId('loupe-video-player') as HTMLVideoElement;
+    expect(videoEl.src).toContain('/media/video-proxy/952?format=webm');
     fireEvent.error(videoEl);
     videoEl = screen.getByTestId('loupe-video-player') as HTMLVideoElement;
     expect(videoEl.src).toContain('/media/original/952.mov');

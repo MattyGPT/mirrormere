@@ -942,6 +942,36 @@ def test_video_proxy_faststart_720p_h264_and_auto_enqueue(tmp_path: Path) -> Non
                 "SELECT video_proxy_rel_path FROM assets WHERE id = ?", (vid,)
             ).fetchone()["video_proxy_rel_path"]
             assert rel_in_db == expected_rel
+
+        # Verify royalty-free VP9/Opus WebM proxy generation (for Linux Vivaldi/Chromium without H.264)
+        webm_res = video_h.generate_video_proxy(db, cfg, vid, fmt="webm")
+        assert webm_res["skipped"] is False
+        webm_rel = video_h.video_proxy_rel_path(vid, fmt="webm")
+        assert webm_res["video_proxy_rel_path"] == webm_rel
+        webm_file = cfg.cache_dir / "video_proxies" / webm_rel
+        assert webm_file.is_file() and webm_file.stat().st_size > 1000
+        if ffprobe:
+            probe_webm = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=codec_name,height",
+                    "-of",
+                    "json",
+                    str(webm_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert probe_webm.returncode == 0
+            wstream = json.loads(probe_webm.stdout)["streams"][0]
+            assert wstream["codec_name"] == "vp9"
+            assert int(wstream["height"]) <= 720
     finally:
         db.close()
 
