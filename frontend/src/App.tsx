@@ -87,6 +87,9 @@ const OnThisDayView = lazy(() =>
 const AskDrawer = lazy(() =>
   import('./components/AskDrawer').then((m) => ({ default: m.AskDrawer })),
 );
+const CardImportModal = lazy(() =>
+  import('./components/CardImportModal').then((m) => ({ default: m.CardImportModal })),
+);
 const DarkroomBriefingPanel = lazy(() =>
   import('./components/DarkroomBriefingPanel').then((m) => ({
     default: m.DarkroomBriefingPanel,
@@ -388,7 +391,7 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
   const [briefingOpen, setBriefingOpen] = useState(false);
   const [pipelineOpen, setPipelineOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(initialRoute.isSettings);
-  const [settingsInitialTab, setSettingsInitialTab] = useState(0);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<number | string>(0);
   const [helpOpen, setHelpOpen] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -1433,7 +1436,7 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
     },
   });
 
-  const handleOpenSettings = (tab = 0) => {
+  const handleOpenSettings = (tab: number | string = 0) => {
     setSettingsInitialTab(tab);
     setSettingsOpen(true);
   };
@@ -2313,6 +2316,11 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
           libraryId={filters.libraryId}
           onClose={() => setCommandSearchOpen(false)}
           onApplySearch={handleApplyHybridSearch}
+          onOpenFolder={(libId, folderPath) => {
+            setCommandSearchOpen(false);
+            setInitialFolderTarget({ libraryId: libId, folderPath });
+            navigateToView('folders');
+          }}
           onSavedSmartCollection={() => {
             setCollectionsRefreshSeq((s) => s + 1);
           }}
@@ -2465,13 +2473,29 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
         </Suspense>
       )}
 
-      {/* CardImportModal Mount Slot (driven by useAppStore.cardImportOpen) */}
-      {renderCardImportModal?.({
-        open: cardImportOpen,
-        onClose: () => setCardImportOpen(false),
-        libraries,
-        onImportComplete: handleCardImportComplete,
-      })}
+      {/* CardImportModal (driven by useAppStore.cardImportOpen, with optional test slot) */}
+      {renderCardImportModal
+        ? renderCardImportModal({
+            open: cardImportOpen,
+            onClose: () => setCardImportOpen(false),
+            libraries,
+            onImportComplete: handleCardImportComplete,
+          })
+        : cardImportOpen && (
+            <Suspense fallback={null}>
+              <CardImportModal
+                open={cardImportOpen}
+                onClose={() => setCardImportOpen(false)}
+                libraries={libraries}
+                onImportComplete={handleCardImportComplete}
+                onOpenImportedFolder={(libraryId, folderPath) => {
+                  setCardImportOpen(false);
+                  setInitialFolderTarget({ libraryId, folderPath });
+                  navigateToView('folders');
+                }}
+              />
+            </Suspense>
+          )}
 
       <ShortcutOverlay open={helpOpen} onClose={() => setHelpOpen(false)} />
 
@@ -2699,6 +2723,10 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
             onOpenSharedLinks={() => {
               setShareModalState((prev) => ({ ...prev, open: false }));
               navigateToView('shared_links');
+            }}
+            onOpenSettings={(tab) => {
+              setShareModalState((prev) => ({ ...prev, open: false }));
+              handleOpenSettings(tab ?? 'remote');
             }}
           />
         </Suspense>
