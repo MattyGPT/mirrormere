@@ -1496,6 +1496,12 @@ export interface BrowseDirectoryResponse {
   native_picker_available: boolean;
 }
 
+export interface CreateDirectoryResponse {
+  path: string;
+  name: string;
+  parent_path: string;
+}
+
 // ============================================================================
 // Sprint 2A: Visual Similarity, Offline Map, Trip Routes & On-Demand OCR
 // ============================================================================

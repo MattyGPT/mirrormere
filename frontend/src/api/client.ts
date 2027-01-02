@@ -21,6 +21,7 @@ import type {
   BurstGroupDetail,
   CloudApprovalOut,
   CloudApprovalResultResponse,
+  CreateDirectoryResponse,
   CloudApproveRequest,
   CloudEstimateRequest,
   CloudEstimateResponse,
@@ -1284,6 +1285,13 @@ export const apiClient = {
       show_hidden: showHidden,
     });
     return request<BrowseDirectoryResponse>(`/api/fs/browse${qs}`);
+  },
+
+  async createDirectory(parentPath: string, name: string): Promise<CreateDirectoryResponse> {
+    return request<CreateDirectoryResponse>('/api/fs/mkdir', {
+      method: 'POST',
+      body: JSON.stringify({ parent_path: parentPath, name }),
+    });
   },
 
   // --------------------------------------------------------------------------

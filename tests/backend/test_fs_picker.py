@@ -347,3 +347,50 @@ def test_native_picker_cross_platform_detection_and_dispatch(
         lambda name, path=None: "C:\\Windows\\powershell.exe" if name == "powershell" else None,
     )
     assert fs_routes.detect_native_picker_backend(env={"PATH": "C:\\Windows"}) == "powershell"
+
+
+def test_create_directory_endpoint_validation_and_creation(tmp_path: Path) -> None:
+    app, db = _make_test_app(tmp_path)
+    try:
+        with TestClient(app) as client:
+            # Missing CSRF token must be rejected
+            no_csrf = client.post(
+                "/api/fs/mkdir",
+                json={"parent_path": str(tmp_path), "name": "RAW Imports"},
+            )
+            assert no_csrf.status_code == 403
+
+            csrf = client.get("/api/bootstrap").json()["csrf_token"]
+            headers = {CSRF_HEADER: csrf}
+
+            # Valid new folder creation
+            resp = client.post(
+                "/api/fs/mkdir",
+                headers=headers,
+                json={"parent_path": str(tmp_path), "name": "RAW Imports"},
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            created = tmp_path / "RAW Imports"
+            assert created.is_dir()
+            assert data["name"] == "RAW Imports"
+            assert data["path"] == str(created.resolve())
+
+            # Duplicate returns 409 Conflict
+            dup = client.post(
+                "/api/fs/mkdir",
+                headers=headers,
+                json={"parent_path": str(tmp_path), "name": "RAW Imports"},
+            )
+            assert dup.status_code == 409
+
+            # Path traversal / slashes rejected with 400
+            for bad_name in ("../escape", "sub/nested", "sub\\nested", "..", "."):
+                bad = client.post(
+                    "/api/fs/mkdir",
+                    headers=headers,
+                    json={"parent_path": str(tmp_path), "name": bad_name},
+                )
+                assert bad.status_code == 400
+    finally:
+        db.close()

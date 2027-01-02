@@ -417,4 +417,79 @@ describe('Visual Folder Picker & Local AI Model Selection', () => {
     });
     expect(screen.getByTestId('settings-view')).toBeInTheDocument();
   });
+
+  it('creates a new folder inline via New Folder button and selects it immediately', async () => {
+    vi.spyOn(apiClient, 'pickDirectory').mockResolvedValue({
+      status: 'unavailable',
+      path: null,
+      suggested_name: null,
+      backend: null,
+      message: 'No GUI desktop session detected',
+    });
+
+    const createSpy = vi.spyOn(apiClient, 'createDirectory').mockResolvedValue({
+      path: '/srv/photos/RAW Imports',
+      name: 'RAW Imports',
+      parent_path: '/srv/photos',
+    });
+
+    let created = false;
+    vi.spyOn(apiClient, 'browseDirectory').mockImplementation(async () => ({
+      current_path: '/srv/photos',
+      parent_path: '/srv',
+      home_path: '/srv',
+      quick_links: [{ label: 'Photos', path: '/srv/photos' }],
+      entries: created
+        ? [
+            {
+              name: 'RAW Imports',
+              path: '/srv/photos/RAW Imports',
+              is_dir: true,
+              readable: true,
+              has_children: false,
+            },
+          ]
+        : [],
+      native_picker_available: false,
+    }));
+
+    createSpy.mockImplementation(async () => {
+      created = true;
+      return {
+        path: '/srv/photos/RAW Imports',
+        name: 'RAW Imports',
+        parent_path: '/srv/photos',
+      };
+    });
+
+    render(
+      <ThemeProvider>
+        <SettingsView
+          open
+          initialTab={0}
+          libraries={[]}
+          onClose={vi.fn()}
+          onLibrariesChanged={vi.fn()}
+          onSettingsChanged={vi.fn()}
+        />
+      </ThemeProvider>,
+    );
+    await screen.findByTestId('settings-tab-libraries');
+
+    fireEvent.click(screen.getByTestId('library-browse-button'));
+    expect(await screen.findByTestId('folder-picker-modal')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('folder-picker-new-folder-btn'));
+    const input = await screen.findByTestId('folder-picker-new-folder-input');
+    fireEvent.change(input, { target: { value: 'RAW Imports' } });
+    fireEvent.click(screen.getByTestId('folder-picker-new-folder-submit'));
+
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith('/srv/photos', 'RAW Imports');
+    });
+    expect(await screen.findByText('RAW Imports')).toBeInTheDocument();
+    expect(screen.getByTestId('folder-picker-selected-path')).toHaveTextContent(
+      '/srv/photos/RAW Imports',
+    );
+  });
 });

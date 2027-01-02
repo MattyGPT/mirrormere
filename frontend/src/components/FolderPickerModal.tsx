@@ -8,6 +8,7 @@ import {
   Folder,
   FolderLock,
   FolderOpen,
+  FolderPlus,
   HardDrive,
   Home,
   Image,
@@ -101,9 +102,13 @@ export const FolderPickerModal = memo(function FolderPickerModal({
   const [loading, setLoading] = useState(false);
   const [launchingNative, setLaunchingNative] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [creatingFolderBusy, setCreatingFolderBusy] = useState(false);
 
   const requestSeqRef = useRef(0);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const newFolderInputRef = useRef<HTMLInputElement | null>(null);
 
   const dirEntries = useMemo<FsDirectoryEntry[]>(
     () => (browseData?.entries ?? []).filter((entry) => entry.is_dir),
@@ -160,10 +165,19 @@ export const FolderPickerModal = memo(function FolderPickerModal({
     setSelectedPath(null);
     setFocusedIndex(-1);
     setError(null);
+    setCreatingFolder(false);
+    setNewFolderName('');
     void loadDirectory(initialPath?.trim() || undefined, showHidden, Boolean(initialPath?.trim()));
     // Only run on open / initialPath change; showHidden toggle triggers its own load
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialPath, loadDirectory]);
+
+  // Auto-focus inline new folder input when toggled open
+  useEffect(() => {
+    if (creatingFolder) {
+      newFolderInputRef.current?.focus();
+    }
+  }, [creatingFolder]);
 
   // Keep focused entry scrolled into view
   useEffect(() => {
@@ -184,6 +198,11 @@ export const FolderPickerModal = memo(function FolderPickerModal({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        if (creatingFolder) {
+          setCreatingFolder(false);
+          setNewFolderName('');
+          return;
+        }
         onClose();
         return;
       }
@@ -191,6 +210,9 @@ export const FolderPickerModal = memo(function FolderPickerModal({
       const active = document.activeElement;
       const isToolbarControl =
         active instanceof HTMLElement && active.closest('[data-picker-control="true"]') !== null;
+      if (isToolbarControl && active instanceof HTMLInputElement) {
+        return;
+      }
 
       if (e.key === 'ArrowDown') {
         if (dirEntries.length === 0) return;
@@ -242,7 +264,16 @@ export const FolderPickerModal = memo(function FolderPickerModal({
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [open, dirEntries, focusedIndex, browseData?.parent_path, showHidden, loadDirectory, onClose]);
+  }, [
+    open,
+    creatingFolder,
+    dirEntries,
+    focusedIndex,
+    browseData?.parent_path,
+    showHidden,
+    loadDirectory,
+    onClose,
+  ]);
 
   if (!open) return null;
 
@@ -275,6 +306,33 @@ export const FolderPickerModal = memo(function FolderPickerModal({
   const handleConfirmSelect = () => {
     if (!effectivePath) return;
     onSelect(effectivePath, deriveFolderName(effectivePath));
+  };
+
+  const handleCreateFolder = async () => {
+    const parent = browseData?.current_path;
+    const trimmed = newFolderName.trim();
+    if (!parent || !trimmed || creatingFolderBusy) return;
+    setCreatingFolderBusy(true);
+    setError(null);
+    try {
+      const created = await apiClient.createDirectory(parent, trimmed);
+      const nextHidden = showHidden || created.name.startsWith('.');
+      if (nextHidden !== showHidden) {
+        setShowHidden(nextHidden);
+      }
+      const refreshed = await apiClient.browseDirectory(parent, nextHidden);
+      setBrowseData(refreshed);
+      const dirs = (refreshed.entries ?? []).filter((e) => e.is_dir);
+      const idx = dirs.findIndex((e) => e.path === created.path);
+      setSelectedPath(created.path);
+      setFocusedIndex(idx);
+      setCreatingFolder(false);
+      setNewFolderName('');
+    } catch (err) {
+      setError(`Could not create folder: ${String(err)}`);
+    } finally {
+      setCreatingFolderBusy(false);
+    }
   };
 
   return (
@@ -379,6 +437,26 @@ export const FolderPickerModal = memo(function FolderPickerModal({
           <button
             type="button"
             data-picker-control="true"
+            data-testid="folder-picker-new-folder-btn"
+            disabled={!browseData?.current_path || loading}
+            onClick={() => {
+              setError(null);
+              setCreatingFolder((prev) => !prev);
+            }}
+            title="Create a new folder inside the current directory"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 border mm-radius shrink-0 transition-colors disabled:opacity-40 ${
+              creatingFolder
+                ? 'border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
+                : 'border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] hover:border-[var(--mm-accent)]'
+            }`}
+          >
+            <FolderPlus className="w-3.5 h-3.5" />
+            <span>New Folder</span>
+          </button>
+
+          <button
+            type="button"
+            data-picker-control="true"
             role="switch"
             aria-checked={showHidden}
             aria-label="Show hidden folders"
@@ -393,6 +471,52 @@ export const FolderPickerModal = memo(function FolderPickerModal({
             <span>Show hidden</span>
           </button>
         </div>
+
+        {/* Inline New Folder Bar */}
+        {creatingFolder && (
+          <form
+            data-testid="folder-picker-new-folder-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleCreateFolder();
+            }}
+            className="shrink-0 px-3 py-2 border-b border-[var(--mm-border)] bg-[var(--mm-accent)]/8 flex items-center gap-2"
+          >
+            <FolderPlus className="w-3.5 h-3.5 text-[var(--mm-accent)] shrink-0" />
+            <input
+              ref={newFolderInputRef}
+              type="text"
+              data-picker-control="true"
+              data-testid="folder-picker-new-folder-input"
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              placeholder="New folder name (e.g. RAW Imports)…"
+              disabled={creatingFolderBusy}
+              className="flex-1 min-w-0 px-2.5 py-1 border border-[var(--mm-accent)]/50 bg-[var(--mm-bg)] text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] mm-radius focus:outline-none focus:border-[var(--mm-accent)]"
+            />
+            <button
+              type="submit"
+              data-picker-control="true"
+              data-testid="folder-picker-new-folder-submit"
+              disabled={!newFolderName.trim() || creatingFolderBusy}
+              className="px-3 py-1 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-40 mm-radius shrink-0"
+            >
+              {creatingFolderBusy ? 'Creating…' : 'Create'}
+            </button>
+            <button
+              type="button"
+              data-picker-control="true"
+              disabled={creatingFolderBusy}
+              onClick={() => {
+                setCreatingFolder(false);
+                setNewFolderName('');
+              }}
+              className="px-2.5 py-1 border border-[var(--mm-border)] hover:border-[var(--mm-fg-muted)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius shrink-0"
+            >
+              Cancel
+            </button>
+          </form>
+        )}
 
         {/* Error Banner */}
         {error && (

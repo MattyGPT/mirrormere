@@ -335,6 +335,21 @@ class BrowseDirectoryResponse(BaseModel):
     native_picker_available: bool
 
 
+class CreateDirectoryRequest(BaseModel):
+    """Request payload for creating a new subfolder inside an existing directory."""
+
+    parent_path: str = Field(..., min_length=1, max_length=2048)
+    name: str = Field(..., min_length=1, max_length=255)
+
+
+class CreateDirectoryResponse(BaseModel):
+    """Response payload after creating a new subfolder."""
+
+    path: str
+    name: str
+    parent_path: str
+
+
 def suggest_library_name(folder_path: str | Path) -> str:
     """Derive a clean human-readable library name from a directory's basename."""
     path = Path(folder_path)
@@ -1163,4 +1178,77 @@ async def browse_directory_endpoint(
         _browse_directory_sync,
         path,
         show_hidden=show_hidden,
+    )
+
+
+def _create_directory_sync(parent_path_raw: str, name_raw: str) -> CreateDirectoryResponse:
+    parent_str = parent_path_raw.strip()
+    if not parent_str or "\x00" in parent_str:
+        raise HTTPException(status_code=400, detail="Invalid parent directory path")
+
+    name = name_raw.strip()
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or any(ord(ch) < 32 for ch in name)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Folder name must be a single valid folder name without slashes",
+        )
+
+    expanded = Path(parent_str).expanduser()
+    if not expanded.exists():
+        raise HTTPException(status_code=404, detail=f"Parent directory not found: {parent_str}")
+    if not expanded.is_dir():
+        raise HTTPException(status_code=400, detail=f"Parent path is not a directory: {parent_str}")
+    parent_resolved = expanded.resolve()
+
+    target = parent_resolved / name
+    if target.resolve(strict=False).parent != parent_resolved:
+        raise HTTPException(status_code=400, detail="Invalid folder name")
+
+    if target.exists() or target.is_symlink():
+        raise HTTPException(
+            status_code=409,
+            detail=f"A folder or file named {name!r} already exists here",
+        )
+
+    try:
+        target.mkdir(exist_ok=False)
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Permission denied creating folder in {parent_resolved}",
+        ) from exc
+    except FileExistsError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"A folder or file named {name!r} already exists here",
+        ) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Could not create folder {name!r}: {exc}",
+        ) from exc
+
+    return CreateDirectoryResponse(
+        path=str(target),
+        name=target.name,
+        parent_path=str(parent_resolved),
+    )
+
+
+@router.post("/mkdir", response_model=CreateDirectoryResponse)
+async def create_directory_endpoint(
+    payload: CreateDirectoryRequest,
+) -> CreateDirectoryResponse:
+    """Create a single new subfolder inside an existing directory for library/export setup."""
+    return await asyncio.to_thread(
+        _create_directory_sync,
+        payload.parent_path,
+        payload.name,
     )

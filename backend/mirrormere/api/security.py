@@ -618,12 +618,14 @@ class LocalhostSecurityMiddleware:
                 return
 
         # 3. Never expose raw host filesystem directory browser over public/edge remote access.
-        #    Allow read-only GET /api/fs/browse strictly for authenticated direct Tailscale
-        #    admin sessions (so headless homelab libraries/inboxes can be configured remotely).
+        #    Allow GET /api/fs/browse and POST /api/fs/mkdir strictly for authenticated direct
+        #    Tailscale admin sessions (so headless homelab libraries/inboxes can be configured remotely).
         if is_remote and (path == "/api/fs" or path.startswith("/api/fs/")):
             allow_tailscale_browse = (
-                method == "GET"
-                and path == "/api/fs/browse"
+                (
+                    (method == "GET" and path == "/api/fs/browse")
+                    or (method == "POST" and path == "/api/fs/mkdir")
+                )
                 and principal is not None
                 and principal.role == "admin"
                 and not is_edge_proxy
