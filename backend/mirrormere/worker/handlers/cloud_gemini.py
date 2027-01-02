@@ -29,6 +29,7 @@ from mirrormere.db.connection import Database
 from mirrormere.db.queries.assets import sync_asset_search_doc
 from mirrormere.db.queries.books import replace_book_spreads_from_curation
 from mirrormere.db.queries.edits_cloud import (
+    DEFAULT_ANTHROPIC_BASE_URL,
     DEFAULT_OPENAI_COMPAT_BASE_URL,
     MAX_CLOUD_BOOK_CURATE_CANDIDATES,
     MAX_CLOUD_PROXY_LONG_EDGE,
@@ -38,7 +39,9 @@ from mirrormere.db.queries.edits_cloud import (
     create_edit_proposal,
     mark_approval_consumed,
     normalize_cloud_provider,
+    provider_display_name,
     record_ai_usage,
+    secret_name_for_provider,
     validate_cloud_approval,
 )
 from mirrormere.db.queries.faces import (
@@ -53,8 +56,6 @@ from mirrormere.models import (
     clamp_ai_parametric_recipe,
 )
 from mirrormere.secrets import (
-    GEMINI_API_KEY_NAME,
-    OPENAI_COMPAT_API_KEY_NAME,
     get_secret,
 )
 from mirrormere.worker.handlers.faces import ensure_face_crop
@@ -873,6 +874,261 @@ class OpenAICompatCloudTransport:
         return True, "OpenAI-compatible API key verified"
 
 
+_ANTHROPIC_API_VERSION = "2023-06-01"
+
+
+def _normalize_anthropic_base_url(base_url: str | None) -> str:
+    cleaned = (base_url or DEFAULT_ANTHROPIC_BASE_URL).strip().rstrip("/")
+    if cleaned.endswith("/v1"):
+        cleaned = cleaned[:-3].rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid Anthropic base URL: {base_url!r}")
+    return cleaned
+
+
+def _normalize_anthropic_model_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    model_id = str(entry.get("id") or entry.get("name") or "").strip()
+    display_name = str(entry.get("display_name") or entry.get("name") or model_id)
+    description = str(entry.get("description") or "")
+    low = model_id.lower()
+    supports_vision = not any(bad in low for bad in ("embed", "instant-1", "claude-2"))
+    return {
+        "id": model_id,
+        "display_name": display_name,
+        "description": description,
+        "supports_vision": bool(supports_vision),
+        "supports_image_gen": False,
+    }
+
+
+class AnthropicCloudTransport:
+    """Native Anthropic Messages API cloud transport using httpx (zero extra SDK dependencies)."""
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = DEFAULT_ANTHROPIC_BASE_URL,
+        *,
+        http_client: httpx.Client | None = None,
+        timeout: float = 120.0,
+    ) -> None:
+        if not api_key or not api_key.strip():
+            raise CloudGuardrailError(
+                "CLOUD_API_KEY_MISSING",
+                "Anthropic API key is not configured.",
+            )
+        self._api_key = api_key.strip()
+        self._base_url = _normalize_anthropic_base_url(base_url)
+        self._http_client = http_client
+        self._timeout = float(timeout)
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "x-api-key": self._api_key,
+            "anthropic-version": _ANTHROPIC_API_VERSION,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> httpx.Response:
+        url = f"{self._base_url}{path}"
+        eff_timeout = self._timeout if timeout is None else float(timeout)
+        if self._http_client is not None:
+            return self._http_client.request(
+                method,
+                url,
+                headers=self._headers(),
+                json=json_body,
+                timeout=eff_timeout,
+            )
+        with httpx.Client(timeout=eff_timeout) as client:
+            return client.request(
+                method,
+                url,
+                headers=self._headers(),
+                json=json_body,
+                timeout=eff_timeout,
+            )
+
+    def generate_json(
+        self,
+        model_id: str,
+        prompt: str,
+        images: list[tuple[bytes, str]],
+        response_schema: dict[str, Any],
+    ) -> CloudJsonResponse:
+        user_content: list[dict[str, Any]] = []
+        for img_bytes, mime in images:
+            b64 = base64.b64encode(img_bytes).decode("ascii")
+            user_content.append(
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": mime,
+                        "data": b64,
+                    },
+                }
+            )
+        user_content.append({"type": "text", "text": prompt})
+
+        # Primary attempt: forced tool_use enforces exact JSON schema across all Claude 3.5+/4.x models.
+        tool_payload: dict[str, Any] = {
+            "model": model_id,
+            "max_tokens": 4096,
+            "temperature": 0.2,
+            "system": (
+                "You are a precise vision analysis assistant. "
+                "Always call the emit_structured_response tool with a single valid JSON object "
+                "matching the requested schema."
+            ),
+            "tools": [
+                {
+                    "name": "emit_structured_response",
+                    "description": "Return the structured JSON analysis response matching the schema.",
+                    "input_schema": response_schema,
+                }
+            ],
+            "tool_choice": {"type": "tool", "name": "emit_structured_response"},
+            "messages": [{"role": "user", "content": user_content}],
+        }
+
+        resp = self._request("POST", "/v1/messages", json_body=tool_payload)
+        used_tool_mode = True
+
+        # Fallback if a schema feature is rejected with 400/422: ask directly for strict JSON text
+        if resp.status_code in (400, 422):
+            used_tool_mode = False
+            fallback_payload: dict[str, Any] = {
+                "model": model_id,
+                "max_tokens": 4096,
+                "temperature": 0.2,
+                "system": (
+                    "You are a precise vision analysis assistant. "
+                    "Respond strictly with a single valid JSON object (no markdown fences) "
+                    f"matching this JSON schema: {json.dumps(response_schema, separators=(',', ':'))}"
+                ),
+                "messages": [{"role": "user", "content": user_content}],
+            }
+            resp = self._request("POST", "/v1/messages", json_body=fallback_payload)
+
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"Anthropic endpoint returned HTTP {resp.status_code}: {resp.text[:300]}"
+            )
+
+        resp_json = resp.json()
+        blocks = resp_json.get("content") or []
+        parsed: dict[str, Any] | None = None
+        if used_tool_mode and isinstance(blocks, list):
+            for block in blocks:
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "tool_use"
+                    and isinstance(block.get("input"), dict)
+                ):
+                    parsed = dict(block["input"])
+                    break
+
+        if parsed is None:
+            text_parts = [
+                str(block.get("text", ""))
+                for block in blocks
+                if isinstance(block, dict) and block.get("type") == "text"
+            ]
+            cleaned = _extract_json_content("".join(text_parts))
+            parsed = _coerce_json_object(json.loads(cleaned), provider_label="Anthropic")
+
+        usage = resp_json.get("usage") if isinstance(resp_json.get("usage"), dict) else {}
+        in_tok = int(usage.get("input_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
+        return CloudJsonResponse(
+            data=parsed,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            http_status=resp.status_code,
+        )
+
+    def generate_image_cleanup(
+        self,
+        model_id: str,
+        instruction: str,
+        image_bytes: bytes,
+        mime_type: str,
+        output_resolution: str,
+        reference_images: list[tuple[bytes, str]] | None = None,
+    ) -> CloudImageResponse:
+        raise CloudGuardrailError(
+            "CLOUD_PROVIDER_UNSUPPORTED",
+            "Generative image cleanup requires Google Gemini (Nano Banana 3).",
+        )
+
+    def generate_image_synthesis(
+        self,
+        *,
+        model_id: str,
+        instruction: str,
+        images: list[tuple[bytes, str]],
+        output_resolution: str = "2K",
+        reference_images: list[tuple[bytes, str]] | None = None,
+    ) -> CloudImageResponse:
+        raise CloudGuardrailError(
+            "CLOUD_PROVIDER_UNSUPPORTED",
+            "Multi-frame Best Take synthesis requires Google Gemini (Nano Banana 3).",
+        )
+
+    def list_models(self) -> list[dict[str, Any]]:
+        resp = self._request("GET", "/v1/models", timeout=15.0)
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"Failed to list models from {self._base_url}/v1/models "
+                f"(HTTP {resp.status_code}): {resp.text[:240]}"
+            )
+        payload = resp.json()
+        raw_items = payload.get("data") if isinstance(payload, dict) else []
+        if not isinstance(raw_items, list):
+            raw_items = []
+        models: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or "").strip()
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            models.append(_normalize_anthropic_model_entry(item))
+        return models
+
+    def test_key(self) -> tuple[bool, str]:
+        try:
+            resp = self._request("GET", "/v1/models", timeout=15.0)
+        except Exception as exc:
+            return False, f"Connection failed: {exc}"
+
+        if resp.status_code in (401, 403):
+            return False, f"Authentication rejected (HTTP {resp.status_code})"
+        if resp.status_code != 200:
+            return False, f"Endpoint returned HTTP {resp.status_code}: {resp.text[:160]}"
+
+        try:
+            payload = resp.json()
+            raw_list = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(raw_list, list):
+                return True, f"Anthropic API key verified ({len(raw_list)} models available)"
+        except ValueError:
+            pass
+        return True, "Anthropic API key verified"
+
+
 def build_cloud_transport(
     provider: str,
     api_key: str,
@@ -880,12 +1136,18 @@ def build_cloud_transport(
     base_url: str | None = None,
     http_client: httpx.Client | None = None,
 ) -> CloudTransport:
-    """Construct the provider-appropriate CloudTransport ('gemini' or 'openai_compat')."""
+    """Construct the provider-appropriate CloudTransport ('gemini', 'openai_compat', or 'anthropic')."""
     normalized = normalize_cloud_provider(provider)
     if normalized == "openai_compat":
         return OpenAICompatCloudTransport(
             api_key,
             base_url=base_url or DEFAULT_OPENAI_COMPAT_BASE_URL,
+            http_client=http_client,
+        )
+    if normalized == "anthropic":
+        return AnthropicCloudTransport(
+            api_key,
+            base_url=base_url or DEFAULT_ANTHROPIC_BASE_URL,
             http_client=http_client,
         )
     return GoogleGenAITransport(api_key)
@@ -929,6 +1191,8 @@ def list_cloud_models(
     raw_models = t.list_models()
     if normalized == "openai_compat":
         return [_normalize_openai_model_entry(m) for m in raw_models]
+    if normalized == "anthropic":
+        return [_normalize_anthropic_model_entry(m) for m in raw_models]
     return [_normalize_model_entry(m) for m in raw_models]
 
 
@@ -1466,18 +1730,14 @@ def execute_cloud_job(
     # Resolve transport (injectable mock or provider-agnostic transport with write-only secret)
     active_transport = transport
     if active_transport is None:
-        secret_name = (
-            OPENAI_COMPAT_API_KEY_NAME if provider == "openai_compat" else GEMINI_API_KEY_NAME
-        )
+        secret_name = secret_name_for_provider(provider)
         api_key = get_secret(
             secret_name,
             data_dir=config.data_dir,
             use_keyring=use_keyring,
         )
         if not api_key:
-            missing_label = (
-                "OpenAI-compatible" if provider == "openai_compat" else "Gemini"
-            )
+            missing_label = provider_display_name(provider)
             with db.write_tx() as wconn:
                 record_ai_usage(
                     wconn,

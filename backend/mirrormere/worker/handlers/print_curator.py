@@ -26,13 +26,14 @@ from mirrormere.db.queries.collections import get_collection_assets
 from mirrormere.db.queries.edits_cloud import (
     DEFAULT_OPENAI_COMPAT_BASE_URL,
     get_task_cloud_provider,
+    provider_display_name,
+    resolve_anthropic_reasoning_model,
     resolve_openai_compat_reasoning_model,
+    secret_name_for_provider,
 )
 from mirrormere.db.queries.search import hybrid_search
 from mirrormere.db.queries.settings import get_setting, is_offline_mode
 from mirrormere.secrets import (
-    GEMINI_API_KEY_NAME,
-    OPENAI_COMPAT_API_KEY_NAME,
     get_secret,
 )
 from mirrormere.worker.handlers.cloud_gemini import (
@@ -1543,6 +1544,9 @@ def _resolve_cloud_director_transport(
                 get_setting(rconn, "openai_compat_base_url", DEFAULT_OPENAI_COMPAT_BASE_URL)
                 or DEFAULT_OPENAI_COMPAT_BASE_URL
             ).strip()
+        elif provider == "anthropic":
+            model_id = resolve_anthropic_reasoning_model(rconn)
+            base_url = None
         else:
             model_id = (
                 get_setting(rconn, "cloud_model_book_curate")
@@ -1554,12 +1558,10 @@ def _resolve_cloud_director_transport(
     if injected_transport is not None:
         return injected_transport, provider, model_id
 
-    secret_name = (
-        OPENAI_COMPAT_API_KEY_NAME if provider == "openai_compat" else GEMINI_API_KEY_NAME
-    )
+    secret_name = secret_name_for_provider(provider)
     api_key = get_secret(secret_name, data_dir=config.data_dir, use_keyring=use_keyring)
     if not api_key:
-        label = "OpenAI-compatible" if provider == "openai_compat" else "Gemini"
+        label = provider_display_name(provider)
         raise PrintCuratorConfigError(
             f"{label} API key is not configured in Settings -> Cloud AI."
         )

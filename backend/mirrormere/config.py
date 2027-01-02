@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 from dataclasses import dataclass, field
@@ -276,6 +278,30 @@ def _detect_nvidia_gpu() -> tuple[str | None, int | None]:
     return None, None
 
 
+def _detect_apple_silicon_gpu(ram_gib: float) -> tuple[str | None, int | None]:
+    """Detect Apple Silicon integrated GPU / unified memory on macOS ARM64."""
+    if sys.platform != "darwin" or platform.machine().lower() not in ("arm64", "aarch64"):
+        return None, None
+    chip_name = "Apple Silicon"
+    sysctl = shutil.which("sysctl")
+    if sysctl:
+        try:
+            proc = subprocess.run(
+                [sysctl, "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                chip_name = proc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    # macOS Metal working-set budget is roughly 75% of unified memory
+    usable_vram_mib = max(2048, int(round(ram_gib * 1024 * 0.75)))
+    return f"{chip_name} (Unified GPU)", usable_vram_mib
+
+
 def _detect_disk_free_gib(path: Path) -> float:
     """Detect free disk space in GiB at the given path (walking up until existing)."""
     probe = path
@@ -293,6 +319,8 @@ def detect_hardware_profile(cache_dir: Path | None = None) -> HardwareProfile:
     cpu_cores = os.cpu_count() or 4
     ram_gib = _detect_ram_gib()
     gpu_name, vram_mib = _detect_nvidia_gpu()
+    if gpu_name is None:
+        gpu_name, vram_mib = _detect_apple_silicon_gpu(ram_gib)
     probe_path = cache_dir if cache_dir is not None else get_default_paths()[1]
     disk_free_gib = _detect_disk_free_gib(probe_path)
 

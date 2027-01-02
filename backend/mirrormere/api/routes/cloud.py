@@ -30,6 +30,7 @@ from mirrormere.models import (
     UntaggedCountResponse,
 )
 from mirrormere.secrets import (
+    ANTHROPIC_API_KEY_NAME,
     GEMINI_API_KEY_NAME,
     OPENAI_COMPAT_API_KEY_NAME,
     get_secret,
@@ -372,9 +373,7 @@ async def refresh_cloud_models_endpoint(
             or edits_q.DEFAULT_OPENAI_COMPAT_BASE_URL
         ).strip()
 
-    secret_name = (
-        OPENAI_COMPAT_API_KEY_NAME if provider == "openai_compat" else GEMINI_API_KEY_NAME
-    )
+    secret_name = edits_q.secret_name_for_provider(provider)
     stored_api_key = get_secret(
         secret_name,
         data_dir=config.data_dir,
@@ -400,7 +399,7 @@ async def refresh_cloud_models_endpoint(
         )
 
     if not api_key:
-        label = "OpenAI-compatible" if provider == "openai_compat" else "Gemini"
+        label = edits_q.provider_display_name(provider)
         raise HTTPException(
             status_code=400,
             detail=f"[CLOUD_API_KEY_MISSING] {label} API key is not configured.",
@@ -421,6 +420,13 @@ async def refresh_cloud_models_endpoint(
                 "openai_compat",
                 api_key,
                 base_url=base_url,
+                transport=transport,
+            )
+        elif provider == "anthropic":
+            models = await asyncio.to_thread(
+                list_cloud_models,
+                "anthropic",
+                api_key,
                 transport=transport,
             )
         else:
@@ -518,6 +524,55 @@ async def test_openai_compat_api_key_endpoint(
             "openai_compat",
             api_key,
             base_url=base_url,
+            transport=transport,
+        )
+    except ValueError as exc:
+        return {"valid": False, "message": str(exc)}
+    return {"valid": bool(valid), "message": str(message)}
+
+
+@router.post("/api/settings/secrets/anthropic-api-key/test")
+async def test_anthropic_api_key_endpoint(
+    request: Request,
+    body: CloudProviderTestPayload | None = None,
+) -> dict[str, Any]:
+    """Verify the stored (or supplied) Anthropic Claude API key without returning plaintext."""
+    _require_admin_request(request)
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
+
+    with db.read_conn() as conn:
+        if settings_q.is_offline_mode(conn):
+            raise HTTPException(
+                status_code=403,
+                detail="[CLOUD_OFFLINE] Global Offline Mode is enabled; disable Offline Mode to test API key.",
+            )
+
+    stored_api_key = get_secret(
+        ANTHROPIC_API_KEY_NAME,
+        data_dir=config.data_dir,
+        use_keyring=use_keyring,
+    )
+    api_key = (
+        body.api_key.strip()
+        if body is not None and body.api_key and body.api_key.strip()
+        else stored_api_key
+    )
+    if not api_key:
+        return {"valid": False, "message": "Anthropic API key is not configured."}
+
+    try:
+        from mirrormere.worker.handlers.cloud_gemini import test_cloud_api_key
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail="Cloud client is unavailable") from exc
+
+    transport = getattr(request.app.state, "cloud_transport", None)
+    try:
+        valid, message = await asyncio.to_thread(
+            test_cloud_api_key,
+            "anthropic",
+            api_key,
             transport=transport,
         )
     except ValueError as exc:

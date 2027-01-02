@@ -42,6 +42,7 @@ from mirrormere.models import (
     ParametricRecipe,
 )
 from mirrormere.secrets import (
+    ANTHROPIC_API_KEY_NAME,
     GEMINI_API_KEY_NAME,
     OPENAI_COMPAT_API_KEY_NAME,
     get_secret_status,
@@ -57,6 +58,9 @@ DEFAULT_OPENAI_COMPAT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OPENAI_COMPAT_MODEL = "gpt-4.1-mini"
 DEFAULT_OPENAI_COMPAT_INPUT_PRICE_PER_M = 0.40
 DEFAULT_OPENAI_COMPAT_OUTPUT_PRICE_PER_M = 1.60
+DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
+DEFAULT_ANTHROPIC_MODEL = "claude-haiku-4-5"
+DEFAULT_ANTHROPIC_REASONING_MODEL = "claude-sonnet-4-6"
 DEFAULT_BULK_TAG_BATCH_LIMIT = 500
 MAX_BULK_TAG_BATCH_LIMIT = 500_000
 ESTIMATE_MAX_RETURNED_ASSET_IDS = 1_000
@@ -87,6 +91,21 @@ _OPENAI_COMPAT_PRICING_PER_M: dict[str, tuple[float, float]] = {
     "gpt-4.1-nano": (0.10, 0.40),
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4o": (2.50, 10.00),
+}
+
+# Built-in Anthropic Claude pricing table (USD per 1M tokens, matched by exact ID or prefix)
+_ANTHROPIC_PRICING_PER_M: dict[str, tuple[float, float]] = {
+    "claude-haiku-4-5": (1.00, 5.00),
+    "claude-3-5-haiku": (0.80, 4.00),
+    "claude-sonnet-4-6": (3.00, 15.00),
+    "claude-sonnet-4-5": (3.00, 15.00),
+    "claude-sonnet-4": (3.00, 15.00),
+    "claude-3-7-sonnet": (3.00, 15.00),
+    "claude-3-5-sonnet": (3.00, 15.00),
+    "claude-opus-4-6": (5.00, 25.00),
+    "claude-opus-4-5": (5.00, 25.00),
+    "claude-opus-4-1": (15.00, 75.00),
+    "claude-opus-4": (15.00, 75.00),
 }
 
 # Verified Dec 2026 per-image generative output pricing (USD)
@@ -997,7 +1016,25 @@ def normalize_cloud_provider(raw: str | None) -> CloudProvider:
     cleaned = (raw or "gemini").strip().lower()
     if cleaned == "openai_compat":
         return "openai_compat"
+    if cleaned == "anthropic":
+        return "anthropic"
     return "gemini"
+
+
+def secret_name_for_provider(provider: CloudProvider) -> str:
+    if provider == "openai_compat":
+        return OPENAI_COMPAT_API_KEY_NAME
+    if provider == "anthropic":
+        return ANTHROPIC_API_KEY_NAME
+    return GEMINI_API_KEY_NAME
+
+
+def provider_display_name(provider: CloudProvider) -> str:
+    if provider == "openai_compat":
+        return "OpenAI-compatible"
+    if provider == "anthropic":
+        return "Anthropic"
+    return "Gemini"
 
 
 def get_active_cloud_provider(conn: sqlite3.Connection) -> CloudProvider:
@@ -1014,11 +1051,11 @@ def get_task_cloud_provider(
         return "gemini"
     if op == "cloud_vlm_tag":
         raw_tag = (get_setting(conn, "cloud_provider_tagging", "") or "").strip().lower()
-        if raw_tag in ("gemini", "openai_compat"):
+        if raw_tag in ("gemini", "openai_compat", "anthropic"):
             return normalize_cloud_provider(raw_tag)
         return get_active_cloud_provider(conn)
     raw_reasoning = (get_setting(conn, "cloud_provider_reasoning", "") or "").strip().lower()
-    if raw_reasoning in ("gemini", "openai_compat"):
+    if raw_reasoning in ("gemini", "openai_compat", "anthropic"):
         return normalize_cloud_provider(raw_reasoning)
     return get_active_cloud_provider(conn)
 
@@ -1026,6 +1063,8 @@ def get_task_cloud_provider(
 def get_cloud_provider_label(conn: sqlite3.Connection, provider: CloudProvider) -> str:
     if provider == "gemini":
         return "Google Gemini"
+    if provider == "anthropic":
+        return "Anthropic Claude"
     base_url = (
         get_setting(conn, "openai_compat_base_url", DEFAULT_OPENAI_COMPAT_BASE_URL)
         or DEFAULT_OPENAI_COMPAT_BASE_URL
@@ -1043,6 +1082,20 @@ def resolve_text_pricing_per_m(
 ) -> tuple[float, float]:
     """Return (input_usd_per_1m, output_usd_per_1m) for a cloud provider & model."""
     cleaned_model = model_id.strip()
+    if provider == "anthropic":
+        low = cleaned_model.lower()
+        direct = _ANTHROPIC_PRICING_PER_M.get(low)
+        if direct is not None:
+            return direct
+        for prefix in sorted(_ANTHROPIC_PRICING_PER_M, key=len, reverse=True):
+            if low.startswith(prefix):
+                return _ANTHROPIC_PRICING_PER_M[prefix]
+        if "haiku" in low:
+            return (1.00, 5.00)
+        if "opus" in low:
+            return (5.00, 25.00)
+        return (3.00, 15.00)
+
     if provider == "openai_compat":
         direct = _OPENAI_COMPAT_PRICING_PER_M.get(cleaned_model)
         if direct is not None:
@@ -1108,6 +1161,16 @@ def resolve_openai_compat_reasoning_model(conn: sqlite3.Connection) -> str:
     ).strip() or DEFAULT_OPENAI_COMPAT_MODEL
 
 
+def resolve_anthropic_reasoning_model(conn: sqlite3.Connection) -> str:
+    """Return configured Anthropic Claude reasoning model, falling back to anthropic_model or Sonnet."""
+    reasoning = (get_setting(conn, "anthropic_reasoning_model") or "").strip()
+    if reasoning:
+        return reasoning
+    return (
+        get_setting(conn, "anthropic_model") or DEFAULT_ANTHROPIC_REASONING_MODEL
+    ).strip() or DEFAULT_ANTHROPIC_REASONING_MODEL
+
+
 def _resolve_cloud_model_and_tier(
     conn: sqlite3.Connection,
     req: CloudEstimateRequest,
@@ -1132,6 +1195,10 @@ def _resolve_cloud_model_and_tier(
             default_model = (
                 get_setting(conn, "openai_compat_model") or DEFAULT_OPENAI_COMPAT_MODEL
             )
+        elif provider == "anthropic":
+            default_model = (
+                get_setting(conn, "anthropic_model") or DEFAULT_ANTHROPIC_MODEL
+            )
         else:
             default_model = get_setting(conn, "cloud_tag_model") or DEFAULT_CLOUD_TAG_MODEL
         model_id = (req.model_id or default_model).strip()
@@ -1140,6 +1207,8 @@ def _resolve_cloud_model_and_tier(
 
     if provider == "openai_compat":
         default_model = resolve_openai_compat_reasoning_model(conn)
+    elif provider == "anthropic":
+        default_model = resolve_anthropic_reasoning_model(conn)
     else:
         default_model = (
             get_setting(conn, "cloud_model_default")
@@ -1540,9 +1609,7 @@ def estimate_cloud_operation(
     would_exceed = (monthly_spent + estimated_cost_usd) > (monthly_budget + 1e-9)
 
     offline = is_offline_mode(conn)
-    secret_name = (
-        OPENAI_COMPAT_API_KEY_NAME if provider == "openai_compat" else GEMINI_API_KEY_NAME
-    )
+    secret_name = secret_name_for_provider(provider)
     key_status = get_secret_status(secret_name, data_dir=data_dir, use_keyring=use_keyring)
 
     return CloudEstimateResponse(
@@ -1600,9 +1667,7 @@ def _validate_approval_preconditions(
             "Global Offline Mode is enabled; all cloud AI operations are blocked.",
         )
     if not est.api_key_configured:
-        missing_label = (
-            "OpenAI-compatible" if est.provider == "openai_compat" else "Gemini"
-        )
+        missing_label = provider_display_name(est.provider)
         raise CloudGuardrailError(
             "CLOUD_API_KEY_MISSING",
             f"{missing_label} API key is not configured in Settings -> Cloud AI.",

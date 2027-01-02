@@ -28,8 +28,11 @@ from mirrormere.db.queries.edits_cloud import (
     get_task_cloud_provider,
     mark_approval_consumed,
     normalize_cloud_provider,
+    provider_display_name,
     record_ai_usage,
+    resolve_anthropic_reasoning_model,
     resolve_openai_compat_reasoning_model,
+    secret_name_for_provider,
     validate_cloud_approval,
 )
 from mirrormere.db.queries.search import hybrid_search
@@ -47,8 +50,6 @@ from mirrormere.models import (
     SmartRule,
 )
 from mirrormere.secrets import (
-    GEMINI_API_KEY_NAME,
-    OPENAI_COMPAT_API_KEY_NAME,
     get_secret,
 )
 from mirrormere.worker.handlers.cloud_gemini import (
@@ -1267,22 +1268,42 @@ def _try_local_llama_plan(
 
         model_id = loaded_models[0]
         url = f"{base_url.rstrip('/')}/v1/chat/completions"
-        payload = {
-            "model": model_id,
-            "temperature": 0.1,
-            "max_tokens": 512,
-            "response_format": {"type": "json_object"},
-            "chat_template_kwargs": {"enable_thinking": False},
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "You are a private local photo catalog assistant. Return strictly valid JSON.",
-                },
-                {"role": "user", "content": prompt},
-            ],
-        }
-        resp = client.post(url, json=payload, timeout=LOCAL_CHAT_TIMEOUT_S)
-        if resp.status_code != 200:
+        messages = [
+            {
+                "role": "system",
+                "content": "You are a private local photo catalog assistant. Return strictly valid JSON.",
+            },
+            {"role": "user", "content": prompt},
+        ]
+        attempts: list[dict[str, Any]] = [
+            {
+                "model": model_id,
+                "temperature": 0.1,
+                "max_tokens": 512,
+                "response_format": {"type": "json_object"},
+                "chat_template_kwargs": {"enable_thinking": False},
+                "messages": messages,
+            },
+            {
+                "model": model_id,
+                "temperature": 0.1,
+                "max_tokens": 512,
+                "response_format": {"type": "json_object"},
+                "messages": messages,
+            },
+            {
+                "model": model_id,
+                "temperature": 0.1,
+                "max_tokens": 512,
+                "messages": messages,
+            },
+        ]
+        resp: httpx.Response | None = None
+        for idx, payload in enumerate(attempts):
+            resp = client.post(url, json=payload, timeout=LOCAL_CHAT_TIMEOUT_S)
+            if resp.status_code not in (400, 422) or idx == len(attempts) - 1:
+                break
+        if resp is None or resp.status_code != 200:
             return None
         body = resp.json()
         choices = body.get("choices") if isinstance(body, dict) else None
@@ -1350,15 +1371,16 @@ def run_ask_agent(
                 if approval_provider
                 else get_task_cloud_provider(wconn, "cloud_ask")
             )
-            default_provider_model = (
-                resolve_openai_compat_reasoning_model(wconn)
-                if cloud_provider == "openai_compat"
-                else (
+            if cloud_provider == "openai_compat":
+                default_provider_model = resolve_openai_compat_reasoning_model(wconn)
+            elif cloud_provider == "anthropic":
+                default_provider_model = resolve_anthropic_reasoning_model(wconn)
+            else:
+                default_provider_model = (
                     get_setting(wconn, "cloud_model_default")
                     or get_setting(wconn, "cloud_model_reasoning")
                     or DEFAULT_CLOUD_ASK_MODEL
                 )
-            )
             if not ok:
                 status_val: CloudLedgerStatus = (
                     block_reason
@@ -1401,16 +1423,10 @@ def run_ask_agent(
         # Resolve transport (strictly text + metadata only; zero raw image uploads)
         transport = cloud_transport
         if transport is None:
-            secret_name = (
-                OPENAI_COMPAT_API_KEY_NAME
-                if cloud_provider == "openai_compat"
-                else GEMINI_API_KEY_NAME
-            )
+            secret_name = secret_name_for_provider(cloud_provider)
             api_key = get_secret(secret_name, data_dir=config.data_dir)
             if not api_key:
-                missing_label = (
-                    "OpenAI-compatible" if cloud_provider == "openai_compat" else "Gemini"
-                )
+                missing_label = provider_display_name(cloud_provider)
                 with db.write_tx() as wconn:
                     record_ai_usage(
                         wconn,

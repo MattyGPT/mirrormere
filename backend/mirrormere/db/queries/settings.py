@@ -153,6 +153,7 @@ def export_non_secret_settings(conn: sqlite3.Connection) -> SettingsExportPayloa
     excluded: list[str] = [
         "gemini_api_key",
         "openai_compat_api_key",
+        "anthropic_api_key",
         "tailscale_bearer_token",
     ]
     for key, val in all_settings.items():

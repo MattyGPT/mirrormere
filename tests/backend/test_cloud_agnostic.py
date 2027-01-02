@@ -1920,7 +1920,7 @@ def test_per_task_cloud_provider_routing_and_fallback(tmp_path: Path) -> None:
         for key in ("cloud_provider_tagging", "cloud_provider_reasoning"):
             bad = client.patch(
                 "/api/settings",
-                json={"updates": {key: "anthropic"}},
+                json={"updates": {key: "unknown_provider"}},
                 headers=headers,
             )
             assert bad.status_code == 400

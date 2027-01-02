@@ -165,6 +165,8 @@ export function formatCloudProvider(provider: CloudProvider | string | null | un
       return 'Google Gemini';
     case 'openai_compat':
       return 'OpenAI-Compatible';
+    case 'anthropic':
+      return 'Anthropic Claude';
     default:
       return titleCaseFallback(String(provider ?? 'Cloud AI'));
   }
@@ -182,6 +184,14 @@ export function formatCloudModelName(modelId: string): string {
       return 'Nano Banana 3';
     case 'gemini-3-pro-image':
       return 'Gemini 3 Pro Image';
+    case 'claude-haiku-4-5':
+      return 'Claude Haiku 4.5';
+    case 'claude-sonnet-4-6':
+      return 'Claude Sonnet 4.6';
+    case 'claude-sonnet-4-5':
+      return 'Claude Sonnet 4.5';
+    case 'claude-opus-4-6':
+      return 'Claude Opus 4.6';
     default:
       return modelId;
   }

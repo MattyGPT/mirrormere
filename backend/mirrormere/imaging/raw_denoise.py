@@ -60,10 +60,10 @@ DEFAULT_TILE_OVERLAP = 64
 # never launches 4x 61-MP ONNX sessions simultaneously (preventing RAM/swap spikes & UI lag).
 _CPU_DENOISE_SEMAPHORE = threading.Semaphore(1)
 
-# Serialize CUDA inference to 1 active session at a time across pipelined worker threads
-# (benchmark on RTX 4070: 1 dedicated session is faster per tile and uses 1.0 GB less VRAM
-# while 4 worker threads overlap network I/O, LibRaw decode, and CPU post-processing).
+# Serialize CUDA / CoreML GPU inference to 1 active session at a time across pipelined worker
+# threads (overlapping network I/O, LibRaw decode, and CPU post-processing without VRAM spikes).
 _CUDA_INFERENCE_LOCK = threading.Lock()
+_COREML_INFERENCE_LOCK = threading.Lock()
 _CUDA_SESSION_CACHE_ENABLED = False
 _CUDA_SESSION_CACHE: dict[str, Any] = {}
 _FP16_CONVERT_LOCK = threading.Lock()
@@ -71,9 +71,9 @@ _FP16_CACHE_VERSION = "v1"
 
 
 def set_cuda_session_caching(enabled: bool) -> None:
-    """Enable or disable warm CUDA ONNX session reuse across consecutive batch jobs."""
+    """Enable or disable warm GPU (CUDA/CoreML) ONNX session reuse across consecutive batch jobs."""
     global _CUDA_SESSION_CACHE_ENABLED
-    with _CUDA_INFERENCE_LOCK:
+    with _CUDA_INFERENCE_LOCK, _COREML_INFERENCE_LOCK:
         _CUDA_SESSION_CACHE_ENABLED = bool(enabled)
         if not enabled and _CUDA_SESSION_CACHE:
             _CUDA_SESSION_CACHE.clear()
@@ -81,13 +81,13 @@ def set_cuda_session_caching(enabled: bool) -> None:
 
 
 def clear_onnx_session_cache() -> int:
-    """Release any warm cached CUDA ONNX sessions immediately so VRAM returns to llama-server."""
-    with _CUDA_INFERENCE_LOCK:
+    """Release any warm cached GPU (CUDA/CoreML) ONNX sessions immediately."""
+    with _CUDA_INFERENCE_LOCK, _COREML_INFERENCE_LOCK:
         cleared = len(_CUDA_SESSION_CACHE)
         if cleared:
             _CUDA_SESSION_CACHE.clear()
             gc.collect()
-            logger.info("Released %d warm CUDA ONNX denoise session(s) on idle", cleared)
+            logger.info("Released %d warm GPU ONNX denoise session(s) on idle", cleared)
         return cleared
 
 _SAFE_MODEL_ID_RE = re.compile(r"[^a-zA-Z0-9_-]+")
@@ -815,6 +815,23 @@ def _resolve_cuda_fp16_model_path(model_spec: DenoiseModelSpec) -> Path:
                     tmp_fp16.unlink(missing_ok=True)
 
 
+def _is_coreml_enabled() -> bool:
+    """Return True unless CoreML acceleration is explicitly disabled via MIRRORMERE_COREML=0."""
+    flag = os.environ.get("MIRRORMERE_COREML", "1").strip().lower()
+    return flag not in ("0", "false", "no", "off")
+
+
+def _build_coreml_provider_options() -> dict[str, str]:
+    """Build CoreMLExecutionProvider options tuned for Apple Silicon image restoration ONNX models."""
+    compute_units = os.environ.get("MIRRORMERE_COREML_COMPUTE_UNITS", "ALL").strip() or "ALL"
+    model_format = os.environ.get("MIRRORMERE_COREML_MODEL_FORMAT", "MLProgram").strip() or "MLProgram"
+    return {
+        "ModelFormat": model_format,
+        "MLComputeUnits": compute_units,
+        "RequireStaticInputShapes": "0",
+    }
+
+
 def _select_onnx_providers(
     device: str,
     *,
@@ -847,6 +864,18 @@ def _select_onnx_providers(
             "do_copy_in_default_stream": True,
         }
         return [("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"], "cuda"
+
+    want_coreml = (
+        device in ("auto", "coreml")
+        and "CoreMLExecutionProvider" in available
+        and _is_coreml_enabled()
+    )
+    if want_coreml:
+        return [
+            ("CoreMLExecutionProvider", _build_coreml_provider_options()),
+            "CPUExecutionProvider",
+        ], "coreml"
+
     return ["CPUExecutionProvider"], "cpu"
 
 
@@ -955,14 +984,31 @@ def run_tiled_onnx_denoise(
     out_h = hp * scale
     out_w = wp * scale
 
-    # Build resilient VRAM-aware attempt plan: shrink CUDA tiles on tight VRAM / OOM, then CPU
+    # Build resilient accelerator attempt plan:
+    # - CUDA: shrink tiles on tight VRAM / OOM, then fall back cleanly to CPU
+    # - CoreML (Apple Silicon): try CoreMLExecutionProvider, then fall back cleanly to CPU on any op error
     if session_factory is not None:
         attempts: list[tuple[str, int, int | None]] = [(device, base_tile, None)]
     else:
-        free_vram_mb = _detect_free_cuda_vram_mb() if device in ("auto", "cuda") else None
+        has_cuda = False
+        has_coreml = False
+        if device != "cpu":
+            with contextlib.suppress(Exception):
+                import onnxruntime as ort  # type: ignore[import-not-found]
+
+                avail_eps = list(ort.get_available_providers())
+                has_cuda = "CUDAExecutionProvider" in avail_eps
+                has_coreml = "CoreMLExecutionProvider" in avail_eps and _is_coreml_enabled()
+
         if device == "cpu":
             attempts = [("cpu", base_tile, None)]
+        elif device == "coreml" or (device == "auto" and not has_cuda and has_coreml):
+            attempts = [
+                ("coreml", base_tile, None),
+                ("cpu", min(base_tile, 256), None),
+            ]
         else:
+            free_vram_mb = _detect_free_cuda_vram_mb() if device in ("auto", "cuda") else None
             start_tile = _adapt_tile_for_free_vram(base_tile, free_vram_mb)
             attempts = []
             if free_vram_mb is None or free_vram_mb >= 384:
@@ -1003,6 +1049,8 @@ def run_tiled_onnx_denoise(
             exec_lock = contextlib.nullcontext()
         elif attempt_device == "cpu":
             exec_lock = _CPU_DENOISE_SEMAPHORE
+        elif attempt_device == "coreml":
+            exec_lock = _COREML_INFERENCE_LOCK
         else:
             exec_lock = _CUDA_INFERENCE_LOCK
 
@@ -1025,16 +1073,17 @@ def run_tiled_onnx_denoise(
                         else model_spec.onnx_path
                     )
                     cache_key = f"{effective_onnx_path.resolve()}::{planned_provider}"
+                    is_gpu_provider = planned_provider in ("cuda", "coreml")
                     if (
-                        planned_provider == "cuda"
+                        is_gpu_provider
                         and _CUDA_SESSION_CACHE_ENABLED
                         and cache_key in _CUDA_SESSION_CACHE
                     ):
                         ort_session = _CUDA_SESSION_CACHE[cache_key]
                         session_is_cached = True
                     else:
-                        if planned_provider == "cuda" and _CUDA_SESSION_CACHE:
-                            # Keep at most 1 warm CUDA model resident to protect GPU VRAM budget
+                        if is_gpu_provider and _CUDA_SESSION_CACHE:
+                            # Keep at most 1 warm GPU model resident to protect VRAM/unified memory
                             _CUDA_SESSION_CACHE.clear()
                             gc.collect()
                         sess_opts = ort.SessionOptions()
@@ -1047,14 +1096,22 @@ def run_tiled_onnx_denoise(
                         )
                         active_providers = ort_session.get_providers()
                         if (
-                            "CUDAExecutionProvider" in active_providers
+                            (
+                                "CUDAExecutionProvider" in active_providers
+                                or "CoreMLExecutionProvider" in active_providers
+                            )
                             and _CUDA_SESSION_CACHE_ENABLED
                         ):
                             _CUDA_SESSION_CACHE[cache_key] = ort_session
                             session_is_cached = True
 
                     active_providers = ort_session.get_providers()
-                    provider_used = "cuda" if "CUDAExecutionProvider" in active_providers else "cpu"
+                    if "CUDAExecutionProvider" in active_providers:
+                        provider_used = "cuda"
+                    elif "CoreMLExecutionProvider" in active_providers:
+                        provider_used = "coreml"
+                    else:
+                        provider_used = "cpu"
                     ort_inputs = ort_session.get_inputs()
                     primary_in = ort_inputs[0]
                     if model_spec.input_name:
@@ -1176,6 +1233,18 @@ def run_tiled_onnx_denoise(
             break
         except Exception as exc:
             is_last = idx == len(attempts) - 1
+            if not is_last and att_dev == "coreml":
+                clear_onnx_session_cache()
+                next_dev, next_tile, _ = attempts[idx + 1]
+                logger.warning(
+                    "CoreML execution failed for %s (%s); automatically retrying on %s (tile=%d)",
+                    model_spec.model_id,
+                    exc,
+                    next_dev,
+                    next_tile,
+                )
+                gc.collect()
+                continue
             if not is_last and att_dev != "cpu" and _is_cuda_oom_error(exc):
                 clear_onnx_session_cache()
                 next_dev, next_tile, _ = attempts[idx + 1]

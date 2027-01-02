@@ -35,7 +35,7 @@ from mirrormere.db.queries import edits_cloud as edits_q
 from mirrormere.db.queries import map_ocr as map_ocr_q
 from mirrormere.db.queries import settings as settings_q
 from mirrormere.db.queries import visual_search as visual_q
-from mirrormere.secrets import GEMINI_API_KEY_NAME, OPENAI_COMPAT_API_KEY_NAME, get_secret
+from mirrormere.secrets import get_secret
 from mirrormere.worker.handlers.cloud_gemini import (
     build_cloud_transport,
     load_stripped_proxy_bytes,
@@ -2676,6 +2676,9 @@ def _resolve_cloud_geo_config(db: Database) -> tuple[str, str, str | None]:
                 or edits_q.DEFAULT_OPENAI_COMPAT_BASE_URL
             ).strip()
             return provider, model_id, base_url
+        if provider == "anthropic":
+            model_id = edits_q.resolve_anthropic_reasoning_model(conn)
+            return provider, model_id, None
         model_id = (
             settings_q.get_setting(conn, "gemini_reasoning_model", "")
             or settings_q.get_setting(conn, "gemini_tag_model", edits_q.DEFAULT_CLOUD_TAG_MODEL)
@@ -2696,13 +2699,18 @@ def estimate_cloud_geo_recommendation(
     num_images = max(1, len(unique_ids))
     est_input_tokens = 400 + num_images * 1200
     est_output_tokens = 300
-    if provider == "openai_compat":
-        est_cost = (est_input_tokens * 0.00000015) + (est_output_tokens * 0.00000060)
-    else:
-        est_cost = (est_input_tokens * 0.00000030) + (est_output_tokens * 0.00000250)
-
     with db.read_conn() as conn:
+        est_cost = edits_q.compute_cloud_text_cost_usd(
+            conn,
+            edits_q.normalize_cloud_provider(provider),
+            model_id,
+            est_input_tokens,
+            est_output_tokens,
+        )
         offline_mode = (settings_q.get_setting(conn, "offline_mode", "false") or "false").lower() == "true"
+        provider_label = edits_q.get_cloud_provider_label(
+            conn, edits_q.normalize_cloud_provider(provider)
+        )
 
     return {
         "provider": provider,
@@ -2715,7 +2723,7 @@ def estimate_cloud_geo_recommendation(
         "privacy_note": (
             f"Sends {num_images} resized preview {'image' if num_images == 1 else 'images'} "
             "(max 1024px, ALL EXIF/GPS metadata stripped) plus capture date and folder name to "
-            f"{'OpenAI-Compatible Cloud AI' if provider == 'openai_compat' else 'Google Gemini'}."
+            f"{provider_label}."
         ),
     }
 
@@ -2746,10 +2754,11 @@ def run_cloud_geo_recommendation(
     num_images = len(unique_ids)
     est_in_tokens = 400 + num_images * 1200
     est_out_tokens = 300
-    if provider == "openai_compat":
-        pre_est_cost = (est_in_tokens * 0.00000015) + (est_out_tokens * 0.00000060)
-    else:
-        pre_est_cost = (est_in_tokens * 0.00000030) + (est_out_tokens * 0.00000250)
+    norm_provider = edits_q.normalize_cloud_provider(provider)
+    with db.read_conn() as rconn:
+        pre_est_cost = edits_q.compute_cloud_text_cost_usd(
+            rconn, norm_provider, model_id, est_in_tokens, est_out_tokens
+        )
     pre_est_cost = round(max(0.0, pre_est_cost), 6)
 
     scope_type = "asset" if num_images == 1 else "batch"
@@ -2816,10 +2825,10 @@ def run_cloud_geo_recommendation(
 
     active_transport = transport
     if active_transport is None:
-        secret_name = OPENAI_COMPAT_API_KEY_NAME if provider == "openai_compat" else GEMINI_API_KEY_NAME
+        secret_name = edits_q.secret_name_for_provider(norm_provider)
         api_key = get_secret(secret_name, data_dir=config.data_dir, use_keyring=use_keyring)
         if not api_key:
-            label = "OpenAI-Compatible" if provider == "openai_compat" else "Gemini"
+            label = edits_q.provider_display_name(norm_provider)
             raise RuntimeError(f"{label} API key is not configured in Settings.")
         active_transport = build_cloud_transport(provider, api_key, base_url=base_url)
 

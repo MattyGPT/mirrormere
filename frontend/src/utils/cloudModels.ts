@@ -140,6 +140,8 @@ export function resolveProviderTierPresets(params: {
   defaultReasoningModel: string;
   openAiCompatModel: string;
   openAiCompatReasoningModel: string;
+  anthropicModel?: string;
+  anthropicReasoningModel?: string;
   visionModels: CloudModelOption[];
 }): ProviderTierPresets {
   const {
@@ -148,6 +150,8 @@ export function resolveProviderTierPresets(params: {
     defaultReasoningModel,
     openAiCompatModel,
     openAiCompatReasoningModel,
+    anthropicModel = '',
+    anthropicReasoningModel = '',
     visionModels,
   } = params;
 
@@ -156,6 +160,16 @@ export function resolveProviderTierPresets(params: {
       fastModel: defaultTagModel.trim() || 'gemini-3.8-flash',
       strongModel: defaultReasoningModel.trim() || 'gemini-4-neon',
     };
+  }
+
+  if (provider === 'anthropic') {
+    const fastModel =
+      anthropicModel.trim() || detectFastestVisionModel(visionModels) || 'claude-haiku-4-5';
+    const strongModel =
+      anthropicReasoningModel.trim() ||
+      detectStrongestVisionModel(visionModels, fastModel) ||
+      'claude-sonnet-4-6';
+    return { fastModel, strongModel };
   }
 
   const configuredFast = openAiCompatModel.trim();

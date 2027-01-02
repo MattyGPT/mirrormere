@@ -230,19 +230,26 @@ export const SettingsView = memo(function SettingsView({
   // Tab 3: Write-only Cloud API key inputs (never pre-populated from API!) + Cloud Ledger + Refreshed Models
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [openaiApiKeyDraft, setOpenaiApiKeyDraft] = useState('');
+  const [anthropicApiKeyDraft, setAnthropicApiKeyDraft] = useState('');
   const [openaiBaseUrlDraft, setOpenaiBaseUrlDraft] = useState('https://api.openai.com/v1');
   const [openaiModelDraft, setOpenaiModelDraft] = useState('gpt-4.1-mini');
   const [openaiReasoningModelDraft, setOpenaiReasoningModelDraft] = useState('');
+  const [anthropicModelDraft, setAnthropicModelDraft] = useState('claude-haiku-4-5');
+  const [anthropicReasoningModelDraft, setAnthropicReasoningModelDraft] =
+    useState('claude-sonnet-4-6');
   const [openaiInputPriceDraft, setOpenaiInputPriceDraft] = useState('');
   const [openaiOutputPriceDraft, setOpenaiOutputPriceDraft] = useState('');
   const [budgetDraft, setBudgetDraft] = useState('10.0');
   const [cloudLedger, setCloudLedger] = useState<CloudSpendSummaryResponse | null>(null);
   const [cloudModels, setCloudModels] = useState<CloudModelOption[]>([]);
   const [openaiModels, setOpenaiModels] = useState<CloudModelOption[]>([]);
+  const [anthropicModels, setAnthropicModels] = useState<CloudModelOption[]>([]);
   const [testingKey, setTestingKey] = useState(false);
   const [testingOpenAiKey, setTestingOpenAiKey] = useState(false);
+  const [testingAnthropicKey, setTestingAnthropicKey] = useState(false);
   const [refreshingCloudModels, setRefreshingCloudModels] = useState(false);
   const [refreshingOpenAiModels, setRefreshingOpenAiModels] = useState(false);
+  const [refreshingAnthropicModels, setRefreshingAnthropicModels] = useState(false);
 
   // Tab 6: Ops Backup, Health & Non-Secret Settings Transfer
   const [backupResult, setBackupResult] = useState<BackupResultOut | null>(null);
@@ -311,6 +318,12 @@ export const SettingsView = memo(function SettingsView({
         );
         setOpenaiReasoningModelDraft(
           (settingsRes.settings.openai_compat_reasoning_model ?? '').trim(),
+        );
+        setAnthropicModelDraft(
+          strSetting(settingsRes.settings, 'anthropic_model', 'claude-haiku-4-5'),
+        );
+        setAnthropicReasoningModelDraft(
+          strSetting(settingsRes.settings, 'anthropic_reasoning_model', 'claude-sonnet-4-6'),
         );
         setOpenaiInputPriceDraft(settingsRes.settings.openai_compat_input_price_per_m ?? '');
         setOpenaiOutputPriceDraft(settingsRes.settings.openai_compat_output_price_per_m ?? '');
@@ -702,6 +715,53 @@ export const SettingsView = memo(function SettingsView({
     }
   };
 
+  const handleSaveAnthropicKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const key = anthropicApiKeyDraft.trim();
+    if (!key) return;
+    setSavingKey('anthropic-key');
+    try {
+      const status = await apiClient.setAnthropicApiKey(key);
+      setAnthropicApiKeyDraft('');
+      setData((prev) => {
+        if (!prev) return prev;
+        const nextSecrets = { ...prev.secrets, anthropic_api_key: status };
+        onSecretsChanged?.(nextSecrets);
+        return {
+          ...prev,
+          secrets: nextSecrets,
+        };
+      });
+      showNotice('ok', 'Anthropic Claude API key saved securely on this computer');
+    } catch (err) {
+      showNotice('err', `Failed to save API key: ${String(err)}`);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleClearAnthropicKey = async () => {
+    setSavingKey('anthropic-key-del');
+    try {
+      const status = await apiClient.deleteAnthropicApiKey();
+      setAnthropicApiKeyDraft('');
+      setData((prev) => {
+        if (!prev) return prev;
+        const nextSecrets = { ...prev.secrets, anthropic_api_key: status };
+        onSecretsChanged?.(nextSecrets);
+        return {
+          ...prev,
+          secrets: nextSecrets,
+        };
+      });
+      showNotice('ok', 'Anthropic Claude API key cleared');
+    } catch (err) {
+      showNotice('err', `Failed to clear API key: ${String(err)}`);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
   const offlineMode = boolSetting(settings, 'offline_mode', false);
   const proxyCapGib = Number(strSetting(settings, 'proxy_cache_max_gib', '30')) || 30;
   const xmpPolicy = strSetting(settings, 'xmp_export_default_mode', 'export_bundle');
@@ -716,18 +776,23 @@ export const SettingsView = memo(function SettingsView({
     vlmPolicy === 'fast_overnight' &&
     pinnedVlmModel === 'qwen/qwen3.5-4b' &&
     allowModelSwap;
+  const rawDefaultProvider = strSetting(settings, 'cloud_provider', 'gemini').trim();
   const cloudProvider: CloudProvider =
-    strSetting(settings, 'cloud_provider', 'gemini') === 'openai_compat'
-      ? 'openai_compat'
+    rawDefaultProvider === 'openai_compat' || rawDefaultProvider === 'anthropic'
+      ? rawDefaultProvider
       : 'gemini';
   const rawTaggingProvider = strSetting(settings, 'cloud_provider_tagging', '').trim();
   const cloudProviderTagging: CloudProvider =
-    rawTaggingProvider === 'openai_compat' || rawTaggingProvider === 'gemini'
+    rawTaggingProvider === 'openai_compat' ||
+    rawTaggingProvider === 'anthropic' ||
+    rawTaggingProvider === 'gemini'
       ? rawTaggingProvider
       : cloudProvider;
   const rawReasoningProvider = strSetting(settings, 'cloud_provider_reasoning', '').trim();
   const cloudProviderReasoning: CloudProvider =
-    rawReasoningProvider === 'openai_compat' || rawReasoningProvider === 'gemini'
+    rawReasoningProvider === 'openai_compat' ||
+    rawReasoningProvider === 'anthropic' ||
+    rawReasoningProvider === 'gemini'
       ? rawReasoningProvider
       : cloudProvider;
   const reasoningModel = strSetting(settings, 'cloud_model_reasoning', 'gemini-4-neon');
@@ -739,15 +804,28 @@ export const SettingsView = memo(function SettingsView({
     (data
       ? openaiReasoningModelDraft.trim()
       : (settings.openai_compat_reasoning_model ?? '').trim()) || effectiveOpenAiModel;
+  const effectiveAnthropicModel =
+    anthropicModelDraft.trim() || strSetting(settings, 'anthropic_model', 'claude-haiku-4-5');
+  const effectiveAnthropicReasoningModel =
+    (data
+      ? anthropicReasoningModelDraft.trim()
+      : (settings.anthropic_reasoning_model ?? '').trim()) ||
+    effectiveAnthropicModel ||
+    'claude-sonnet-4-6';
   const effectiveTaggingModelLabel =
     cloudProviderTagging === 'openai_compat'
       ? effectiveOpenAiModel
-      : formatCloudModelName(cloudTagModel);
+      : cloudProviderTagging === 'anthropic'
+        ? formatCloudModelName(effectiveAnthropicModel)
+        : formatCloudModelName(cloudTagModel);
   const effectiveReasoningModelLabel =
     cloudProviderReasoning === 'openai_compat'
       ? effectiveOpenAiReasoningModel
-      : formatCloudModelName(reasoningModel);
+      : cloudProviderReasoning === 'anthropic'
+        ? formatCloudModelName(effectiveAnthropicReasoningModel)
+        : formatCloudModelName(reasoningModel);
   const openaiVisionModels = filterVisionModels('openai_compat', openaiModels);
+  const anthropicVisionModels = filterVisionModels('anthropic', anthropicModels);
   const cloudConcurrency = Math.min(
     16,
     Math.max(1, Number(strSetting(settings, 'cloud_concurrency', '4')) || 4),
@@ -784,6 +862,7 @@ export const SettingsView = memo(function SettingsView({
   const omarchySync = boolSetting(settings, 'omarchy_theme_sync', true);
   const secretState = data?.secrets.gemini_api_key ?? { configured: false, hint: null };
   const openaiSecretState = data?.secrets.openai_compat_api_key ?? { configured: false, hint: null };
+  const anthropicSecretState = data?.secrets.anthropic_api_key ?? { configured: false, hint: null };
   const hw = data?.hardware_profile;
 
   const settingsPanelShell = (
@@ -1566,6 +1645,25 @@ export const SettingsView = memo(function SettingsView({
                             </button>
                             <button
                               type="button"
+                              aria-pressed={cloudProviderTagging === 'anthropic'}
+                              data-testid="cloud-provider-tagging-anthropic"
+                              disabled={savingKey !== null}
+                              onClick={() =>
+                                void patchSettings(
+                                  { cloud_provider_tagging: 'anthropic' },
+                                  'Bulk Photo Tagging routed to Anthropic Claude',
+                                )
+                              }
+                              className={`px-2.5 py-1 text-[11px] font-medium mm-radius transition-colors ${
+                                cloudProviderTagging === 'anthropic'
+                                  ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                                  : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                              }`}
+                            >
+                              Claude
+                            </button>
+                            <button
+                              type="button"
                               aria-pressed={cloudProviderTagging === 'openai_compat'}
                               data-testid="cloud-provider-tagging-openai_compat"
                               disabled={savingKey !== null}
@@ -1627,6 +1725,25 @@ export const SettingsView = memo(function SettingsView({
                               }`}
                             >
                               Google Gemini
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={cloudProviderReasoning === 'anthropic'}
+                              data-testid="cloud-provider-reasoning-anthropic"
+                              disabled={savingKey !== null}
+                              onClick={() =>
+                                void patchSettings(
+                                  { cloud_provider_reasoning: 'anthropic' },
+                                  'Critique, Photo Books & Ask Mirrormere routed to Anthropic Claude',
+                                )
+                              }
+                              className={`px-2.5 py-1 text-[11px] font-medium mm-radius transition-colors ${
+                                cloudProviderReasoning === 'anthropic'
+                                  ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                                  : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                              }`}
+                            >
+                              Claude
                             </button>
                             <button
                               type="button"
@@ -2386,6 +2503,211 @@ export const SettingsView = memo(function SettingsView({
                           </button>
                         </div>
                       </div>
+                    </div>
+
+                    {/* Anthropic Claude Card */}
+                    <div
+                      data-testid="cloud-anthropic-card"
+                      className={`p-3 border bg-[var(--mm-bg)]/60 mm-radius space-y-3 ${
+                        cloudProvider === 'anthropic'
+                          ? 'border-[var(--mm-accent)]/55'
+                          : 'border-[var(--mm-border)]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--mm-border)]/60">
+                        <div className="flex items-center gap-2">
+                          <Sparkles className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                          <span className="font-semibold">Anthropic Claude</span>
+                          {cloudProvider === 'anthropic' && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]">
+                              Active
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={refreshingAnthropicModels || !anthropicSecretState.configured}
+                          onClick={async () => {
+                            setRefreshingAnthropicModels(true);
+                            try {
+                              const res = await apiClient.refreshCloudModels({
+                                provider: 'anthropic',
+                              });
+                              const fetched = res.models ?? [];
+                              setAnthropicModels(fetched);
+                              setCachedCloudModels('anthropic', fetched);
+                              showNotice(
+                                'ok',
+                                `Loaded ${fetched.length} available Anthropic Claude models`,
+                              );
+                            } catch (err) {
+                              showNotice('err', `Refresh Claude models failed: ${String(err)}`);
+                            } finally {
+                              setRefreshingAnthropicModels(false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${refreshingAnthropicModels ? 'animate-spin' : ''}`}
+                          />
+                          Refresh Models
+                        </button>
+                      </div>
+
+                      {/* Anthropic API Key */}
+                      <form onSubmit={handleSaveAnthropicKey} className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <KeyRound className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                            <span className="font-medium">Anthropic API Key</span>
+                          </div>
+                          <span
+                            data-testid="anthropic-key-status"
+                            className={`text-[11px] ${
+                              anthropicSecretState.configured
+                                ? 'text-[var(--mm-success)]'
+                                : 'text-[var(--mm-fg-muted)]'
+                            }`}
+                          >
+                            {anthropicSecretState.configured
+                              ? `Saved (${anthropicSecretState.hint ?? 'hidden'})`
+                              : 'Not saved'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            value={anthropicApiKeyDraft}
+                            onChange={(e) => setAnthropicApiKeyDraft(e.target.value)}
+                            placeholder="Paste sk-ant-... API key"
+                            aria-label="Anthropic API Key"
+                            className="flex-1 min-w-[200px] px-2.5 py-1.5 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius focus:outline-none focus:border-[var(--mm-accent)]"
+                          />
+                          <button
+                            type="submit"
+                            disabled={!anthropicApiKeyDraft.trim() || savingKey !== null}
+                            className="px-3 py-1.5 bg-[var(--mm-accent)] text-[#11121a] font-medium mm-radius disabled:opacity-50"
+                          >
+                            Save Key
+                          </button>
+                          {anthropicSecretState.configured && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={testingAnthropicKey}
+                                onClick={async () => {
+                                  setTestingAnthropicKey(true);
+                                  try {
+                                    const res = await apiClient.testAnthropicApiKey();
+                                    showNotice(res.valid ? 'ok' : 'err', res.message);
+                                  } catch (err) {
+                                    showNotice('err', `Key test failed: ${String(err)}`);
+                                  } finally {
+                                    setTestingAnthropicKey(false);
+                                  }
+                                }}
+                                className="px-2.5 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius disabled:opacity-50"
+                              >
+                                {testingAnthropicKey ? 'Testing...' : 'Test Key'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingKey !== null}
+                                onClick={handleClearAnthropicKey}
+                                className="px-2.5 py-1.5 border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] bg-[var(--mm-danger)]/10 mm-radius disabled:opacity-50"
+                              >
+                                Clear
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </form>
+
+                      {/* Claude Tagging & Reasoning Models */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-[var(--mm-border)]/60">
+                        <label className="space-y-1">
+                          <span className="text-[11px] font-medium text-[var(--mm-fg-muted)] block">
+                            Fast Tagging Model
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={anthropicModelDraft}
+                              onChange={(e) => setAnthropicModelDraft(e.target.value)}
+                              placeholder="claude-haiku-4-5"
+                              aria-label="Anthropic fast tagging model"
+                              className="flex-1 min-w-0 px-2 py-1 font-mono-tabular text-[11px] bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                            />
+                            <button
+                              type="button"
+                              disabled={!anthropicModelDraft.trim() || savingKey !== null}
+                              onClick={() =>
+                                void patchSettings(
+                                  { anthropic_model: anthropicModelDraft.trim() },
+                                  'Saved Anthropic tagging model',
+                                )
+                              }
+                              className="px-2 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                            >
+                              Save
+                            </button>
+                          </div>
+                        </label>
+                        <label className="space-y-1">
+                          <span className="text-[11px] font-medium text-[var(--mm-fg-muted)] block">
+                            Reasoning &amp; Critique Model
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={anthropicReasoningModelDraft}
+                              onChange={(e) => setAnthropicReasoningModelDraft(e.target.value)}
+                              placeholder="claude-sonnet-4-6"
+                              aria-label="Anthropic reasoning model"
+                              className="flex-1 min-w-0 px-2 py-1 font-mono-tabular text-[11px] bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
+                            />
+                            <button
+                              type="button"
+                              disabled={!anthropicReasoningModelDraft.trim() || savingKey !== null}
+                              onClick={() =>
+                                void patchSettings(
+                                  {
+                                    anthropic_reasoning_model:
+                                      anthropicReasoningModelDraft.trim(),
+                                  },
+                                  'Saved Anthropic reasoning model',
+                                )
+                              }
+                              className="px-2 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                            >
+                              Save
+                            </button>
+                          </div>
+                        </label>
+                      </div>
+
+                      {anthropicVisionModels.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {anthropicVisionModels.slice(0, 8).map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => {
+                                setAnthropicReasoningModelDraft(m.id);
+                                void patchSettings(
+                                  { anthropic_reasoning_model: m.id },
+                                  `Selected ${m.id} for Claude reasoning`,
+                                );
+                              }}
+                              className="px-2 py-1 text-[10px] font-mono-tabular border border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                            >
+                              {formatCloudModelOptionLabel('anthropic', m)}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
 
                     {/* Cloud Parallel Speed & Monthly Spend Cap */}

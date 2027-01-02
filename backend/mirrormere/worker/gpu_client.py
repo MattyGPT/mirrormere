@@ -10,10 +10,12 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import platform
 import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -41,29 +43,33 @@ def _detect_host_ram_gib() -> float:
     return 8.0
 
 
-def default_gpu_worker_concurrency(*, cuda_available: bool) -> int:
+def default_gpu_worker_concurrency(*, cuda_available: bool, coreml_available: bool = False) -> int:
     """Pick optimal pipelined concurrency for remote GPU worker.
 
-    With 4 pipelined threads, Tailscale download + LibRaw decode + CPU post-processing/encoding/upload
-    overlap cleanly around 1 dedicated warm CUDA session (preventing GPU idle gaps and VRAM doubling).
+    With pipelined threads, Tailscale download + LibRaw decode + CPU post-processing/encoding/upload
+    overlap cleanly around 1 dedicated warm CUDA/CoreML session (preventing GPU idle gaps and memory spikes).
     """
     raw = os.environ.get("MIRRORMERE_GPU_CONCURRENCY", "").strip()
     if raw:
         with contextlib.suppress(ValueError):
             return max(1, min(8, int(raw)))
-    if not cuda_available:
-        return 1
     cpus = os.cpu_count() or 4
     ram_gib = _detect_host_ram_gib()
-    if cpus >= 8 and ram_gib >= 24.0:
-        return 4
-    if cpus >= 4 and ram_gib >= 12.0:
-        return 2
+    if cuda_available:
+        if cpus >= 8 and ram_gib >= 24.0:
+            return 4
+        if cpus >= 4 and ram_gib >= 12.0:
+            return 2
+        return 1
+    if coreml_available:
+        if cpus >= 8 and ram_gib >= 16.0:
+            return 2
+        return 1
     return 1
 
 
 def detect_local_gpu_capabilities(data_dir: Path | None = None) -> dict[str, Any]:
-    """Probe local NVIDIA GPU, ONNX Runtime execution providers, and installed denoise models."""
+    """Probe local NVIDIA/Apple Silicon GPU, ONNX Runtime execution providers, and installed denoise models."""
     gpu_name: str | None = None
     vram_mb: int | None = None
     free_vram_mb: int | None = None
@@ -96,6 +102,7 @@ def detect_local_gpu_capabilities(data_dir: Path | None = None) -> dict[str, Any
 
     providers: list[str] = []
     cuda_available = False
+    coreml_available = False
     with contextlib.suppress(Exception):
         import onnxruntime as ort
 
@@ -104,6 +111,24 @@ def detect_local_gpu_capabilities(data_dir: Path | None = None) -> dict[str, Any
                 ort.preload_dlls()
         providers = list(ort.get_available_providers())
         cuda_available = "CUDAExecutionProvider" in providers
+        coreml_available = "CoreMLExecutionProvider" in providers
+
+    if gpu_name is None and sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+        chip = "Apple Silicon"
+        sysctl = shutil.which("sysctl")
+        if sysctl:
+            with contextlib.suppress(Exception):
+                proc = subprocess.run(
+                    [sysctl, "-n", "machdep.cpu.brand_string"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    chip = proc.stdout.strip()
+        gpu_name = f"{chip} ({'CoreML' if coreml_available else 'Unified'})"
+        vram_mb = max(2048, int(round(_detect_host_ram_gib() * 1024 * 0.75)))
 
     models: list[str] = ["builtin_bm3d"]
     if data_dir is not None:
@@ -120,6 +145,7 @@ def detect_local_gpu_capabilities(data_dir: Path | None = None) -> dict[str, Any
         "vram_mb": vram_mb,
         "free_vram_mb": free_vram_mb,
         "cuda_available": cuda_available,
+        "coreml_available": coreml_available,
         "providers": providers,
         "models": models,
     }
@@ -234,7 +260,10 @@ class RemoteGpuWorker:
                 8,
                 int(concurrency)
                 if concurrency is not None
-                else default_gpu_worker_concurrency(cuda_available=bool(self.caps["cuda_available"])),
+                else default_gpu_worker_concurrency(
+                    cuda_available=bool(self.caps["cuda_available"]),
+                    coreml_available=bool(self.caps.get("coreml_available")),
+                ),
             ),
         )
         self.idle_vram_release_s = max(1.0, float(idle_vram_release_s))
@@ -478,7 +507,11 @@ class RemoteGpuWorker:
             denoise_model_id=denoise_model,
             iso=iso,
             lens_metadata=lens_meta,
-            device="cuda" if self.caps["cuda_available"] else "auto",
+            device=(
+                "cuda"
+                if self.caps["cuda_available"]
+                else ("coreml" if self.caps.get("coreml_available") else "auto")
+            ),
             data_dir=self.config.data_dir,
             append_mirrormere_exif=True,
         )
@@ -536,7 +569,11 @@ class RemoteGpuWorker:
             with contextlib.suppress(Exception):
                 packed = _extract_raw_bayer_readonly(src_path)
 
-        device = "cuda" if self.caps["cuda_available"] else "auto"
+        device = (
+            "cuda"
+            if self.caps["cuda_available"]
+            else ("coreml" if self.caps.get("coreml_available") else "auto")
+        )
         if device == "cuda":
             release_local_llama_vram()
         provider_used = "cpu"
@@ -701,7 +738,7 @@ class RemoteGpuWorker:
             self.concurrency,
             ",".join(self.caps["models"]),
         )
-        if self.caps["cuda_available"]:
+        if self.caps["cuda_available"] or self.caps.get("coreml_available"):
             set_cuda_session_caching(True)
 
         with contextlib.suppress(Exception):

@@ -381,6 +381,7 @@ export interface SettingsResponse {
   secrets: {
     gemini_api_key: SecretStatus;
     openai_compat_api_key?: SecretStatus;
+    anthropic_api_key?: SecretStatus;
   };
   hardware_profile: HardwareProfile;
 }
@@ -1201,7 +1202,7 @@ export interface XmpExportResult {
   skipped_foreign: string[];
 }
 
-export type CloudProvider = 'gemini' | 'openai_compat';
+export type CloudProvider = 'gemini' | 'openai_compat' | 'anthropic';
 
 export type CloudOperationType =
   | 'cloud_burst_score'

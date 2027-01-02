@@ -80,23 +80,32 @@ def _is_model_loaded(entry: dict[str, Any]) -> bool:
 
 
 def _is_model_vision(entry: dict[str, Any], model_id: str) -> bool:
+    status = entry.get("status")
+    has_mmproj = False
+    if isinstance(status, dict):
+        args = status.get("args")
+        preset = status.get("preset")
+        if isinstance(args, list) and any(str(a) == "--mmproj" for a in args):
+            has_mmproj = True
+        if isinstance(preset, str) and "mmproj" in preset.lower():
+            has_mmproj = True
+
+    meta = entry.get("meta")
+    if isinstance(meta, dict) and (meta.get("has_vision") or meta.get("multimodal") or "mmproj" in meta):
+        has_mmproj = True
+
+    # Support both top-level `input_modalities` (e.g. mlx-serve) and `architecture.input_modalities` (llama-server)
     arch = entry.get("architecture")
+    modality_sources: list[Any] = [entry.get("input_modalities")]
     if isinstance(arch, dict):
-        modalities = arch.get("input_modalities")
-        if isinstance(modalities, list):
+        modality_sources.append(arch.get("input_modalities"))
+        modality_sources.append(arch.get("modalities"))
+
+    for modalities in modality_sources:
+        if isinstance(modalities, list) and modalities:
             lowered_mods = {str(m).strip().lower() for m in modalities}
-            if "image" in lowered_mods or "vision" in lowered_mods:
+            if lowered_mods & {"image", "vision", "multimodal"}:
                 return True
-            # Explicit text-only architecture without mmproj overrides name heuristic
-            status = entry.get("status")
-            has_mmproj = False
-            if isinstance(status, dict):
-                args = status.get("args")
-                preset = status.get("preset")
-                if isinstance(args, list) and any(str(a) == "--mmproj" for a in args):
-                    has_mmproj = True
-                if isinstance(preset, str) and "mmproj" in preset.lower():
-                    has_mmproj = True
             if has_mmproj:
                 return True
             if lowered_mods == {"text"}:
@@ -112,17 +121,7 @@ def _is_model_vision(entry: dict[str, Any], model_id: str) -> bool:
     ):
         return True
 
-    status = entry.get("status")
-    if isinstance(status, dict):
-        args = status.get("args")
-        if isinstance(args, list) and any(str(a) == "--mmproj" for a in args):
-            return True
-        preset = status.get("preset")
-        if isinstance(preset, str) and "mmproj" in preset.lower():
-            return True
-
-    meta = entry.get("meta")
-    if isinstance(meta, dict) and (meta.get("has_vision") or meta.get("multimodal")):
+    if has_mmproj:
         return True
 
     lowered_id = model_id.lower()
@@ -548,32 +547,80 @@ def process_vlm_tag(
             f"captured_month={captured_month}, camera={camera_str}."
         )
 
-        body = {
-            "model": selected_model,
-            "temperature": 0.1,
-            "max_tokens": 1536,
-            # Disable chain-of-thought thinking tokens on reasoning VLMs (e.g. Qwen3.5/Qwen4)
-            # so strict JSON output lands directly in message.content without exhausting max_tokens.
-            "chat_template_kwargs": {"enable_thinking": False},
-            "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": user_text},
-                        {"type": "image_url", "image_url": {"url": data_uri}},
-                    ],
-                },
-            ],
-            "response_format": VlmPhotoAnalysis.response_format_for_llama(),
-        }
+        strict_rf = VlmPhotoAnalysis.response_format_for_llama()
+        base_messages = [
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_text},
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                ],
+            },
+        ]
+        schema_json_hint = json.dumps(
+            strict_rf["json_schema"]["schema"], separators=(",", ":")
+        )
+        fallback_messages = [
+            {
+                "role": "system",
+                "content": (
+                    f"{_SYSTEM_PROMPT} Respond with a single JSON object matching this schema: "
+                    f"{schema_json_hint}"
+                ),
+            },
+            base_messages[1],
+        ]
+
+        # Graceful fallback ladder for local OpenAI-compatible servers (llama-server, mlx-serve,
+        # LM Studio, mlx_vlm) that may reject `chat_template_kwargs` or `json_schema` with HTTP 400/422.
+        request_attempts: list[dict[str, Any]] = [
+            {
+                "model": selected_model,
+                "temperature": 0.1,
+                "max_tokens": 1536,
+                "chat_template_kwargs": {"enable_thinking": False},
+                "messages": base_messages,
+                "response_format": strict_rf,
+            },
+            {
+                "model": selected_model,
+                "temperature": 0.1,
+                "max_tokens": 1536,
+                "messages": base_messages,
+                "response_format": strict_rf,
+            },
+            {
+                "model": selected_model,
+                "temperature": 0.1,
+                "max_tokens": 1536,
+                "messages": fallback_messages,
+                "response_format": {"type": "json_object"},
+            },
+            {
+                "model": selected_model,
+                "temperature": 0.1,
+                "max_tokens": 1536,
+                "messages": fallback_messages,
+            },
+        ]
 
         t0 = time.monotonic()
         chat_url = f"{base_url.rstrip('/')}/v1/chat/completions"
-        try:
-            resp = client.post(chat_url, json=body, timeout=cold_wake_timeout_s)
-        except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
-            raise VlmTransientError("LLAMA_OFFLINE", f"llama-server request failed: {exc}") from exc
+        resp: httpx.Response | None = None
+        for idx, attempt_body in enumerate(request_attempts):
+            try:
+                resp = client.post(chat_url, json=attempt_body, timeout=cold_wake_timeout_s)
+            except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
+                raise VlmTransientError("LLAMA_OFFLINE", f"llama-server request failed: {exc}") from exc
+            if resp.status_code not in (400, 422) or idx == len(request_attempts) - 1:
+                break
+            logger.info(
+                "Local VLM endpoint returned HTTP %d on attempt %d; retrying with relaxed payload",
+                resp.status_code,
+                idx + 1,
+            )
+        assert resp is not None
 
         inference_ms = int((time.monotonic() - t0) * 1000)
 

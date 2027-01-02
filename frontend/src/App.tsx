@@ -333,10 +333,13 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
   const [cloudProviderReasoning, setCloudProviderReasoning] = useState<CloudProvider | ''>('');
   const [geminiConfigured, setGeminiConfigured] = useState(false);
   const [openAiCompatConfigured, setOpenAiCompatConfigured] = useState(false);
+  const [anthropicConfigured, setAnthropicConfigured] = useState(false);
   const [cloudReasoningModel, setCloudReasoningModel] = useState('gemini-4-neon');
   const [cloudTagModel, setCloudTagModel] = useState('gemini-3.8-flash');
   const [openAiCompatModel, setOpenAiCompatModel] = useState('');
   const [openAiCompatReasoningModel, setOpenAiCompatReasoningModel] = useState('');
+  const [anthropicModel, setAnthropicModel] = useState('claude-haiku-4-5');
+  const [anthropicReasoningModel, setAnthropicReasoningModel] = useState('claude-sonnet-4-6');
   const [assets, setAssets] = useState<AssetSummary[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [timelineRejectedCount, setTimelineRejectedCount] = useState(0);
@@ -748,14 +751,24 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
                   setLikenessRefsDefault(rawLikeness === 'true' || rawLikeness === '1');
                 }
                 const rawProvider = s.settings?.cloud_provider;
-                setCloudProvider(rawProvider === 'openai_compat' ? 'openai_compat' : 'gemini');
+                setCloudProvider(
+                  rawProvider === 'openai_compat' || rawProvider === 'anthropic'
+                    ? rawProvider
+                    : 'gemini',
+                );
                 const rawTagProv = (s.settings?.cloud_provider_tagging ?? '').trim();
                 setCloudProviderTagging(
-                  rawTagProv === 'openai_compat' || rawTagProv === 'gemini' ? rawTagProv : '',
+                  rawTagProv === 'openai_compat' ||
+                    rawTagProv === 'anthropic' ||
+                    rawTagProv === 'gemini'
+                    ? rawTagProv
+                    : '',
                 );
                 const rawReasonProv = (s.settings?.cloud_provider_reasoning ?? '').trim();
                 setCloudProviderReasoning(
-                  rawReasonProv === 'openai_compat' || rawReasonProv === 'gemini'
+                  rawReasonProv === 'openai_compat' ||
+                    rawReasonProv === 'anthropic' ||
+                    rawReasonProv === 'gemini'
                     ? rawReasonProv
                     : '',
                 );
@@ -771,8 +784,17 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
                 if (s.settings?.openai_compat_reasoning_model !== undefined) {
                   setOpenAiCompatReasoningModel(s.settings.openai_compat_reasoning_model);
                 }
+                if (s.settings?.anthropic_model !== undefined) {
+                  setAnthropicModel(s.settings.anthropic_model || 'claude-haiku-4-5');
+                }
+                if (s.settings?.anthropic_reasoning_model !== undefined) {
+                  setAnthropicReasoningModel(
+                    s.settings.anthropic_reasoning_model || 'claude-sonnet-4-6',
+                  );
+                }
                 setGeminiConfigured(Boolean(s.secrets?.gemini_api_key?.configured));
                 setOpenAiCompatConfigured(Boolean(s.secrets?.openai_compat_api_key?.configured));
+                setAnthropicConfigured(Boolean(s.secrets?.anthropic_api_key?.configured));
               }
             })
             .catch(() => {});
@@ -2010,16 +2032,22 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
       }
       if (updated.cloud_provider !== undefined) {
         setCloudProvider(
-          updated.cloud_provider === 'openai_compat' ? 'openai_compat' : 'gemini',
+          updated.cloud_provider === 'openai_compat' || updated.cloud_provider === 'anthropic'
+            ? updated.cloud_provider
+            : 'gemini',
         );
       }
       if (updated.cloud_provider_tagging !== undefined) {
         const v = updated.cloud_provider_tagging.trim();
-        setCloudProviderTagging(v === 'openai_compat' || v === 'gemini' ? v : '');
+        setCloudProviderTagging(
+          v === 'openai_compat' || v === 'anthropic' || v === 'gemini' ? v : '',
+        );
       }
       if (updated.cloud_provider_reasoning !== undefined) {
         const v = updated.cloud_provider_reasoning.trim();
-        setCloudProviderReasoning(v === 'openai_compat' || v === 'gemini' ? v : '');
+        setCloudProviderReasoning(
+          v === 'openai_compat' || v === 'anthropic' || v === 'gemini' ? v : '',
+        );
       }
       if (updated.cloud_model_reasoning !== undefined) {
         setCloudReasoningModel(updated.cloud_model_reasoning || 'gemini-4-neon');
@@ -2033,6 +2061,12 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
       if (updated.openai_compat_reasoning_model !== undefined) {
         setOpenAiCompatReasoningModel(updated.openai_compat_reasoning_model);
       }
+      if (updated.anthropic_model !== undefined) {
+        setAnthropicModel(updated.anthropic_model || 'claude-haiku-4-5');
+      }
+      if (updated.anthropic_reasoning_model !== undefined) {
+        setAnthropicReasoningModel(updated.anthropic_reasoning_model || 'claude-sonnet-4-6');
+      }
       void refreshPipeline();
     },
     [refreshPipeline],
@@ -2042,9 +2076,11 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
     (secrets: {
       gemini_api_key?: { configured?: boolean };
       openai_compat_api_key?: { configured?: boolean };
+      anthropic_api_key?: { configured?: boolean };
     }) => {
       setGeminiConfigured(Boolean(secrets.gemini_api_key?.configured));
       setOpenAiCompatConfigured(Boolean(secrets.openai_compat_api_key?.configured));
+      setAnthropicConfigured(Boolean(secrets.anthropic_api_key?.configured));
     },
     [],
   );
@@ -2731,10 +2767,13 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
         defaultReasoningProvider={cloudProviderReasoning || cloudProvider}
         geminiConfigured={geminiConfigured}
         openAiCompatConfigured={openAiCompatConfigured}
+        anthropicConfigured={anthropicConfigured}
         defaultReasoningModel={cloudReasoningModel}
         defaultTagModel={cloudTagModel}
         openAiCompatModel={openAiCompatModel}
         openAiCompatReasoningModel={openAiCompatReasoningModel}
+        anthropicModel={anthropicModel}
+        anthropicReasoningModel={anthropicReasoningModel}
         availableYears={availableYears}
         onClose={() => setCloudApprovalLaunch(null)}
         onApproved={(approved) => {

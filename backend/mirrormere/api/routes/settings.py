@@ -19,6 +19,7 @@ from mirrormere.db.connection import Database
 from mirrormere.db.geonames import get_geonames_status
 from mirrormere.db.queries import settings as settings_q
 from mirrormere.models import (
+    AnthropicKeyRequest,
     GeoNamesStatusResponse,
     HardwareProfileOut,
     LlamaModelInfo,
@@ -32,6 +33,7 @@ from mirrormere.models import (
     SettingsResponse,
 )
 from mirrormere.secrets import (
+    ANTHROPIC_API_KEY_NAME,
     GEMINI_API_KEY_NAME,
     OPENAI_COMPAT_API_KEY_NAME,
     delete_secret,
@@ -141,6 +143,8 @@ ALLOWED_MUTABLE_SETTINGS_KEYS: frozenset[str] = frozenset(
         "openai_compat_reasoning_model",
         "openai_compat_input_price_per_m",
         "openai_compat_output_price_per_m",
+        "anthropic_model",
+        "anthropic_reasoning_model",
     }
 )
 
@@ -371,26 +375,27 @@ def expand_setting_aliases(
     # Normalize cloud provider & per-task routing + concurrency cleanly
     if "cloud_provider" in expanded:
         norm_provider = expanded["cloud_provider"].strip().lower()
-        if norm_provider not in ("gemini", "openai_compat"):
-            raise ValueError("cloud_provider must be 'gemini' or 'openai_compat'")
+        if norm_provider not in ("gemini", "openai_compat", "anthropic"):
+            raise ValueError("cloud_provider must be 'gemini', 'openai_compat', or 'anthropic'")
         expanded["cloud_provider"] = norm_provider
 
     for task_provider_key in ("cloud_provider_tagging", "cloud_provider_reasoning"):
         if task_provider_key in expanded:
             norm_tp = expanded[task_provider_key].strip().lower()
-            if norm_tp not in ("", "gemini", "openai_compat"):
+            if norm_tp not in ("", "gemini", "openai_compat", "anthropic"):
                 raise ValueError(
-                    f"{task_provider_key} must be '', 'gemini', or 'openai_compat'"
+                    f"{task_provider_key} must be '', 'gemini', 'openai_compat', or 'anthropic'"
                 )
             expanded[task_provider_key] = norm_tp
 
-    if "openai_compat_reasoning_model" in expanded:
-        norm_rm = expanded["openai_compat_reasoning_model"].strip()
-        if len(norm_rm) > 256 or any(ord(ch) < 32 for ch in norm_rm):
-            raise ValueError(
-                "openai_compat_reasoning_model must be a single-line model ID (max 256 chars)"
-            )
-        expanded["openai_compat_reasoning_model"] = norm_rm
+    for model_key in ("openai_compat_reasoning_model", "anthropic_model", "anthropic_reasoning_model"):
+        if model_key in expanded:
+            norm_rm = expanded[model_key].strip()
+            if len(norm_rm) > 256 or any(ord(ch) < 32 for ch in norm_rm):
+                raise ValueError(
+                    f"{model_key} must be a single-line model ID (max 256 chars)"
+                )
+            expanded[model_key] = norm_rm
 
     if "openai_compat_base_url" in expanded:
         expanded["openai_compat_base_url"] = validate_probe_target_url(
@@ -455,6 +460,8 @@ def mirror_setting_aliases(raw_settings: dict[str, str]) -> dict[str, str]:
     mirrored.setdefault("openai_compat_reasoning_model", "")
     mirrored.setdefault("openai_compat_input_price_per_m", "0.40")
     mirrored.setdefault("openai_compat_output_price_per_m", "1.60")
+    mirrored.setdefault("anthropic_model", "claude-haiku-4-5")
+    mirrored.setdefault("anthropic_reasoning_model", "claude-sonnet-4-6")
     mirrored.setdefault("cloud_tag_model", "gemini-3.8-flash")
     mirrored.setdefault("cloud_concurrency", "4")
     mirrored.setdefault("thermal_guard_enabled", "true")
@@ -467,28 +474,46 @@ def mirror_setting_aliases(raw_settings: dict[str, str]) -> dict[str, str]:
 
 def _model_is_vision(entry: dict[str, Any]) -> bool:
     """Detect whether a /v1/models entry supports image/vision input."""
+    meta = entry.get("meta")
+    has_mmproj = bool(entry.get("mmproj")) or (
+        isinstance(meta, dict) and (meta.get("multimodal") is True or "mmproj" in meta)
+    )
+    status = entry.get("status")
+    if isinstance(status, dict):
+        args = status.get("args")
+        preset = status.get("preset")
+        if isinstance(args, list) and any(str(a) == "--mmproj" for a in args):
+            has_mmproj = True
+        if isinstance(preset, str) and "mmproj" in preset.lower():
+            has_mmproj = True
+
+    # Support both top-level `input_modalities` (mlx-serve) and `architecture.input_modalities` (llama-server)
     arch = entry.get("architecture")
+    modality_sources: list[Any] = [entry.get("input_modalities")]
     if isinstance(arch, dict):
-        modalities = arch.get("input_modalities") or arch.get("modalities")
-        if isinstance(modalities, list) and any(
-            str(m).lower() in ("image", "vision", "multimodal") for m in modalities
-        ):
-            return True
+        modality_sources.append(arch.get("input_modalities"))
+        modality_sources.append(arch.get("modalities"))
+
+    for modalities in modality_sources:
+        if isinstance(modalities, list) and modalities:
+            lowered_mods = {str(m).strip().lower() for m in modalities}
+            if lowered_mods & {"image", "vision", "multimodal"}:
+                return True
+            if has_mmproj:
+                return True
+            if lowered_mods == {"text"}:
+                return False
 
     caps = entry.get("capabilities")
     if isinstance(caps, dict):
-        if caps.get("vision") is True or caps.get("multimodal") is True:
+        if caps.get("vision") is True or caps.get("multimodal") is True or caps.get("image") is True:
             return True
     elif isinstance(caps, list) and any(
         str(c).lower() in ("vision", "image", "multimodal") for c in caps
     ):
         return True
 
-    meta = entry.get("meta")
-    if isinstance(meta, dict) and (meta.get("multimodal") is True or "mmproj" in meta):
-        return True
-
-    if entry.get("is_vision") is True or entry.get("mmproj"):
+    if has_mmproj or entry.get("is_vision") is True:
         return True
 
     model_id = str(entry.get("id", "")).lower()
@@ -601,6 +626,11 @@ def get_settings_endpoint(request: Request) -> SettingsResponse:
         data_dir=config.data_dir,
         use_keyring=use_keyring,
     )
+    anthropic_status = get_secret_status(
+        ANTHROPIC_API_KEY_NAME,
+        data_dir=config.data_dir,
+        use_keyring=use_keyring,
+    )
 
     return SettingsResponse(
         settings_version=version,
@@ -608,6 +638,7 @@ def get_settings_endpoint(request: Request) -> SettingsResponse:
         secrets={
             "gemini_api_key": gemini_status,
             "openai_compat_api_key": openai_compat_status,
+            "anthropic_api_key": anthropic_status,
         },
         hardware_profile=_get_hardware_profile_out(request),
     )
@@ -744,6 +775,39 @@ def delete_openai_compat_api_key_endpoint(request: Request) -> SecretStatus:
     use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
     return delete_secret(
         OPENAI_COMPAT_API_KEY_NAME,
+        data_dir=config.data_dir,
+        use_keyring=use_keyring,
+    )
+
+
+@router.put("/secrets/anthropic-api-key", response_model=SecretStatus)
+def set_anthropic_api_key_endpoint(
+    request: Request,
+    body: AnthropicKeyRequest,
+) -> SecretStatus:
+    """Store Anthropic Claude API key write-only via keyring/0600 fallback; returns masked hint only."""
+    _require_admin_request(request)
+    config: BootstrapConfig = request.app.state.config
+    use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
+    try:
+        return set_secret(
+            ANTHROPIC_API_KEY_NAME,
+            body.api_key,
+            data_dir=config.data_dir,
+            use_keyring=use_keyring,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/secrets/anthropic-api-key", response_model=SecretStatus)
+def delete_anthropic_api_key_endpoint(request: Request) -> SecretStatus:
+    """Remove stored Anthropic API key from keyring and fallback store."""
+    _require_admin_request(request)
+    config: BootstrapConfig = request.app.state.config
+    use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
+    return delete_secret(
+        ANTHROPIC_API_KEY_NAME,
         data_dir=config.data_dir,
         use_keyring=use_keyring,
     )

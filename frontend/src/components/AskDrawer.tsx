@@ -62,6 +62,9 @@ function formatProviderLabel(providerUsed?: string, activeCloudProvider?: string
   if (low.includes('openai')) {
     return `Cloud AI (${formatCloudProvider('openai_compat')})`;
   }
+  if (low.includes('anthropic') || low.includes('claude')) {
+    return `Cloud AI (${formatCloudProvider('anthropic')})`;
+  }
   if (low.includes('gemini')) {
     return `Cloud AI (${formatCloudProvider('gemini')})`;
   }

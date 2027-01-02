@@ -84,10 +84,13 @@ interface CloudApprovalModalProps {
   defaultReasoningProvider?: CloudProvider;
   geminiConfigured?: boolean;
   openAiCompatConfigured?: boolean;
+  anthropicConfigured?: boolean;
   defaultReasoningModel?: string;
   defaultTagModel?: string;
   openAiCompatModel?: string;
   openAiCompatReasoningModel?: string;
+  anthropicModel?: string;
+  anthropicReasoningModel?: string;
   initialOutputResolution?: CloudOutputResolution;
   availableYears?: number[];
   onClose: () => void;
@@ -119,23 +122,31 @@ function operationTitle(
       return 'Accelerate AI Tagging with Cloud AI';
     case 'cloud_burst_score':
       if (hasBurstGroup) {
-        return provider === 'openai_compat'
-          ? 'Pick Best Burst Shot (Cloud AI)'
-          : 'Pick Best Burst Shot (Gemini)';
+        return provider === 'gemini'
+          ? 'Pick Best Burst Shot (Gemini)'
+          : provider === 'anthropic'
+            ? 'Pick Best Burst Shot (Claude)'
+            : 'Pick Best Burst Shot (Cloud AI)';
       }
-      return provider === 'openai_compat'
-        ? 'Pick Best Shot (Cloud AI)'
-        : 'Pick Best Shot (Gemini)';
+      return provider === 'gemini'
+        ? 'Pick Best Shot (Gemini)'
+        : provider === 'anthropic'
+          ? 'Pick Best Shot (Claude)'
+          : 'Pick Best Shot (Cloud AI)';
     case 'cloud_edit_propose':
       return provider === 'openai_compat'
         ? 'Suggest Photo Edits (OpenAI-Compatible)'
-        : 'Suggest Photo Edits (Google Gemini)';
+        : provider === 'anthropic'
+          ? 'Suggest Photo Edits (Anthropic Claude)'
+          : 'Suggest Photo Edits (Google Gemini)';
     case 'cloud_cleanup_nano':
       return 'Generative Edit / Cleanup (Nano Banana 3)';
     case 'cloud_book_curate':
-      return provider === 'openai_compat'
-        ? 'Curate Photo Book (Cloud AI)'
-        : 'Curate Photo Book (Gemini)';
+      return provider === 'gemini'
+        ? 'Curate Photo Book (Gemini)'
+        : provider === 'anthropic'
+          ? 'Curate Photo Book (Claude)'
+          : 'Curate Photo Book (Cloud AI)';
     case 'cloud_synthesize_best':
       return 'Synthesize Best Photo (Best Take)';
     case 'cloud_ask':
@@ -169,6 +180,8 @@ function resolveDefaultModel(
   defaultTagModel: string,
   openAiCompatModel: string,
   openAiCompatReasoningModel: string,
+  anthropicModel = 'claude-haiku-4-5',
+  anthropicReasoningModel = 'claude-sonnet-4-6',
 ): string {
   if (op === 'cloud_cleanup_nano' || op === 'cloud_synthesize_best') {
     return 'gemini-nano-banana-3';
@@ -178,6 +191,12 @@ function resolveDefaultModel(
       return openAiCompatModel;
     }
     return openAiCompatReasoningModel.trim() || openAiCompatModel;
+  }
+  if (provider === 'anthropic') {
+    if (op === 'cloud_vlm_tag') {
+      return anthropicModel.trim() || 'claude-haiku-4-5';
+    }
+    return anthropicReasoningModel.trim() || anthropicModel.trim() || 'claude-sonnet-4-6';
   }
   if (op === 'cloud_vlm_tag') {
     return defaultTagModel;
@@ -214,10 +233,13 @@ export function CloudApprovalModal({
   defaultReasoningProvider,
   geminiConfigured = false,
   openAiCompatConfigured = false,
+  anthropicConfigured = false,
   defaultReasoningModel = 'gemini-4-neon',
   defaultTagModel = 'gemini-3.8-flash',
   openAiCompatModel = '',
   openAiCompatReasoningModel = '',
+  anthropicModel = 'claude-haiku-4-5',
+  anthropicReasoningModel = 'claude-sonnet-4-6',
   initialOutputResolution,
   availableYears = [],
   onClose,
@@ -250,6 +272,8 @@ export function CloudApprovalModal({
       defaultTagModel,
       openAiCompatModel,
       openAiCompatReasoningModel,
+      anthropicModel,
+      anthropicReasoningModel,
     ),
   );
   const [customModelMode, setCustomModelMode] = useState<boolean>(false);
@@ -304,6 +328,8 @@ export function CloudApprovalModal({
         defaultTagModel,
         openAiCompatModel,
         openAiCompatReasoningModel,
+        anthropicModel,
+        anthropicReasoningModel,
       ),
     );
     setBatchLimit(launch.batchLimit ?? 500);
@@ -492,6 +518,8 @@ export function CloudApprovalModal({
         defaultReasoningModel,
         openAiCompatModel,
         openAiCompatReasoningModel,
+        anthropicModel,
+        anthropicReasoningModel,
         visionModels,
       }),
     [
@@ -500,6 +528,8 @@ export function CloudApprovalModal({
       defaultReasoningModel,
       openAiCompatModel,
       openAiCompatReasoningModel,
+      anthropicModel,
+      anthropicReasoningModel,
       visionModels,
     ],
   );
@@ -576,10 +606,12 @@ export function CloudApprovalModal({
     return null;
   })();
 
+  const configuredProviderCount =
+    Number(geminiConfigured) + Number(openAiCompatConfigured) + Number(anthropicConfigured);
   const showProviderToggle =
     !isImageOp &&
     PROVIDER_SWITCHABLE_OPS.has(launch.operationType) &&
-    (isBulkTagOp || (geminiConfigured && openAiCompatConfigured));
+    (isBulkTagOp || configuredProviderCount >= 2);
 
   const yearOptions =
     availableYears.length > 0
@@ -598,6 +630,8 @@ export function CloudApprovalModal({
         defaultTagModel,
         openAiCompatModel,
         openAiCompatReasoningModel,
+        anthropicModel,
+        anthropicReasoningModel,
       ),
     );
   };
@@ -616,7 +650,9 @@ export function CloudApprovalModal({
       : !estimate.api_key_configured
         ? activeProvider === 'openai_compat'
           ? 'No OpenAI-Compatible API key saved. Add your API key in Settings → Cloud AI & Privacy first.'
-          : 'No Gemini API key saved. Add your API key in Settings → Cloud AI & Privacy first.'
+          : activeProvider === 'anthropic'
+            ? 'No Anthropic API key saved. Add your Claude API key in Settings → Cloud AI & Privacy first.'
+            : 'No Gemini API key saved. Add your API key in Settings → Cloud AI & Privacy first.'
         : estimate.would_exceed_budget
           ? `Exceeds remaining monthly budget ($${estimate.remaining_budget_usd.toFixed(2)}) — raise monthly cap in Settings → Cloud AI or pick a smaller batch (est. $${estimate.estimated_cost_usd.toFixed(4)}).`
           : null
@@ -827,7 +863,7 @@ export function CloudApprovalModal({
               <div
                 role="group"
                 aria-label="Choose Cloud AI provider"
-                className="grid grid-cols-2 gap-1.5 p-1 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
+                className="grid grid-cols-3 gap-1.5 p-1 bg-[var(--mm-bg)] border border-[var(--mm-border)] mm-radius"
               >
                 <button
                   type="button"
@@ -842,6 +878,20 @@ export function CloudApprovalModal({
                   }`}
                 >
                   Google Gemini
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(approval) || submitting}
+                  aria-pressed={activeProvider === 'anthropic'}
+                  data-testid="cloud-modal-provider-anthropic"
+                  onClick={() => handleSelectProvider('anthropic')}
+                  className={`py-1.5 px-2.5 text-xs font-medium mm-radius transition-colors ${
+                    activeProvider === 'anthropic'
+                      ? 'bg-[var(--mm-accent)] text-[#11121a]'
+                      : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                  }`}
+                >
+                  Anthropic Claude
                 </button>
                 <button
                   type="button"

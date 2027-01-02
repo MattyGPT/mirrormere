@@ -1135,7 +1135,7 @@ class UndoResponse(BaseModel):
 # Milestone 4 DTOs: Dual-Track Edits, XMP Export & 5-Layer Cloud Guardrails
 # ============================================================================
 
-CloudProvider = Literal["gemini", "openai_compat"]
+CloudProvider = Literal["gemini", "openai_compat", "anthropic"]
 CloudOperationType = Literal[
     "cloud_burst_score",
     "cloud_edit_propose",
@@ -1411,6 +1411,10 @@ class CloudApprovalResultResponse(BaseModel):
 
 
 class OpenAICompatKeyRequest(BaseModel):
+    api_key: str = Field(min_length=1, max_length=4096)
+
+
+class AnthropicKeyRequest(BaseModel):
     api_key: str = Field(min_length=1, max_length=4096)
 
 

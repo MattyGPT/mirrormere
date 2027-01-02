@@ -479,6 +479,26 @@ export const apiClient = {
     });
   },
 
+  async setAnthropicApiKey(apiKey: string): Promise<SecretStatus> {
+    return request<SecretStatus>('/api/settings/secrets/anthropic-api-key', {
+      method: 'PUT',
+      body: JSON.stringify({ api_key: apiKey }),
+    });
+  },
+
+  async deleteAnthropicApiKey(): Promise<SecretStatus> {
+    return request<SecretStatus>('/api/settings/secrets/anthropic-api-key', {
+      method: 'DELETE',
+    });
+  },
+
+  async testAnthropicApiKey(): Promise<GeminiKeyTestResponse> {
+    return request<GeminiKeyTestResponse>('/api/settings/secrets/anthropic-api-key/test', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
   async probeLocalAi(baseUrl?: string): Promise<LocalAiProbeResponse> {
     return request<LocalAiProbeResponse>('/api/settings/local-ai/probe', {
       method: 'POST',
