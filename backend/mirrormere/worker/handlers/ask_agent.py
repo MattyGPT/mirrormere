@@ -93,14 +93,14 @@ _STOP_WORDS: frozenset[str] = frozenset(
         "find", "show", "get", "list", "give", "search", "look", "looking", "please", "can",
         "could", "would", "make", "create", "build", "draft", "put", "save", "turn", "into",
         "photos", "photo", "pictures", "picture", "pics", "pic", "images", "image", "shots",
-        "shot", "videos", "video", "clips", "clip", "assets", "media", "best", "top",
+        "shot", "clips", "clip", "assets", "media", "best", "top",
         "sharpest", "sharp", "crisp", "focus", "clear", "no", "not", "blink", "blinks",
         "blinking", "eyes", "open", "closed", "smart", "collection", "album", "book",
         "photobook", "highlight", "highlights", "trip", "trips", "last", "recent", "latest",
         "vacation", "how", "many", "count", "stats", "statistics", "about", "where", "when",
         "who", "what", "which", "said", "spoke", "spoken", "talking", "transcript", "mention",
-        "mentioned", "receipt", "receipts", "screenshot", "screenshots", "document", "documents",
-        "text", "only", "just", "most", "good", "great", "nice", "favorite", "favorites",
+        "mentioned",
+        "text", "only", "just", "most", "good", "great", "nice",
     }
 )
 
@@ -114,6 +114,7 @@ _ASSET_HYDRATE_SELECT = """
     a.height,
     a.aspect_ratio,
     a.captured_at_utc,
+    a.captured_tz_offset_min,
     a.rating,
     a.flag,
     a.duration_ms,

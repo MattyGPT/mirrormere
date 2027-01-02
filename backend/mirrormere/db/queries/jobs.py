@@ -7,8 +7,8 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterable
-from datetime import UTC, datetime
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
 
 from mirrormere.db.queries.settings import get_setting, is_offline_mode
 from mirrormere.models import (
@@ -357,6 +357,7 @@ def claim_job(
         return result
 
     # 2. Pattern E Step 3a: Single-flight open -> half_open canary probe acquisition
+    # Never acquire a cloud_optin canary probe while offline_mode is enabled.
     canary_lane = conn.execute(
         """
         UPDATE pipeline_lanes
@@ -366,6 +367,10 @@ def claim_job(
           AND state = 'paused_circuit_breaker'
           AND circuit_state = 'open'
           AND circuit_open_until <= ?
+          AND (
+              lane != 'cloud_optin'
+              OR COALESCE((SELECT value_json FROM app_settings WHERE key = 'offline_mode'), 'false') != 'true'
+          )
         RETURNING lane
         """,
         (lane, now),
@@ -373,7 +378,8 @@ def claim_job(
     if canary_lane is None:
         return None
 
-    # 3. Pattern E Step 3b: Claim exactly 1 canary job (does not burn attempts)
+    # 3. Pattern E Step 3b: Claim exactly 1 canary job (does not burn attempts),
+    # enforcing the exact same offline_mode and ai_approvals guardrails as Step 1.
     canary_row = conn.execute(
         """
         UPDATE jobs
@@ -389,6 +395,15 @@ def claim_job(
             WHERE j.lane = ?
               AND j.status = 'queued'
               AND j.run_after <= ?
+              AND (j.lane != 'cloud_optin' OR (
+                  COALESCE((SELECT value_json FROM app_settings WHERE key = 'offline_mode'), 'false') != 'true'
+                  AND EXISTS (
+                      SELECT 1 FROM ai_approvals ap
+                      WHERE ap.id = j.approval_id
+                        AND ap.status = 'approved'
+                        AND (ap.expires_at IS NULL OR ap.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                  )
+              ))
             ORDER BY j.priority ASC, j.run_after ASC, j.id ASC
             LIMIT 1
         )
@@ -741,27 +756,167 @@ def reap_expired_cloud_approvals(
     }
 
 
+def _has_lane_pause_reason_column(conn: sqlite3.Connection) -> bool:
+    try:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(pipeline_lanes)").fetchall()}
+        return "pause_reason" in cols
+    except sqlite3.Error:
+        return False
+
+
 def pause_lane(conn: sqlite3.Connection, lane: str) -> bool:
     """Pause a specific pipeline lane by user request."""
+    if _has_lane_pause_reason_column(conn):
+        cur = conn.execute(
+            """
+            UPDATE pipeline_lanes
+            SET state = 'paused_user',
+                pause_reason = 'user',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE lane = ?
+            """,
+            (lane,),
+        )
+    else:
+        cur = conn.execute(
+            """
+            UPDATE pipeline_lanes
+            SET state = 'paused_user',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE lane = ?
+            """,
+            (lane,),
+        )
+    return cur.rowcount > 0
+
+
+def pause_lane_for_reason(
+    conn: sqlite3.Connection,
+    lane: str,
+    reason: Literal["thermal", "battery"],
+) -> bool:
+    """Auto-pause a currently running lane for a transient thermal/battery reason (never overwrites user pauses)."""
+    if reason not in ("thermal", "battery"):
+        raise ValueError(f"Unsupported transient pause_reason: {reason!r}")
+    if _has_lane_pause_reason_column(conn):
+        cur = conn.execute(
+            """
+            UPDATE pipeline_lanes
+            SET state = 'paused_user',
+                pause_reason = ?,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE lane = ? AND state = 'running'
+            """,
+            (reason, lane),
+        )
+    else:
+        cur = conn.execute(
+            """
+            UPDATE pipeline_lanes
+            SET state = 'paused_user',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE lane = ? AND state = 'running'
+            """,
+            (lane,),
+        )
+    return cur.rowcount > 0
+
+
+def set_lane_pause_reason(
+    conn: sqlite3.Connection,
+    lane: str,
+    reason: Literal["thermal", "battery"],
+) -> bool:
+    """Switch pause_reason between transient thermal/battery holds without touching user pauses."""
+    if not _has_lane_pause_reason_column(conn):
+        return False
     cur = conn.execute(
         """
         UPDATE pipeline_lanes
-        SET state = 'paused_user',
+        SET pause_reason = ?,
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE lane = ?
+          AND state = 'paused_user'
+          AND pause_reason IN ('thermal', 'battery')
         """,
-        (lane,),
+        (reason, lane),
     )
     return cur.rowcount > 0
 
 
-def resume_lane(conn: sqlite3.Connection, lane: str) -> bool:
-    """Resume a specific pipeline lane (resets circuit breaker unless cloud_optin is offline)."""
-    if lane == "cloud_optin" and is_offline_mode(conn):
+def resume_lane_for_reason(
+    conn: sqlite3.Connection,
+    lane: str,
+    reason: Literal["thermal", "battery"] | None = None,
+) -> bool:
+    """Auto-resume a lane paused by thermal/battery governance (never unpauses user pauses)."""
+    if _has_lane_pause_reason_column(conn):
+        if reason is not None:
+            cur = conn.execute(
+                """
+                UPDATE pipeline_lanes
+                SET state = 'running',
+                    pause_reason = 'none',
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE lane = ?
+                  AND state = 'paused_user'
+                  AND pause_reason = ?
+                """,
+                (lane, reason),
+            )
+        else:
+            cur = conn.execute(
+                """
+                UPDATE pipeline_lanes
+                SET state = 'running',
+                    pause_reason = 'none',
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE lane = ?
+                  AND state = 'paused_user'
+                  AND pause_reason IN ('thermal', 'battery')
+                """,
+                (lane,),
+            )
+    else:
         cur = conn.execute(
             """
             UPDATE pipeline_lanes
-            SET state = 'paused_offline',
+            SET state = 'running',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE lane = ? AND state = 'paused_user'
+            """,
+            (lane,),
+        )
+    return cur.rowcount > 0
+
+
+def resume_transient_paused_lanes(conn: sqlite3.Connection) -> list[str]:
+    """Crash-safe startup recovery: resume any lanes left paused with pause_reason IN ('thermal', 'battery')."""
+    if not _has_lane_pause_reason_column(conn):
+        return []
+    rows = conn.execute(
+        """
+        UPDATE pipeline_lanes
+        SET state = 'running',
+            pause_reason = 'none',
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE state = 'paused_user'
+          AND pause_reason IN ('thermal', 'battery')
+        RETURNING lane
+        """
+    ).fetchall()
+    return [str(r["lane"]) for r in rows]
+
+
+def resume_lane(conn: sqlite3.Connection, lane: str) -> bool:
+    """Resume a specific pipeline lane (resets circuit breaker unless cloud_optin is offline)."""
+    has_reason = _has_lane_pause_reason_column(conn)
+    reason_sql = ", pause_reason = 'none'" if has_reason else ""
+    if lane == "cloud_optin" and is_offline_mode(conn):
+        cur = conn.execute(
+            f"""
+            UPDATE pipeline_lanes
+            SET state = 'paused_offline'{reason_sql},
                 circuit_state = 'closed',
                 circuit_open_until = NULL,
                 consecutive_failures = 0,
@@ -773,9 +928,9 @@ def resume_lane(conn: sqlite3.Connection, lane: str) -> bool:
         return cur.rowcount > 0
 
     cur = conn.execute(
-        """
+        f"""
         UPDATE pipeline_lanes
-        SET state = 'running',
+        SET state = 'running'{reason_sql},
             circuit_state = 'closed',
             circuit_open_until = NULL,
             consecutive_failures = 0,
@@ -789,25 +944,38 @@ def resume_lane(conn: sqlite3.Connection, lane: str) -> bool:
 
 def pause_all_lanes(conn: sqlite3.Connection) -> int:
     """Pause all non-urgent background lanes (or all lanes) on user request."""
-    cur = conn.execute(
-        """
-        UPDATE pipeline_lanes
-        SET state = 'paused_user',
-            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-        WHERE lane != 'ui_urgent'
-        """
-    )
+    if _has_lane_pause_reason_column(conn):
+        cur = conn.execute(
+            """
+            UPDATE pipeline_lanes
+            SET state = 'paused_user',
+                pause_reason = 'user',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE lane != 'ui_urgent'
+            """
+        )
+    else:
+        cur = conn.execute(
+            """
+            UPDATE pipeline_lanes
+            SET state = 'paused_user',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE lane != 'ui_urgent'
+            """
+        )
     return cur.rowcount
 
 
 def resume_all_lanes(conn: sqlite3.Connection) -> int:
     """Resume all lanes (respecting global offline_mode for cloud_optin)."""
+    has_reason = _has_lane_pause_reason_column(conn)
+    reason_sql = ", pause_reason = 'none'" if has_reason else ""
     offline = is_offline_mode(conn)
     if offline:
         cur = conn.execute(
-            """
+            f"""
             UPDATE pipeline_lanes
-            SET state = CASE WHEN lane = 'cloud_optin' THEN 'paused_offline' ELSE 'running' END,
+            SET state = CASE WHEN lane = 'cloud_optin' THEN 'paused_offline' ELSE 'running' END{reason_sql},
                 circuit_state = 'closed',
                 circuit_open_until = NULL,
                 consecutive_failures = 0,
@@ -816,9 +984,9 @@ def resume_all_lanes(conn: sqlite3.Connection) -> int:
         )
     else:
         cur = conn.execute(
-            """
+            f"""
             UPDATE pipeline_lanes
-            SET state = 'running',
+            SET state = 'running'{reason_sql},
                 circuit_state = 'closed',
                 circuit_open_until = NULL,
                 consecutive_failures = 0,
@@ -1360,8 +1528,66 @@ def dismiss_all_dead_letter_jobs(conn: sqlite3.Connection) -> int:
             worker_id = NULL,
             leased_at = NULL,
             lease_expires_at = NULL,
+            completed_at = COALESCE(completed_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE status IN ('dead_letter', 'failed')
         """
     )
     return int(cur.rowcount)
+
+
+def prune_old_jobs(
+    conn: sqlite3.Connection,
+    *,
+    older_than_days: int = 7,
+    now_utc: datetime | None = None,
+) -> int:
+    """Delete succeeded and cancelled jobs older than `older_than_days` (keeps jobs table lean)."""
+    days = max(0, int(older_than_days))
+    now = datetime.now(UTC) if now_utc is None else now_utc.astimezone(UTC)
+    cutoff_iso = (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+    cur = conn.execute(
+        """
+        DELETE FROM jobs
+        WHERE status IN ('succeeded', 'cancelled')
+          AND (
+              (completed_at IS NOT NULL AND completed_at < ?)
+              OR (completed_at IS NULL AND updated_at < ?)
+          )
+        """,
+        (cutoff_iso, cutoff_iso),
+    )
+    return int(cur.rowcount)
+
+
+def record_journal_event(
+    conn: sqlite3.Connection,
+    event_name: str,
+    payload: dict[str, Any],
+    *,
+    max_rows: int = 2000,
+) -> int | None:
+    """Insert a cross-process SSE event into `event_journal` and prune old ring-buffer entries."""
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    ts_ms = current_time_ms()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO event_journal (event_name, payload_json, created_at_ms)
+            VALUES (?, ?, ?)
+            RETURNING seq
+            """,
+            (str(event_name), encoded, ts_ms),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        seq = int(row["seq"])
+        cap = max(100, int(max_rows))
+        if seq > cap and (seq % 100 == 0 or seq - cap <= 50):
+            conn.execute("DELETE FROM event_journal WHERE seq <= ?", (seq - cap,))
+        return seq
+    except sqlite3.OperationalError:
+        # Older DB fixture prior to migration 0017
+        return None

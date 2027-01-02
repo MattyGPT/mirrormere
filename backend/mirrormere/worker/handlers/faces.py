@@ -31,6 +31,7 @@ from mirrormere.db.connection import Database, is_sqlite_lock_error
 from mirrormere.db.queries.faces import (
     DEFAULT_MIN_MARGIN,
     FACE_EMBEDDING_DIM,
+    delete_unassigned_faces_for_asset,
     match_face_to_people,
     upsert_face_detection,
 )
@@ -87,8 +88,23 @@ _ENGINE_CACHE: dict[tuple[str, int], list[ONNXFaceEngine]] = {}
 _ENGINE_RR = 0
 _LMK106_LOCK = threading.Lock()
 _LMK106_CACHE: dict[str, ort.InferenceSession] = {}
-_CROP_LOCKS_GUARD = threading.Lock()
-_CROP_LOCKS: dict[int, threading.Lock] = {}
+_CROP_LOCK_STRIPES = 256
+_CROP_LOCKS: tuple[threading.Lock, ...] = tuple(
+    threading.Lock() for _ in range(_CROP_LOCK_STRIPES)
+)
+HNSW_KNN_THRESHOLD = 2000
+
+
+def clear_face_engine_caches() -> int:
+    """Release cached ONNX face/landmark sessions during worker idle periods."""
+    cleared = 0
+    with _ENGINE_LOCK:
+        cleared += sum(len(pool) for pool in _ENGINE_CACHE.values())
+        _ENGINE_CACHE.clear()
+    with _LMK106_LOCK:
+        cleared += len(_LMK106_CACHE)
+        _LMK106_CACHE.clear()
+    return cleared
 
 
 @dataclass(frozen=True, slots=True)
@@ -892,12 +908,7 @@ def _face_crop_rel_path(face_id: int) -> str:
 
 
 def _get_crop_lock(face_id: int) -> threading.Lock:
-    with _CROP_LOCKS_GUARD:
-        lock = _CROP_LOCKS.get(face_id)
-        if lock is None:
-            lock = threading.Lock()
-            _CROP_LOCKS[face_id] = lock
-        return lock
+    return _CROP_LOCKS[int(face_id) % _CROP_LOCK_STRIPES]
 
 
 def _compute_face_crop_box(
@@ -1241,6 +1252,23 @@ def _read_face_thresholds(db: Database) -> dict[str, Any]:
     }
 
 
+def _bbox_iou(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    ax1, ay1, aw, ah = a
+    bx1, by1, bw, bh = b
+    ax2, ay2 = ax1 + max(0.0, aw), ay1 + max(0.0, ah)
+    bx2, by2 = bx1 + max(0.0, bw), by1 + max(0.0, bh)
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    union = (aw * ah) + (bw * bh) - inter
+    return (inter / union) if union > 0.0 else 0.0
+
+
 def process_face_detect(
     db: Database,
     config: BootstrapConfig,
@@ -1251,7 +1279,12 @@ def process_face_detect(
     engine_pool_size: int = 1,
     enqueue_downstream: bool = True,
 ) -> dict[str, Any]:
-    """Detect faces on an asset's vlm_1024 proxy, store embeddings/crops, and incrementally match."""
+    """Detect faces on an asset's vlm_1024 proxy, store embeddings/crops, and incrementally match.
+
+    Idempotent inside ONE single `db.write_tx()` per photo: replaces any prior unassigned
+    detections for `asset_id` before inserting fresh detections (and skips re-inserting
+    duplicates overlapping preserved non-unassigned faces).
+    """
     with db.read_conn() as rconn:
         asset = rconn.execute(
             "SELECT id, media_type, status FROM assets WHERE id = ?",
@@ -1268,7 +1301,7 @@ def process_face_detect(
         }
 
     thresholds = _read_face_thresholds(db)
-    proxy_path = ensure_proxy(db, config, asset_id, "vlm_1024")
+    proxy_path = ensure_proxy(db, config, asset_id, "vlm_1024", touch_lru=False)
     with Image.open(proxy_path) as im:
         pil_rgb = im.convert("RGB")
         rgb_np = np.asarray(pil_rgb, dtype=np.uint8)
@@ -1289,13 +1322,10 @@ def process_face_detect(
     )
     detections = engine.detect_and_embed(rgb_np)
 
-    face_ids: list[int] = []
-    auto_assigned = 0
-    suggested = 0
-    unassigned_eligible = 0
-    changed_assets: set[int] = set()
-
+    # Precompute all quality metrics, culling metrics, and normalized embeddings outside write_tx()
     models_dir = config.data_dir / "models" / "buffalo_l"
+    model_id_str = getattr(engine, "model_id", BUFFALO_L_MODEL_ID)
+    prepared: list[dict[str, Any]] = []
     for det in detections:
         metrics = evaluate_face_quality(
             rgb_np,
@@ -1314,8 +1344,62 @@ def process_face_detect(
         norm = float(np.linalg.norm(emb))
         if norm > 0.0:
             emb = emb / np.float32(norm)
+        prepared.append(
+            {
+                "det": det,
+                "metrics": metrics,
+                "ear_min": ear_min,
+                "eye_sharpness": eye_sharpness,
+                "smile_score": smile_score,
+                "is_blinking": is_blinking,
+                "emb_bytes": emb.tobytes(),
+            }
+        )
 
-        with db.write_tx() as wconn:
+    face_ids: list[int] = []
+    crops_to_write: list[tuple[int, float, float, float, float]] = []
+    auto_assigned = 0
+    suggested = 0
+    unassigned_eligible = 0
+    changed_assets: set[int] = set()
+    deleted_old_ids: list[int] = []
+
+    # Single atomic, idempotent write_tx() per photo
+    with db.write_tx() as wconn:
+        deleted_old_ids = delete_unassigned_faces_for_asset(
+            wconn, asset_id, entity_type="person"
+        )
+        preserved_rows = wconn.execute(
+            """
+            SELECT id, bbox_x, bbox_y, bbox_w, bbox_h
+            FROM face_detections
+            WHERE asset_id = ?
+              AND entity_type = 'person'
+            """,
+            (asset_id,),
+        ).fetchall()
+        preserved_boxes = [
+            (
+                float(r["bbox_x"]),
+                float(r["bbox_y"]),
+                float(r["bbox_w"]),
+                float(r["bbox_h"]),
+            )
+            for r in preserved_rows
+        ]
+
+        for item in prepared:
+            det = item["det"]
+            metrics = item["metrics"]
+            det_box = (
+                float(det.bbox_x),
+                float(det.bbox_y),
+                float(det.bbox_w),
+                float(det.bbox_h),
+            )
+            if any(_bbox_iou(det_box, pbox) >= 0.5 for pbox in preserved_boxes):
+                continue
+
             fid = upsert_face_detection(
                 wconn,
                 asset_id=asset_id,
@@ -1326,17 +1410,22 @@ def process_face_detect(
                 landmarks_5pt=det.landmarks_5pt,
                 det_score=det.det_score,
                 quality_score=metrics["quality_score"],
-                embedding_f32=emb.tobytes(),
+                embedding_f32=item["emb_bytes"],
                 cluster_eligible=metrics["cluster_eligible"],
                 face_pixel_size=metrics["face_pixel_size"],
                 yaw_deg=metrics["yaw_deg"],
                 pitch_deg=metrics["pitch_deg"],
                 roll_deg=metrics["roll_deg"],
-                ear_min=ear_min,
-                eye_sharpness=eye_sharpness,
-                smile_score=smile_score,
-                is_blinking=is_blinking,
-                model_id=getattr(engine, "model_id", BUFFALO_L_MODEL_ID),
+                ear_min=item["ear_min"],
+                eye_sharpness=item["eye_sharpness"],
+                smile_score=item["smile_score"],
+                is_blinking=item["is_blinking"],
+                model_id=model_id_str,
+            )
+            crop_rel = _face_crop_rel_path(fid)
+            wconn.execute(
+                "UPDATE face_detections SET face_crop_rel_path = ? WHERE id = ?",
+                (crop_rel, fid),
             )
             match_res = match_face_to_people(
                 wconn,
@@ -1348,19 +1437,20 @@ def process_face_detect(
             for caid in match_res.get("changed_asset_ids", ()):
                 changed_assets.add(int(caid))
 
-        ensure_face_crop(db, config, fid, source_image=pil_rgb)
-        face_ids.append(fid)
+            face_ids.append(fid)
+            crops_to_write.append(
+                (fid, float(det.bbox_x), float(det.bbox_y), float(det.bbox_w), float(det.bbox_h))
+            )
 
-        state = str(match_res["state"])
-        if state == "auto_assigned":
-            auto_assigned += 1
-        elif state == "auto_suggested":
-            suggested += 1
-        elif state == "unassigned" and metrics["cluster_eligible"]:
-            unassigned_eligible += 1
+            state = str(match_res["state"])
+            if state == "auto_assigned":
+                auto_assigned += 1
+            elif state == "auto_suggested":
+                suggested += 1
+            elif state == "unassigned" and metrics["cluster_eligible"]:
+                unassigned_eligible += 1
 
-    if enqueue_downstream:
-        with db.write_tx() as wconn:
+        if enqueue_downstream:
             for caid in sorted(changed_assets):
                 enqueue_job(
                     wconn,
@@ -1372,6 +1462,26 @@ def process_face_detect(
                 )
             if unassigned_eligible > 0:
                 maybe_enqueue_face_cluster(wconn)
+
+    # Write face crop WebPs to disk outside write_tx()
+    for fid, bx, by, bw, bh in crops_to_write:
+        target_path = config.cache_dir / _face_crop_rel_path(fid)
+        with _get_crop_lock(fid):
+            _crop_and_save_face_webp(
+                pil_rgb,
+                bbox_x=bx,
+                bbox_y=by,
+                bbox_w=bw,
+                bbox_h=bh,
+                target_path=target_path,
+            )
+
+    # Best-effort cleanup of replaced unassigned crop files
+    for old_fid in deleted_old_ids:
+        old_crop = config.cache_dir / _face_crop_rel_path(old_fid)
+        if old_crop.is_file():
+            with contextlib.suppress(OSError):
+                old_crop.unlink()
 
     return {
         "asset_id": asset_id,
@@ -1561,18 +1671,87 @@ def maybe_enqueue_face_cluster(
     )
 
 
-def _build_knn_graph(
+def _build_knn_graph_hnsw(
     embeddings: np.ndarray,
     asset_ids: list[int],
     *,
     sim_threshold: float,
     k_neighbors: int,
 ) -> list[list[tuple[int, float]]]:
-    """Build undirected weighted cosine kNN graph with strict same-asset mutual exclusion."""
-    n = embeddings.shape[0]
-    if n < 2:
-        return [[] for _ in range(n)]
+    """Build O(N log N) undirected weighted cosine kNN graph via usearch HNSW with cannot-link."""
+    from usearch.index import Index
 
+    n = int(embeddings.shape[0])
+    dim = int(embeddings.shape[1])
+    k_eff = min(max(1, int(k_neighbors)), n - 1)
+    # Extra search buffer to absorb self-match + same-photo faces excluded by cannot-link
+    k_query = min(n, k_eff + 16)
+
+    vecs = np.ascontiguousarray(embeddings, dtype=np.float32)
+    index = Index(
+        ndim=dim,
+        metric="cos",
+        dtype="f32",
+        connectivity=16,
+        expansion_add=128,
+        expansion_search=max(64, k_query * 2),
+    )
+    keys = np.arange(n, dtype=np.uint64)
+    index.add(keys, vecs)
+
+    adj_maps: list[dict[int, float]] = [{} for _ in range(n)]
+    chunk_size = 1024
+
+    for start in range(0, n, chunk_size):
+        end = min(n, start + chunk_size)
+        batch = vecs[start:end]
+        matches = index.search(batch, k_query)
+        m_keys = np.asarray(matches.keys)
+        m_dists = np.asarray(matches.distances)
+        if m_keys.ndim == 1:
+            m_keys = m_keys.reshape(1, -1)
+            m_dists = m_dists.reshape(1, -1)
+
+        for local_i, i in enumerate(range(start, end)):
+            aid_i = asset_ids[i]
+            row_keys = m_keys[local_i]
+            row_dists = m_dists[local_i]
+            kept = 0
+            adj_i = adj_maps[i]
+            for raw_j, raw_dist in zip(row_keys.tolist(), row_dists.tolist(), strict=True):
+                j = int(raw_j)
+                if j < 0 or j >= n or j == i:
+                    continue
+                # Same-photo mutual exclusion: two faces in the same photo never share an edge
+                if asset_ids[j] == aid_i:
+                    continue
+                sim = 1.0 - float(raw_dist)
+                if sim < sim_threshold:
+                    break
+                weight = sim * sim
+                prev_i = adj_i.get(j)
+                if prev_i is None or weight > prev_i:
+                    adj_i[j] = weight
+                adj_j = adj_maps[j]
+                prev_j = adj_j.get(i)
+                if prev_j is None or weight > prev_j:
+                    adj_j[i] = weight
+                kept += 1
+                if kept >= k_eff:
+                    break
+
+    return [sorted(m.items(), key=lambda kv: kv[0]) for m in adj_maps]
+
+
+def _build_knn_graph_exact(
+    embeddings: np.ndarray,
+    asset_ids: list[int],
+    *,
+    sim_threshold: float,
+    k_neighbors: int,
+) -> list[list[tuple[int, float]]]:
+    """Build exact undirected weighted cosine kNN graph via chunked NumPy GEMM."""
+    n = int(embeddings.shape[0])
     adj_maps: list[dict[int, float]] = [{} for _ in range(n)]
     asset_arr = np.asarray(asset_ids, dtype=np.int64)
     # Keep per-chunk similarity buffer bounded (~128 MiB max even at 100k+ faces)
@@ -1617,6 +1796,42 @@ def _build_knn_graph(
                     adj_j[i] = weight
 
     return [sorted(m.items(), key=lambda kv: kv[0]) for m in adj_maps]
+
+
+def _build_knn_graph(
+    embeddings: np.ndarray,
+    asset_ids: list[int],
+    *,
+    sim_threshold: float,
+    k_neighbors: int,
+    hnsw_threshold: int = HNSW_KNN_THRESHOLD,
+) -> list[list[tuple[int, float]]]:
+    """Build undirected weighted cosine kNN graph with strict same-asset mutual exclusion.
+
+    Uses `usearch.index.Index` HNSW (`O(N log N)`) whenever `n >= hnsw_threshold` (default 2000),
+    keeping exact NumPy GEMM for smaller datasets and deterministic fallback if `usearch` is absent.
+    """
+    n = int(embeddings.shape[0])
+    if n < 2:
+        return [[] for _ in range(n)]
+
+    if n >= max(2, int(hnsw_threshold)):
+        try:
+            return _build_knn_graph_hnsw(
+                embeddings,
+                asset_ids,
+                sim_threshold=sim_threshold,
+                k_neighbors=k_neighbors,
+            )
+        except ImportError:
+            logger.warning("usearch unavailable; falling back to exact NumPy GEMM kNN graph")
+
+    return _build_knn_graph_exact(
+        embeddings,
+        asset_ids,
+        sim_threshold=sim_threshold,
+        k_neighbors=k_neighbors,
+    )
 
 
 def _run_chinese_whispers(
@@ -1708,11 +1923,14 @@ def run_face_clustering(
         cand_rows = (
             rconn.execute(
                 """
-                SELECT id, embedding_f32, assignment_state, entity_type
-                FROM face_detections
-                WHERE cluster_eligible = 1
-                  AND assignment_state IN ('unassigned', 'auto_suggested')
-                ORDER BY id ASC
+                SELECT fd.id,
+                       COALESCE(fe.embedding_f32, fd.embedding_f32) AS embedding_f32,
+                       fd.assignment_state, fd.entity_type
+                FROM face_detections fd
+                LEFT JOIN face_embeddings fe ON fe.face_id = fd.id
+                WHERE fd.cluster_eligible = 1
+                  AND fd.assignment_state IN ('unassigned', 'auto_suggested')
+                ORDER BY fd.id ASC
                 """
             ).fetchall()
             if proto_rows
@@ -1803,11 +2021,14 @@ def run_face_clustering(
     with db.read_conn() as rconn:
         all_face_rows = rconn.execute(
             """
-            SELECT id, asset_id, embedding_f32, quality_score, entity_type
-            FROM face_detections
-            WHERE cluster_eligible = 1
-              AND assignment_state = 'unassigned'
-            ORDER BY id ASC
+            SELECT fd.id, fd.asset_id,
+                   COALESCE(fe.embedding_f32, fd.embedding_f32) AS embedding_f32,
+                   fd.quality_score, fd.entity_type
+            FROM face_detections fd
+            LEFT JOIN face_embeddings fe ON fe.face_id = fd.id
+            WHERE fd.cluster_eligible = 1
+              AND fd.assignment_state = 'unassigned'
+            ORDER BY fd.id ASC
             """
         ).fetchall()
         proto_count = int(rconn.execute("SELECT COUNT(*) FROM person_prototypes").fetchone()[0])

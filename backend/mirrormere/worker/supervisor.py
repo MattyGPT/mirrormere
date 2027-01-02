@@ -23,9 +23,14 @@ from mirrormere.db.queries.jobs import (
     clear_worker_effective_concurrency,
     clear_worker_thermal_status,
     current_time_ms,
+    enqueue_job,
     heartbeat_job,
+    pause_lane_for_reason,
     reap_expired_cloud_approvals,
     reap_stale_leases,
+    resume_lane_for_reason,
+    resume_transient_paused_lanes,
+    set_lane_pause_reason,
     set_worker_effective_concurrency,
     set_worker_thermal_status,
 )
@@ -33,9 +38,10 @@ from mirrormere.db.queries.settings import get_settings_version
 from mirrormere.models import SystemHealthOut, ThermalStateValue, ThermalStatusOut
 from mirrormere.ops.backup import get_system_health, run_idle_maintenance
 from mirrormere.worker.handlers.cloud_gemini import CloudTransport
-from mirrormere.worker.handlers.faces import FaceEngine
+from mirrormere.worker.handlers.faces import FaceEngine, clear_face_engine_caches
 from mirrormere.worker.handlers.metadata import ExifToolPool
 from mirrormere.worker.handlers.scanner import LibraryWatcher
+from mirrormere.worker.handlers.video_intel import clear_whisper_cache
 from mirrormere.worker.handlers.vlm_local import (
     DEFAULT_LLAMA_BASE_URL,
     _read_setting_with_aliases,
@@ -459,6 +465,11 @@ class WorkerSupervisor:
         health_poll_s: float = 30.0,
         thermal_poll_s: float = 5.0,
         idle_maintenance_interval_s: float = 3600.0,
+        idle_model_evict_s: float = 600.0,
+        library_sync_interval_s: float = 15.0,
+        periodic_scan_interval_s: float = 300.0,
+        watcher_proc_inotify_path: Path | None = None,
+        watcher_proc_mounts_path: Path | None = None,
         enable_watchers: bool = True,
         apply_nice: bool = True,
         exiftool_pool_size: int = 3,
@@ -490,6 +501,11 @@ class WorkerSupervisor:
         self.health_poll_s = health_poll_s
         self.thermal_poll_s = max(0.5, float(thermal_poll_s))
         self.idle_maintenance_interval_s = idle_maintenance_interval_s
+        self.idle_model_evict_s = max(0.0, float(idle_model_evict_s))
+        self.library_sync_interval_s = max(1.0, float(library_sync_interval_s))
+        self.periodic_scan_interval_s = max(1.0, float(periodic_scan_interval_s))
+        self._watcher_proc_inotify_path = watcher_proc_inotify_path
+        self._watcher_proc_mounts_path = watcher_proc_mounts_path
         self.enable_watchers = enable_watchers
         self.apply_nice = apply_nice
         self._exiftool_pool_size = exiftool_pool_size
@@ -548,6 +564,9 @@ class WorkerSupervisor:
         self._pending_scale_down_since: dict[str, float] = {}
         self._last_contention_scale_down_at: dict[str, float] = {}
         self._last_effective_publish_at: float | None = None
+        self._idle_eviction_hooks: list[Callable[[], Any]] = []
+        self._last_job_activity_at: float = self._clock()
+        self._last_model_evict_at: float = self._last_job_activity_at
 
     @property
     def runtime_config(self) -> WorkerRuntimeConfig:
@@ -716,20 +735,7 @@ class WorkerSupervisor:
                             # Already paused by battery; track thermal hold too so AC restore won't unpause while hot
                             self._thermal_paused_lanes.add(lane)
                             continue
-                        row = wconn.execute(
-                            "SELECT state FROM pipeline_lanes WHERE lane = ?",
-                            (lane,),
-                        ).fetchone()
-                        if row is not None and str(row["state"]) == "running":
-                            wconn.execute(
-                                """
-                                UPDATE pipeline_lanes
-                                SET state = 'paused_user',
-                                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                                WHERE lane = ? AND state = 'running'
-                                """,
-                                (lane,),
-                            )
+                        if pause_lane_for_reason(wconn, lane, "thermal"):
                             to_pause.append(lane)
                 if to_pause:
                     self._thermal_paused_lanes.update(to_pause)
@@ -741,24 +747,20 @@ class WorkerSupervisor:
                     )
             elif self._thermal_paused_lanes:
                 to_resume = sorted(self._thermal_paused_lanes - self._battery_paused_lanes)
-                if to_resume:
+                still_battery = sorted(self._thermal_paused_lanes & self._battery_paused_lanes)
+                if to_resume or still_battery:
                     with self.db.write_tx() as wconn:
                         for lane in to_resume:
-                            wconn.execute(
-                                """
-                                UPDATE pipeline_lanes
-                                SET state = 'running',
-                                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                                WHERE lane = ? AND state = 'paused_user'
-                                """,
-                                (lane,),
-                            )
-                    lanes_mutated = True
-                    logger.info(
-                        "Thermal guard cooled down (state=%s); auto-resumed lanes: %s",
-                        new_state,
-                        ", ".join(to_resume),
-                    )
+                            resume_lane_for_reason(wconn, lane)
+                        for lane in still_battery:
+                            set_lane_pause_reason(wconn, lane, "battery")
+                    if to_resume:
+                        lanes_mutated = True
+                        logger.info(
+                            "Thermal guard cooled down (state=%s); auto-resumed lanes: %s",
+                            new_state,
+                            ", ".join(to_resume),
+                        )
                 self._thermal_paused_lanes.clear()
 
             status = self._build_thermal_status_locked(snapshot)
@@ -797,20 +799,7 @@ class WorkerSupervisor:
                             # Already paused by thermal guard; track battery hold too so cool-down won't resume on battery
                             self._battery_paused_lanes.add(lane)
                             continue
-                        row = wconn.execute(
-                            "SELECT state FROM pipeline_lanes WHERE lane = ?",
-                            (lane,),
-                        ).fetchone()
-                        if row is not None and str(row["state"]) == "running":
-                            wconn.execute(
-                                """
-                                UPDATE pipeline_lanes
-                                SET state = 'paused_user',
-                                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                                WHERE lane = ? AND state = 'running'
-                                """,
-                                (lane,),
-                            )
+                        if pause_lane_for_reason(wconn, lane, "battery"):
                             to_pause.append(lane)
                 if to_pause:
                     self._battery_paused_lanes.update(to_pause)
@@ -822,23 +811,19 @@ class WorkerSupervisor:
                     )
             elif self._battery_paused_lanes:
                 to_resume = sorted(self._battery_paused_lanes - self._thermal_paused_lanes)
-                if to_resume:
+                still_thermal = sorted(self._battery_paused_lanes & self._thermal_paused_lanes)
+                if to_resume or still_thermal:
                     with self.db.write_tx() as wconn:
                         for lane in to_resume:
-                            wconn.execute(
-                                """
-                                UPDATE pipeline_lanes
-                                SET state = 'running',
-                                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                                WHERE lane = ? AND state = 'paused_user'
-                                """,
-                                (lane,),
-                            )
-                    lanes_mutated = True
-                    logger.info(
-                        "AC power restored or pause_on_battery disabled; auto-resumed lanes: %s",
-                        ", ".join(to_resume),
-                    )
+                            resume_lane_for_reason(wconn, lane)
+                        for lane in still_thermal:
+                            set_lane_pause_reason(wconn, lane, "thermal")
+                    if to_resume:
+                        lanes_mutated = True
+                        logger.info(
+                            "AC power restored or pause_on_battery disabled; auto-resumed lanes: %s",
+                            ", ".join(to_resume),
+                        )
                 self._battery_paused_lanes.clear()
 
         if lanes_mutated:
@@ -853,8 +838,87 @@ class WorkerSupervisor:
             logger.debug("System health warnings: %s", "; ".join(health.warnings))
         return health
 
+    def register_idle_eviction_hook(self, hook: Callable[[], Any]) -> None:
+        """Register an idle model-cache eviction callback invoked when the worker is idle."""
+        with self._state_lock:
+            self._idle_eviction_hooks.append(hook)
+
+    def evict_idle_model_caches(self) -> dict[str, int]:
+        """Release cached local CPU AI models (Face ONNX, Whisper, Visual CLIP, OCR) when idle."""
+        evicted: dict[str, int] = {}
+        with contextlib.suppress(Exception):
+            evicted["face_onnx"] = int(clear_face_engine_caches())
+        with contextlib.suppress(Exception):
+            evicted["whisper"] = int(clear_whisper_cache())
+        with contextlib.suppress(Exception):
+            from mirrormere.worker.handlers import visual_embed as ve_mod
+
+            ve_count = 0
+            with ve_mod._IMAGE_EMBEDDER_LOCK:
+                ve_count += len(ve_mod._IMAGE_EMBEDDER_CACHE)
+                ve_mod._IMAGE_EMBEDDER_CACHE.clear()
+            with ve_mod._TEXT_EMBEDDER_LOCK:
+                ve_count += len(ve_mod._TEXT_EMBEDDER_CACHE)
+                ve_mod._TEXT_EMBEDDER_CACHE.clear()
+            evicted["visual_embed"] = ve_count
+        with contextlib.suppress(Exception):
+            from mirrormere.worker.handlers import ocr as ocr_mod
+
+            with ocr_mod._OCR_ENGINE_LOCK:
+                had_ocr = 1 if ocr_mod._OCR_ENGINE_SINGLETON is not None else 0
+                ocr_mod._OCR_ENGINE_SINGLETON = None
+            evicted["ocr"] = had_ocr
+
+        with self._state_lock:
+            custom_hooks = list(self._idle_eviction_hooks)
+        custom_ran = 0
+        for hook in custom_hooks:
+            try:
+                hook()
+                custom_ran += 1
+            except Exception as exc:
+                logger.debug("Idle model eviction hook failed: %s", exc)
+        evicted["custom_hooks"] = custom_ran
+        self._last_model_evict_at = self._clock()
+        return evicted
+
+    def sync_watchers_once(self) -> dict[str, Any] | None:
+        """Dynamically reconcile LibraryWatcher watches with current DB libraries."""
+        watcher = self._watcher
+        if watcher is None:
+            return None
+        return watcher.sync_libraries()
+
+    def poll_degraded_or_network_libraries_once(self) -> list[int]:
+        """Enqueue periodic `scan_dir` reconciliation for degraded-inotify or SMB/NFS libraries."""
+        watcher = self._watcher
+        if watcher is None:
+            return []
+        lib_ids = watcher.libraries_requiring_polling()
+        if not lib_ids:
+            return []
+        enqueued: list[int] = []
+        with self.db.write_tx() as wconn:
+            for lid in lib_ids:
+                _, created = enqueue_job(
+                    wconn,
+                    lane="ingest_fast",
+                    job_type="scan_dir",
+                    dedupe_key=f"scan_dir:{lid}",
+                    priority=60,
+                    payload={"library_id": lid, "trigger_source": "periodic_poll"},
+                )
+                if created:
+                    enqueued.append(lid)
+        if enqueued:
+            logger.info(
+                "Scheduled periodic scan reconciliation for degraded/network libraries: %s",
+                enqueued,
+            )
+        return enqueued
+
     def run_idle_maintenance_if_idle(self) -> dict[str, Any] | None:
-        """Run SQLite PRAGMA optimize + incremental_vacuum when no jobs are actively leased/running."""
+        """Run job pruning, idle model-cache eviction, PRAGMA optimize & wal_checkpoint when idle."""
         with self._leases_lock:
             if self._active_leases:
                 return None
@@ -864,7 +928,9 @@ class WorkerSupervisor:
             ).fetchone()
             if row is not None and int(row["cnt"]) > 0:
                 return None
+        evicted = self.evict_idle_model_caches()
         result = run_idle_maintenance(self.db)
+        result["evicted_caches"] = evicted
         logger.info("Completed idle DB maintenance: %s", result)
         return result
 
@@ -875,10 +941,12 @@ class WorkerSupervisor:
                 worker_id=worker_id,
                 lease_ttl_ms=lease_ttl_ms,
             )
+        self._last_job_activity_at = self._clock()
 
     def _unregister_lease(self, job_id: int) -> None:
         with self._leases_lock:
             self._active_leases.pop(job_id, None)
+        self._last_job_activity_at = self._clock()
 
     def _load_runtime_config(self) -> WorkerRuntimeConfig:
         with self.db.read_conn() as rconn:
@@ -1311,18 +1379,13 @@ class WorkerSupervisor:
                 or self._thermal_compute_hot_streak > 0
             ):
                 to_resume = sorted(self._thermal_paused_lanes - self._battery_paused_lanes)
-                if to_resume:
+                still_battery = sorted(self._thermal_paused_lanes & self._battery_paused_lanes)
+                if to_resume or still_battery:
                     with self.db.write_tx() as wconn:
                         for lane in to_resume:
-                            wconn.execute(
-                                """
-                                UPDATE pipeline_lanes
-                                SET state = 'running',
-                                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                                WHERE lane = ? AND state = 'paused_user'
-                                """,
-                                (lane,),
-                            )
+                            resume_lane_for_reason(wconn, lane)
+                        for lane in still_battery:
+                            set_lane_pause_reason(wconn, lane, "battery")
                     updated_states = dict(new_cfg.lane_states)
                     for lane in to_resume:
                         if updated_states.get(lane) == "paused_user":
@@ -1386,18 +1449,15 @@ class WorkerSupervisor:
                         to_resume = sorted(
                             self._thermal_paused_lanes - self._battery_paused_lanes
                         )
-                        if to_resume:
+                        still_battery = sorted(
+                            self._thermal_paused_lanes & self._battery_paused_lanes
+                        )
+                        if to_resume or still_battery:
                             with self.db.write_tx() as wconn:
                                 for lane in to_resume:
-                                    wconn.execute(
-                                        """
-                                        UPDATE pipeline_lanes
-                                        SET state = 'running',
-                                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                                        WHERE lane = ? AND state = 'paused_user'
-                                        """,
-                                        (lane,),
-                                    )
+                                    resume_lane_for_reason(wconn, lane)
+                                for lane in still_battery:
+                                    set_lane_pause_reason(wconn, lane, "battery")
                             updated_states = dict(new_cfg.lane_states)
                             for lane in to_resume:
                                 if updated_states.get(lane) == "paused_user":
@@ -1534,13 +1594,34 @@ class WorkerSupervisor:
         last_health = 0.0
         last_thermal = 0.0
         last_maint = now_init
+        last_watch_sync = now_init
+        last_periodic_scan = now_init
         while not self.stop_event.wait(self.settings_poll_s):
+            settings_changed = False
             try:
-                self.reload_settings_if_changed()
+                settings_changed = self.reload_settings_if_changed()
             except Exception as exc:
                 logger.warning("Settings hot-reload check failed: %s", exc)
 
             now = time.monotonic()
+            if self._watcher is not None and (
+                settings_changed or (now - last_watch_sync >= self.library_sync_interval_s)
+            ):
+                last_watch_sync = now
+                try:
+                    self.sync_watchers_once()
+                except Exception as exc:
+                    logger.warning("LibraryWatcher sync_libraries failed: %s", exc)
+
+            if self._watcher is not None and (
+                now - last_periodic_scan >= self.periodic_scan_interval_s
+            ):
+                last_periodic_scan = now
+                try:
+                    self.poll_degraded_or_network_libraries_once()
+                except Exception as exc:
+                    logger.warning("Periodic degraded/NAS library poll failed: %s", exc)
+
             if now - last_health >= self.health_poll_s:
                 last_health = now
                 try:
@@ -1568,6 +1649,21 @@ class WorkerSupervisor:
                 except Exception as exc:
                     logger.warning("Stale lease reaper failed: %s", exc)
 
+            # Evict idle CPU model caches if no job ran for idle_model_evict_s
+            if self.idle_model_evict_s > 0.0:
+                clock_now = self._clock()
+                with self._leases_lock:
+                    no_leases = not self._active_leases
+                if (
+                    no_leases
+                    and self._last_model_evict_at < self._last_job_activity_at
+                    and (clock_now - self._last_job_activity_at) >= self.idle_model_evict_s
+                ):
+                    try:
+                        self.evict_idle_model_caches()
+                    except Exception as exc:
+                        logger.debug("Idle model-cache eviction tick failed: %s", exc)
+
             if now - last_maint >= self.idle_maintenance_interval_s:
                 last_maint = now
                 try:
@@ -1586,6 +1682,16 @@ class WorkerSupervisor:
             self.config.ensure_directories()
             self.stop_event.clear()
             self._reap_once()
+
+            # Crash-safe recovery: automatically resume any lanes left paused by a prior crash/reboot
+            # during thermal or battery throttling (never touching user-paused lanes).
+            with self.db.write_tx() as wconn:
+                recovered_lanes = resume_transient_paused_lanes(wconn)
+            if recovered_lanes:
+                logger.info(
+                    "Recovered transient thermal/battery-paused lanes on startup: %s",
+                    ", ".join(recovered_lanes),
+                )
 
             if "ingest_fast" in self.lanes:
                 self._exiftool_pool = ExifToolPool(pool_size=self._exiftool_pool_size)
@@ -1633,7 +1739,12 @@ class WorkerSupervisor:
             self._control_thread.start()
 
             if self.enable_watchers:
-                self._watcher = LibraryWatcher(self.db)
+                watcher_kwargs: dict[str, Any] = {}
+                if self._watcher_proc_inotify_path is not None:
+                    watcher_kwargs["proc_inotify_path"] = self._watcher_proc_inotify_path
+                if self._watcher_proc_mounts_path is not None:
+                    watcher_kwargs["proc_mounts_path"] = self._watcher_proc_mounts_path
+                self._watcher = LibraryWatcher(self.db, **watcher_kwargs)
                 self._watcher.start()
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -1671,8 +1782,9 @@ class WorkerSupervisor:
             self._exiftool_pool = None
 
         with self._state_lock:
-            to_resume = sorted(self._thermal_paused_lanes - self._battery_paused_lanes)
+            to_resume = sorted(self._thermal_paused_lanes | self._battery_paused_lanes)
             self._thermal_paused_lanes.clear()
+            self._battery_paused_lanes.clear()
             self._thermal_compute_hot_streak = 0
             self._thermal_state = "normal"
             self._thermal_reason = None
@@ -1680,17 +1792,9 @@ class WorkerSupervisor:
             try:
                 with self.db.write_tx() as wconn:
                     for lane in to_resume:
-                        wconn.execute(
-                            """
-                            UPDATE pipeline_lanes
-                            SET state = 'running',
-                                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                            WHERE lane = ? AND state = 'paused_user'
-                            """,
-                            (lane,),
-                        )
+                        resume_lane_for_reason(wconn, lane)
             except Exception as exc:
-                logger.debug("Skipping thermal-paused lane resume on stop: %s", exc)
+                logger.debug("Skipping transient-paused lane resume on stop: %s", exc)
 
         self._clear_effective_concurrency()
         self._clear_thermal_status()

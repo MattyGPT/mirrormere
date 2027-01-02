@@ -402,7 +402,7 @@ def test_confirm_all_global_suggestions_entity_scoping_and_undo(tmp_path: Path) 
             assert by_id[milo_id]["face_count"] == 3
             assert by_id[milo_id]["suggestion_count"] == 0
 
-            # Hidden person's suggestion remains untouched, and vec_face_embeddings synced for confirmed faces
+            # Hidden person's suggestion remains untouched, and face_detections + face_embeddings intact
             with db.read_conn() as rconn:
                 hidden_row = rconn.execute(
                     "SELECT assignment_state, suggested_person_id FROM face_detections WHERE id = ?",
@@ -416,12 +416,17 @@ def test_confirm_all_global_suggestions_entity_scoping_and_undo(tmp_path: Path) 
                     (evie_sugs[0], evie_id),
                     (milo_sugs[0], milo_id),
                 ]:
-                    vec_row = rconn.execute(
-                        "SELECT person_id, assignment_state FROM vec_face_embeddings WHERE face_id = ?",
+                    fd_row = rconn.execute(
+                        "SELECT person_id, assignment_state FROM face_detections WHERE id = ?",
                         (fid,),
                     ).fetchone()
-                    assert int(vec_row["person_id"]) == expected_pid
-                    assert vec_row["assignment_state"] == "user_confirmed"
+                    assert int(fd_row["person_id"]) == expected_pid
+                    assert fd_row["assignment_state"] == "user_confirmed"
+                    emb_row = rconn.execute(
+                        "SELECT length(embedding_f32) AS nbytes FROM face_embeddings WHERE face_id = ?",
+                        (fid,),
+                    ).fetchone()
+                    assert emb_row is not None and int(emb_row["nbytes"]) == 512 * 4
 
             # 3. Calling again is a clean no-op with no audit entry
             noop_resp = client.post(
@@ -448,12 +453,17 @@ def test_confirm_all_global_suggestions_entity_scoping_and_undo(tmp_path: Path) 
 
             with db.read_conn() as rconn:
                 for fid in [*alex_sugs, *evie_sugs, *milo_sugs]:
-                    vec_row = rconn.execute(
-                        "SELECT person_id, assignment_state FROM vec_face_embeddings WHERE face_id = ?",
+                    fd_row = rconn.execute(
+                        "SELECT person_id, assignment_state FROM face_detections WHERE id = ?",
                         (fid,),
                     ).fetchone()
-                    assert int(vec_row["person_id"]) == 0
-                    assert vec_row["assignment_state"] == "auto_suggested"
+                    assert fd_row["person_id"] is None
+                    assert fd_row["assignment_state"] == "auto_suggested"
+                    emb_row = rconn.execute(
+                        "SELECT length(embedding_f32) AS nbytes FROM face_embeddings WHERE face_id = ?",
+                        (fid,),
+                    ).fetchone()
+                    assert emb_row is not None and int(emb_row["nbytes"]) == 512 * 4
     finally:
         db.close()
 

@@ -22,7 +22,7 @@ from PIL import Image
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
-from mirrormere.db.queries.jobs import enqueue_job
+from mirrormere.db.queries.jobs import enqueue_job, record_journal_event
 from mirrormere.db.queries.settings import get_setting
 from mirrormere.db.queries.video_intel import (
     replace_video_transcript,
@@ -58,6 +58,183 @@ class _NoVideoStreamError(RuntimeError):
 
 _WHISPER_LOCK = threading.Lock()
 _WHISPER_MODELS: dict[str, Any] = {}
+VIDEO_PROXY_MAX_WIDTH = 1280
+VIDEO_PROXY_MAX_HEIGHT = 720
+VIDEO_PROXY_TIMEOUT_SEC = 600.0
+
+
+def clear_whisper_cache() -> int:
+    """Release cached faster-whisper CPU models during worker idle periods."""
+    with _WHISPER_LOCK:
+        count = len(_WHISPER_MODELS)
+        _WHISPER_MODELS.clear()
+        return count
+
+
+def video_proxy_rel_path(asset_id: int) -> str:
+    """Return canonical relative path under CACHE_DIR/video_proxies/."""
+    shard = f"{int(asset_id) % 256:02x}"
+    return f"{shard}/{int(asset_id)}.mp4"
+
+
+def generate_video_proxy(
+    db: Database,
+    config: BootstrapConfig,
+    asset_id: int,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Transcode a browser-universal faststart 720p H.264/AAC MP4 proxy under CACHE_DIR/video_proxies/.
+
+    Opens original strictly read-only, writes atomically via temp file + `os.replace`,
+    records `assets.video_proxy_rel_path`, and emits an `asset_updated` journal event.
+    """
+    with db.read_conn() as rconn:
+        row = rconn.execute(
+            """
+            SELECT
+                a.id, a.library_id, a.rel_path, a.media_type, a.status,
+                a.video_proxy_rel_path, l.root_path
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.id = ?
+            """,
+            (int(asset_id),),
+        ).fetchone()
+    if row is None:
+        raise ValueError(f"Asset {asset_id} not found")
+
+    if str(row["status"]) != "active" or str(row["media_type"]) not in ("video", "live_photo_motion"):
+        return {
+            "asset_id": int(asset_id),
+            "skipped": True,
+            "video_proxy_rel_path": None,
+            "proxy_path": None,
+            "byte_size": 0,
+        }
+
+    rel_path = video_proxy_rel_path(int(asset_id))
+    proxy_root = config.cache_dir / "video_proxies"
+    target_path = proxy_root / rel_path
+
+    if (
+        not force
+        and row["video_proxy_rel_path"] == rel_path
+        and target_path.is_file()
+        and target_path.stat().st_size > 0
+    ):
+        return {
+            "asset_id": int(asset_id),
+            "skipped": False,
+            "cached": True,
+            "video_proxy_rel_path": rel_path,
+            "proxy_path": str(target_path),
+            "byte_size": int(target_path.stat().st_size),
+        }
+
+    src_path = Path(str(row["root_path"])).expanduser().resolve() / str(row["rel_path"])
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Video source file for asset {asset_id} not found: {src_path}")
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found in PATH; cannot generate video proxy")
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = (
+        target_path.parent
+        / f".tmp.{int(asset_id)}.{os.getpid()}.{threading.get_ident()}.mp4"
+    )
+    scale_filter = (
+        f"scale='min({VIDEO_PROXY_MAX_WIDTH},iw)':'min({VIDEO_PROXY_MAX_HEIGHT},ih)':"
+        "force_original_aspect_ratio=decrease,"
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    )
+    cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(src_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-vf",
+        scale_filter,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        str(tmp_path),
+    ]
+    try:
+        rc, stderr, timed_out = _run_ffmpeg(cmd, timeout=VIDEO_PROXY_TIMEOUT_SEC)
+        if timed_out:
+            raise RuntimeError(
+                f"ffmpeg video proxy timed out after {VIDEO_PROXY_TIMEOUT_SEC:.0f}s for {src_path.name}"
+            )
+        if rc != 0 or not tmp_path.is_file() or tmp_path.stat().st_size <= 0:
+            if _is_no_video_stream_error(stderr):
+                return {
+                    "asset_id": int(asset_id),
+                    "skipped": True,
+                    "video_proxy_rel_path": None,
+                    "proxy_path": None,
+                    "byte_size": 0,
+                }
+            detail = _summarize_ffmpeg_stderr(stderr) or f"exit code {rc}"
+            raise RuntimeError(f"ffmpeg video proxy failed for {src_path.name}: {detail}")
+        os.replace(tmp_path, target_path)
+    finally:
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+
+    byte_size = int(target_path.stat().st_size)
+    with db.write_tx() as wconn:
+        wconn.execute(
+            """
+            UPDATE assets
+            SET video_proxy_rel_path = ?,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+            """,
+            (rel_path, int(asset_id)),
+        )
+        record_journal_event(
+            wconn,
+            "asset_updated",
+            {
+                "asset_id": int(asset_id),
+                "action": "video_proxy_ready",
+                "video_proxy_rel_path": rel_path,
+            },
+        )
+
+    return {
+        "asset_id": int(asset_id),
+        "skipped": False,
+        "cached": False,
+        "video_proxy_rel_path": rel_path,
+        "proxy_path": str(target_path),
+        "byte_size": byte_size,
+    }
 
 
 def _get_cpu_whisper_model(model_name: str = DEFAULT_WHISPER_MODEL) -> Any:

@@ -16,6 +16,8 @@ from mirrormere.db.queries.settings import get_setting
 logger = logging.getLogger(__name__)
 
 DEFAULT_NEAR_DUP_HAMMING_THRESHOLD = 10
+NEAR_DUP_LSH_BANDS = 8
+NEAR_DUP_LSH_MAX_BUCKET_SIZE = 250
 DEFAULT_BURST_WINDOW_SECONDS = 3.0
 BURST_DHASH_MAX_HAMMING = 16
 RAPID_BURST_WINDOW_SECONDS = 3.0
@@ -185,14 +187,36 @@ def _plan_exact_duplicates(
     return created_or_active, exact_pairs, to_insert, to_update
 
 
+def _scan_lsh_bucket(
+    bucket: list[tuple[int, int]],
+    *,
+    threshold: int,
+    exact_pairs: set[tuple[int, int]],
+    matched_pairs: dict[tuple[int, int], int],
+) -> None:
+    """Compare all pairs inside a bounded LSH bucket and retain only Hamming <= threshold."""
+    n = len(bucket)
+    for i in range(n):
+        a_id, ph_a = bucket[i]
+        for j in range(i + 1, n):
+            b_id, ph_b = bucket[j]
+            dist = (ph_a ^ ph_b).bit_count()
+            if dist > threshold:
+                continue
+            pair_key = (a_id, b_id) if a_id < b_id else (b_id, a_id)
+            if pair_key not in exact_pairs and pair_key not in matched_pairs:
+                matched_pairs[pair_key] = dist
+
+
 def _plan_near_duplicates(
     conn: sqlite3.Connection,
     *,
     library_id: int | None,
     threshold: int,
     exact_pairs: set[tuple[int, int]],
+    max_bucket_size: int = NEAR_DUP_LSH_MAX_BUCKET_SIZE,
 ) -> tuple[int, list[tuple[int, int, float, float]], list[tuple[float, float, int]]]:
-    """Compute near-duplicate LSH pair diffs on a read-only connection (zero write lock)."""
+    """Compute near-duplicate 8x8-bit multi-band LSH pair diffs on a read-only connection."""
     where = ["status = 'active'", "primary_asset_id IS NULL", "phash_64 IS NOT NULL"]
     params: list[Any] = []
     if library_id is not None:
@@ -201,7 +225,7 @@ def _plan_near_duplicates(
 
     rows = conn.execute(
         f"""
-        SELECT id, phash_64, dhash_64, phash_band0, phash_band1,
+        SELECT id, phash_64, dhash_64,
                width, height, rating, captured_at_utc
         FROM assets
         WHERE {' AND '.join(where)}
@@ -211,34 +235,67 @@ def _plan_near_duplicates(
     ).fetchall()
 
     assets_by_id = {int(r["id"]): dict(r) for r in rows}
-    # 4-band multi-index LSH over the 64-bit pHash (phash_band0, phash_band1 + lower 2 bands)
-    # Guarantees 100% recall for <=3 bit diffs and near-100% recall up to 10 bits in O(N) time.
-    band_buckets: tuple[dict[int, list[int]], ...] = ({}, {}, {}, {})
+    # 8x8-bit multi-band LSH over the 64-bit pHash (8 bands of 8 bits = 256 buckets/band).
+    # Guarantees 100% recall for Hamming distance <= 7 (pigeonhole principle) and >94% recall
+    # at distance 10, with a per-bucket cardinality guard preventing quadratic blowup on
+    # uniform dark/blank frames.
+    band_buckets: list[list[list[tuple[int, int]]]] = [
+        [[] for _ in range(256)] for _ in range(NEAR_DUP_LSH_BANDS)
+    ]
     for aid, info in assets_by_id.items():
         ph = int(info["phash_64"]) & 0xFFFFFFFFFFFFFFFF
-        b0 = int(info["phash_band0"]) if info["phash_band0"] is not None else ((ph >> 48) & 0xFFFF)
-        b1 = int(info["phash_band1"]) if info["phash_band1"] is not None else ((ph >> 32) & 0xFFFF)
-        b2 = (ph >> 16) & 0xFFFF
-        b3 = ph & 0xFFFF
-        for bucket_map, bval in zip(band_buckets, (b0, b1, b2, b3), strict=True):
-            bucket_map.setdefault(bval, []).append(aid)
+        entry = (aid, ph)
+        for band_idx in range(NEAR_DUP_LSH_BANDS):
+            band_buckets[band_idx][(ph >> (band_idx * 8)) & 0xFF].append(entry)
 
-    candidate_pairs: set[tuple[int, int]] = set()
-    for bucket_map in band_buckets:
-        for bucket in bucket_map.values():
+    bucket_cap = max(2, int(max_bucket_size))
+    matched_pairs: dict[tuple[int, int], int] = {}
+    skipped_oversized = 0
+
+    for band_idx, buckets in enumerate(band_buckets):
+        next_shift = ((band_idx + 1) % NEAR_DUP_LSH_BANDS) * 8
+        for bucket in buckets:
             n = len(bucket)
             if n < 2:
                 continue
-            for i in range(n):
-                a_id = bucket[i]
-                for j in range(i + 1, n):
-                    b_id = bucket[j]
-                    pair_key = (a_id, b_id) if a_id < b_id else (b_id, a_id)
-                    if pair_key not in exact_pairs:
-                        candidate_pairs.add(pair_key)
+            if n <= bucket_cap:
+                _scan_lsh_bucket(
+                    bucket,
+                    threshold=threshold,
+                    exact_pairs=exact_pairs,
+                    matched_pairs=matched_pairs,
+                )
+            else:
+                # Sub-partition crowded 8-bit bucket by the next 8-bit band (16-bit key) so
+                # large diverse libraries keep recall while uniform dark/blank frames still
+                # exceed bucket_cap and are safely skipped without quadratic blowup.
+                sub_buckets: dict[int, list[tuple[int, int]]] = {}
+                for item in bucket:
+                    sub_key = (item[1] >> next_shift) & 0xFF
+                    sub_buckets.setdefault(sub_key, []).append(item)
+                for sub_bucket in sub_buckets.values():
+                    sub_n = len(sub_bucket)
+                    if sub_n < 2:
+                        continue
+                    if sub_n > bucket_cap:
+                        skipped_oversized += 1
+                        continue
+                    _scan_lsh_bucket(
+                        sub_bucket,
+                        threshold=threshold,
+                        exact_pairs=exact_pairs,
+                        matched_pairs=matched_pairs,
+                    )
+
+    if skipped_oversized > 0:
+        logger.debug(
+            "Near-dup LSH skipped %d overcrowded sub-bucket(s) (>%d identical-band frames)",
+            skipped_oversized,
+            bucket_cap,
+        )
 
     existing_near: dict[tuple[int, int], tuple[int, float | None, float | None]] = {}
-    if candidate_pairs:
+    if matched_pairs:
         for er in conn.execute(
             """
             SELECT id, primary_asset_id, secondary_asset_id, distance, similarity_score
@@ -259,10 +316,10 @@ def _plan_near_duplicates(
     to_insert: list[tuple[int, int, float, float]] = []
     to_update: list[tuple[float, float, int]] = []
 
-    for a_id, b_id in sorted(candidate_pairs):
+    for a_id, b_id in sorted(matched_pairs):
         a = assets_by_id[a_id]
         b = assets_by_id[b_id]
-        p_dist = hamming_distance_64(int(a["phash_64"]), int(b["phash_64"]))
+        p_dist = matched_pairs[(a_id, b_id)]
         if p_dist > threshold:
             continue
 

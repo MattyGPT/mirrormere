@@ -21,10 +21,12 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
+import psutil
 import zstandard as zstd
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
+from mirrormere.db.queries.jobs import prune_old_jobs
 from mirrormere.models import BackupResultOut, SystemHealthOut, VerifyHealthOut
 
 _BACKUP_NAME_RE = re.compile(
@@ -607,18 +609,25 @@ def verify_catalog_health(db: Database, config: BootstrapConfig) -> VerifyHealth
     )
 
 
-def run_idle_maintenance(db: Database) -> dict[str, Any]:
-    """Run PRAGMA optimize and PRAGMA wal_checkpoint(TRUNCATE) cleanly."""
+def run_idle_maintenance(
+    db: Database,
+    *,
+    prune_jobs_older_than_days: int = 7,
+) -> dict[str, Any]:
+    """Prune old succeeded/cancelled jobs (>7d), then run PRAGMA optimize + wal_checkpoint(TRUNCATE)."""
+    with db.write_tx() as wconn:
+        pruned_jobs = prune_old_jobs(wconn, older_than_days=prune_jobs_older_than_days)
     checkpoint = db.run_maintenance_pragmas()
     return {
         "optimized": True,
+        "pruned_jobs": pruned_jobs,
         "wal_checkpoint": checkpoint,
     }
 
 
-def _read_power_supply(power_supply_root: Path) -> tuple[bool, int | None]:
+def _read_linux_power_supply(power_supply_root: Path) -> tuple[bool | None, int | None]:
     if not power_supply_root.is_dir():
-        return True, None
+        return None, None
 
     on_ac: bool | None = None
     battery_pct: int | None = None
@@ -645,12 +654,38 @@ def _read_power_supply(power_supply_root: Path) -> tuple[bool, int | None]:
                     if raw_cap.isdigit():
                         battery_pct = max(0, min(100, int(raw_cap)))
     except OSError:
-        return True, None
+        return None, None
 
-    return (True if on_ac is None else on_ac), battery_pct
+    return on_ac, battery_pct
+
+
+def _read_power_supply(power_supply_root: Path | None = None) -> tuple[bool, int | None]:
+    """Read AC/battery state cross-platform via psutil (respecting injected Linux sysfs paths)."""
+    if power_supply_root is not None:
+        on_ac, battery_pct = _read_linux_power_supply(power_supply_root)
+        return (True if on_ac is None else on_ac), battery_pct
+
+    try:
+        batt = psutil.sensors_battery()
+        if batt is not None:
+            on_ac = True if batt.power_plugged is None else bool(batt.power_plugged)
+            pct = max(0, min(100, int(round(float(batt.percent)))))
+            return on_ac, pct
+    except (AttributeError, NotImplementedError, OSError, RuntimeError):
+        pass
+
+    on_ac_sys, battery_pct_sys = _read_linux_power_supply(Path("/sys/class/power_supply"))
+    return (True if on_ac_sys is None else on_ac_sys), battery_pct_sys
 
 
 def _read_ram_used_pct() -> float:
+    """Read system RAM utilization percentage cross-platform via psutil with /proc/meminfo fallback."""
+    try:
+        vm = psutil.virtual_memory()
+        return round(max(0.0, min(100.0, float(vm.percent))), 1)
+    except (OSError, RuntimeError, AttributeError):
+        pass
+
     meminfo = Path("/proc/meminfo")
     if not meminfo.is_file():
         return 0.0
@@ -677,8 +712,7 @@ def get_system_health(
     power_supply_root: Path | None = None,
 ) -> SystemHealthOut:
     """Return live AC/battery state, cache disk free GiB, RAM usage %, and operational warnings."""
-    ps_root = power_supply_root if power_supply_root is not None else Path("/sys/class/power_supply")
-    on_ac, battery_pct = _read_power_supply(ps_root)
+    on_ac, battery_pct = _read_power_supply(power_supply_root)
 
     probe = config.cache_dir
     while not probe.exists() and probe.parent != probe:
