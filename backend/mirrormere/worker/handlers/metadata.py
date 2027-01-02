@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import threading
 import time
+import xml.etree.ElementTree as ET
 from datetime import UTC, datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -39,7 +40,391 @@ logger = logging.getLogger(__name__)
 _EXIF_DT_RE = re.compile(
     r"^(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$"
 )
+_XMP_DT_MIN_RE = re.compile(
+    r"^(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2})(Z|[+-]\d{2}:?\d{2})?$"
+)
+_XMP_DATE_ONLY_RE = re.compile(r"^(\d{4})[:\-](\d{2})[:\-](\d{2})$")
 _OFFSET_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
+_XMP_GPS_DMS_RE = re.compile(
+    r"^\s*([+-]?\d+(?:\.\d+)?)\s*(?:deg|°)\s*(\d+(?:\.\d+)?)\s*['′]\s*(\d+(?:\.\d+)?)\s*[\"″]?\s*([NSEW])?\s*$",
+    re.IGNORECASE,
+)
+
+_NS_RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+_NS_XML = "http://www.w3.org/XML/1998/namespace"
+_NS_XMP = "http://ns.adobe.com/xap/1.0/"
+_NS_DC = "http://purl.org/dc/elements/1.1/"
+_NS_LR = "http://ns.adobe.com/lightroom/1.0/"
+_NS_EXIF = "http://ns.adobe.com/exif/1.0/"
+_NS_PHOTOSHOP = "http://ns.adobe.com/photoshop/1.0/"
+
+_XMP_LABEL_TO_FLAG: dict[str, str] = {
+    "green": "pick",
+    "red": "reject",
+}
+
+
+def _parse_xmp_datetime(raw: Any) -> tuple[datetime, int | None, str] | None:
+    """Parse XMP ISO-8601/EXIF datetime strings, returning (utc_dt, tz_offset_min, precision)."""
+    parsed = _parse_exif_datetime(raw)
+    if parsed is not None:
+        return parsed[0], parsed[1], "time"
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text.startswith("0000"):
+        return None
+
+    m_min = _XMP_DT_MIN_RE.match(text)
+    if m_min:
+        year, month, day, hour, minute = (int(m_min.group(i)) for i in range(1, 6))
+        tz_offset_min = _parse_offset_minutes(m_min.group(6))
+        tzinfo = timezone(timedelta(minutes=tz_offset_min)) if tz_offset_min is not None else UTC
+        try:
+            dt = datetime(year, month, day, hour, minute, 0, tzinfo=tzinfo)
+        except ValueError:
+            return None
+        return dt.astimezone(UTC), tz_offset_min, "time"
+
+    m_day = _XMP_DATE_ONLY_RE.match(text)
+    if m_day:
+        year, month, day = (int(m_day.group(i)) for i in range(1, 4))
+        try:
+            dt = datetime(year, month, day, 12, 0, 0, tzinfo=UTC)
+        except ValueError:
+            return None
+        return dt, None, "day"
+
+    return None
+
+
+def _parse_xmp_gps_coord(raw_val: Any, ref: str | None = None) -> float | None:
+    """Parse XMP GPS coordinate strings (DD,MM.mmmmN, DD,MM,SS.ssW, decimal, or DMS)."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, (int, float)):
+        deg = float(raw_val)
+        hemi = (ref or "").strip().upper()[:1]
+        if hemi in ("S", "W"):
+            return -abs(deg)
+        return deg
+
+    text = str(raw_val).strip()
+    if not text:
+        return None
+
+    # Check human-readable DMS (e.g. 40 deg 26' 26.23" N)
+    m_dms = _XMP_GPS_DMS_RE.match(text)
+    if m_dms:
+        d = float(m_dms.group(1))
+        mins = float(m_dms.group(2))
+        secs = float(m_dms.group(3))
+        sign = -1.0 if d < 0 else 1.0
+        deg = sign * (abs(d) + mins / 60.0 + secs / 3600.0)
+        hemi = (m_dms.group(4) or ref or "").strip().upper()[:1]
+        if hemi in ("S", "W"):
+            deg = -abs(deg)
+        elif hemi in ("N", "E"):
+            deg = abs(deg)
+        return deg
+
+    trailing_hemi = ""
+    if text[-1].upper() in ("N", "S", "E", "W"):
+        trailing_hemi = text[-1].upper()
+        text = text[:-1].strip()
+
+    if "," in text:
+        parts = [p.strip() for p in text.split(",") if p.strip()]
+        if len(parts) == 2:
+            d = _to_float(parts[0])
+            mins = _to_float(parts[1])
+            if d is None or mins is None:
+                return None
+            sign = -1.0 if d < 0 else 1.0
+            deg = sign * (abs(d) + abs(mins) / 60.0)
+        elif len(parts) == 3:
+            d = _to_float(parts[0])
+            mins = _to_float(parts[1])
+            secs = _to_float(parts[2])
+            if d is None or mins is None or secs is None:
+                return None
+            sign = -1.0 if d < 0 else 1.0
+            deg = sign * (abs(d) + abs(mins) / 60.0 + abs(secs) / 3600.0)
+        else:
+            return None
+    else:
+        deg_opt = _to_float(text)
+        if deg_opt is None:
+            return None
+        deg = deg_opt
+
+    hemi = trailing_hemi or (ref or "").strip().upper()[:1]
+    if hemi in ("S", "W"):
+        deg = -abs(deg)
+    elif hemi in ("N", "E"):
+        deg = abs(deg)
+    return deg
+
+
+def _extract_rdf_alt_text(elem: ET.Element) -> str | None:
+    """Extract text from an rdf:Alt container (preferring xml:lang='x-default') or plain text."""
+    li_tag = f"{{{_NS_RDF}}}li"
+    lang_attr = f"{{{_NS_XML}}}lang"
+    default_text: str | None = None
+    first_text: str | None = None
+    for li in elem.iter(li_tag):
+        txt = (li.text or "").strip()
+        if not txt:
+            continue
+        if first_text is None:
+            first_text = txt
+        if (li.attrib.get(lang_attr) or "").strip().lower() == "x-default":
+            default_text = txt
+            break
+    if default_text is not None:
+        return default_text
+    if first_text is not None:
+        return first_text
+    direct = (elem.text or "").strip()
+    return direct or None
+
+
+def _extract_rdf_list(elem: ET.Element) -> list[str]:
+    """Extract ordered non-empty strings from an rdf:Bag / rdf:Seq container or direct text."""
+    li_tag = f"{{{_NS_RDF}}}li"
+    items: list[str] = []
+    for li in elem.iter(li_tag):
+        txt = (li.text or "").strip()
+        if txt:
+            items.append(txt)
+    if items:
+        return items
+    direct = (elem.text or "").strip()
+    return [direct] if direct else []
+
+
+def _parse_xmp_xml_root(raw_bytes: bytes) -> ET.Element | None:
+    """Parse XMP RDF/XML bytes strictly via ElementTree, tolerating xpacket wrappers and BOM."""
+    text = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
+    if not text:
+        return None
+    try:
+        return ET.fromstring(text)
+    except ET.ParseError:
+        pass
+
+    for start_tok, end_tok in (
+        ("<x:xmpmeta", "</x:xmpmeta>"),
+        ("<rdf:RDF", "</rdf:RDF>"),
+    ):
+        s_idx = text.find(start_tok)
+        e_idx = text.rfind(end_tok)
+        if s_idx != -1 and e_idx != -1 and e_idx > s_idx:
+            snippet = text[s_idx : e_idx + len(end_tok)]
+            try:
+                return ET.fromstring(snippet)
+            except ET.ParseError:
+                continue
+    return None
+
+
+def find_companion_xmp_paths(abs_path: Path) -> list[Path]:
+    """Find companion .xmp sidecars in merge order: stem.xmp first, then filename.xmp."""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for pair in (
+        (abs_path.with_suffix(".xmp"), abs_path.with_suffix(".XMP")),
+        (Path(f"{abs_path}.xmp"), Path(f"{abs_path}.XMP")),
+    ):
+        for cand in pair:
+            if cand.is_file():
+                resolved = cand.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    candidates.append(cand)
+                break
+    return candidates
+
+
+def parse_xmp_sidecar(path: Path) -> dict[str, Any]:
+    """Fast O_RDONLY ElementTree parser for standard Lightroom/Darktable/ExifTool XMP sidecars."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                raw_bytes = fh.read()
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        logger.warning("Cannot read companion XMP sidecar %s: %s", path, exc)
+        return {}
+
+    root = _parse_xmp_xml_root(raw_bytes)
+    if root is None:
+        logger.warning("Malformed XML in companion XMP sidecar %s; skipping", path)
+        return {}
+
+    desc_tag = f"{{{_NS_RDF}}}Description"
+    descriptions = list(root.iter(desc_tag))
+    if not descriptions:
+        return {}
+
+    scalars: dict[str, str] = {}
+    subjects: list[str] = []
+    hier_subjects: list[str] = []
+    title: str | None = None
+    description: str | None = None
+    creator: str | None = None
+    copyright_txt: str | None = None
+
+    scalar_keys: dict[str, str] = {
+        f"{{{_NS_XMP}}}Rating": "rating_raw",
+        f"{{{_NS_XMP}}}Label": "label",
+        f"{{{_NS_XMP}}}CreateDate": "create_date",
+        f"{{{_NS_EXIF}}}DateTimeOriginal": "date_time_original",
+        f"{{{_NS_EXIF}}}GPSLatitude": "gps_lat_raw",
+        f"{{{_NS_EXIF}}}GPSLatitudeRef": "gps_lat_ref",
+        f"{{{_NS_EXIF}}}GPSLongitude": "gps_lon_raw",
+        f"{{{_NS_EXIF}}}GPSLongitudeRef": "gps_lon_ref",
+        f"{{{_NS_EXIF}}}GPSAltitude": "gps_alt_raw",
+        f"{{{_NS_EXIF}}}GPSAltitudeRef": "gps_alt_ref",
+        f"{{{_NS_PHOTOSHOP}}}DateCreated": "date_created",
+        f"{{{_NS_PHOTOSHOP}}}City": "city",
+        f"{{{_NS_PHOTOSHOP}}}State": "state",
+        f"{{{_NS_PHOTOSHOP}}}Country": "country",
+    }
+
+    title_tag = f"{{{_NS_DC}}}title"
+    desc_text_tag = f"{{{_NS_DC}}}description"
+    subj_tag = f"{{{_NS_DC}}}subject"
+    creator_tag = f"{{{_NS_DC}}}creator"
+    rights_tag = f"{{{_NS_DC}}}rights"
+    hier_tag = f"{{{_NS_LR}}}hierarchicalSubject"
+
+    for desc in descriptions:
+        for attr_k, attr_v in desc.attrib.items():
+            val = attr_v.strip()
+            if not val:
+                continue
+            mapped = scalar_keys.get(attr_k)
+            if mapped is not None:
+                scalars[mapped] = val
+            elif attr_k == title_tag:
+                title = val
+            elif attr_k == desc_text_tag:
+                description = val
+            elif attr_k == creator_tag:
+                creator = val
+            elif attr_k == rights_tag:
+                copyright_txt = val
+
+        for child in desc:
+            tag = child.tag
+            mapped = scalar_keys.get(tag)
+            if mapped is not None:
+                txt = (child.text or "").strip()
+                if txt:
+                    scalars[mapped] = txt
+            elif tag == title_tag:
+                val = _extract_rdf_alt_text(child)
+                if val:
+                    title = val
+            elif tag == desc_text_tag:
+                val = _extract_rdf_alt_text(child)
+                if val:
+                    description = val
+            elif tag == subj_tag:
+                subjects.extend(_extract_rdf_list(child))
+            elif tag == hier_tag:
+                hier_subjects.extend(_extract_rdf_list(child))
+            elif tag == creator_tag:
+                creators = _extract_rdf_list(child)
+                if creators:
+                    creator = ", ".join(creators)
+            elif tag == rights_tag:
+                val = _extract_rdf_alt_text(child)
+                if val:
+                    copyright_txt = val
+
+    out: dict[str, Any] = {}
+
+    if "date_time_original" in scalars:
+        out["date_time_original"] = scalars["date_time_original"]
+    if "date_created" in scalars:
+        out["date_created"] = scalars["date_created"]
+    if "create_date" in scalars:
+        out["create_date"] = scalars["create_date"]
+
+    gps_lat = _parse_xmp_gps_coord(scalars.get("gps_lat_raw"), scalars.get("gps_lat_ref"))
+    gps_lon = _parse_xmp_gps_coord(scalars.get("gps_lon_raw"), scalars.get("gps_lon_ref"))
+    if (
+        gps_lat is not None
+        and gps_lon is not None
+        and -90.0 <= gps_lat <= 90.0
+        and -180.0 <= gps_lon <= 180.0
+        and not (gps_lat == 0.0 and gps_lon == 0.0)
+    ):
+        out["gps_lat"] = gps_lat
+        out["gps_lon"] = gps_lon
+
+    gps_alt = _to_float(scalars.get("gps_alt_raw"))
+    if gps_alt is not None:
+        if _to_int(scalars.get("gps_alt_ref")) == 1:
+            gps_alt = -abs(gps_alt)
+        out["gps_alt_m"] = gps_alt
+
+    rating_int = _to_int(scalars.get("rating_raw"))
+    if rating_int is not None and 1 <= rating_int <= 5:
+        out["rating"] = rating_int
+
+    label_val = scalars.get("label")
+    if label_val:
+        out["label"] = label_val
+        mapped_flag = _XMP_LABEL_TO_FLAG.get(label_val.strip().lower())
+        if mapped_flag is not None:
+            out["flag"] = mapped_flag
+
+    if title:
+        out["title"] = title
+    if description:
+        out["description"] = description
+    if creator:
+        out["creator"] = creator
+    if copyright_txt:
+        out["copyright"] = copyright_txt
+    if subjects:
+        out["subjects"] = list(dict.fromkeys(subjects))
+    if hier_subjects:
+        out["hierarchical_subjects"] = list(dict.fromkeys(hier_subjects))
+    for loc_key in ("city", "state", "country"):
+        if loc_key in scalars:
+            out[loc_key] = scalars[loc_key]
+
+    return out
+
+
+def load_companion_xmp_metadata(abs_path: Path) -> tuple[dict[str, Any], list[Path]]:
+    """Read and merge any companion .xmp sidecars next to abs_path (filename.xmp overrides stem.xmp)."""
+    paths = find_companion_xmp_paths(abs_path)
+    if not paths:
+        return {}, []
+    merged: dict[str, Any] = {}
+    for p in paths:
+        parsed = parse_xmp_sidecar(p)
+        if not parsed:
+            continue
+        for k, v in parsed.items():
+            if k in ("subjects", "hierarchical_subjects") and isinstance(v, list):
+                existing = list(merged.get(k, []))
+                seen_low = {s.lower() for s in existing}
+                for item in v:
+                    if item.lower() not in seen_low:
+                        existing.append(item)
+                        seen_low.add(item.lower())
+                merged[k] = existing
+            elif v is not None and v != "":
+                merged[k] = v
+    return merged, paths
 
 
 def _parse_offset_minutes(offset_str: str | None) -> int | None:
@@ -561,9 +946,12 @@ def parse_normalized_metadata(
     filename: str,
     mtime_ns: int,
     dir_path: str = "",
+    sidecar_xmp: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Normalize raw exiftool/fallback tags into asset + asset_metadata columns."""
+    """Normalize raw exiftool/fallback tags + companion XMP sidecar overrides into asset + asset_metadata columns."""
+    xmp = sidecar_xmp or {}
     # Timestamp precedence:
+    # 0. Explicit companion .xmp sidecar override (exif:DateTimeOriginal > photoshop:DateCreated > xmp:CreateDate)
     # 1. Archival scan guard: leading-year filename ("1995 Holiday 3") overriding conflicting scanner EXIF
     #    when enclosing folder is absent or matches the scan year (records date_conflict_year for review).
     # 2. SubSecDateTimeOriginal / DateTimeOriginal -> exif_original
@@ -586,10 +974,24 @@ def parse_normalized_metadata(
         "ExifIFD:SubSecTime",
     )
 
+    sidecar_dt: datetime | None = None
+    sidecar_tz_min: int | None = None
+    sidecar_date_precision: str = "time"
+    sidecar_date_raw: str | None = None
+    for xmp_dt_key in ("date_time_original", "date_created", "create_date"):
+        val = xmp.get(xmp_dt_key)
+        if not val:
+            continue
+        parsed_xmp_dt = _parse_xmp_datetime(val)
+        if parsed_xmp_dt is not None:
+            sidecar_dt, sidecar_tz_min, sidecar_date_precision = parsed_xmp_dt
+            sidecar_date_raw = str(val).strip()
+            break
+
     camera_dt: datetime | None = None
     tz_offset_min: int | None = None
     camera_source: str | None = None
-    date_time_original_raw = _to_str(
+    date_time_original_raw = sidecar_date_raw or _to_str(
         _lookup_tag(raw, "Composite:SubSecDateTimeOriginal", "ExifIFD:DateTimeOriginal")
     )
 
@@ -642,14 +1044,21 @@ def parse_normalized_metadata(
     # Archival scan heuristic: year-prefixed filename ("1995 Holiday 3") beats a conflicting scanner EXIF
     # year when the folder either has no date or agrees with the filename year.
     is_archival_scan = (
-        fn_parsed is not None
+        sidecar_dt is None
+        and fn_parsed is not None
         and fn_parsed[1] == "year"
         and camera_dt is not None
         and fn_parsed[0].year != camera_dt.year
         and (folder_parsed is None or folder_parsed[0].year == fn_parsed[0].year)
     )
 
-    if is_archival_scan and fn_parsed is not None:
+    if sidecar_dt is not None:
+        captured_dt = sidecar_dt
+        date_precision = sidecar_date_precision
+        date_source = "xmp"
+        date_origin = "camera"
+        tz_offset_min = sidecar_tz_min
+    elif is_archival_scan and fn_parsed is not None:
         captured_dt, date_precision = fn_parsed
         date_source = "filename"
         date_origin = "filename"
@@ -675,18 +1084,20 @@ def parse_normalized_metadata(
         date_origin = "mtime"
 
     # Detect reviewable conflicts between camera EXIF, filename date, and folder date
+    # (Skip flagging a conflict when an explicit XMP sidecar intentionally overrode the date.)
     date_conflict_year: int | None = None
-    other_sources: list[tuple[datetime, str]] = []
-    if folder_parsed is not None:
-        other_sources.append(folder_parsed)
-    if fn_parsed is not None:
-        other_sources.append(fn_parsed)
-    if camera_dt is not None:
-        other_sources.append((camera_dt, "time"))
-    for other_dt, other_prec in other_sources:
-        if _dates_disagree(captured_dt, date_precision, other_dt, other_prec):
-            date_conflict_year = other_dt.year
-            break
+    if sidecar_dt is None:
+        other_sources: list[tuple[datetime, str]] = []
+        if folder_parsed is not None:
+            other_sources.append(folder_parsed)
+        if fn_parsed is not None:
+            other_sources.append(fn_parsed)
+        if camera_dt is not None:
+            other_sources.append((camera_dt, "time"))
+        for other_dt, other_prec in other_sources:
+            if _dates_disagree(captured_dt, date_precision, other_dt, other_prec):
+                date_conflict_year = other_dt.year
+                break
 
     # Dimensions & Orientation
     orientation = _to_int(_lookup_tag(raw, "IFD0:Orientation", "Orientation")) or 1
@@ -733,25 +1144,42 @@ def parse_normalized_metadata(
     )
     duration_ms = int(round(dur_sec * 1000)) if (dur_sec is not None and dur_sec > 0) else None
 
-    # GPS
-    gps_lat = _to_float(_lookup_tag(raw, "Composite:GPSLatitude", "GPS:GPSLatitude", "GPSLatitude"))
-    gps_lon = _to_float(_lookup_tag(raw, "Composite:GPSLongitude", "GPS:GPSLongitude", "GPSLongitude"))
-    gps_lat_ref = _to_str(_lookup_tag(raw, "GPS:GPSLatitudeRef", "GPSLatitudeRef"))
-    gps_lon_ref = _to_str(_lookup_tag(raw, "GPS:GPSLongitudeRef", "GPSLongitudeRef"))
-    if gps_lat is not None and gps_lat_ref and gps_lat_ref.upper().startswith("S") and gps_lat > 0:
-        gps_lat = -gps_lat
-    if gps_lon is not None and gps_lon_ref and gps_lon_ref.upper().startswith("W") and gps_lon > 0:
-        gps_lon = -gps_lon
+    # GPS (companion XMP sidecar overrides raw file defaults when present)
+    sidecar_lat = _to_float(xmp.get("gps_lat"))
+    sidecar_lon = _to_float(xmp.get("gps_lon"))
     if (
-        gps_lat is None
-        or gps_lon is None
-        or not (-90.0 <= gps_lat <= 90.0 and -180.0 <= gps_lon <= 180.0)
-        or (gps_lat == 0.0 and gps_lon == 0.0)
+        sidecar_lat is not None
+        and sidecar_lon is not None
+        and -90.0 <= sidecar_lat <= 90.0
+        and -180.0 <= sidecar_lon <= 180.0
+        and not (sidecar_lat == 0.0 and sidecar_lon == 0.0)
     ):
-        gps_lat = None
-        gps_lon = None
+        gps_lat: float | None = sidecar_lat
+        gps_lon: float | None = sidecar_lon
+    else:
+        gps_lat = _to_float(_lookup_tag(raw, "Composite:GPSLatitude", "GPS:GPSLatitude", "GPSLatitude"))
+        gps_lon = _to_float(_lookup_tag(raw, "Composite:GPSLongitude", "GPS:GPSLongitude", "GPSLongitude"))
+        gps_lat_ref = _to_str(_lookup_tag(raw, "GPS:GPSLatitudeRef", "GPSLatitudeRef"))
+        gps_lon_ref = _to_str(_lookup_tag(raw, "GPS:GPSLongitudeRef", "GPSLongitudeRef"))
+        if gps_lat is not None and gps_lat_ref and gps_lat_ref.upper().startswith("S") and gps_lat > 0:
+            gps_lat = -gps_lat
+        if gps_lon is not None and gps_lon_ref and gps_lon_ref.upper().startswith("W") and gps_lon > 0:
+            gps_lon = -gps_lon
+        if (
+            gps_lat is None
+            or gps_lon is None
+            or not (-90.0 <= gps_lat <= 90.0 and -180.0 <= gps_lon <= 180.0)
+            or (gps_lat == 0.0 and gps_lon == 0.0)
+        ):
+            gps_lat = None
+            gps_lon = None
 
-    gps_alt_m = _to_float(_lookup_tag(raw, "Composite:GPSAltitude", "GPS:GPSAltitude", "GPSAltitude"))
+    sidecar_alt = _to_float(xmp.get("gps_alt_m"))
+    gps_alt_m = (
+        sidecar_alt
+        if sidecar_alt is not None
+        else _to_float(_lookup_tag(raw, "Composite:GPSAltitude", "GPS:GPSAltitude", "GPSAltitude"))
+    )
     gps_img_direction = _to_float(_lookup_tag(raw, "GPS:GPSImgDirection", "GPSImgDirection"))
     gps_accuracy_m = _to_float(_lookup_tag(raw, "GPS:GPSHPositioningError", "GPSHPositioningError"))
 
@@ -768,15 +1196,32 @@ def parse_normalized_metadata(
     elif isinstance(flash_val, str) and flash_val.strip():
         flash_fired = 1 if ("fired" in flash_val.lower() and "did not" not in flash_val.lower()) else 0
 
-    # Keywords
+    # Keywords (merge sidecar dc:subject + lr:hierarchicalSubject with raw IPTC/XMP keywords)
+    merged_keywords: list[str] = []
+    seen_kw: set[str] = set()
+
+    def _add_kw(term: str) -> None:
+        cleaned = term.strip()
+        if cleaned and cleaned.lower() not in seen_kw:
+            seen_kw.add(cleaned.lower())
+            merged_keywords.append(cleaned)
+
+    for subj in xmp.get("subjects") or []:
+        _add_kw(str(subj))
+    for h_subj in xmp.get("hierarchical_subjects") or []:
+        h_str = str(h_subj).strip()
+        if h_str:
+            for node in h_str.split("|"):
+                _add_kw(node)
+
     kw_raw = _lookup_tag(raw, "IPTC:Keywords", "XMP-dc:Subject", "XMP:Subject", "Keywords")
-    keywords_json: str | None = None
     if isinstance(kw_raw, list):
-        kw_list = [str(k).strip() for k in kw_raw if str(k).strip()]
-        if kw_list:
-            keywords_json = json.dumps(kw_list)
+        for k in kw_raw:
+            _add_kw(str(k))
     elif isinstance(kw_raw, str) and kw_raw.strip():
-        keywords_json = json.dumps([kw_raw.strip()])
+        _add_kw(kw_raw)
+
+    keywords_json: str | None = json.dumps(merged_keywords) if merged_keywords else None
 
     apple_content_id = _to_str(
         _lookup_tag(
@@ -848,8 +1293,9 @@ def parse_normalized_metadata(
         "gps_alt_m": gps_alt_m,
         "gps_img_direction": gps_img_direction,
         "gps_accuracy_m": gps_accuracy_m,
-        "title": _to_str(_lookup_tag(raw, "XMP-dc:Title", "IPTC:ObjectName", "Title")),
-        "caption": _to_str(
+        "title": _to_str(xmp.get("title")) or _to_str(_lookup_tag(raw, "XMP-dc:Title", "IPTC:ObjectName", "Title")),
+        "caption": _to_str(xmp.get("description"))
+        or _to_str(
             _lookup_tag(
                 raw,
                 "XMP-dc:Description",
@@ -858,8 +1304,9 @@ def parse_normalized_metadata(
                 "Description",
             )
         ),
-        "creator": _to_str(_lookup_tag(raw, "XMP-dc:Creator", "IFD0:Artist", "Artist")),
-        "copyright": _to_str(_lookup_tag(raw, "XMP-dc:Rights", "IFD0:Copyright", "Copyright")),
+        "creator": _to_str(xmp.get("creator")) or _to_str(_lookup_tag(raw, "XMP-dc:Creator", "IFD0:Artist", "Artist")),
+        "copyright": _to_str(xmp.get("copyright"))
+        or _to_str(_lookup_tag(raw, "XMP-dc:Rights", "IFD0:Copyright", "Copyright")),
         "keywords_json": keywords_json,
         "icc_profile_name": _to_str(
             _lookup_tag(raw, "ICC_Profile:ProfileDescription", "ProfileDescription")
@@ -876,6 +1323,11 @@ def parse_normalized_metadata(
         ),
         "apple_content_id": apple_content_id,
         "has_gps": 1 if (gps_lat is not None and gps_lon is not None) else 0,
+        "xmp_rating": xmp.get("rating") if isinstance(xmp.get("rating"), int) and 1 <= xmp["rating"] <= 5 else None,
+        "xmp_flag": xmp.get("flag") if xmp.get("flag") in ("pick", "reject") else None,
+        "xmp_city": _to_str(xmp.get("city")),
+        "xmp_state": _to_str(xmp.get("state")),
+        "xmp_country": _to_str(xmp.get("country")),
     }
 
 
@@ -922,13 +1374,19 @@ def extract_metadata(
         if own_pool is not None:
             own_pool.close()
 
+    sidecar_xmp, sidecar_paths = load_companion_xmp_metadata(abs_path)
+
     norm = parse_normalized_metadata(
         raw_tags,
         filename=str(row["filename"]),
         mtime_ns=int(row["mtime_ns"]),
         dir_path=str(row["dir_path"] or ""),
+        sidecar_xmp=sidecar_xmp,
     )
-    raw_exif_json = json.dumps(raw_tags, default=str, separators=(",", ":"))
+    raw_for_storage = dict(raw_tags)
+    if sidecar_xmp:
+        raw_for_storage["_sidecar_xmp"] = sidecar_xmp
+    raw_exif_json = json.dumps(raw_for_storage, default=str, separators=(",", ":"))
 
     with db.write_tx() as wconn:
         wconn.execute(
@@ -1058,6 +1516,8 @@ def extract_metadata(
                 date_origin            = ?,
                 date_conflict_year     = ?,
                 has_gps                = ?,
+                rating                 = CASE WHEN rating = 0 AND ? IS NOT NULL THEN ? ELSE rating END,
+                flag                   = CASE WHEN flag = 'none' AND ? IS NOT NULL THEN ? ELSE flag END,
                 updated_at             = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             WHERE id = ?
             """,
@@ -1076,14 +1536,59 @@ def extract_metadata(
                 norm["date_origin"],
                 norm["date_conflict_year"],
                 norm["has_gps"],
+                norm["xmp_rating"],
+                norm["xmp_rating"],
+                norm["xmp_flag"],
+                norm["xmp_flag"],
                 asset_id,
             ),
         )
+
+        if sidecar_xmp and sidecar_paths:
+            parsed_json = json.dumps(sidecar_xmp, default=str, separators=(",", ":"))
+            wconn.execute(
+                """
+                UPDATE asset_external_sidecars
+                SET parsed_meta_json = ?
+                WHERE asset_id = ?
+                  AND sidecar_type IN ('xmp_adobe', 'xmp_darktable')
+                """,
+                (parsed_json, asset_id),
+            )
 
         if norm["gps_lat"] is not None and norm["gps_lon"] is not None:
             upsert_asset_gps_rtree(wconn, asset_id, norm["gps_lat"], norm["gps_lon"])
         else:
             delete_asset_gps_rtree(wconn, asset_id)
+            if norm["xmp_country"] or norm["xmp_state"] or norm["xmp_city"]:
+                existing_loc = wconn.execute(
+                    "SELECT 1 FROM asset_locations WHERE asset_id = ?",
+                    (asset_id,),
+                ).fetchone()
+                if existing_loc is None:
+                    loc_parts = [
+                        p
+                        for p in (norm["xmp_country"], norm["xmp_state"], norm["xmp_city"])
+                        if p
+                    ]
+                    display_path = " > ".join(loc_parts)
+                    if display_path:
+                        wconn.execute(
+                            """
+                            INSERT INTO asset_locations (
+                                asset_id, country_name, admin1_name, city_name,
+                                display_path, source, confidence, is_user_locked
+                            )
+                            VALUES (?, ?, ?, ?, ?, 'user_override', 1.0, 0)
+                            """,
+                            (
+                                asset_id,
+                                norm["xmp_country"],
+                                norm["xmp_state"],
+                                norm["xmp_city"],
+                                display_path,
+                            ),
+                        )
 
         if norm["apple_content_id"]:
             detect_pairs_for_library(wconn, int(row["library_id"]))

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
+import io
 import logging
 import os
 import shutil
 import threading
+import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
@@ -34,6 +37,32 @@ IPTC_EXT_NS = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
 IPTC_TRAINED_ALGORITHMIC_MEDIA = (
     "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
 )
+
+_RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+_DC_NS = "http://purl.org/dc/elements/1.1/"
+_LR_NS = "http://ns.adobe.com/lightroom/1.0/"
+
+_STANDARD_XMP_NAMESPACES: dict[str, str] = {
+    "x": "adobe:ns:meta/",
+    "rdf": _RDF_NS,
+    "xmp": "http://ns.adobe.com/xap/1.0/",
+    "dc": _DC_NS,
+    "lr": _LR_NS,
+    "photoshop": "http://ns.adobe.com/photoshop/1.0/",
+    "mwg-rs": "http://www.metadataworkinggroup.com/schemas/regions/",
+    "stDim": "http://ns.adobe.com/xap/1.0/sType/Dimensions#",
+    "stArea": "http://ns.adobe.com/xmp/sType/Area#",
+    "crs": "http://ns.adobe.com/camera-raw-settings/1.0/",
+    "exif": "http://ns.adobe.com/exif/1.0/",
+    "exifEX": "http://cipa.jp/exif/1.0/",
+    "tiff": "http://ns.adobe.com/tiff/1.0/",
+    "aux": "http://ns.adobe.com/exif/1.0/aux/",
+    "darktable": "http://darktable.sf.net/",
+    "xmpMM": "http://ns.adobe.com/xap/1.0/mm/",
+    "iptcExt": IPTC_EXT_NS,
+}
+
+_BAG_UNION_TAGS = frozenset({f"{{{_DC_NS}}}subject", f"{{{_LR_NS}}}hierarchicalSubject"})
 
 
 def _fmt_signed_int(val: float) -> str:
@@ -266,6 +295,143 @@ def render_xmp_xml(
     )
 
 
+def _collect_namespaces(xml_text: str) -> list[tuple[str, str]]:
+    """Extract (prefix, uri) namespace bindings declared in an XML document."""
+    found: list[tuple[str, str]] = []
+    try:
+        for _event, elem in ET.iterparse(io.StringIO(xml_text), events=("start-ns",)):
+            prefix, uri = elem
+            if prefix and uri:
+                found.append((prefix, uri))
+    except ET.ParseError:
+        pass
+    return found
+
+
+def _parse_xmp_tree(xml_text: str) -> ET.Element | None:
+    cleaned = xml_text.lstrip("\ufeff").strip()
+    if not cleaned:
+        return None
+    try:
+        return ET.fromstring(cleaned)
+    except ET.ParseError:
+        pass
+    for start_tok, end_tok in (
+        ("<x:xmpmeta", "</x:xmpmeta>"),
+        ("<rdf:RDF", "</rdf:RDF>"),
+    ):
+        s_idx = cleaned.find(start_tok)
+        e_idx = cleaned.rfind(end_tok)
+        if s_idx != -1 and e_idx != -1 and e_idx > s_idx:
+            try:
+                return ET.fromstring(cleaned[s_idx : e_idx + len(end_tok)])
+            except ET.ParseError:
+                continue
+    return None
+
+
+def _extract_bag_items(elem: ET.Element) -> list[str]:
+    li_tag = f"{{{_RDF_NS}}}li"
+    items: list[str] = []
+    for li in elem.iter(li_tag):
+        txt = (li.text or "").strip()
+        if txt:
+            items.append(txt)
+    return items
+
+
+def merge_xmp_xml(existing_xml: str, new_xml: str) -> str:
+    """Non-destructively merge Mirrormere's rendered XMP into an existing RDF/XML tree.
+
+    Preserves unknown third-party namespaces and structures (e.g., darktable:*, aux:*,
+    exif:*, crs:* tone curves and masks) while updating Mirrormere-managed attributes
+    and tags cleanly.
+    """
+    existing_root = _parse_xmp_tree(existing_xml)
+    new_root = _parse_xmp_tree(new_xml)
+    if existing_root is None or new_root is None:
+        logger.warning("Existing XMP could not be parsed for merge; writing fresh Mirrormere XMP")
+        return new_xml
+
+    rdf_tag = f"{{{_RDF_NS}}}RDF"
+    desc_tag = f"{{{_RDF_NS}}}Description"
+    about_attr = f"{{{_RDF_NS}}}about"
+
+    existing_rdf = existing_root if existing_root.tag == rdf_tag else existing_root.find(f".//{rdf_tag}")
+    new_desc = new_root.find(f".//{desc_tag}")
+    if existing_rdf is None or new_desc is None:
+        return new_xml
+
+    existing_descs = list(existing_rdf.findall(desc_tag))
+    if not existing_descs:
+        target_desc = ET.SubElement(existing_rdf, desc_tag, {about_attr: ""})
+        existing_descs = [target_desc]
+    else:
+        target_desc = existing_descs[0]
+
+    # Register standard XMP namespaces first, then overlay existing & new document prefixes
+    # so third-party prefixes (darktable:, aux:, custom:) are preserved verbatim without ns0: mangling.
+    uri_to_prefix: dict[str, str] = {uri: pfx for pfx, uri in _STANDARD_XMP_NAMESPACES.items()}
+    for pfx, uri in _collect_namespaces(new_xml):
+        uri_to_prefix[uri] = pfx
+    for pfx, uri in _collect_namespaces(existing_xml):
+        uri_to_prefix[uri] = pfx
+    for uri, pfx in uri_to_prefix.items():
+        ET.register_namespace(pfx, uri)
+
+    # 1. Merge scalar attributes emitted by Mirrormere into target_desc
+    for attr_key, attr_val in new_desc.attrib.items():
+        if attr_key == about_attr and about_attr in target_desc.attrib:
+            continue
+        for other_desc in existing_descs:
+            if other_desc is not target_desc and attr_key in other_desc.attrib:
+                del other_desc.attrib[attr_key]
+            # Remove any child-element form of the same scalar property to prevent duplicate RDF values
+            for old_el in list(other_desc.findall(attr_key)):
+                other_desc.remove(old_el)
+        target_desc.set(attr_key, attr_val)
+
+    # 2. Merge child elements (union-merge dc:subject / lr:hierarchicalSubject; replace others)
+    for new_child in list(new_desc):
+        ctag = new_child.tag
+        if ctag in _BAG_UNION_TAGS:
+            combined: list[str] = []
+            seen_low: set[str] = set()
+            for desc in existing_descs:
+                for old_el in list(desc.findall(ctag)):
+                    for item in _extract_bag_items(old_el):
+                        low = item.lower()
+                        if low not in seen_low:
+                            seen_low.add(low)
+                            combined.append(item)
+                    desc.remove(old_el)
+                if ctag in desc.attrib:
+                    del desc.attrib[ctag]
+            for item in _extract_bag_items(new_child):
+                low = item.lower()
+                if low not in seen_low:
+                    seen_low.add(low)
+                    combined.append(item)
+
+            merged_el = ET.Element(ctag)
+            bag_el = ET.SubElement(merged_el, f"{{{_RDF_NS}}}Bag")
+            for item in combined:
+                li_el = ET.SubElement(bag_el, f"{{{_RDF_NS}}}li")
+                li_el.text = item
+            target_desc.append(merged_el)
+        else:
+            for desc in existing_descs:
+                for old_el in list(desc.findall(ctag)):
+                    desc.remove(old_el)
+                if ctag in desc.attrib:
+                    del desc.attrib[ctag]
+            target_desc.append(copy.deepcopy(new_child))
+
+    ET.indent(existing_root, space="  ")
+    serialized = ET.tostring(existing_root, encoding="unicode", xml_declaration=True)
+    return serialized if serialized.endswith("\n") else serialized + "\n"
+
+
 def _write_text_atomic(target: Path, content: str) -> str:
     """Atomically write UTF-8 XMP text via hidden temp file + os.replace(); returns SHA-256 hex."""
     encoded = content.encode("utf-8")
@@ -438,9 +604,12 @@ def export_xmp_assets(
 
         if req.mode == "in_place":
             target_xmp = src_media.parent / xmp_name
-            if target_xmp.exists() and not req.overwrite_foreign and not _is_mirrormere_xmp(target_xmp):
-                skipped_foreign.append(str(target_xmp))
-                continue
+            if target_xmp.exists():
+                if not req.overwrite_foreign and not _is_mirrormere_xmp(target_xmp):
+                    skipped_foreign.append(str(target_xmp))
+                    continue
+                existing_xml = target_xmp.read_text(encoding="utf-8", errors="replace")
+                xml_str = merge_xmp_xml(existing_xml, xml_str)
             _write_text_atomic(target_xmp, xml_str)
             exported_files.append(str(target_xmp))
         else:

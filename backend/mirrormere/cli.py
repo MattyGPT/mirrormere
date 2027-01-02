@@ -44,7 +44,12 @@ from mirrormere.models import (
     StaticGalleryExportRequest,
     XmpExportRequest,
 )
-from mirrormere.ops.backup import create_online_backup, verify_catalog_health
+from mirrormere.ops.backup import (
+    RestoreLockError,
+    create_online_backup,
+    restore_backup_archive,
+    verify_catalog_health,
+)
 from mirrormere.secrets import ensure_or_rotate_bearer_token, mask_secret_hint
 
 app = typer.Typer(
@@ -965,12 +970,19 @@ def backup(
         Path | None,
         typer.Option("--output", help="Destination backup directory (defaults to DATA_DIR/backups)."),
     ] = None,
+    full: Annotated[
+        bool,
+        typer.Option(
+            "--full",
+            help="Create a full .tar.zst bundle (catalog.db + variants/ + sidecars/ + luts/ + bootstrap.toml).",
+        ),
+    ] = False,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Emit machine-readable JSON output."),
     ] = False,
 ) -> None:
-    """Create an online VACUUM INTO + zstd catalog backup with daily/weekly rotation."""
+    """Create an online VACUUM INTO + zstd catalog backup (or full archive with --full)."""
     config = load_bootstrap_config()
     db = _open_migrated_db(config)
     try:
@@ -992,6 +1004,7 @@ def backup(
             output_dir=output.expanduser().resolve() if output is not None else None,
             keep_daily=keep_daily,
             keep_weekly=keep_weekly,
+            full=full,
         )
         if as_json:
             typer.echo(result.model_dump_json(indent=2))
@@ -1004,6 +1017,43 @@ def backup(
         )
     finally:
         db.close()
+
+
+@app.command()
+def restore(
+    backup_path: Annotated[
+        Path,
+        typer.Argument(help="Path to a .db.zst catalog snapshot or .tar.zst full backup archive."),
+    ],
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Restore even if the background worker lock is currently held.",
+        ),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Safely restore catalog.db (and full archive data) with worker lock and integrity checks."""
+    config = load_bootstrap_config()
+    config.ensure_directories()
+    try:
+        result = restore_backup_archive(backup_path, config, force=force)
+    except (RestoreLockError, FileNotFoundError, ValueError, OSError) as exc:
+        typer.secho(f"Restore failed: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(result, indent=2))
+        return
+
+    typer.echo(
+        f"Restored {result['archive_type']} backup into {result['catalog_db_path']} "
+        f"(from {result['backup_path']})"
+    )
 
 
 @app.command()
