@@ -42,6 +42,7 @@ import {
   type CollectionOut,
   DEFAULT_PARAMETRIC_RECIPE,
   type DeleteAssetResponse,
+  type EditPresetOut,
   type EditProposalOut,
   type EditStackOut,
   type FaceDetectionOut,
@@ -1848,10 +1849,59 @@ export function LoupeView({
     );
   };
 
-  const handleApplyMyStyle = async () => {
+  const handleApplyMyStyle = async (explicitHouseStyle?: EditPresetOut | null) => {
     setApplyingStyle(true);
     setTasteError(null);
     try {
+      let pinnedHouseStyle: EditPresetOut | null =
+        explicitHouseStyle !== undefined ? explicitHouseStyle : null;
+      if (explicitHouseStyle === undefined) {
+        const listed = await studioApi.listEditPresets().catch(() => null);
+        pinnedHouseStyle = listed?.find((p) => p.is_house_style) ?? null;
+      }
+
+      if (pinnedHouseStyle) {
+        const presetNorm = normalizeRecipe(pinnedHouseStyle.recipe);
+        const presetHasGeometry =
+          presetNorm.crop_x > 0.0001 ||
+          presetNorm.crop_y > 0.0001 ||
+          presetNorm.crop_w < 0.9999 ||
+          presetNorm.crop_h < 0.9999 ||
+          Math.abs(presetNorm.straighten_deg) > 0.01 ||
+          presetNorm.rotation_90 !== 0 ||
+          presetNorm.flip_h ||
+          presetNorm.flip_v;
+        updateRecipeWithHistory((prev) => {
+          const merged: ParametricRecipe = {
+            ...presetNorm,
+            ...(presetHasGeometry
+              ? {}
+              : {
+                  crop_x: prev.crop_x,
+                  crop_y: prev.crop_y,
+                  crop_w: prev.crop_w,
+                  crop_h: prev.crop_h,
+                  aspect_ratio: prev.aspect_ratio,
+                  straighten_deg: prev.straighten_deg,
+                  rotation_90: prev.rotation_90,
+                  flip_h: prev.flip_h,
+                  flip_v: prev.flip_v,
+                }),
+          };
+          for (const key of lockedSliders) {
+            if (key in prev) {
+              (merged as unknown as Record<string, unknown>)[key] = (
+                prev as unknown as Record<string, unknown>
+              )[key];
+            }
+          }
+          return merged;
+        }, `Applied House Style: ${pinnedHouseStyle.name}`);
+        setTasteExplanation(`Applied pinned House Style "${pinnedHouseStyle.name}".`);
+        setTasteConfidence(1.0);
+        return;
+      }
+
       const res = await apiClient.predictTasteEdit(summary.id, {
         locked_sliders: lockedSliders,
         current_recipe: recipeDraft,
@@ -3150,7 +3200,7 @@ export function LoupeView({
               onGenerateMask={(mt) => void handleGenerateMask(mt)}
               onToggleOverlayMask={setOverlayMaskType}
               onToggleSliderLock={toggleSliderLock}
-              onApplyMyStyle={() => void handleApplyMyStyle()}
+              onApplyMyStyle={(houseStylePreset) => void handleApplyMyStyle(houseStylePreset)}
               onAutoDevelopLocal={() => void handleAutoDevelopLocal()}
               onSelectLookChip={setSelectedLookChip}
               onGuidedLookPromptChange={setGuidedLookPrompt}

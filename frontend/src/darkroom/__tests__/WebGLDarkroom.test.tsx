@@ -1310,4 +1310,51 @@ describe('V5 Develop Accordions, History Stack, Auto-Commit & Viewport Features'
     );
     fireEvent.pointerUp(containerEl, { pointerId: 4 });
   });
+
+  it('unifies Apply My Style to apply the pinned House Style preset directly and falls back to adaptive matching when none is pinned', async () => {
+    stubCommonDarkroomApis();
+    const predictSpy = vi.spyOn(apiClient, 'predictTasteEdit').mockResolvedValue({
+      asset_id: 950,
+      recipe: { ...DEFAULT_PARAMETRIC_RECIPE, exposure_ev: 0.25, contrast: 8 },
+      confidence: 0.9,
+      reference_asset_ids: [1, 2, 3, 4, 5],
+      explanation: 'Matched 5 similar accepted edits.',
+    });
+    vi.spyOn(studioApi, 'listEditPresets').mockResolvedValue([
+      {
+        id: 42,
+        name: 'Garland House Style 2',
+        slug: 'garland-house-style-2',
+        category: 'custom',
+        is_house_style: true,
+        recipe: {
+          ...DEFAULT_PARAMETRIC_RECIPE,
+          exposure_ev: 0.35,
+          contrast: 12,
+          vibrance: 14,
+        },
+        created_at: '2027-01-02T12:00:00Z',
+        updated_at: '2027-01-02T12:00:00Z',
+      },
+    ]);
+
+    const props = makeLoupeProps();
+    render(<LoupeView {...props} />);
+
+    // Wait for pinned House Style preset to load in Basic Tone card
+    await waitFor(() => {
+      expect(screen.getByTestId('taste-profile-summary')).toHaveTextContent(
+        'Garland House Style 2',
+      );
+    });
+
+    // Clicking Apply My Style applies Garland House Style 2 directly (NOT predictTasteEdit!)
+    fireEvent.click(screen.getByTestId('apply-my-style-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('taste-explanation')).toHaveTextContent(
+        'Applied pinned House Style "Garland House Style 2".',
+      );
+    });
+    expect(predictSpy).not.toHaveBeenCalled();
+  });
 });

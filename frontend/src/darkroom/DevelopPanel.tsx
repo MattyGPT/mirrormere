@@ -455,7 +455,7 @@ export interface DevelopPanelProps {
   onGenerateMask: (maskType: MaskType) => void;
   onToggleOverlayMask: (maskType: string | null) => void;
   onToggleSliderLock: (sliderKey: string) => void;
-  onApplyMyStyle: () => void;
+  onApplyMyStyle: (houseStylePreset?: EditPresetOut | null) => void;
   onAutoDevelopLocal: () => void;
   onSelectLookChip: (chip: string | null) => void;
   onGuidedLookPromptChange: (val: string) => void;
@@ -843,7 +843,34 @@ export function DevelopPanel({
 
   const handleApplyPreset = (preset: EditPresetOut) => {
     const normalized = normalizeRecipe(preset.recipe);
-    onUpdateRecipe(() => normalized, `Applied Preset: ${preset.name}`);
+    const presetHasGeometry =
+      normalized.crop_x > 0.0001 ||
+      normalized.crop_y > 0.0001 ||
+      normalized.crop_w < 0.9999 ||
+      normalized.crop_h < 0.9999 ||
+      Math.abs(normalized.straighten_deg) > 0.01 ||
+      normalized.rotation_90 !== 0 ||
+      normalized.flip_h ||
+      normalized.flip_v;
+    onUpdateRecipe(
+      (prev) => ({
+        ...normalized,
+        ...(presetHasGeometry
+          ? {}
+          : {
+              crop_x: prev.crop_x,
+              crop_y: prev.crop_y,
+              crop_w: prev.crop_w,
+              crop_h: prev.crop_h,
+              aspect_ratio: prev.aspect_ratio,
+              straighten_deg: prev.straighten_deg,
+              rotation_90: prev.rotation_90,
+              flip_h: prev.flip_h,
+              flip_v: prev.flip_v,
+            }),
+      }),
+      `Applied Preset: ${preset.name}`,
+    );
     onNotify?.(`Applied preset "${preset.name}"`);
   };
 
@@ -1764,8 +1791,10 @@ export function DevelopPanel({
             data-testid="taste-profile-summary"
             className="text-[11px] text-[var(--mm-fg-muted)] leading-snug"
           >
-            {tasteProfile?.style_summary ||
-              'Learns your personal editing style locally from your saved edits.'}
+            {houseStylePreset
+              ? `Pinned House Style: "${houseStylePreset.name}". Apply My Style uses this preset directly.`
+              : tasteProfile?.style_summary ||
+                'Learns your personal editing style locally from your saved edits.'}
           </p>
 
           <div className="flex items-center gap-1.5">
@@ -1784,7 +1813,12 @@ export function DevelopPanel({
               type="button"
               data-testid="apply-my-style-btn"
               disabled={applyingStyle || autoDeveloping}
-              onClick={onApplyMyStyle}
+              onClick={() => onApplyMyStyle(houseStylePreset)}
+              title={
+                houseStylePreset
+                  ? `Applies your pinned House Style preset ("${houseStylePreset.name}")`
+                  : 'Matches your most similar past edits (adaptive fallback when no House Style is pinned)'
+              }
               className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
             >
               <Wand2 className="w-3.5 h-3.5" />
