@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 
 from mirrormere.api.events import EventHub
 from mirrormere.db.connection import Database
@@ -27,6 +28,25 @@ from mirrormere.models import (
 from mirrormere.worker.handlers.inbox_filer import _trash_file_xdg
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
+
+
+class BatchAssetPatchRequest(BaseModel):
+    asset_ids: list[int] = Field(..., min_length=1, max_length=10_000)
+    rating: int | None = Field(default=None, ge=0, le=5)
+    flag: FlagValue | None = None
+
+
+class BatchAssetPatchResponse(BaseModel):
+    updated_ids: list[int] = Field(default_factory=list)
+    updated_count: int = 0
+    rating: int | None = None
+    flag: FlagValue | None = None
+
+
+class AssetIdsResponse(BaseModel):
+    asset_ids: list[int] = Field(default_factory=list)
+    total_count: int = 0
+    truncated: bool = False
 
 
 def parse_person_ids_param(raw: str | None) -> list[int] | None:
@@ -167,6 +187,108 @@ def timeline_buckets_endpoint(
     with db.read_conn() as conn:
         buckets = assets_q.get_timeline_buckets(conn, library_id=library_id)
     return TimelineBucketsResponse(buckets=buckets)
+
+
+@router.get("/ids", response_model=AssetIdsResponse)
+def list_asset_ids_endpoint(
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=10_000)] = 10_000,
+    library_id: Annotated[int | None, Query()] = None,
+    media_type: Annotated[MediaType | None, Query()] = None,
+    min_rating: Annotated[int | None, Query(ge=0, le=5)] = None,
+    flag: Annotated[FlagValue | None, Query()] = None,
+    country: Annotated[str | None, Query()] = None,
+    region: Annotated[str | None, Query()] = None,
+    city: Annotated[str | None, Query()] = None,
+    q: Annotated[str | None, Query()] = None,
+    year: Annotated[int | None, Query()] = None,
+    month: Annotated[int | None, Query(ge=1, le=12)] = None,
+    include_hidden: Annotated[bool, Query()] = False,
+    collapse_bursts: Annotated[bool, Query()] = False,
+    person_ids: Annotated[str | None, Query()] = None,
+    min_aesthetic: Annotated[float | None, Query(ge=0.0, le=10.0)] = None,
+    exclude_blinks: Annotated[bool, Query()] = False,
+    exclude_clutter: Annotated[bool, Query()] = False,
+    bbox: Annotated[str | None, Query()] = None,
+    folder_path: Annotated[str | None, Query()] = None,
+    include_subfolders: Annotated[bool, Query()] = True,
+    collection_id: Annotated[int | None, Query()] = None,
+) -> AssetIdsResponse:
+    """Return up to 10,000 filtered asset IDs without 80/120 page truncation."""
+    parsed_person_ids = parse_person_ids_param(person_ids)
+    parsed_bbox = parse_bbox_param(bbox)
+    db: Database = request.app.state.db
+    try:
+        with db.read_conn() as conn:
+            ids, total_count, truncated = assets_q.list_asset_ids(
+                conn,
+                limit=limit,
+                library_id=library_id,
+                media_type=media_type,
+                min_rating=min_rating,
+                flag=flag,
+                country=country,
+                region=region,
+                city=city,
+                q=q,
+                year=year,
+                month=month,
+                include_hidden=include_hidden,
+                collapse_bursts=collapse_bursts,
+                person_ids=parsed_person_ids,
+                min_aesthetic=min_aesthetic,
+                exclude_blinks=exclude_blinks,
+                exclude_clutter=exclude_clutter,
+                bbox=parsed_bbox,
+                folder_path=folder_path,
+                include_subfolders=include_subfolders,
+                collection_id=collection_id,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return AssetIdsResponse(asset_ids=ids, total_count=total_count, truncated=truncated)
+
+
+@router.patch("/batch", response_model=BatchAssetPatchResponse)
+def batch_patch_assets_endpoint(
+    request: Request,
+    payload: BatchAssetPatchRequest,
+) -> BatchAssetPatchResponse:
+    """Batch-update rating and/or flag across many assets in a single SQLite write transaction."""
+    if payload.rating is None and payload.flag is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide at least one of 'rating' or 'flag' to update",
+        )
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+    try:
+        with db.write_tx() as conn:
+            updated_ids = assets_q.batch_patch_assets(
+                conn,
+                payload.asset_ids,
+                rating=payload.rating,
+                flag=payload.flag,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if updated_ids:
+        hub.publish(
+            "asset_updated",
+            {
+                "batch": True,
+                "asset_ids": updated_ids,
+                "rating": payload.rating,
+                "flag": payload.flag,
+            },
+        )
+    return BatchAssetPatchResponse(
+        updated_ids=updated_ids,
+        updated_count=len(updated_ids),
+        rating=payload.rating,
+        flag=payload.flag,
+    )
 
 
 @router.get("/{asset_id}/similar", response_model=SimilarAssetsResponse)

@@ -253,77 +253,211 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
-def ensure_auth_tables(conn: sqlite3.Connection) -> None:
-    """Idempotently ensure all Mirrormere authentication tables exist."""
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS auth_users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-            display_name TEXT NOT NULL,
-            role TEXT NOT NULL DEFAULT 'member',
-            password_hash TEXT NOT NULL,
-            totp_secret TEXT,
-            totp_enabled INTEGER NOT NULL DEFAULT 0,
-            disabled INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS auth_passkeys (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
-            credential_id TEXT NOT NULL UNIQUE,
-            public_key BLOB NOT NULL,
-            sign_count INTEGER NOT NULL DEFAULT 0,
-            label TEXT NOT NULL DEFAULT 'Passkey',
-            transports_json TEXT NOT NULL DEFAULT '[]',
-            aaguid TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL,
-            last_used_at TEXT
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_auth_passkeys_user ON auth_passkeys(user_id);
-
-        CREATE TABLE IF NOT EXISTS auth_sessions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
-            token_hash TEXT NOT NULL UNIQUE,
-            mfa_verified INTEGER NOT NULL DEFAULT 1,
-            user_agent TEXT NOT NULL DEFAULT '',
-            created_ip TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL,
-            expires_at TEXT NOT NULL,
-            last_used_at TEXT,
-            revoked_at TEXT
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
-
-        CREATE TABLE IF NOT EXISTS auth_api_tokens (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
-            name TEXT NOT NULL,
-            token_prefix TEXT NOT NULL,
-            token_hash TEXT NOT NULL UNIQUE,
-            scopes TEXT NOT NULL DEFAULT 'full',
-            created_at TEXT NOT NULL,
-            last_used_at TEXT,
-            last_ip TEXT,
-            revoked_at TEXT
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_auth_api_tokens_user ON auth_api_tokens(user_id);
-
-        CREATE TABLE IF NOT EXISTS auth_recovery_codes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
-            code_hash TEXT NOT NULL,
-            used_at TEXT
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_auth_recovery_user ON auth_recovery_codes(user_id);
-        """
+_AUTH_DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS auth_users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        display_name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'member',
+        password_hash TEXT NOT NULL,
+        totp_secret TEXT,
+        totp_enabled INTEGER NOT NULL DEFAULT 0,
+        disabled INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
     )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS auth_passkeys (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+        credential_id TEXT NOT NULL UNIQUE,
+        public_key BLOB NOT NULL,
+        sign_count INTEGER NOT NULL DEFAULT 0,
+        label TEXT NOT NULL DEFAULT 'Passkey',
+        transports_json TEXT NOT NULL DEFAULT '[]',
+        aaguid TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        last_used_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_auth_passkeys_user ON auth_passkeys(user_id)",
+    """
+    CREATE TABLE IF NOT EXISTS auth_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        mfa_verified INTEGER NOT NULL DEFAULT 1,
+        user_agent TEXT NOT NULL DEFAULT '',
+        created_ip TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        last_used_at TEXT,
+        revoked_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id)",
+    """
+    CREATE TABLE IF NOT EXISTS auth_api_tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        token_prefix TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        scopes TEXT NOT NULL DEFAULT 'full',
+        created_at TEXT NOT NULL,
+        last_used_at TEXT,
+        last_ip TEXT,
+        revoked_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_auth_api_tokens_user ON auth_api_tokens(user_id)",
+    """
+    CREATE TABLE IF NOT EXISTS auth_recovery_codes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+        code_hash TEXT NOT NULL,
+        used_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_auth_recovery_user ON auth_recovery_codes(user_id)",
+)
+
+
+def ensure_auth_tables(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure all Mirrormere authentication tables exist without breaking active transactions.
+
+    Migration 0017 creates all five `auth_*` tables; when `auth_users` already exists,
+    this returns immediately after a single read query and NEVER calls `executescript()`.
+    """
+    if (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_users'"
+        ).fetchone()
+        is not None
+    ):
+        return
+    for stmt in _AUTH_DDL_STATEMENTS:
+        conn.execute(stmt)
+
+
+TOKEN_LAST_USED_FLUSH_INTERVAL_SEC = 60.0
+TOKEN_LAST_USED_MAX_ENTRIES = 4096
+
+_TOKEN_USAGE_LOCK = threading.Lock()
+_TOKEN_USAGE_PENDING: OrderedDict[tuple[str, int], tuple[str, str]] = OrderedDict()
+_TOKEN_USAGE_LAST_FLUSHED: OrderedDict[tuple[str, int], float] = OrderedDict()
+_TOKEN_FLUSH_THREADS: list[threading.Thread] = []
+
+
+def _db_usage_key(db: Database) -> str:
+    return f":memory:{id(db)}" if db.is_memory else str(db.db_path)
+
+
+def clear_api_token_usage_cache() -> None:
+    """Clear in-memory debounced API token usage tracking (for clean test isolation)."""
+    with _TOKEN_USAGE_LOCK:
+        _TOKEN_USAGE_PENDING.clear()
+        _TOKEN_USAGE_LAST_FLUSHED.clear()
+
+
+def _persist_token_usage_batch(db: Database, batch: list[tuple[str, str, int]]) -> int:
+    if not batch:
+        return 0
+    try:
+        with db.write_tx() as conn:
+            conn.executemany(
+                "UPDATE auth_api_tokens SET last_used_at = ?, last_ip = ? WHERE id = ?",
+                batch,
+            )
+        return len(batch)
+    except Exception:
+        return 0
+
+
+def _schedule_token_usage_flush(db: Database, batch: list[tuple[str, str, int]]) -> None:
+    if not batch:
+        return
+    if db.is_memory:
+        _persist_token_usage_batch(db, batch)
+        return
+
+    t = threading.Thread(
+        target=_persist_token_usage_batch,
+        args=(db, batch),
+        name="mm-token-usage-flush",
+        daemon=True,
+    )
+    with _TOKEN_USAGE_LOCK:
+        _TOKEN_FLUSH_THREADS[:] = [th for th in _TOKEN_FLUSH_THREADS if th.is_alive()]
+        _TOKEN_FLUSH_THREADS.append(t)
+    t.start()
+
+
+def wait_for_token_usage_flushes(timeout: float = 2.0) -> None:
+    """Wait for any in-flight background token-usage flush threads to complete."""
+    with _TOKEN_USAGE_LOCK:
+        threads = list(_TOKEN_FLUSH_THREADS)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    for th in threads:
+        remaining = max(0.0, deadline - time.monotonic())
+        th.join(timeout=remaining)
+
+
+def flush_api_token_usage(db: Database) -> int:
+    """Synchronously flush any buffered API token last_used_at/last_ip updates for `db`."""
+    db_key = _db_usage_key(db)
+    now_mono = time.monotonic()
+    batch: list[tuple[str, str, int]] = []
+    with _TOKEN_USAGE_LOCK:
+        for k in list(_TOKEN_USAGE_PENDING.keys()):
+            if k[0] == db_key:
+                ts_iso, ip_val = _TOKEN_USAGE_PENDING.pop(k)
+                _TOKEN_USAGE_LAST_FLUSHED[k] = now_mono
+                _TOKEN_USAGE_LAST_FLUSHED.move_to_end(k)
+                batch.append((ts_iso, ip_val, k[1]))
+    return _persist_token_usage_batch(db, batch)
+
+
+def _record_api_token_usage(
+    db: Database,
+    token_id: int,
+    *,
+    now_iso: str,
+    client_ip: str | None,
+) -> None:
+    """Debounce auth_api_tokens.last_used_at/last_ip writes to at most once per 60s off the hot path."""
+    db_key = _db_usage_key(db)
+    entry_key = (db_key, int(token_id))
+    clean_ip = (client_ip or "")[:64]
+    now_mono = time.monotonic()
+    batch_to_flush: list[tuple[str, str, int]] | None = None
+
+    with _TOKEN_USAGE_LOCK:
+        _TOKEN_USAGE_PENDING[entry_key] = (now_iso, clean_ip)
+        _TOKEN_USAGE_PENDING.move_to_end(entry_key)
+        while len(_TOKEN_USAGE_PENDING) > TOKEN_LAST_USED_MAX_ENTRIES:
+            _TOKEN_USAGE_PENDING.popitem(last=False)
+
+        last_flushed = _TOKEN_USAGE_LAST_FLUSHED.get(entry_key)
+        if last_flushed is None:
+            _TOKEN_USAGE_LAST_FLUSHED[entry_key] = now_mono
+            _TOKEN_USAGE_LAST_FLUSHED.move_to_end(entry_key)
+            while len(_TOKEN_USAGE_LAST_FLUSHED) > TOKEN_LAST_USED_MAX_ENTRIES:
+                _TOKEN_USAGE_LAST_FLUSHED.popitem(last=False)
+        elif (now_mono - last_flushed) >= TOKEN_LAST_USED_FLUSH_INTERVAL_SEC:
+            _TOKEN_USAGE_LAST_FLUSHED[entry_key] = now_mono
+            _TOKEN_USAGE_LAST_FLUSHED.move_to_end(entry_key)
+            batch_to_flush = []
+            for k in list(_TOKEN_USAGE_PENDING.keys()):
+                if k[0] == db_key:
+                    ts_iso, ip_val = _TOKEN_USAGE_PENDING.pop(k)
+                    _TOKEN_USAGE_LAST_FLUSHED[k] = now_mono
+                    _TOKEN_USAGE_LAST_FLUSHED.move_to_end(k)
+                    batch_to_flush.append((ts_iso, ip_val, k[1]))
+
+    if batch_to_flush:
+        _schedule_token_usage_flush(db, batch_to_flush)
 
 
 @dataclass(slots=True)
@@ -1039,30 +1173,47 @@ def create_api_token(
 
 
 def list_api_tokens(db: Database, user_id: int) -> list[dict[str, Any]]:
-    with db.write_tx() as conn:
-        ensure_auth_tables(conn)
-        rows = conn.execute(
-            """
-            SELECT id, name, token_prefix, scopes, created_at, last_used_at, last_ip, revoked_at
-            FROM auth_api_tokens
-            WHERE user_id = ?
-            ORDER BY revoked_at IS NOT NULL ASC, id DESC
-            """,
-            (user_id,),
-        ).fetchall()
-    return [
-        {
-            "id": int(r["id"]),
-            "name": str(r["name"]),
-            "token_prefix": str(r["token_prefix"]),
-            "scopes": str(r["scopes"]),
-            "created_at": str(r["created_at"]),
-            "last_used_at": r["last_used_at"],
-            "last_ip": r["last_ip"],
-            "revoked": r["revoked_at"] is not None,
+    query = """
+        SELECT id, name, token_prefix, scopes, created_at, last_used_at, last_ip, revoked_at
+        FROM auth_api_tokens
+        WHERE user_id = ?
+        ORDER BY revoked_at IS NOT NULL ASC, id DESC
+    """
+    try:
+        with db.read_conn() as conn:
+            rows = conn.execute(query, (user_id,)).fetchall()
+    except sqlite3.OperationalError:
+        with db.write_tx() as conn:
+            ensure_auth_tables(conn)
+            rows = conn.execute(query, (user_id,)).fetchall()
+
+    db_key = _db_usage_key(db)
+    with _TOKEN_USAGE_LOCK:
+        pending_overlay = {
+            k[1]: v for k, v in _TOKEN_USAGE_PENDING.items() if k[0] == db_key
         }
-        for r in rows
-    ]
+
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        tid = int(r["id"])
+        last_used_at = r["last_used_at"]
+        last_ip = r["last_ip"]
+        pending = pending_overlay.get(tid)
+        if pending is not None and (last_used_at is None or pending[0] >= str(last_used_at)):
+            last_used_at, last_ip = pending
+        items.append(
+            {
+                "id": tid,
+                "name": str(r["name"]),
+                "token_prefix": str(r["token_prefix"]),
+                "scopes": str(r["scopes"]),
+                "created_at": str(r["created_at"]),
+                "last_used_at": last_used_at,
+                "last_ip": last_ip,
+                "revoked": r["revoked_at"] is not None,
+            }
+        )
+    return items
 
 
 def revoke_api_token(db: Database, *, token_id: int, user_id: int, is_admin: bool = False) -> bool:
@@ -1111,14 +1262,12 @@ def verify_api_bearer_token(
         return None
 
     if not read_only_db:
-        try:
-            with db.write_tx() as conn:
-                conn.execute(
-                    "UPDATE auth_api_tokens SET last_used_at = ?, last_ip = ? WHERE id = ?",
-                    (_utc_iso(), (client_ip or "")[:64], int(row["id"])),
-                )
-        except Exception:
-            pass
+        _record_api_token_usage(
+            db,
+            int(row["id"]),
+            now_iso=_utc_iso(),
+            client_ip=client_ip,
+        )
 
     return AuthenticatedPrincipal(
         user_id=int(row["user_id"]),

@@ -9,26 +9,30 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Collection
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
-from mirrormere.db.queries.assets import row_to_summary
+from mirrormere.db.queries.assets import row_to_summary, v5_media_select_clause
 from mirrormere.models import SimilarAssetOut, SimilarAssetsResponse
 
 VISUAL_EMBEDDING_DIM = 512
 VISUAL_EMBEDDING_BYTES = VISUAL_EMBEDDING_DIM * 4
 VISUAL_BLAS_CACHE_THRESHOLD = 5_000
 _VISUAL_CACHE_MAX_DBS = 2
+_VISUAL_EMBEDDING_REV_KEY = "visual_embedding_revision"
+_SGEMV_CHUNK_ROWS = 8_192
 
 
 @dataclass(slots=True)
 class _VisualVectorCacheEntry:
-    stamp: tuple[int, int, int]  # (data_version, local_write_gen, row_count)
+    stamp: tuple[int, int]  # (visual_embedding_revision, row_count)
     asset_ids: np.ndarray  # int64[N], sorted by (captured_year ASC, asset_id ASC)
     asset_id_to_idx: dict[int, int]  # asset_id -> row index in arrays
-    embeddings: np.ndarray  # float32[N, 512], L2-normalized, C-contiguous
+    embeddings: np.ndarray  # float16[N, 512], L2-normalized, C-contiguous
     library_ids: np.ndarray  # int64[N]
     captured_years: np.ndarray  # int32[N], sorted ascending for zero-copy BETWEEN slices
     media_types: np.ndarray  # int16[N] dictionary-encoded media_type
@@ -37,6 +41,7 @@ class _VisualVectorCacheEntry:
 
 _VISUAL_VEC_CACHE_LOCK = threading.RLock()
 _VISUAL_VEC_CACHE: OrderedDict[str, _VisualVectorCacheEntry] = OrderedDict()
+_VISUAL_VEC_LOAD_LOCKS: dict[str, threading.Lock] = {}
 _VISUAL_LOCAL_WRITE_GEN: int = 0
 _VISUAL_BLAS_THREADS_CONFIGURED: bool = False
 
@@ -97,8 +102,79 @@ def _get_visual_vec_row_count(conn: sqlite3.Connection) -> int:
         return int(conn.execute("SELECT COUNT(*) FROM vec_image_embeddings").fetchone()[0])
 
 
-def _get_data_version(conn: sqlite3.Connection) -> int:
-    return int(conn.execute("PRAGMA data_version").fetchone()[0])
+def get_visual_embedding_revision(conn: sqlite3.Connection) -> int:
+    """Read the explicit monotonic visual_embedding_revision from app_settings."""
+    try:
+        row = conn.execute(
+            "SELECT value_json FROM app_settings WHERE key = ?",
+            (_VISUAL_EMBEDDING_REV_KEY,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return 0
+    if row is None or row[0] is None:
+        return 0
+    try:
+        return int(str(row[0]).strip().strip('"'))
+    except ValueError:
+        return 0
+
+
+def bump_visual_embedding_revision(conn: sqlite3.Connection) -> int:
+    """Atomically increment visual_embedding_revision in app_settings and local write gen."""
+    next_rev = get_visual_embedding_revision(conn) + 1
+    with suppress(sqlite3.OperationalError):
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value_json, updated_at)
+            VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            """,
+            (_VISUAL_EMBEDDING_REV_KEY, str(next_rev)),
+        )
+    _bump_visual_local_write_gen()
+    return next_rev
+
+
+def delete_image_embeddings(conn: sqlite3.Connection, asset_ids: Collection[int]) -> None:
+    """Delete matching rows from vec_image_embeddings and bump visual_embedding_revision."""
+    unique_ids = [int(aid) for aid in dict.fromkeys(asset_ids)]
+    if not unique_ids:
+        return
+    for start in range(0, len(unique_ids), 900):
+        chunk = unique_ids[start : start + 900]
+        ph = ",".join("?" for _ in chunk)
+        try:
+            conn.execute(f"DELETE FROM vec_image_embeddings WHERE asset_id IN ({ph})", chunk)
+        except sqlite3.OperationalError:
+            return
+    bump_visual_embedding_revision(conn)
+
+
+def _chunked_dot_f16(
+    embs_f16: np.ndarray,
+    q_f32: np.ndarray,
+    *,
+    chunk_rows: int = _SGEMV_CHUNK_ROWS,
+) -> np.ndarray:
+    """Compute float32 cosine dot products over a float16 matrix using bounded transient RAM."""
+    n = embs_f16.shape[0]
+    if n == 0:
+        return np.empty(0, dtype=np.float32)
+    if n <= chunk_rows:
+        return embs_f16.astype(np.float32, copy=False) @ q_f32
+    out = np.empty(n, dtype=np.float32)
+    buf = np.empty((chunk_rows, embs_f16.shape[1]), dtype=np.float32)
+    for start in range(0, n, chunk_rows):
+        end = min(start + chunk_rows, n)
+        if end - start == chunk_rows:
+            np.copyto(buf, embs_f16[start:end], casting="unsafe")
+            np.matmul(buf, q_f32, out=out[start:end])
+        else:
+            sub = embs_f16[start:end].astype(np.float32, copy=False)
+            np.matmul(sub, q_f32, out=out[start:end])
+    return out
 
 
 def _normalize_visual_vector(vector_bytes: bytes) -> tuple[np.ndarray, bytes]:
@@ -116,7 +192,7 @@ def _normalize_visual_vector(vector_bytes: bytes) -> tuple[np.ndarray, bytes]:
 
 def _load_visual_cache_entry(
     conn: sqlite3.Connection,
-    stamp: tuple[int, int, int],
+    stamp: tuple[int, int],
 ) -> _VisualVectorCacheEntry:
     rows = conn.execute(
         """
@@ -131,7 +207,7 @@ def _load_visual_cache_entry(
             stamp=stamp,
             asset_ids=np.empty(0, dtype=np.int64),
             asset_id_to_idx={},
-            embeddings=np.empty((0, VISUAL_EMBEDDING_DIM), dtype=np.float32),
+            embeddings=np.empty((0, VISUAL_EMBEDDING_DIM), dtype=np.float16),
             library_ids=np.empty(0, dtype=np.int64),
             captured_years=np.empty(0, dtype=np.int32),
             media_types=np.empty(0, dtype=np.int16),
@@ -140,7 +216,7 @@ def _load_visual_cache_entry(
 
     asset_ids = np.empty(n, dtype=np.int64)
     asset_id_to_idx: dict[int, int] = {}
-    embeddings = np.empty((n, VISUAL_EMBEDDING_DIM), dtype=np.float32)
+    embeddings = np.empty((n, VISUAL_EMBEDDING_DIM), dtype=np.float16)
     library_ids = np.empty(n, dtype=np.int64)
     captured_years = np.empty(n, dtype=np.int32)
     media_types = np.empty(n, dtype=np.int16)
@@ -152,7 +228,11 @@ def _load_visual_cache_entry(
         asset_id_to_idx[aid] = idx
         vec = np.frombuffer(row[1], dtype=np.float32)
         if vec.shape[0] == VISUAL_EMBEDDING_DIM:
-            embeddings[idx] = vec
+            norm = float(np.linalg.norm(vec))
+            if norm > 0.0:
+                embeddings[idx] = (vec / np.float32(norm)).astype(np.float16)
+            else:
+                embeddings[idx] = 0.0
         else:
             embeddings[idx] = 0.0
         library_ids[idx] = int(row[2]) if row[2] is not None else 0
@@ -164,15 +244,11 @@ def _load_visual_cache_entry(
             vocab[mt] = mt_id
         media_types[idx] = mt_id
 
-    norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
-    nonzero = norms[:, 0] > 0.0
-    embeddings[nonzero] /= norms[nonzero]
-
     return _VisualVectorCacheEntry(
         stamp=stamp,
         asset_ids=asset_ids,
         asset_id_to_idx=asset_id_to_idx,
-        embeddings=np.ascontiguousarray(embeddings, dtype=np.float32),
+        embeddings=np.ascontiguousarray(embeddings, dtype=np.float16),
         library_ids=library_ids,
         captured_years=captured_years,
         media_types=media_types,
@@ -185,29 +261,44 @@ def _get_visual_blas_cache_entry(
     *,
     threshold: int | None = None,
 ) -> _VisualVectorCacheEntry | None:
-    """Return an up-to-date NumPy BLAS cache entry when visual vector count exceeds threshold."""
+    """Return an up-to-date float16 NumPy BLAS cache entry with singleflight reload protection."""
     effective_threshold = VISUAL_BLAS_CACHE_THRESHOLD if threshold is None else threshold
     row_count = _get_visual_vec_row_count(conn)
     if row_count <= effective_threshold:
         return None
 
     db_key = _get_db_cache_key(conn)
-    data_ver = _get_data_version(conn)
+    emb_rev = get_visual_embedding_revision(conn)
+    stamp = (emb_rev, row_count)
     with _VISUAL_VEC_CACHE_LOCK:
-        stamp = (data_ver, _VISUAL_LOCAL_WRITE_GEN, row_count)
         cached = _VISUAL_VEC_CACHE.get(db_key)
         if cached is not None and cached.stamp == stamp:
             _VISUAL_VEC_CACHE.move_to_end(db_key)
             return cached
+        load_lock = _VISUAL_VEC_LOAD_LOCKS.get(db_key)
+        if load_lock is None:
+            load_lock = threading.Lock()
+            _VISUAL_VEC_LOAD_LOCKS[db_key] = load_lock
 
-    entry = _load_visual_cache_entry(conn, stamp)
-    _configure_blas_threads_once()
-    with _VISUAL_VEC_CACHE_LOCK:
-        _VISUAL_VEC_CACHE[db_key] = entry
-        _VISUAL_VEC_CACHE.move_to_end(db_key)
-        while len(_VISUAL_VEC_CACHE) > _VISUAL_CACHE_MAX_DBS:
-            _VISUAL_VEC_CACHE.popitem(last=False)
-    return entry
+    with load_lock:
+        fresh_row_count = _get_visual_vec_row_count(conn)
+        if fresh_row_count <= effective_threshold:
+            return None
+        fresh_stamp = (get_visual_embedding_revision(conn), fresh_row_count)
+        with _VISUAL_VEC_CACHE_LOCK:
+            cached = _VISUAL_VEC_CACHE.get(db_key)
+            if cached is not None and cached.stamp == fresh_stamp:
+                _VISUAL_VEC_CACHE.move_to_end(db_key)
+                return cached
+
+        entry = _load_visual_cache_entry(conn, fresh_stamp)
+        _configure_blas_threads_once()
+        with _VISUAL_VEC_CACHE_LOCK:
+            _VISUAL_VEC_CACHE[db_key] = entry
+            _VISUAL_VEC_CACHE.move_to_end(db_key)
+            while len(_VISUAL_VEC_CACHE) > _VISUAL_CACHE_MAX_DBS:
+                _VISUAL_VEC_CACHE.popitem(last=False)
+        return entry
 
 
 def _visual_blas_top_k(
@@ -219,8 +310,9 @@ def _visual_blas_top_k(
     year_min: int | None = None,
     year_max: int | None = None,
     media_type: str | None = None,
+    allowed_asset_ids: Collection[int] | None = None,
 ) -> list[tuple[int, float]]:
-    """Compute exact cosine similarity top-k via NumPy OpenBLAS SGEMV + argpartition."""
+    """Compute cosine similarity top-k via chunked float16->float32 SGEMV + pre-topK masking."""
     n = entry.asset_ids.shape[0]
     if n == 0 or top_k <= 0:
         return []
@@ -238,6 +330,46 @@ def _visual_blas_top_k(
     if lo >= hi:
         return []
 
+    mt_id: int | None = None
+    if media_type is not None and media_type.strip():
+        mt_id = entry.media_type_vocab.get(media_type.strip())
+        if mt_id is None:
+            return []
+
+    if allowed_asset_ids is not None:
+        if len(allowed_asset_ids) == 0:
+            return []
+        slice_len = hi - lo
+        if len(allowed_asset_ids) * 8 <= slice_len:
+            idx_map = entry.asset_id_to_idx
+            libs = entry.library_ids
+            mts = entry.media_types
+            matched_indices: list[int] = []
+            for aid in allowed_asset_ids:
+                idx = idx_map.get(int(aid))
+                if idx is None or idx < lo or idx >= hi:
+                    continue
+                if library_id is not None and int(libs[idx]) != library_id:
+                    continue
+                if mt_id is not None and int(mts[idx]) != mt_id:
+                    continue
+                matched_indices.append(idx)
+            if not matched_indices:
+                return []
+            valid_global = np.asarray(matched_indices, dtype=np.int64)
+            sims_valid = _chunked_dot_f16(entry.embeddings[valid_global], query_unit)
+            valid_count = sims_valid.shape[0]
+            k_eff = min(top_k, valid_count)
+            if k_eff < valid_count:
+                local_idx = np.argpartition(sims_valid, -k_eff)[-k_eff:]
+            else:
+                local_idx = np.arange(valid_count)
+            order = local_idx[np.argsort(-sims_valid[local_idx], kind="stable")]
+            return [
+                (int(entry.asset_ids[valid_global[i]]), max(0.0, min(1.0, float(sims_valid[i]))))
+                for i in order
+            ]
+
     sub_ids = entry.asset_ids[lo:hi]
     sub_embs = entry.embeddings[lo:hi]
     sub_libs = entry.library_ids[lo:hi]
@@ -246,15 +378,20 @@ def _visual_blas_top_k(
     mask: np.ndarray | None = None
     if library_id is not None:
         mask = sub_libs == library_id
-    if media_type is not None and media_type.strip():
-        mt_id = entry.media_type_vocab.get(media_type.strip())
-        if mt_id is None:
-            return []
+    if mt_id is not None:
         mt_mask = sub_mts == mt_id
         mask = mt_mask if mask is None else (mask & mt_mask)
+    if allowed_asset_ids is not None:
+        allowed_arr = np.fromiter(
+            (int(a) for a in allowed_asset_ids),
+            dtype=np.int64,
+            count=len(allowed_asset_ids),
+        )
+        allowed_mask = np.isin(sub_ids, allowed_arr)
+        mask = allowed_mask if mask is None else (mask & allowed_mask)
 
     if mask is None:
-        sims = sub_embs @ query_unit
+        sims = _chunked_dot_f16(sub_embs, query_unit)
         valid_count = sims.shape[0]
         if valid_count == 0:
             return []
@@ -272,7 +409,7 @@ def _visual_blas_top_k(
         return []
 
     if valid_count < int(sub_embs.shape[0] * 0.55):
-        sims_valid = sub_embs[valid_idx] @ query_unit
+        sims_valid = _chunked_dot_f16(sub_embs[valid_idx], query_unit)
         k_eff = min(top_k, valid_count)
         if k_eff < valid_count:
             local_idx = np.argpartition(sims_valid, -k_eff)[-k_eff:]
@@ -283,7 +420,7 @@ def _visual_blas_top_k(
             (int(sub_ids[valid_idx[i]]), max(0.0, min(1.0, float(sims_valid[i])))) for i in order
         ]
 
-    sims = sub_embs @ query_unit
+    sims = _chunked_dot_f16(sub_embs, query_unit)
     sims[~mask] = -2.0
     k_eff = min(top_k, valid_count)
     if k_eff < sims.shape[0]:
@@ -343,7 +480,67 @@ def upsert_image_embedding(
             asset_id,
         ),
     )
-    _bump_visual_local_write_gen()
+    bump_visual_embedding_revision(conn)
+
+
+def _search_visual_allowed_subset(
+    conn: sqlite3.Connection,
+    q_unit: np.ndarray,
+    allowed_asset_ids: Collection[int],
+    *,
+    top_k: int,
+    library_id: int | None,
+    year_min: int | None,
+    year_max: int | None,
+    media_type: str | None,
+) -> list[tuple[int, float]]:
+    """Exact pre-filtered visual cosine top-k over an explicit allowed_asset_ids set (zero starvation)."""
+    unique_ids = [int(aid) for aid in dict.fromkeys(allowed_asset_ids)]
+    if not unique_ids or top_k <= 0:
+        return []
+    clean_mt = media_type.strip() if (media_type is not None and media_type.strip()) else None
+    matched_ids: list[int] = []
+    matched_vecs: list[np.ndarray] = []
+
+    for start in range(0, len(unique_ids), 900):
+        chunk = unique_ids[start : start + 900]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT asset_id, embedding, library_id, captured_year, media_type
+            FROM vec_image_embeddings
+            WHERE asset_id IN ({ph})
+            """,
+            chunk,
+        ).fetchall()
+        for r in rows:
+            if library_id is not None and int(r["library_id"] or 0) != library_id:
+                continue
+            cy = int(r["captured_year"] or 0)
+            if year_min is not None and cy < year_min:
+                continue
+            if year_max is not None and cy > year_max:
+                continue
+            if clean_mt is not None and str(r["media_type"] or "") != clean_mt:
+                continue
+            vec = np.frombuffer(r["embedding"], dtype=np.float32)
+            if vec.shape[0] != VISUAL_EMBEDDING_DIM:
+                continue
+            norm = float(np.linalg.norm(vec))
+            if norm <= 0.0:
+                continue
+            matched_ids.append(int(r["asset_id"]))
+            matched_vecs.append(vec / np.float32(norm))
+
+    if not matched_ids:
+        return []
+    mat = np.vstack(matched_vecs).astype(np.float32, copy=False)
+    sims = mat @ q_unit
+    n = sims.shape[0]
+    k_eff = min(top_k, n)
+    cand_idx = np.argpartition(sims, -k_eff)[-k_eff:] if k_eff < n else np.arange(n)
+    order = cand_idx[np.argsort(-sims[cand_idx], kind="stable")]
+    return [(matched_ids[int(i)], max(0.0, min(1.0, float(sims[i])))) for i in order]
 
 
 def search_visual_embeddings(
@@ -356,6 +553,7 @@ def search_visual_embeddings(
     library_id: int | None = None,
     media_type: str | None = None,
     blas_threshold: int | None = None,
+    allowed_asset_ids: Collection[int] | None = None,
 ) -> list[tuple[int, float]]:
     """Return top-k (asset_id, cosine_similarity) hits from vec_image_embeddings (BLAS >5k or vec0 <=5k)."""
     clamped_k = max(1, min(int(top_k), 2000))
@@ -363,11 +561,27 @@ def search_visual_embeddings(
     if float(np.linalg.norm(q_unit)) == 0.0:
         return []
 
+    if allowed_asset_ids is not None and len(allowed_asset_ids) == 0:
+        return []
+
     blas_entry = _get_visual_blas_cache_entry(conn, threshold=blas_threshold)
     if blas_entry is not None:
         return _visual_blas_top_k(
             blas_entry,
             q_unit,
+            top_k=clamped_k,
+            library_id=library_id,
+            year_min=year_min,
+            year_max=year_max,
+            media_type=media_type,
+            allowed_asset_ids=allowed_asset_ids,
+        )
+
+    if allowed_asset_ids is not None:
+        return _search_visual_allowed_subset(
+            conn,
+            q_unit,
+            allowed_asset_ids,
             top_k=clamped_k,
             library_id=library_id,
             year_min=year_min,
@@ -495,7 +709,7 @@ def find_visually_similar(
     if blas_entry is not None:
         src_idx = blas_entry.asset_id_to_idx.get(asset_id)
         if src_idx is not None:
-            source_vec_bytes = blas_entry.embeddings[src_idx].tobytes()
+            source_vec_bytes = blas_entry.embeddings[src_idx].astype(np.float32).tobytes()
 
     if source_vec_bytes is None:
         vec_row = conn.execute(
@@ -549,9 +763,10 @@ def find_visually_similar(
             ]
         )
 
+    v5_select_sql = v5_media_select_clause(conn)
     rows = conn.execute(
         f"""
-        SELECT {_SIMILAR_ASSET_SELECT}
+        SELECT {_SIMILAR_ASSET_SELECT}, {v5_select_sql}
         FROM assets a
         LEFT JOIN burst_groups bg ON bg.id = a.burst_group_id
         LEFT JOIN asset_locations l ON l.asset_id = a.id

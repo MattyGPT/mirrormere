@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import stat
+import weakref
 from collections.abc import Iterator
 from datetime import UTC
 from email.utils import formatdate, parsedate_to_datetime
@@ -37,10 +38,28 @@ _FORMAT_EXT = {
     "tif": "tif",
 }
 
-VALID_PROXY_TIERS = frozenset({"micro_320", "grid_640", "loupe_2560", "vlm_1024"})
+VALID_PROXY_TIERS = frozenset({"micro_320", "grid_640", "grid_1280", "loupe_2560", "vlm_1024"})
+MAX_CONCURRENT_PROXY_GENERATIONS = 4
 PROXY_CACHE_CONTROL = "private, max-age=86400"
 PROXY_VERSIONED_CACHE_CONTROL = "private, max-age=31536000, immutable"
 STREAM_CHUNK_BYTES = 65_536
+
+_LOOP_PROXY_SEMAPHORES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Semaphore
+] = weakref.WeakKeyDictionary()
+
+
+def _get_proxy_gen_semaphore(request: Request) -> asyncio.Semaphore:
+    """Return the per-event-loop asyncio.Semaphore(4) guarding on-demand proxy generation."""
+    explicit = getattr(request.app.state, "proxy_gen_semaphore", None)
+    if isinstance(explicit, asyncio.Semaphore):
+        return explicit
+    loop = asyncio.get_running_loop()
+    sem = _LOOP_PROXY_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(MAX_CONCURRENT_PROXY_GENERATIONS)
+        _LOOP_PROXY_SEMAPHORES[loop] = sem
+    return sem
 
 
 def _proxy_cache_control(request: Request) -> str:
@@ -178,33 +197,44 @@ def _iter_file_range(target_path: Path, start: int, length: int) -> Iterator[byt
         os.close(fd)
 
 
+def _lookup_proxy_row(
+    db: Database, asset_id: int, tier: str
+) -> tuple[bool, tuple[str, str] | None]:
+    with db.read_conn() as conn:
+        asset_row = conn.execute("SELECT id FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        if asset_row is None:
+            return False, None
+        proxy_row = conn.execute(
+            "SELECT rel_path, format FROM asset_proxies WHERE asset_id = ? AND tier = ?",
+            (asset_id, tier),
+        ).fetchone()
+    if proxy_row is None:
+        return True, None
+    return True, (str(proxy_row["rel_path"]), str(proxy_row["format"]))
+
+
 @router.get("/proxy/{asset_id}/{tier}")
 async def get_media_proxy(request: Request, asset_id: int, tier: str) -> FileResponse:
-    """Serve cached WebP proxy with immutable Cache-Control, building on-demand if absent."""
+    """Serve cached WebP proxy with private Cache-Control, building on-demand behind Semaphore(4)."""
     if tier not in VALID_PROXY_TIERS:
         raise HTTPException(status_code=400, detail=f"Invalid proxy tier: {tier!r}")
 
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
 
-    with db.read_conn() as conn:
-        asset_row = conn.execute("SELECT id FROM assets WHERE id = ?", (asset_id,)).fetchone()
-        if asset_row is None:
-            raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
-        proxy_row = conn.execute(
-            "SELECT rel_path, format FROM asset_proxies WHERE asset_id = ? AND tier = ?",
-            (asset_id, tier),
-        ).fetchone()
+    exists, proxy_info = await asyncio.to_thread(_lookup_proxy_row, db, asset_id, tier)
+    if not exists:
+        raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
 
     proxy_path: Path | None = None
     media_type = "image/webp"
 
-    if proxy_row is not None:
-        candidate = _resolve_safe_path(config.proxies_dir, str(proxy_row["rel_path"]))
+    if proxy_info is not None:
+        rel_path_str, fmt_raw = proxy_info
+        candidate = _resolve_safe_path(config.proxies_dir, rel_path_str)
         if candidate.is_file() and candidate.stat().st_size > 0:
             proxy_path = candidate
-            fmt = str(proxy_row["format"]).lower()
-            media_type = _FORMAT_MIME.get(fmt, "image/webp")
+            media_type = _FORMAT_MIME.get(fmt_raw.lower(), "image/webp")
 
     if proxy_path is None:
         try:
@@ -216,7 +246,8 @@ async def get_media_proxy(request: Request, asset_id: int, tier: str) -> FileRes
             ) from exc
 
         try:
-            generated = await asyncio.to_thread(ensure_proxy, db, config, asset_id, tier)
+            async with _get_proxy_gen_semaphore(request):
+                generated = await asyncio.to_thread(ensure_proxy, db, config, asset_id, tier)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -518,6 +549,185 @@ def get_media_mask(request: Request, asset_id: int, mask_type: MaskType) -> File
     )
 
 
+def _serve_file_slice_with_range(
+    request: Request,
+    target_path: Path,
+    *,
+    mime_type: str,
+    cache_control: str = "private, max-age=3600",
+    base_offset: int = 0,
+    slice_length: int | None = None,
+    missing_detail: str = "Media file not found on disk",
+) -> Response:
+    """Serve (or HEAD) a file or byte slice strictly O_RDONLY with HTTP Range, ETag, Last-Modified, and If-Range."""
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    try:
+        stat_fd = os.open(target_path, open_flags)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=missing_detail) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Media file is not readable") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to open media file: {exc}") from exc
+
+    try:
+        st = os.fstat(stat_fd)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to stat media file: {exc}") from exc
+    finally:
+        # Close stat descriptor immediately before constructing any response (eliminates FD leak window)
+        os.close(stat_fd)
+
+    if not stat.S_ISREG(st.st_mode):
+        raise HTTPException(status_code=404, detail="Media path is not a regular file")
+
+    raw_size = int(st.st_size)
+    if base_offset < 0 or base_offset > raw_size or (base_offset > 0 and base_offset >= raw_size):
+        raise HTTPException(status_code=404, detail="Requested media slice offset is out of range")
+    max_avail = raw_size - base_offset
+    if slice_length is None:
+        effective_size = max_avail
+    else:
+        if slice_length <= 0 or slice_length > max_avail:
+            raise HTTPException(status_code=404, detail="Requested media slice length is invalid")
+        effective_size = int(slice_length)
+
+    base_etag = _build_etag(st)
+    etag = (
+        f'"{st.st_ino:x}-{st.st_size:x}-{st.st_mtime_ns:x}-o{base_offset:x}"'
+        if base_offset > 0
+        else base_etag
+    )
+    last_modified = _format_last_modified(st.st_mtime)
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": cache_control,
+        "ETag": etag,
+        "Last-Modified": last_modified,
+    }
+    is_head = request.method.upper() == "HEAD"
+
+    range_header = request.headers.get("range")
+    if_range_header = request.headers.get("if-range")
+    honor_range = bool(range_header)
+    if honor_range and if_range_header:
+        honor_range = _if_range_matches(if_range_header, etag=etag, mtime=st.st_mtime)
+
+    if honor_range and range_header:
+        parsed_range = _parse_single_range(range_header, effective_size)
+        if parsed_range is None:
+            return Response(
+                status_code=416,
+                headers={
+                    **base_headers,
+                    "Content-Range": f"bytes */{effective_size}",
+                },
+            )
+        start, end = parsed_range
+        content_length = end - start + 1
+        partial_headers = {
+            **base_headers,
+            "Content-Range": f"bytes {start}-{end}/{effective_size}",
+            "Content-Length": str(content_length),
+        }
+        if is_head:
+            return Response(
+                content=b"",
+                status_code=206,
+                media_type=mime_type,
+                headers=partial_headers,
+            )
+        return StreamingResponse(
+            _iter_file_range(target_path, base_offset + start, content_length),
+            status_code=206,
+            media_type=mime_type,
+            headers=partial_headers,
+        )
+
+    if not range_header:
+        if_none_match = request.headers.get("if-none-match")
+        if if_none_match and _if_none_match_matches(if_none_match, etag):
+            return Response(status_code=304, headers=base_headers)
+
+    full_headers = {
+        **base_headers,
+        "Content-Length": str(effective_size),
+    }
+    if is_head:
+        return Response(
+            content=b"",
+            status_code=200,
+            media_type=mime_type,
+            headers=full_headers,
+        )
+    return StreamingResponse(
+        _iter_file_range(target_path, base_offset, effective_size),
+        status_code=200,
+        media_type=mime_type,
+        headers=full_headers,
+    )
+
+
+@router.api_route("/video-proxy/{asset_id}", methods=["GET", "HEAD"])
+def get_media_video_proxy(request: Request, asset_id: int) -> Response:
+    """Serve cached H.264/AAC faststart video proxy from CACHE_DIR/video_proxies/ with HTTP Range."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+
+    with db.read_conn() as conn:
+        row = conn.execute(
+            "SELECT video_proxy_rel_path FROM assets WHERE id = ?",
+            (asset_id,),
+        ).fetchone()
+    if row is None or not row["video_proxy_rel_path"]:
+        raise HTTPException(status_code=404, detail=f"Video proxy for asset {asset_id} not found")
+
+    rel_clean = _strip_subdir_prefix(str(row["video_proxy_rel_path"]), "video_proxies")
+    proxy_path = _resolve_safe_path(config.cache_dir / "video_proxies", rel_clean)
+    return _serve_file_slice_with_range(
+        request,
+        proxy_path,
+        mime_type="video/mp4",
+        cache_control=_proxy_cache_control(request),
+        missing_detail="Video proxy file not found on disk",
+    )
+
+
+@router.api_route("/motion-video/{asset_id}", methods=["GET", "HEAD"])
+def get_media_motion_video(request: Request, asset_id: int) -> Response:
+    """Stream embedded Android Motion Photo MP4 starting at assets.motion_photo_offset strictly O_RDONLY."""
+    db: Database = request.app.state.db
+    with db.read_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT a.rel_path, a.motion_photo_offset, l.root_path
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.id = ?
+            """,
+            (asset_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+
+    raw_offset = row["motion_photo_offset"]
+    if raw_offset is None or int(raw_offset) <= 0:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Asset {asset_id} does not have an embedded motion photo video",
+        )
+    motion_offset = int(raw_offset)
+    target_path = _resolve_safe_path(Path(str(row["root_path"])), str(row["rel_path"]))
+    return _serve_file_slice_with_range(
+        request,
+        target_path,
+        mime_type="video/mp4",
+        cache_control="private, max-age=3600",
+        base_offset=motion_offset,
+        missing_detail="Original motion photo file not found on disk",
+    )
+
+
 @router.api_route("/original/{asset_id}", methods=["GET", "HEAD"])
 def get_media_original(request: Request, asset_id: int) -> Response:
     """Stream (or HEAD) an original asset file strictly O_RDONLY with anti-traversal, ETag, Last-Modified, and If-Range."""
@@ -537,99 +747,15 @@ def get_media_original(request: Request, asset_id: int) -> Response:
         raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
 
     target_path = _resolve_safe_path(Path(str(row["root_path"])), str(row["rel_path"]))
-    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-    try:
-        stat_fd = os.open(target_path, open_flags)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Original file not found on disk") from exc
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail="Original file is not readable") from exc
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to open original: {exc}") from exc
-
-    try:
-        st = os.fstat(stat_fd)
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to stat original: {exc}") from exc
-    finally:
-        # Close stat descriptor immediately before constructing any response (eliminates FD leak window)
-        os.close(stat_fd)
-
-    if not stat.S_ISREG(st.st_mode):
-        raise HTTPException(status_code=404, detail="Original path is not a regular file")
-    file_size = int(st.st_size)
-
     mime_type = str(row["mime_type"] or "").strip()
     if not mime_type:
         guessed, _ = mimetypes.guess_type(str(row["filename"]))
         mime_type = guessed or "application/octet-stream"
 
-    etag = _build_etag(st)
-    last_modified = _format_last_modified(st.st_mtime)
-    base_headers = {
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "private, max-age=3600",
-        "ETag": etag,
-        "Last-Modified": last_modified,
-    }
-    is_head = request.method.upper() == "HEAD"
-
-    range_header = request.headers.get("range")
-    if_range_header = request.headers.get("if-range")
-    honor_range = bool(range_header)
-    if honor_range and if_range_header:
-        honor_range = _if_range_matches(if_range_header, etag=etag, mtime=st.st_mtime)
-
-    if honor_range and range_header:
-        parsed_range = _parse_single_range(range_header, file_size)
-        if parsed_range is None:
-            return Response(
-                status_code=416,
-                headers={
-                    **base_headers,
-                    "Content-Range": f"bytes */{file_size}",
-                },
-            )
-        start, end = parsed_range
-        content_length = end - start + 1
-        partial_headers = {
-            **base_headers,
-            "Content-Range": f"bytes {start}-{end}/{file_size}",
-            "Content-Length": str(content_length),
-        }
-        if is_head:
-            return Response(
-                content=b"",
-                status_code=206,
-                media_type=mime_type,
-                headers=partial_headers,
-            )
-        return StreamingResponse(
-            _iter_file_range(target_path, start, content_length),
-            status_code=206,
-            media_type=mime_type,
-            headers=partial_headers,
-        )
-
-    if not range_header:
-        if_none_match = request.headers.get("if-none-match")
-        if if_none_match and _if_none_match_matches(if_none_match, etag):
-            return Response(status_code=304, headers=base_headers)
-
-    full_headers = {
-        **base_headers,
-        "Content-Length": str(file_size),
-    }
-    if is_head:
-        return Response(
-            content=b"",
-            status_code=200,
-            media_type=mime_type,
-            headers=full_headers,
-        )
-    return StreamingResponse(
-        _iter_file_range(target_path, 0, file_size),
-        status_code=200,
-        media_type=mime_type,
-        headers=full_headers,
+    return _serve_file_slice_with_range(
+        request,
+        target_path,
+        mime_type=mime_type,
+        cache_control="private, max-age=3600",
+        missing_detail="Original file not found on disk",
     )

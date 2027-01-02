@@ -282,9 +282,39 @@ def get_asset_variant(conn: sqlite3.Connection, variant_id: int) -> AssetVariant
     return _row_to_variant(row) if row is not None else None
 
 
+_AI_APPROVALS_HAS_PROMPT_CACHE_MAX = 256
+_AI_APPROVALS_HAS_PROMPT_CACHE: OrderedDict[int, bool] = OrderedDict()
+_AI_APPROVALS_SCHEMA_LOCK = threading.Lock()
+
+
+def clear_edits_cloud_schema_cache() -> None:
+    """Clear the cached per-connection `ai_approvals.instruction_prompt` schema probe."""
+    with _AI_APPROVALS_SCHEMA_LOCK:
+        _AI_APPROVALS_HAS_PROMPT_CACHE.clear()
+
+
 def _ai_approvals_has_instruction_prompt(conn: sqlite3.Connection) -> bool:
+    conn_key = id(conn)
+    with _AI_APPROVALS_SCHEMA_LOCK:
+        cached = _AI_APPROVALS_HAS_PROMPT_CACHE.get(conn_key)
+        if cached is True:
+            _AI_APPROVALS_HAS_PROMPT_CACHE.move_to_end(conn_key)
+            return True
+
     cols = conn.execute("PRAGMA table_info(ai_approvals)").fetchall()
-    return any(str(row["name"]) == "instruction_prompt" for row in cols)
+    has_col = any(str(row["name"]) == "instruction_prompt" for row in cols)
+    if has_col:
+        with _AI_APPROVALS_SCHEMA_LOCK:
+            _AI_APPROVALS_HAS_PROMPT_CACHE[conn_key] = True
+            _AI_APPROVALS_HAS_PROMPT_CACHE.move_to_end(conn_key)
+            while len(_AI_APPROVALS_HAS_PROMPT_CACHE) > _AI_APPROVALS_HAS_PROMPT_CACHE_MAX:
+                _AI_APPROVALS_HAS_PROMPT_CACHE.popitem(last=False)
+    return has_col
+
+
+def _invalidate_instruction_prompt_cache(conn: sqlite3.Connection) -> None:
+    with _AI_APPROVALS_SCHEMA_LOCK:
+        _AI_APPROVALS_HAS_PROMPT_CACHE.pop(id(conn), None)
 
 
 def normalize_instruction_prompt(text: str | None) -> str:
@@ -296,46 +326,116 @@ def list_active_cloud_jobs_for_asset(
     conn: sqlite3.Connection,
     asset_id: int,
 ) -> list[ActiveCloudJobOut]:
-    """Return active (queued/leased/running) cloud_optin jobs targeting a given photo."""
+    """Return active (queued/leased/running) cloud_optin jobs targeting a given photo.
+
+    Uses `idx_jobs_asset` directly for single-asset jobs and avoids non-sargable
+    `json_extract` full scans across bulk `cloud_vlm_tag` queues.
+    """
+    target_id = int(asset_id)
+
+    def _run_queries(has_prompt_col: bool) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+        prompt_select = (
+            "a.instruction_prompt AS approval_instruction_prompt"
+            if has_prompt_col
+            else "NULL AS approval_instruction_prompt"
+        )
+        direct_rows = conn.execute(
+            f"""
+            SELECT
+                j.id AS job_id,
+                j.job_type,
+                j.status,
+                j.payload_json,
+                j.created_at,
+                j.leased_at,
+                a.provider AS approval_provider,
+                a.model_id AS approval_model_id,
+                {prompt_select}
+            FROM jobs j
+            LEFT JOIN ai_approvals a ON a.id = j.approval_id
+            WHERE j.asset_id = ?
+              AND j.lane = 'cloud_optin'
+              AND j.status IN ('queued', 'leased', 'running')
+            ORDER BY j.created_at ASC, j.id ASC
+            """,
+            (target_id,),
+        ).fetchall()
+
+        multi_rows = conn.execute(
+            f"""
+            SELECT
+                j.id AS job_id,
+                j.job_type,
+                j.status,
+                j.payload_json,
+                j.created_at,
+                j.leased_at,
+                a.id AS approval_id,
+                a.asset_ids_json AS approval_asset_ids_json,
+                a.provider AS approval_provider,
+                a.model_id AS approval_model_id,
+                {prompt_select}
+            FROM ai_approvals a
+            JOIN jobs j ON j.approval_id = a.id
+            WHERE a.operation_type IN (
+                'cloud_edit_propose',
+                'cloud_cleanup_nano',
+                'cloud_burst_score',
+                'cloud_synthesize_best'
+            )
+              AND j.lane = 'cloud_optin'
+              AND j.status IN ('queued', 'leased', 'running')
+              AND (j.asset_id IS NULL OR j.asset_id != ?)
+            ORDER BY j.created_at ASC, j.id ASC
+            """,
+            (target_id,),
+        ).fetchall()
+        return direct_rows, multi_rows
+
     has_prompt_col = _ai_approvals_has_instruction_prompt(conn)
-    prompt_select = "a.instruction_prompt AS approval_instruction_prompt" if has_prompt_col else "NULL AS approval_instruction_prompt"
-    rows = conn.execute(
-        f"""
-        SELECT
-            j.id AS job_id,
-            j.job_type,
-            j.status,
-            j.payload_json,
-            j.created_at,
-            j.leased_at,
-            a.provider AS approval_provider,
-            a.model_id AS approval_model_id,
-            {prompt_select}
-        FROM jobs j
-        LEFT JOIN ai_approvals a ON a.id = j.approval_id
-        WHERE j.lane = 'cloud_optin'
-          AND j.status IN ('queued', 'leased', 'running')
-          AND (
-              j.asset_id = ?
-              OR CAST(json_extract(j.payload_json, '$.asset_id') AS INTEGER) = ?
-              OR (
-                  j.job_type IN (
-                      'cloud_edit_propose',
-                      'cloud_cleanup_nano',
-                      'cloud_burst_score',
-                      'cloud_synthesize_best'
-                  )
-                  AND EXISTS (
-                      SELECT 1
-                      FROM json_each(COALESCE(a.asset_ids_json, '[]')) je
-                      WHERE CAST(je.value AS INTEGER) = ?
-                  )
-              )
-          )
-        ORDER BY j.created_at ASC, j.id ASC
-        """,
-        (int(asset_id), int(asset_id), int(asset_id)),
-    ).fetchall()
+    try:
+        direct_rows, multi_rows = _run_queries(has_prompt_col)
+    except sqlite3.OperationalError as exc:
+        if has_prompt_col and "instruction_prompt" in str(exc):
+            _invalidate_instruction_prompt_cache(conn)
+            direct_rows, multi_rows = _run_queries(False)
+        else:
+            raise
+
+    merged_rows: list[sqlite3.Row] = list(direct_rows)
+    seen_job_ids: set[int] = {int(r["job_id"]) for r in direct_rows}
+
+    for row in multi_rows:
+        jid = int(row["job_id"])
+        if jid in seen_job_ids:
+            continue
+        matched = False
+        raw_ids_json = row["approval_asset_ids_json"]
+        if raw_ids_json:
+            try:
+                approved_set = _parse_approved_asset_ids(int(row["approval_id"]), str(raw_ids_json))
+                if target_id in approved_set:
+                    matched = True
+            except (ValueError, TypeError, json.JSONDecodeError):
+                pass
+        if not matched and row["payload_json"]:
+            try:
+                parsed_p = json.loads(str(row["payload_json"]))
+                if isinstance(parsed_p, dict):
+                    p_aid = parsed_p.get("asset_id")
+                    if (p_aid is not None and int(p_aid) == target_id) or (
+                        isinstance(parsed_p.get("asset_ids"), list)
+                        and target_id in {int(x) for x in parsed_p["asset_ids"]}
+                    ):
+                        matched = True
+            except (ValueError, TypeError, json.JSONDecodeError):
+                pass
+        if matched:
+            seen_job_ids.add(jid)
+            merged_rows.append(row)
+
+    merged_rows.sort(key=lambda r: (str(r["created_at"]), int(r["job_id"])))
+    rows = merged_rows
 
     results: list[ActiveCloudJobOut] = []
     for row in rows:
@@ -822,6 +922,19 @@ def _current_month_utc(now_utc: datetime | None = None) -> str:
     return _utc_now(now_utc).strftime("%Y-%m")
 
 
+def _month_utc_bounds(month_utc: str) -> tuple[str, str]:
+    """Return sargable half-open UTC ISO-8601 bounds `[start, next_month_start)` for `YYYY-MM`."""
+    parts = month_utc.strip().split("-")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid month_utc format (expected YYYY-MM): {month_utc!r}")
+    year = int(parts[0])
+    month = int(parts[1])
+    if not (1 <= month <= 12):
+        raise ValueError(f"Invalid month in month_utc: {month_utc!r}")
+    next_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
+    return f"{year:04d}-{month:02d}-01", f"{next_year:04d}-{next_month:02d}-01"
+
+
 def _get_monthly_budget_usd(conn: sqlite3.Connection) -> float:
     raw = get_setting(conn, "cloud_monthly_budget_usd", "25.0")
     try:
@@ -831,14 +944,16 @@ def _get_monthly_budget_usd(conn: sqlite3.Connection) -> float:
 
 
 def _get_monthly_spent_usd(conn: sqlite3.Connection, month_utc: str) -> float:
+    month_start, month_end = _month_utc_bounds(month_utc)
     row = conn.execute(
         """
         SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS spent
         FROM ai_usage_ledger
-        WHERE substr(created_at, 1, 7) = ?
+        WHERE created_at >= ?
+          AND created_at < ?
           AND status = 'succeeded'
         """,
-        (month_utc,),
+        (month_start, month_end),
     ).fetchone()
     return round(float(row["spent"]), 6) if row is not None else 0.0
 
@@ -2081,6 +2196,7 @@ def get_cloud_spend_summary(
 ) -> CloudSpendSummaryResponse:
     """Return current-month cloud spend vs budget and recent append-only ledger rows."""
     month = month_utc if month_utc else _current_month_utc()
+    month_start, month_end = _month_utc_bounds(month)
     monthly_spent = _get_monthly_spent_usd(conn, month)
     monthly_budget = _get_monthly_budget_usd(conn)
 
@@ -2090,9 +2206,10 @@ def get_cloud_spend_summary(
             COUNT(*) AS total_calls,
             COALESCE(SUM(CASE WHEN status IN ('blocked_offline', 'blocked_budget', 'blocked_unapproved') THEN 1 ELSE 0 END), 0) AS blocked_calls
         FROM ai_usage_ledger
-        WHERE substr(created_at, 1, 7) = ?
+        WHERE created_at >= ?
+          AND created_at < ?
         """,
-        (month,),
+        (month_start, month_end),
     ).fetchone()
 
     clamped_limit = max(1, min(int(limit), 500))

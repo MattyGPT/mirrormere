@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import time
+from collections.abc import Callable
 from typing import Annotated, Any
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 
-from mirrormere.api.events import EventHub
+from mirrormere.api.events import (
+    EventHub,
+    get_latest_journal_seq,
+    read_journal_events_since,
+)
 from mirrormere.api.routes.settings import probe_llama_models
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
@@ -24,6 +30,16 @@ router = APIRouter(prefix="/api/pipeline", tags=["pipeline"])
 
 _LLAMA_STATUS_CACHE_TTL_SEC = 2.0
 _FACE_CLUSTER_REVISION_KEY = "face_cluster_revision"
+
+
+async def _run_write_tx[T](db: Database, fn: Callable[[sqlite3.Connection], T]) -> T:
+    """Execute a SQLite write_tx() mutation off the asyncio event loop."""
+
+    def _exec() -> T:
+        with db.write_tx() as conn:
+            return fn(conn)
+
+    return await asyncio.to_thread(_exec)
 
 
 def _read_db_pipeline_snapshot(
@@ -47,6 +63,42 @@ def _read_db_pipeline_snapshot(
 
     system_health = get_system_health(config, disk_warn_free_gib=disk_warn_gib)
     return status.model_copy(update={"system_health": system_health}), base_url, face_cluster_rev
+
+
+def _read_db_pipeline_and_journal_snapshot(
+    db: Database,
+    config: BootstrapConfig,
+    last_journal_seq: int | None,
+) -> tuple[PipelineStatus, str, str | None, int, list[tuple[int, str, dict[str, Any]]]]:
+    """Read pipeline status and tail new cross-process `event_journal` entries in a single read_conn."""
+    with db.read_conn() as conn:
+        base_url = (
+            settings_q.get_setting(conn, "llama_base_url")
+            or settings_q.get_setting(conn, "vlm_base_url")
+            or "http://127.0.0.1:1234"
+        )
+        disk_warn_raw = settings_q.get_setting(conn, "disk_warn_free_gib", "20")
+        try:
+            disk_warn_gib = float(disk_warn_raw) if disk_warn_raw is not None else 20.0
+        except ValueError:
+            disk_warn_gib = 20.0
+        face_cluster_rev = settings_q.get_setting(conn, _FACE_CLUSTER_REVISION_KEY)
+        status = jobs_q.get_pipeline_status(conn)
+        if last_journal_seq is None:
+            latest_seq = get_latest_journal_seq(conn)
+            journal_events: list[tuple[int, str, dict[str, Any]]] = []
+        else:
+            journal_events = read_journal_events_since(conn, last_journal_seq, limit=200)
+            latest_seq = journal_events[-1][0] if journal_events else last_journal_seq
+
+    system_health = get_system_health(config, disk_warn_free_gib=disk_warn_gib)
+    return (
+        status.model_copy(update={"system_health": system_health}),
+        base_url,
+        face_cluster_rev,
+        latest_seq,
+        journal_events,
+    )
 
 
 async def get_llama_status(app: FastAPI, base_url: str) -> LlamaStatusOut:
@@ -149,12 +201,13 @@ async def run_pipeline_progress_broadcaster(
     *,
     interval_sec: float = 2.0,
 ) -> None:
-    """Broadcast `pipeline_progress` and worker `people_updated` SSE events while clients watch."""
+    """Broadcast `pipeline_progress`, `people_updated`, and worker `event_journal` SSE events."""
     hub: EventHub = app.state.event_hub
     poll_interval = max(0.01, float(interval_sec))
     last_fingerprint: tuple[Any, ...] | None = None
     last_face_rev_initialized = False
     last_face_rev: str | None = None
+    last_journal_seq: int | None = None
 
     while True:
         if hub.subscriber_count <= 0:
@@ -162,16 +215,24 @@ async def run_pipeline_progress_broadcaster(
             app.state.pipeline_last_fingerprint = None
             last_face_rev_initialized = False
             last_face_rev = None
+            last_journal_seq = None
             await hub.wait_for_subscribers()
 
         if hub.subscriber_count <= 0:
             continue
 
         try:
-            snapshot, base_url, face_rev = await asyncio.to_thread(
-                _read_db_pipeline_snapshot,
+            (
+                snapshot,
+                base_url,
+                face_rev,
+                next_journal_seq,
+                journal_events,
+            ) = await asyncio.to_thread(
+                _read_db_pipeline_and_journal_snapshot,
                 app.state.db,
                 app.state.config,
+                last_journal_seq,
             )
             llama_status = await get_llama_status(app, base_url)
             status = snapshot.model_copy(update={"llama_status": llama_status})
@@ -207,6 +268,12 @@ async def run_pipeline_progress_broadcaster(
                 else:
                     last_face_rev = face_rev
 
+            last_journal_seq = next_journal_seq
+            app.state.last_journal_seq = next_journal_seq
+            if journal_events and hub.subscriber_count > 0:
+                for seq, ev_name, payload in journal_events:
+                    hub.publish(ev_name, payload, event_id=seq)
+
         await asyncio.sleep(poll_interval)
 
 
@@ -224,9 +291,7 @@ async def get_pipeline_status_endpoint(request: Request) -> PipelineStatus:
 async def pause_lane_endpoint(request: Request, lane: str) -> PipelineStatus:
     """Pause a single pipeline lane."""
     db: Database = request.app.state.db
-
-    with db.write_tx() as conn:
-        ok = jobs_q.pause_lane(conn, lane)
+    ok = await _run_write_tx(db, lambda conn: jobs_q.pause_lane(conn, lane))
     if not ok:
         raise HTTPException(status_code=404, detail=f"Unknown pipeline lane: {lane}")
 
@@ -239,9 +304,7 @@ async def pause_lane_endpoint(request: Request, lane: str) -> PipelineStatus:
 async def resume_lane_endpoint(request: Request, lane: str) -> PipelineStatus:
     """Resume a single pipeline lane (honoring offline_mode for cloud_optin)."""
     db: Database = request.app.state.db
-
-    with db.write_tx() as conn:
-        ok = jobs_q.resume_lane(conn, lane)
+    ok = await _run_write_tx(db, lambda conn: jobs_q.resume_lane(conn, lane))
     if not ok:
         raise HTTPException(status_code=404, detail=f"Unknown pipeline lane: {lane}")
 
@@ -254,9 +317,7 @@ async def resume_lane_endpoint(request: Request, lane: str) -> PipelineStatus:
 async def pause_all_lanes_endpoint(request: Request) -> PipelineStatus:
     """Pause all background pipeline lanes."""
     db: Database = request.app.state.db
-
-    with db.write_tx() as conn:
-        jobs_q.pause_all_lanes(conn)
+    await _run_write_tx(db, jobs_q.pause_all_lanes)
 
     status = await _build_pipeline_status(request)
     _publish_pipeline_status(request.app, status)
@@ -267,9 +328,7 @@ async def pause_all_lanes_endpoint(request: Request) -> PipelineStatus:
 async def resume_all_lanes_endpoint(request: Request) -> PipelineStatus:
     """Resume all pipeline lanes (respecting global offline_mode)."""
     db: Database = request.app.state.db
-
-    with db.write_tx() as conn:
-        jobs_q.resume_all_lanes(conn)
+    await _run_write_tx(db, jobs_q.resume_all_lanes)
 
     status = await _build_pipeline_status(request)
     _publish_pipeline_status(request.app, status)
@@ -281,11 +340,11 @@ async def retag_asset_vlm_endpoint(request: Request, asset_id: int) -> dict[str,
     """Enqueue a high-priority local VLM re-tag job for a single asset."""
     db: Database = request.app.state.db
 
-    with db.write_tx() as conn:
+    def _enqueue_retag(conn: sqlite3.Connection) -> tuple[int, bool] | None:
         asset = conn.execute("SELECT id FROM assets WHERE id = ?", (asset_id,)).fetchone()
         if asset is None:
-            raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
-        job_id, created = jobs_q.enqueue_job(
+            return None
+        return jobs_q.enqueue_job(
             conn,
             lane="vlm_local",
             job_type="vlm_tag",
@@ -294,6 +353,11 @@ async def retag_asset_vlm_endpoint(request: Request, asset_id: int) -> dict[str,
             asset_id=asset_id,
             payload={"asset_id": asset_id, "force_retag": True},
         )
+
+    res = await _run_write_tx(db, _enqueue_retag)
+    if res is None:
+        raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+    job_id, created = res
 
     status = await _build_pipeline_status(request)
     _publish_pipeline_status(request.app, status)
@@ -321,8 +385,7 @@ def list_dead_letter_endpoint(
 async def retry_job_endpoint(request: Request, job_id: int) -> dict[str, bool]:
     """Re-queue a dead-lettered or failed job with reset attempt counter."""
     db: Database = request.app.state.db
-    with db.write_tx() as conn:
-        ok = jobs_q.retry_dead_letter_job(conn, job_id)
+    ok = await _run_write_tx(db, lambda conn: jobs_q.retry_dead_letter_job(conn, job_id))
     if not ok:
         raise HTTPException(status_code=404, detail=f"Retryable job {job_id} not found")
     status = await _build_pipeline_status(request)
@@ -334,8 +397,7 @@ async def retry_job_endpoint(request: Request, job_id: int) -> dict[str, bool]:
 async def retry_all_dead_letter_endpoint(request: Request) -> dict[str, Any]:
     """Re-queue all failed and dead-lettered jobs with reset attempt counters."""
     db: Database = request.app.state.db
-    with db.write_tx() as conn:
-        count = jobs_q.retry_all_dead_letter_jobs(conn)
+    count = await _run_write_tx(db, jobs_q.retry_all_dead_letter_jobs)
     status = await _build_pipeline_status(request)
     _publish_pipeline_status(request.app, status)
     return {"ok": True, "count": count}
@@ -345,8 +407,7 @@ async def retry_all_dead_letter_endpoint(request: Request) -> dict[str, Any]:
 async def dismiss_all_dead_letter_endpoint(request: Request) -> dict[str, Any]:
     """Cancel/dismiss all failed and dead-lettered jobs."""
     db: Database = request.app.state.db
-    with db.write_tx() as conn:
-        count = jobs_q.dismiss_all_dead_letter_jobs(conn)
+    count = await _run_write_tx(db, jobs_q.dismiss_all_dead_letter_jobs)
     status = await _build_pipeline_status(request)
     _publish_pipeline_status(request.app, status)
     return {"ok": True, "count": count}
@@ -356,8 +417,7 @@ async def dismiss_all_dead_letter_endpoint(request: Request) -> dict[str, Any]:
 async def cancel_job_endpoint(request: Request, job_id: int) -> dict[str, bool]:
     """Dismiss/cancel a queued, failed, or dead-lettered job."""
     db: Database = request.app.state.db
-    with db.write_tx() as conn:
-        ok = jobs_q.cancel_job(conn, job_id)
+    ok = await _run_write_tx(db, lambda conn: jobs_q.cancel_job(conn, job_id))
     if not ok:
         raise HTTPException(status_code=404, detail=f"Cancellable job {job_id} not found")
     status = await _build_pipeline_status(request)
@@ -369,8 +429,7 @@ async def cancel_job_endpoint(request: Request, job_id: int) -> dict[str, bool]:
 async def clear_expired_cloud_jobs_endpoint(request: Request) -> dict[str, Any]:
     """Expire overdue cloud approvals and cancel leftover queued cloud_optin jobs."""
     db: Database = request.app.state.db
-    with db.write_tx() as conn:
-        reaped = jobs_q.reap_expired_cloud_approvals(conn)
+    reaped = await _run_write_tx(db, jobs_q.reap_expired_cloud_approvals)
     status = await _build_pipeline_status(request)
     _publish_pipeline_status(request.app, status)
     return {"ok": True, **reaped}

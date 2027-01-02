@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import queue
 import random
 import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from urllib.parse import quote
 
@@ -16,6 +17,7 @@ import sqlite_vec
 DEFAULT_BUSY_TIMEOUT_MS = 15_000
 DEFAULT_MMAP_SIZE_BYTES = 268_435_456  # 256 MiB safe default (2 GiB optional for large libraries)
 DEFAULT_CACHE_SIZE_KIB = -65_536  # 64 MiB page cache
+DEFAULT_MAX_READ_CONNS = 8
 _WRITE_TX_RETRY_DELAYS_S: tuple[float, ...] = (0.05, 0.1, 0.2, 0.4)
 
 
@@ -124,7 +126,7 @@ def open_write_connection(
 
 
 class Database:
-    """Thread-safe SQLite WAL helper providing separate read connections and serialized write transactions."""
+    """Thread-safe SQLite WAL helper providing a bounded read connection pool and serialized write transactions."""
 
     def __init__(
         self,
@@ -133,18 +135,33 @@ class Database:
         load_vec: bool = True,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         mmap_size: int = DEFAULT_MMAP_SIZE_BYTES,
+        max_read_conns: int = DEFAULT_MAX_READ_CONNS,
     ) -> None:
         self.db_path = db_path if str(db_path) == ":memory:" else Path(db_path).expanduser()
         self.load_vec = load_vec
         self.busy_timeout_ms = busy_timeout_ms
         self.mmap_size = mmap_size
+        self.max_read_conns = max(1, int(max_read_conns))
         self._write_lock = threading.RLock()
         self._write_conn: sqlite3.Connection | None = None
         self._local = threading.local()
+        self._pool_lock = threading.Lock()
+        self._read_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(
+            maxsize=self.max_read_conns
+        )
+        self._read_slots = threading.Semaphore(self.max_read_conns)
+        self._all_read_conns: set[sqlite3.Connection] = set()
+        self._pool_gen = 0
 
     @property
     def is_memory(self) -> bool:
         return str(self.db_path) == ":memory:"
+
+    @property
+    def open_read_conn_count(self) -> int:
+        """Return the number of currently tracked read connections in the pool."""
+        with self._pool_lock:
+            return len(self._all_read_conns)
 
     def _get_write_conn(self) -> sqlite3.Connection:
         if self._write_conn is None:
@@ -156,31 +173,86 @@ class Database:
             )
         return self._write_conn
 
-    def _get_read_conn(self) -> sqlite3.Connection:
-        if self.is_memory:
-            return self._get_write_conn()
-        conn: sqlite3.Connection | None = getattr(self._local, "read_conn", None)
-        if conn is None:
-            # Ensure file exists before opening mode=ro
-            if isinstance(self.db_path, Path) and not self.db_path.exists():
-                self._get_write_conn()
+    def _ensure_db_file_exists(self) -> None:
+        if isinstance(self.db_path, Path) and not self.db_path.exists():
+            with self._write_lock:
+                if not self.db_path.exists():
+                    self._get_write_conn()
+
+    def _checkout_read_conn(self) -> tuple[sqlite3.Connection, int]:
+        self._read_slots.acquire()
+        try:
+            with self._pool_lock:
+                gen = self._pool_gen
+                try:
+                    conn = self._read_pool.get_nowait()
+                    return conn, gen
+                except queue.Empty:
+                    pass
+
+            self._ensure_db_file_exists()
             conn = open_read_connection(
                 self.db_path,
                 load_vec=self.load_vec,
                 busy_timeout_ms=self.busy_timeout_ms,
                 mmap_size=self.mmap_size,
             )
-            self._local.read_conn = conn
-        return conn
+            with self._pool_lock:
+                gen = self._pool_gen
+                self._all_read_conns.add(conn)
+            return conn, gen
+        except BaseException:
+            self._read_slots.release()
+            raise
+
+    def _checkin_read_conn(self, conn: sqlite3.Connection, gen: int) -> None:
+        should_close = False
+        try:
+            with suppress(Exception):
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            with self._pool_lock:
+                if gen != self._pool_gen or conn not in self._all_read_conns:
+                    self._all_read_conns.discard(conn)
+                    should_close = True
+                else:
+                    try:
+                        self._read_pool.put_nowait(conn)
+                    except queue.Full:
+                        self._all_read_conns.discard(conn)
+                        should_close = True
+            if should_close:
+                with suppress(Exception):
+                    conn.close()
+        finally:
+            self._read_slots.release()
 
     @contextmanager
     def read_conn(self) -> Iterator[sqlite3.Connection]:
-        """Yield a thread-local read-only connection (shares writer only for :memory:)."""
+        """Yield a pooled read-only connection (re-entrant per thread; shares writer only for :memory:)."""
         if self.is_memory:
             with self._write_lock:
                 yield self._get_write_conn()
-        else:
-            yield self._get_read_conn()
+            return
+
+        active: sqlite3.Connection | None = getattr(self._local, "active_read_conn", None)
+        if active is not None:
+            self._local.read_depth = int(getattr(self._local, "read_depth", 0)) + 1
+            try:
+                yield active
+            finally:
+                self._local.read_depth = max(0, int(getattr(self._local, "read_depth", 1)) - 1)
+            return
+
+        conn, gen = self._checkout_read_conn()
+        self._local.active_read_conn = conn
+        self._local.read_depth = 1
+        try:
+            yield conn
+        finally:
+            self._local.active_read_conn = None
+            self._local.read_depth = 0
+            self._checkin_read_conn(conn, gen)
 
     @property
     def last_write_lock_wait_ms(self) -> float:
@@ -259,12 +331,29 @@ class Database:
             }
 
     def close(self) -> None:
-        """Close open write and current-thread read connections."""
+        """Close the write connection and EVERY pooled read connection across all threads."""
         with self._write_lock:
             if self._write_conn is not None:
                 self._write_conn.close()
                 self._write_conn = None
-        read_conn: sqlite3.Connection | None = getattr(self._local, "read_conn", None)
-        if read_conn is not None:
-            read_conn.close()
-            self._local.read_conn = None
+
+        to_close: list[sqlite3.Connection] = []
+        with self._pool_lock:
+            self._pool_gen += 1
+            while True:
+                try:
+                    conn = self._read_pool.get_nowait()
+                except queue.Empty:
+                    break
+                self._all_read_conns.discard(conn)
+                to_close.append(conn)
+            if self._all_read_conns:
+                to_close.extend(self._all_read_conns)
+                self._all_read_conns.clear()
+
+        for conn in to_close:
+            with suppress(Exception):
+                conn.close()
+
+        self._local.active_read_conn = None
+        self._local.read_depth = 0

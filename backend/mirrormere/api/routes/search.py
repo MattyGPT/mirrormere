@@ -54,6 +54,13 @@ async def _embed_query_if_needed(
         return None
 
 
+def _has_any_visual_embeddings(db: Database) -> bool:
+    with db.read_conn() as conn:
+        if conn.execute("SELECT 1 FROM vec_image_embeddings LIMIT 1").fetchone() is not None:
+            return True
+        return conn.execute("SELECT 1 FROM vec_video_keyframes LIMIT 1").fetchone() is not None
+
+
 async def _embed_visual_query_if_needed(
     request: Request,
     q: str | None,
@@ -76,15 +83,7 @@ async def _embed_visual_query_if_needed(
         return np.asarray(raw, dtype=np.float32).tobytes()
 
     db: Database = request.app.state.db
-    with db.read_conn() as conn:
-        has_visual_rows = conn.execute(
-            "SELECT 1 FROM vec_image_embeddings LIMIT 1"
-        ).fetchone()
-        if has_visual_rows is None:
-            has_visual_rows = conn.execute(
-                "SELECT 1 FROM vec_video_keyframes LIMIT 1"
-            ).fetchone()
-    if has_visual_rows is None:
+    if not await asyncio.to_thread(_has_any_visual_embeddings, db):
         return None
 
     try:
@@ -135,7 +134,8 @@ async def search_assets_endpoint(
         _embed_visual_query_if_needed(request, q, mode),
     )
     db: Database = request.app.state.db
-    try:
+
+    def _run_search() -> SearchResponse:
         with db.read_conn() as conn:
             return search_q.hybrid_search(
                 conn,
@@ -166,6 +166,9 @@ async def search_assets_endpoint(
                 limit=limit,
                 cursor=cursor,
             )
+
+    try:
+        return await asyncio.to_thread(_run_search)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
