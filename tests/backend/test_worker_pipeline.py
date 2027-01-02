@@ -899,9 +899,12 @@ def test_supervisor_settings_version_live_hot_reload(tmp_path: Path) -> None:
             jobs_q.set_lane_concurrency(wconn, "thumbs", 1)
             settings_q.patch_settings(wconn, {"performance_profile": "quiet"})
 
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
-            if supervisor.active_worker_count("thumbs") == 1:
+            if (
+                supervisor.active_worker_count("thumbs") == 1
+                and supervisor.runtime_config.performance_profile == "quiet"
+            ):
                 break
             time.sleep(0.05)
 
