@@ -391,13 +391,14 @@ def test_media_face_crop_and_multi_person_search_and_cli(
 
     try:
         with TestClient(app) as client:
-            # 1. GET /media/face/{id} serves immutable WebP
+            # 1. GET /media/face/{id} serves private WebP (immutable when ?v= is present)
             crop_resp = client.get(f"/media/face/{f_e1}")
             assert crop_resp.status_code == 200
             assert crop_resp.headers["content-type"].startswith("image/webp")
-            assert "immutable" in crop_resp.headers["cache-control"]
-            assert "max-age=31536000" in crop_resp.headers["cache-control"]
+            assert crop_resp.headers["cache-control"] == "private, max-age=86400"
             assert crop_resp.content == webp_bytes
+            crop_ver = client.get(f"/media/face/{f_e1}?v=1")
+            assert crop_ver.headers["cache-control"] == "private, max-age=31536000, immutable"
 
             assert client.get("/media/face/999999").status_code == 404
 
@@ -495,13 +496,13 @@ def test_media_face_crop_zero_write_fast_path_and_proxy_generation(
             r_cached = client.get(f"/media/face/{f_cached}")
             assert r_cached.status_code == 200
             assert r_cached.content == expected_bytes
-            assert "immutable" in r_cached.headers["cache-control"]
+            assert "private" in r_cached.headers["cache-control"]
 
             # 2. Missing crop generated on-demand from cached proxy with zero write_tx()
             r_gen = client.get(f"/media/face/{f_missing}")
             assert r_gen.status_code == 200
             assert r_gen.headers["content-type"].startswith("image/webp")
-            assert "immutable" in r_gen.headers["cache-control"]
+            assert "private" in r_gen.headers["cache-control"]
             gen_path = cfg.cache_dir / f"faces/{f_missing % 256:02x}/{f_missing}.webp"
             assert gen_path.is_file() and gen_path.stat().st_size > 0
             with Image.open(gen_path) as im:

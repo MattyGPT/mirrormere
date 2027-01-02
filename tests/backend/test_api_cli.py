@@ -761,8 +761,12 @@ def test_media_http_range_proxy_and_anti_traversal(tmp_path: Path) -> None:
             proxy_resp = client.get(f"/media/proxy/{vid_id}/micro_320")
             assert proxy_resp.status_code == 200
             assert proxy_resp.headers["content-type"].startswith("image/webp")
-            assert "immutable" in proxy_resp.headers["cache-control"]
-            assert "max-age=31536000" in proxy_resp.headers["cache-control"]
+            assert proxy_resp.headers["cache-control"] == "private, max-age=86400"
+            assert "public" not in proxy_resp.headers["cache-control"]
+
+            versioned_resp = client.get(f"/media/proxy/{vid_id}/micro_320?v=1")
+            assert versioned_resp.status_code == 200
+            assert versioned_resp.headers["cache-control"] == "private, max-age=31536000, immutable"
 
             # Invalid proxy tier -> 400
             assert client.get(f"/media/proxy/{vid_id}/bogus_tier").status_code == 400
@@ -950,7 +954,8 @@ def test_media_proxy_on_demand_generation(tmp_path: Path) -> None:
             resp = client.get(f"/media/proxy/{asset_id}/micro_320")
             assert resp.status_code == 200
             assert resp.headers["content-type"].startswith("image/webp")
-            assert "immutable" in resp.headers["cache-control"]
+            assert "private" in resp.headers["cache-control"]
+            assert "public" not in resp.headers["cache-control"]
             assert resp.content[:4] == b"RIFF" and resp.content[8:12] == b"WEBP"
     finally:
         db.close()

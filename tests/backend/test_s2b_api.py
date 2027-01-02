@@ -400,7 +400,8 @@ def test_local_ai_mask_post_and_media_serving_and_anti_traversal(tmp_path: Path)
             r_media = client.get(f"/media/mask/{asset_id}/subject")
             assert r_media.status_code == 200
             assert r_media.headers["content-type"].startswith("image/png")
-            assert "immutable" in r_media.headers.get("cache-control", "")
+            assert "private" in r_media.headers.get("cache-control", "")
+            assert "public" not in r_media.headers.get("cache-control", "")
             img = Image.open(BytesIO(r_media.content))
             assert img.format == "PNG"
             assert img.mode in ("L", "1", "RGBA")
@@ -511,17 +512,17 @@ def test_video_analyze_sprite_keyframe_media_and_transcribe(tmp_path: Path) -> N
             assert analyze_body["keyframes_count"] >= 1
             assert analyze_body["sprite_url"] is not None
 
-            # Fetch immutable WebP sprite via both canonical hyphenated path and DB URL
+            # Fetch private WebP sprite via both canonical hyphenated path and DB URL
             r_sprite = client.get(f"/media/video-sprite/{video_id}")
             assert r_sprite.status_code == 200
             assert r_sprite.headers["content-type"].startswith("image/webp")
-            assert "immutable" in r_sprite.headers.get("cache-control", "")
+            assert "private" in r_sprite.headers.get("cache-control", "")
             assert Image.open(BytesIO(r_sprite.content)).format == "WEBP"
 
             r_sprite_alias = client.get(f"/media/video_sprite/{video_id}")
             assert r_sprite_alias.status_code == 200
 
-            # Fetch immutable WebP keyframe thumbnail
+            # Fetch private WebP keyframe thumbnail
             with db.read_conn() as conn:
                 intel = video_intel_q.get_video_intelligence(conn, video_id)
             assert len(intel.keyframes) >= 1
@@ -529,7 +530,7 @@ def test_video_analyze_sprite_keyframe_media_and_transcribe(tmp_path: Path) -> N
             r_kf = client.get(f"/media/video-keyframe/{kf_id}")
             assert r_kf.status_code == 200
             assert r_kf.headers["content-type"].startswith("image/webp")
-            assert "immutable" in r_kf.headers.get("cache-control", "")
+            assert "private" in r_kf.headers.get("cache-control", "")
 
             # Transcribe video -> segments persisted + searchable with matched_timestamp_sec
             r_tr = client.post(

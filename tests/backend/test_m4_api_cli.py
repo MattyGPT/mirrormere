@@ -450,7 +450,8 @@ def test_cloud_guardrails_nano_banana_variant_ledger_and_cli(
             var_resp = client.get(variant["variant_url"])
             assert var_resp.status_code == 200
             assert var_resp.headers["content-type"].startswith("image/png")
-            assert "immutable" in var_resp.headers["cache-control"]
+            assert "private" in var_resp.headers["cache-control"]
+            assert "public" not in var_resp.headers["cache-control"]
             assert var_resp.content == transport.png_bytes
 
             # Original file untouched

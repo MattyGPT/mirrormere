@@ -920,11 +920,12 @@ def test_m3_cluster_name_search_media_crop_readonly_and_cli(
             for webp in (cfg.cache_dir / "faces").rglob("*.webp"):
                 webp.unlink()
 
-            # GET /media/face/{id} serves immutable 160x160 WebP
+            # GET /media/face/{id} serves private 160x160 WebP
             crop_resp = client.get(face_crop_url)
             assert crop_resp.status_code == 200
             assert crop_resp.headers["content-type"] == "image/webp"
-            assert "immutable" in crop_resp.headers.get("cache-control", "")
+            assert "private" in crop_resp.headers.get("cache-control", "")
+            assert "public" not in crop_resp.headers.get("cache-control", "")
             with Image.open(io.BytesIO(crop_resp.content)) as crop_img:
                 assert crop_img.size == (160, 160)
                 assert crop_img.format == "WEBP"

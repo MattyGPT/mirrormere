@@ -712,7 +712,12 @@ def test_openai_compat_test_and_models_routes_respect_offline_mode(tmp_path: Pat
         assert r_missing.status_code == 200
         assert r_missing.json()["valid"] is False
 
-        # Save key & test endpoint
+        # Save base_url + key & test endpoint (stored keyring key only sent to saved base_url)
+        client.patch(
+            "/api/settings",
+            json={"updates": {"openai_compat_base_url": "https://openrouter.ai/api/v1"}},
+            headers=headers,
+        )
         client.put(
             "/api/settings/secrets/openai-compat-api-key",
             json={"api_key": "sk-test-route-9999"},

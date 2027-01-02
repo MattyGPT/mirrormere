@@ -10,6 +10,8 @@ import re
 import sqlite3
 import stat
 from collections.abc import Iterator
+from datetime import UTC
+from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -36,8 +38,17 @@ _FORMAT_EXT = {
 }
 
 VALID_PROXY_TIERS = frozenset({"micro_320", "grid_640", "loupe_2560", "vlm_1024"})
-PROXY_CACHE_CONTROL = "public, max-age=31536000, immutable"
+PROXY_CACHE_CONTROL = "private, max-age=86400"
+PROXY_VERSIONED_CACHE_CONTROL = "private, max-age=31536000, immutable"
 STREAM_CHUNK_BYTES = 65_536
+
+
+def _proxy_cache_control(request: Request) -> str:
+    """Emit strictly private Cache-Control; mark immutable only when URL carries a ?v= version query."""
+    version = request.query_params.get("v")
+    if version is not None and version.strip() != "":
+        return PROXY_VERSIONED_CACHE_CONTROL
+    return PROXY_CACHE_CONTROL
 
 _FORMAT_MIME = {
     "webp": "image/webp",
@@ -99,11 +110,62 @@ def _parse_single_range(range_header: str, file_size: int) -> tuple[int, int] | 
     return start, min(end, file_size - 1)
 
 
-def _iter_fd_range(fd: int, start: int, length: int) -> Iterator[bytes]:
-    """Stream `length` bytes from an O_RDONLY file descriptor starting at `start`, closing cleanly."""
-    offset = start
-    remaining = length
+def _build_etag(st: os.stat_result) -> str:
+    """Return a strong RFC 9110 ETag derived from inode, size, and nanosecond mtime."""
+    return f'"{st.st_ino:x}-{st.st_size:x}-{st.st_mtime_ns:x}"'
+
+
+def _format_last_modified(mtime: float) -> str:
+    """Return an RFC 9110 HTTP-date for Last-Modified."""
+    return formatdate(mtime, usegmt=True)
+
+
+def _if_range_matches(if_range_header: str, *, etag: str, mtime: float) -> bool:
+    """Evaluate RFC 9110 §13.1.5 If-Range precondition using strong ETag or exact HTTP-date."""
+    raw = if_range_header.strip()
+    if not raw:
+        return True
+    if raw.startswith("W/") or raw.startswith("w/"):
+        # RFC 9110 forbids weak entity-tags in If-Range
+        return False
+    if raw.startswith('"'):
+        return raw == etag
     try:
+        dt = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError):
+        return False
+    if dt is None:
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return int(mtime) == int(dt.timestamp())
+
+
+def _if_none_match_matches(header_val: str, etag: str) -> bool:
+    """Return True if If-None-Match matches the current entity tag."""
+    raw = header_val.strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    for part in raw.split(","):
+        candidate = part.strip()
+        if candidate == etag:
+            return True
+        if candidate.startswith(("W/", "w/")) and candidate[2:].strip() == etag:
+            return True
+    return False
+
+
+def _iter_file_range(target_path: Path, start: int, length: int) -> Iterator[bytes]:
+    """Open O_RDONLY fd lazily inside the generator and stream `length` bytes with guaranteed cleanup."""
+    if length <= 0:
+        return
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(target_path, open_flags)
+    try:
+        offset = start
+        remaining = length
         while remaining > 0:
             to_read = min(STREAM_CHUNK_BYTES, remaining)
             chunk = os.pread(fd, to_read, offset)
@@ -195,13 +257,13 @@ async def get_media_proxy(request: Request, asset_id: int, tier: str) -> FileRes
     return FileResponse(
         path=proxy_path,
         media_type=media_type,
-        headers={"Cache-Control": PROXY_CACHE_CONTROL},
+        headers={"Cache-Control": _proxy_cache_control(request)},
     )
 
 
 @router.get("/face/{face_id}")
 def get_media_face_crop(request: Request, face_id: int) -> FileResponse:
-    """Serve cached 160x160 face crop WebP with immutable Cache-Control, building on-demand if absent."""
+    """Serve cached 160x160 face crop WebP with private Cache-Control, building on-demand if absent."""
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
 
@@ -213,7 +275,7 @@ def get_media_face_crop(request: Request, face_id: int) -> FileResponse:
             return FileResponse(
                 path=canonical_candidate,
                 media_type="image/webp",
-                headers={"Cache-Control": PROXY_CACHE_CONTROL},
+                headers={"Cache-Control": _proxy_cache_control(request)},
             )
 
     with db.read_conn() as conn:
@@ -280,7 +342,7 @@ def get_media_face_crop(request: Request, face_id: int) -> FileResponse:
     return FileResponse(
         path=crop_path,
         media_type=media_type,
-        headers={"Cache-Control": PROXY_CACHE_CONTROL},
+        headers={"Cache-Control": _proxy_cache_control(request)},
     )
 
 
@@ -315,7 +377,7 @@ def get_media_variant(request: Request, variant_id: int) -> FileResponse:
     return FileResponse(
         path=variant_path,
         media_type=media_type,
-        headers={"Cache-Control": PROXY_CACHE_CONTROL},
+        headers={"Cache-Control": _proxy_cache_control(request)},
     )
 
 
@@ -400,14 +462,14 @@ def get_media_video_sprite(request: Request, asset_id: int) -> FileResponse:
     return FileResponse(
         path=sprite_path,
         media_type=media_type,
-        headers={"Cache-Control": PROXY_CACHE_CONTROL},
+        headers={"Cache-Control": _proxy_cache_control(request)},
     )
 
 
 @router.get("/video-keyframe/{keyframe_id}")
 @router.get("/video_keyframe/{keyframe_id}", include_in_schema=False)
 def get_media_video_keyframe(request: Request, keyframe_id: int) -> FileResponse:
-    """Serve cached immutable WebP keyframe thumbnail strictly from CACHE_DIR/video_keyframes/."""
+    """Serve cached private WebP keyframe thumbnail strictly from CACHE_DIR/video_keyframes/."""
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
 
@@ -425,13 +487,13 @@ def get_media_video_keyframe(request: Request, keyframe_id: int) -> FileResponse
     return FileResponse(
         path=keyframe_path,
         media_type=media_type,
-        headers={"Cache-Control": PROXY_CACHE_CONTROL},
+        headers={"Cache-Control": _proxy_cache_control(request)},
     )
 
 
 @router.get("/mask/{asset_id}/{mask_type}")
 def get_media_mask(request: Request, asset_id: int, mask_type: MaskType) -> FileResponse:
-    """Serve cached immutable 8-bit PNG alpha matte strictly from CACHE_DIR/masks/."""
+    """Serve cached private 8-bit PNG alpha matte strictly from CACHE_DIR/masks/."""
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
 
@@ -452,13 +514,13 @@ def get_media_mask(request: Request, asset_id: int, mask_type: MaskType) -> File
     return FileResponse(
         path=mask_path,
         media_type=media_type,
-        headers={"Cache-Control": PROXY_CACHE_CONTROL},
+        headers={"Cache-Control": _proxy_cache_control(request)},
     )
 
 
-@router.get("/original/{asset_id}")
+@router.api_route("/original/{asset_id}", methods=["GET", "HEAD"])
 def get_media_original(request: Request, asset_id: int) -> Response:
-    """Stream an original asset file strictly O_RDONLY with anti-traversal guard and HTTP Range."""
+    """Stream (or HEAD) an original asset file strictly O_RDONLY with anti-traversal, ETag, Last-Modified, and If-Range."""
     db: Database = request.app.state.db
     with db.read_conn() as conn:
         row = conn.execute(
@@ -477,7 +539,7 @@ def get_media_original(request: Request, asset_id: int) -> Response:
     target_path = _resolve_safe_path(Path(str(row["root_path"])), str(row["rel_path"]))
     open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(target_path, open_flags)
+        stat_fd = os.open(target_path, open_flags)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Original file not found on disk") from exc
     except PermissionError as exc:
@@ -486,55 +548,88 @@ def get_media_original(request: Request, asset_id: int) -> Response:
         raise HTTPException(status_code=500, detail=f"Failed to open original: {exc}") from exc
 
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            os.close(fd)
-            raise HTTPException(status_code=404, detail="Original path is not a regular file")
-        file_size = int(st.st_size)
-    except HTTPException:
-        raise
+        st = os.fstat(stat_fd)
     except OSError as exc:
-        os.close(fd)
         raise HTTPException(status_code=500, detail=f"Failed to stat original: {exc}") from exc
+    finally:
+        # Close stat descriptor immediately before constructing any response (eliminates FD leak window)
+        os.close(stat_fd)
+
+    if not stat.S_ISREG(st.st_mode):
+        raise HTTPException(status_code=404, detail="Original path is not a regular file")
+    file_size = int(st.st_size)
 
     mime_type = str(row["mime_type"] or "").strip()
     if not mime_type:
         guessed, _ = mimetypes.guess_type(str(row["filename"]))
         mime_type = guessed or "application/octet-stream"
 
+    etag = _build_etag(st)
+    last_modified = _format_last_modified(st.st_mtime)
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=3600",
+        "ETag": etag,
+        "Last-Modified": last_modified,
+    }
+    is_head = request.method.upper() == "HEAD"
+
     range_header = request.headers.get("range")
-    if range_header:
+    if_range_header = request.headers.get("if-range")
+    honor_range = bool(range_header)
+    if honor_range and if_range_header:
+        honor_range = _if_range_matches(if_range_header, etag=etag, mtime=st.st_mtime)
+
+    if honor_range and range_header:
         parsed_range = _parse_single_range(range_header, file_size)
         if parsed_range is None:
-            os.close(fd)
             return Response(
                 status_code=416,
                 headers={
+                    **base_headers,
                     "Content-Range": f"bytes */{file_size}",
-                    "Accept-Ranges": "bytes",
                 },
             )
         start, end = parsed_range
         content_length = end - start + 1
+        partial_headers = {
+            **base_headers,
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Content-Length": str(content_length),
+        }
+        if is_head:
+            return Response(
+                content=b"",
+                status_code=206,
+                media_type=mime_type,
+                headers=partial_headers,
+            )
         return StreamingResponse(
-            _iter_fd_range(fd, start, content_length),
+            _iter_file_range(target_path, start, content_length),
             status_code=206,
             media_type=mime_type,
-            headers={
-                "Content-Range": f"bytes {start}-{end}/{file_size}",
-                "Accept-Ranges": "bytes",
-                "Content-Length": str(content_length),
-                "Cache-Control": "private, max-age=3600",
-            },
+            headers=partial_headers,
         )
 
+    if not range_header:
+        if_none_match = request.headers.get("if-none-match")
+        if if_none_match and _if_none_match_matches(if_none_match, etag):
+            return Response(status_code=304, headers=base_headers)
+
+    full_headers = {
+        **base_headers,
+        "Content-Length": str(file_size),
+    }
+    if is_head:
+        return Response(
+            content=b"",
+            status_code=200,
+            media_type=mime_type,
+            headers=full_headers,
+        )
     return StreamingResponse(
-        _iter_fd_range(fd, 0, file_size),
+        _iter_file_range(target_path, 0, file_size),
         status_code=200,
         media_type=mime_type,
-        headers={
-            "Accept-Ranges": "bytes",
-            "Content-Length": str(file_size),
-            "Cache-Control": "private, max-age=3600",
-        },
+        headers=full_headers,
     )

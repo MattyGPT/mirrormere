@@ -22,9 +22,10 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pyotp
@@ -55,6 +56,84 @@ _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 _SCRYPT_MAXMEM = 64 * 1024 * 1024
 _TOTP_ENC_PREFIX = "enc:v1:"
+STATELESS_SESSION_PREFIX = "mms1."
+_PROCESS_EPHEMERAL_HMAC_SECRET = secrets.token_bytes(32)
+
+
+def _resolve_shared_hmac_master_key(
+    *,
+    data_dir: Path | None = None,
+    use_keyring: bool = True,
+    allow_secret_store: bool = True,
+) -> bytes | None:
+    """Resolve shared HMAC secret across Home <-> OCI Standby (env secret -> TOTP key -> store)."""
+    for env_name in ("MIRRORMERE_SESSION_SECRET", "MIRRORMERE_TOTP_KEY"):
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            return raw.encode("utf-8")
+
+    if allow_secret_store:
+        disable_kr = os.environ.get("MIRRORMERE_DISABLE_KEYRING", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        stored = get_secret(
+            TOTP_ENCRYPTION_KEY_NAME,
+            data_dir=data_dir,
+            use_keyring=use_keyring and not disable_kr,
+        )
+        if stored:
+            return stored.strip().encode("utf-8")
+    return None
+
+
+def _get_stateless_session_signing_key(
+    *,
+    data_dir: Path | None = None,
+    use_keyring: bool = True,
+) -> bytes:
+    """Return domain-separated HMAC-SHA256 signing key for stateless standby session cookies."""
+    master = (
+        _resolve_shared_hmac_master_key(
+            data_dir=data_dir,
+            use_keyring=use_keyring,
+            allow_secret_store=True,
+        )
+        or _PROCESS_EPHEMERAL_HMAC_SECRET
+    )
+    return hmac.new(master, b"mirrormere:stateless-session:v1", hashlib.sha256).digest()
+
+
+def derive_csrf_token(
+    *,
+    secret: str | bytes | None = None,
+    read_only_mode: bool = False,
+    data_dir: Path | None = None,
+    use_keyring: bool = True,
+) -> str | None:
+    """Derive a deterministic HMAC CSRF token shared across Home <-> Standby failover.
+
+    Returns None when no shared key (MIRRORMERE_CSRF_SECRET / MIRRORMERE_TOTP_KEY /
+    standby TOTP secret store) is configured so local dev falls back to random tokens.
+    """
+    key_bytes: bytes | None = None
+    if secret is not None:
+        key_bytes = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+    else:
+        env_csrf = os.environ.get("MIRRORMERE_CSRF_SECRET", "").strip()
+        if env_csrf:
+            key_bytes = env_csrf.encode("utf-8")
+        else:
+            key_bytes = _resolve_shared_hmac_master_key(
+                data_dir=data_dir,
+                use_keyring=use_keyring,
+                allow_secret_store=read_only_mode,
+            )
+    if not key_bytes:
+        return None
+    digest = hmac.new(key_bytes, b"mirrormere:csrf-token:v1", hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
 def _get_totp_fernet(*, create_if_missing: bool = False) -> Fernet | None:
@@ -259,13 +338,36 @@ class AuthenticatedPrincipal:
 
 
 class AuthRateLimiter:
-    """Thread-safe sliding-window per-key rate limiter for login & verification endpoints."""
+    """Thread-safe bounded sliding-window per-key rate limiter with LRU/TTL eviction."""
 
-    def __init__(self, *, max_attempts: int = 15, window_sec: float = 300.0) -> None:
+    def __init__(
+        self,
+        *,
+        max_attempts: int = 15,
+        window_sec: float = 300.0,
+        max_buckets: int = 10_000,
+    ) -> None:
         self.max_attempts = max_attempts
         self.window_sec = window_sec
+        self.max_buckets = max(1, int(max_buckets))
         self._lock = threading.Lock()
-        self._buckets: dict[str, deque[float]] = {}
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def _evict_locked(self, cutoff: float) -> None:
+        """Prune expired buckets first, then evict oldest LRU entries to stay strictly bounded."""
+        # Pass 1: evict expired buckets from oldest end (and full sweep if still over cap)
+        expired_keys: list[str] = []
+        for k, q in self._buckets.items():
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if not q:
+                expired_keys.append(k)
+        for k in expired_keys:
+            self._buckets.pop(k, None)
+
+        # Pass 2: if still at or above max_buckets, evict least-recently-used entries
+        while len(self._buckets) >= self.max_buckets:
+            self._buckets.popitem(last=False)
 
     def check_and_record(self, key: str) -> tuple[bool, int]:
         """Return (allowed, retry_after_sec)."""
@@ -274,8 +376,12 @@ class AuthRateLimiter:
         with self._lock:
             q = self._buckets.get(key)
             if q is None:
+                if len(self._buckets) >= self.max_buckets:
+                    self._evict_locked(cutoff)
                 q = deque()
                 self._buckets[key] = q
+            else:
+                self._buckets.move_to_end(key)
             while q and q[0] <= cutoff:
                 q.popleft()
             if len(q) >= self.max_attempts:
@@ -290,17 +396,20 @@ class AuthRateLimiter:
 
 
 class WebAuthnChallengeStore:
-    """In-memory TTL single-use challenge store for WebAuthn ceremonies."""
+    """In-memory bounded TTL single-use challenge store for WebAuthn ceremonies."""
 
-    def __init__(self, *, ttl_sec: float = CHALLENGE_TTL_SECONDS) -> None:
+    def __init__(self, *, ttl_sec: float = CHALLENGE_TTL_SECONDS, max_entries: int = 4096) -> None:
         self.ttl_sec = ttl_sec
+        self.max_entries = max(1, int(max_entries))
         self._lock = threading.Lock()
-        self._items: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._items: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 
     def put(self, challenge_id: str, payload: dict[str, Any]) -> None:
         now = time.monotonic()
         with self._lock:
             self._prune_locked(now)
+            while len(self._items) >= self.max_entries:
+                self._items.popitem(last=False)
             self._items[challenge_id] = (now + self.ttl_sec, payload)
 
     def pop(self, challenge_id: str) -> dict[str, Any] | None:
@@ -464,21 +573,42 @@ def delete_user(db: Database, user_id: int) -> bool:
         return True
 
 
-def authenticate_password(db: Database, username: str, password: str) -> dict[str, Any] | None:
+def authenticate_password(
+    db: Database,
+    username: str,
+    password: str,
+    *,
+    read_only_db: bool = False,
+) -> dict[str, Any] | None:
     """Verify username & password; return user dict including totp_enabled or None."""
     clean = username.strip()
     if not clean or not password:
         return None
-    with db.write_tx() as conn:
-        ensure_auth_tables(conn)
-        row = conn.execute(
-            """
-            SELECT id, username, display_name, role, password_hash, totp_enabled, disabled
-            FROM auth_users
-            WHERE LOWER(username) = LOWER(?)
-            """,
-            (clean,),
-        ).fetchone()
+    row: sqlite3.Row | None = None
+    try:
+        with db.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT id, username, display_name, role, password_hash, totp_enabled, disabled
+                FROM auth_users
+                WHERE LOWER(username) = LOWER(?)
+                """,
+                (clean,),
+            ).fetchone()
+    except sqlite3.OperationalError:
+        if read_only_db:
+            row = None
+        else:
+            with db.write_tx() as conn:
+                ensure_auth_tables(conn)
+                row = conn.execute(
+                    """
+                    SELECT id, username, display_name, role, password_hash, totp_enabled, disabled
+                    FROM auth_users
+                    WHERE LOWER(username) = LOWER(?)
+                    """,
+                    (clean,),
+                ).fetchone()
     if row is None or int(row["disabled"]) != 0:
         # Constant-time dummy work to blunt timing enumeration
         verify_password(password, hash_password("dummy-timing-guard-string"))
@@ -492,6 +622,119 @@ def authenticate_password(db: Database, username: str, password: str) -> dict[st
         "role": str(row["role"]),
         "totp_enabled": bool(row["totp_enabled"]),
     }
+
+
+def create_stateless_session_token(
+    *,
+    user_id: int,
+    username: str,
+    mfa_verified: bool,
+    ttl_minutes: int | None = None,
+    data_dir: Path | None = None,
+    use_keyring: bool = True,
+) -> tuple[str, str]:
+    """Create an HMAC-SHA256 signed stateless session cookie token (zero DB writes for read-only standby)."""
+    now = _utc_now()
+    if ttl_minutes is not None:
+        exp = now + timedelta(minutes=ttl_minutes)
+    elif mfa_verified:
+        exp = now + timedelta(days=SESSION_TTL_DAYS)
+    else:
+        exp = now + timedelta(minutes=MFA_PENDING_TTL_MINUTES)
+
+    payload_obj = {
+        "uid": int(user_id),
+        "u": str(username).strip().lower(),
+        "mfa": 1 if mfa_verified else 0,
+        "iat": int(now.timestamp()),
+        "exp": int(exp.timestamp()),
+    }
+    payload_bytes = json.dumps(payload_obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(payload_bytes).rstrip(b"=").decode("ascii")
+    signing_input = f"{STATELESS_SESSION_PREFIX}{payload_b64}".encode("ascii")
+    sig = hmac.new(
+        _get_stateless_session_signing_key(data_dir=data_dir, use_keyring=use_keyring),
+        signing_input,
+        hashlib.sha256,
+    ).digest()
+    sig_b64 = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
+    return f"{STATELESS_SESSION_PREFIX}{payload_b64}.{sig_b64}", _utc_iso(exp)
+
+
+def verify_stateless_session_token(
+    db: Database,
+    raw_token: str | None,
+    *,
+    require_mfa_verified: bool = True,
+    data_dir: Path | None = None,
+    use_keyring: bool = True,
+) -> AuthenticatedPrincipal | None:
+    """Validate an HMAC-signed stateless standby session cookie against read-only auth_users."""
+    if not raw_token:
+        return None
+    cleaned = raw_token.strip()
+    if not cleaned.startswith(STATELESS_SESSION_PREFIX):
+        return None
+    parts = cleaned.split(".")
+    if len(parts) != 3 or parts[0] != "mms1" or not parts[1] or not parts[2]:
+        return None
+    payload_b64, sig_b64 = parts[1], parts[2]
+    signing_input = f"{STATELESS_SESSION_PREFIX}{payload_b64}".encode("ascii")
+    expected_sig = hmac.new(
+        _get_stateless_session_signing_key(data_dir=data_dir, use_keyring=use_keyring),
+        signing_input,
+        hashlib.sha256,
+    ).digest()
+    try:
+        padded_sig = sig_b64 + "=" * (-len(sig_b64) % 4)
+        provided_sig = base64.urlsafe_b64decode(padded_sig.encode("ascii"))
+    except Exception:
+        return None
+    if not hmac.compare_digest(provided_sig, expected_sig):
+        return None
+
+    try:
+        padded_payload = payload_b64 + "=" * (-len(payload_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded_payload.encode("ascii")).decode("utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        uid = int(payload["uid"])
+        claimed_user = str(payload["u"]).strip().lower()
+        mfa_flag = int(payload.get("mfa", 0))
+        exp_ts = int(payload["exp"])
+    except Exception:
+        return None
+
+    if exp_ts <= int(_utc_now().timestamp()):
+        return None
+    if require_mfa_verified and mfa_flag != 1:
+        return None
+
+    try:
+        with db.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT id, username, display_name, role, disabled
+                FROM auth_users
+                WHERE id = ?
+                """,
+                (uid,),
+            ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+
+    if row is None or int(row["disabled"]) != 0:
+        return None
+    if str(row["username"]).strip().lower() != claimed_user:
+        return None
+
+    return AuthenticatedPrincipal(
+        user_id=int(row["id"]),
+        username=str(row["username"]),
+        display_name=str(row["display_name"]),
+        role=str(row["role"]),
+        auth_method="session",
+    )
 
 
 def create_session(
@@ -543,11 +786,22 @@ def verify_session_token(
     raw_token: str | None,
     *,
     require_mfa_verified: bool = True,
+    data_dir: Path | None = None,
+    use_keyring: bool = True,
 ) -> AuthenticatedPrincipal | None:
-    """Validate a session cookie token (returns None if expired/revoked/unverified)."""
+    """Validate a stateful DB session cookie or stateless HMAC standby cookie."""
     if not raw_token or len(raw_token) < 16:
         return None
-    t_hash = hash_token(raw_token.strip())
+    cleaned = raw_token.strip()
+    if cleaned.startswith(STATELESS_SESSION_PREFIX):
+        return verify_stateless_session_token(
+            db,
+            cleaned,
+            require_mfa_verified=require_mfa_verified,
+            data_dir=data_dir,
+            use_keyring=use_keyring,
+        )
+    t_hash = hash_token(cleaned)
     now_iso = _utc_iso()
     try:
         with db.read_conn() as conn:
@@ -582,10 +836,18 @@ def verify_session_token(
     )
 
 
-def revoke_session_token(db: Database, raw_token: str | None) -> None:
-    if not raw_token:
+def revoke_session_token(
+    db: Database,
+    raw_token: str | None,
+    *,
+    read_only_db: bool = False,
+) -> None:
+    if not raw_token or read_only_db:
         return
-    t_hash = hash_token(raw_token.strip())
+    cleaned = raw_token.strip()
+    if cleaned.startswith(STATELESS_SESSION_PREFIX):
+        return
+    t_hash = hash_token(cleaned)
     with db.write_tx() as conn:
         ensure_auth_tables(conn)
         conn.execute(
@@ -655,25 +917,43 @@ def confirm_totp_enrollment(db: Database, user_id: int, code: str) -> list[str]:
     return codes
 
 
-def verify_totp_or_recovery(db: Database, user_id: int, code: str) -> bool:
+def verify_totp_or_recovery(
+    db: Database,
+    user_id: int,
+    code: str,
+    *,
+    read_only_db: bool = False,
+) -> bool:
     """Verify either a 6-digit TOTP code or a single-use recovery code (marks recovery code used)."""
     raw = code.strip().upper()
     digits = "".join(ch for ch in raw if ch.isdigit())
+
+    # Fast read-only path for 6-digit TOTP verification (safe on read-only OCI standby)
+    try:
+        with db.read_conn() as conn:
+            row = conn.execute(
+                "SELECT totp_secret, totp_enabled FROM auth_users WHERE id = ? AND disabled = 0",
+                (user_id,),
+            ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+
+    if row is None:
+        return False
+    if row["totp_secret"] and len(digits) == 6:
+        try:
+            plain_totp = decrypt_totp_secret(str(row["totp_secret"]))
+        except ValueError:
+            plain_totp = ""
+        if plain_totp and pyotp.TOTP(plain_totp).verify(digits, valid_window=1):
+            return True
+
+    # Single-use recovery codes require marking used_at atomically; refuse on read-only standby
+    if read_only_db:
+        return False
+
     with db.write_tx() as conn:
         ensure_auth_tables(conn)
-        row = conn.execute(
-            "SELECT totp_secret, totp_enabled FROM auth_users WHERE id = ? AND disabled = 0",
-            (user_id,),
-        ).fetchone()
-        if row is None:
-            return False
-        if row["totp_secret"] and len(digits) == 6:
-            try:
-                plain_totp = decrypt_totp_secret(str(row["totp_secret"]))
-            except ValueError:
-                plain_totp = ""
-            if plain_totp and pyotp.TOTP(plain_totp).verify(digits, valid_window=1):
-                return True
         # Fallback: single-use recovery code (XXXX-XXXX)
         normalized = raw.replace(" ", "")
         if len(normalized) == 8 and "-" not in normalized:
