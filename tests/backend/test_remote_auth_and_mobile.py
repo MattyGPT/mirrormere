@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 
 import pyotp
+import pytest
 from fastapi.testclient import TestClient
 
 from mirrormere.api.app import create_app
@@ -45,7 +46,9 @@ def _make_remote_app(tmp_path: Path, *, read_only: bool = False) -> tuple[TestCl
     return TestClient(app), db, inbox_dir
 
 
-def test_remote_host_blocks_unauthenticated_and_local_fs(tmp_path: Path) -> None:
+def test_remote_host_blocks_unauthenticated_and_local_fs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     client, _, _ = _make_remote_app(tmp_path)
     with client:
         # Localhost stays frictionless
@@ -71,11 +74,28 @@ def test_remote_host_blocks_unauthenticated_and_local_fs(tmp_path: Path) -> None
         unauth_boot = client.get("/api/bootstrap", headers={"Host": "mirrormere.app"})
         assert unauth_boot.status_code == 401
 
-        # Setup admin on remote host
+        # Remote setup without MIRRORMERE_SETUP_TOKEN is refused (403)
         csrf = st["csrf_token"]
-        setup = client.post(
+        blocked_setup = client.post(
             "/api/auth/setup",
             headers={"Host": "mirrormere.app", "X-Mirrormere-CSRF": csrf},
+            json={
+                "username": "matt",
+                "display_name": "Matt",
+                "password": "correct-horse-battery-staple",
+            },
+        )
+        assert blocked_setup.status_code == 403
+
+        # Setup admin on remote host with valid bootstrap setup token
+        monkeypatch.setenv("MIRRORMERE_SETUP_TOKEN", "bootstrap-secret-setup-token")
+        setup = client.post(
+            "/api/auth/setup",
+            headers={
+                "Host": "mirrormere.app",
+                "X-Mirrormere-CSRF": csrf,
+                "X-Mirrormere-Setup-Token": "bootstrap-secret-setup-token",
+            },
             json={
                 "username": "matt",
                 "display_name": "Matt",
@@ -96,7 +116,10 @@ def test_remote_host_blocks_unauthenticated_and_local_fs(tmp_path: Path) -> None
         assert fs_browse_public.status_code == 403
 
 
-def test_tailscale_authenticated_fs_browse_allowed_but_edge_and_unauth_blocked(tmp_path: Path) -> None:
+def test_tailscale_authenticated_fs_browse_allowed_but_edge_and_unauth_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MIRRORMERE_SETUP_TOKEN", "tailscale-setup-token")
     db = Database(tmp_path / "catalog.db")
     cfg = BootstrapConfig(data_dir=tmp_path / "data", cache_dir=tmp_path / "cache")
     app = create_app(
@@ -120,6 +143,7 @@ def test_tailscale_authenticated_fs_browse_allowed_but_edge_and_unauth_blocked(t
             headers={
                 "Host": "homelab.tailnet-example.ts.net",
                 "X-Mirrormere-CSRF": st["csrf_token"],
+                "X-Mirrormere-Setup-Token": "tailscale-setup-token",
             },
             json={
                 "username": "matt",
@@ -160,7 +184,10 @@ def test_tailscale_authenticated_fs_browse_allowed_but_edge_and_unauth_blocked(t
         assert pick_resp.status_code == 403
 
 
-def test_totp_mfa_recovery_codes_and_passkey_options(tmp_path: Path) -> None:
+def test_totp_mfa_recovery_codes_and_passkey_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MIRRORMERE_SETUP_TOKEN", "mfa-test-setup-token")
     client, _, _ = _make_remote_app(tmp_path)
     with client:
         st = client.get("/api/auth/status", headers={"Host": "mirrormere.app"}).json()
@@ -170,7 +197,7 @@ def test_totp_mfa_recovery_codes_and_passkey_options(tmp_path: Path) -> None:
         # Create initial admin
         res = client.post(
             "/api/auth/setup",
-            headers=headers,
+            headers={**headers, "X-Mirrormere-Setup-Token": "mfa-test-setup-token"},
             json={"username": "matt", "display_name": "Matt", "password": "super-secret-password-123"},
         )
         assert res.status_code == 200
@@ -225,7 +252,10 @@ def test_totp_mfa_recovery_codes_and_passkey_options(tmp_path: Path) -> None:
         assert pk_login.json()["options"]["rpId"] == "mirrormere.app"
 
 
-def test_device_bearer_token_and_mobile_upload_dedup(tmp_path: Path) -> None:
+def test_device_bearer_token_and_mobile_upload_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MIRRORMERE_SETUP_TOKEN", "mobile-test-setup-token")
     client, _, inbox_dir = _make_remote_app(tmp_path)
     with client:
         st = client.get("/api/auth/status", headers={"Host": "mirrormere.app"}).json()
@@ -235,7 +265,7 @@ def test_device_bearer_token_and_mobile_upload_dedup(tmp_path: Path) -> None:
         assert (
             client.post(
                 "/api/auth/setup",
-                headers=headers,
+                headers={**headers, "X-Mirrormere-Setup-Token": "mobile-test-setup-token"},
                 json={"username": "matt", "display_name": "Matt", "password": "super-secret-password-123"},
             ).status_code
             == 200

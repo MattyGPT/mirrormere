@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 from typing import Any
 
@@ -9,10 +10,16 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from mirrormere import auth as auth_core
-from mirrormere.api.security import is_loopback_host
+from mirrormere.api.security import (
+    _parse_host_header,
+    extract_request_client_ip,
+    is_request_remote,
+    is_request_true_loopback,
+)
 from mirrormere.db.connection import Database
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+SETUP_TOKEN_HEADER = "X-Mirrormere-Setup-Token"
 
 
 def _get_rate_limiter(request: Request) -> auth_core.AuthRateLimiter:
@@ -32,20 +39,11 @@ def _get_challenge_store(request: Request) -> auth_core.WebAuthnChallengeStore:
 
 
 def _client_ip(request: Request) -> str:
-    cf_ip = request.headers.get("cf-connecting-ip")
-    if cf_ip:
-        return cf_ip.strip()
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "127.0.0.1"
+    return extract_request_client_ip(request)
 
 
 def _is_remote_request(request: Request) -> bool:
-    if request.headers.get("x-mirrormere-edge") == "1":
-        return True
-    raw_host = request.headers.get("host", "127.0.0.1").split(":", 1)[0].strip().lower()
-    return not is_loopback_host(raw_host) and raw_host != "testserver"
+    return is_request_remote(request)
 
 
 def _is_https_request(request: Request) -> bool:
@@ -57,7 +55,9 @@ def _is_https_request(request: Request) -> bool:
 
 def _resolve_rp_and_origins(request: Request) -> tuple[str, list[str]]:
     raw_host = request.headers.get("host", "localhost").strip()
-    hostname = raw_host.split(":", 1)[0].lower()
+    parsed = _parse_host_header(raw_host)
+    hostname = parsed[0] if parsed is not None else "localhost"
+    port = parsed[1] if parsed is not None else None
     env_rp = os.environ.get("MIRRORMERE_RP_ID", "").strip().lower()
     if hostname in ("127.0.0.1", "localhost", "::1"):
         rp_id = "localhost"
@@ -67,13 +67,15 @@ def _resolve_rp_and_origins(request: Request) -> tuple[str, list[str]]:
         rp_id = hostname
 
     scheme = "https" if _is_https_request(request) else "http"
-    origins = [f"{scheme}://{raw_host}"]
-    if hostname == "127.0.0.1" and ":" in raw_host:
-        port = raw_host.split(":", 1)[1]
+    formatted_host = f"[{hostname}]" if ":" in hostname else hostname
+    host_authority = f"{formatted_host}:{port}" if port is not None else formatted_host
+    origins = [f"{scheme}://{host_authority}"]
+    if hostname == "127.0.0.1" and port is not None:
         origins.append(f"{scheme}://localhost:{port}")
-    elif hostname == "localhost" and ":" in raw_host:
-        port = raw_host.split(":", 1)[1]
+    elif hostname == "localhost" and port is not None:
         origins.append(f"{scheme}://127.0.0.1:{port}")
+    elif hostname == "::1" and port is not None:
+        origins.append(f"{scheme}://localhost:{port}")
     if env_rp:
         origins.append(f"https://{env_rp}")
         origins.append(f"https://www.{env_rp}")
@@ -112,11 +114,28 @@ def _set_mfa_cookie(response: Response, request: Request, raw_token: str) -> Non
 
 
 def _resolve_active_user(request: Request) -> auth_core.AuthenticatedPrincipal | None:
+    middleware_principal = getattr(request.state, "principal", None)
+    if (
+        isinstance(middleware_principal, auth_core.AuthenticatedPrincipal)
+        and middleware_principal.auth_method in ("session", "bearer_token", "static_bearer")
+    ):
+        return middleware_principal
+
     db: Database = request.app.state.db
-    # 1. Session cookie
+    config = getattr(request.app.state, "config", None)
+    data_dir = config.data_dir if config is not None else None
+    use_keyring = bool(getattr(request.app.state, "use_keyring", True))
+
+    # 1. Session cookie (stateful DB session or stateless HMAC standby cookie)
     sess_cookie = request.cookies.get(auth_core.SESSION_COOKIE_NAME)
     if sess_cookie:
-        principal = auth_core.verify_session_token(db, sess_cookie, require_mfa_verified=True)
+        principal = auth_core.verify_session_token(
+            db,
+            sess_cookie,
+            require_mfa_verified=True,
+            data_dir=data_dir,
+            use_keyring=use_keyring,
+        )
         if principal is not None:
             return principal
 
@@ -177,6 +196,7 @@ class SetupRequest(BaseModel):
     username: str = Field(..., min_length=2, max_length=48)
     display_name: str = Field("", max_length=80)
     password: str = Field(..., min_length=auth_core.MIN_PASSWORD_LEN, max_length=200)
+    setup_token: str | None = Field(default=None, max_length=512)
 
 
 class LoginRequest(BaseModel):
@@ -237,8 +257,13 @@ def auth_status_endpoint(request: Request) -> dict[str, Any]:
     if not authenticated:
         mfa_cookie = request.cookies.get(auth_core.MFA_COOKIE_NAME)
         if mfa_cookie:
+            config = getattr(request.app.state, "config", None)
             pending_principal = auth_core.verify_session_token(
-                db, mfa_cookie, require_mfa_verified=False
+                db,
+                mfa_cookie,
+                require_mfa_verified=False,
+                data_dir=config.data_dir if config is not None else None,
+                use_keyring=bool(getattr(request.app.state, "use_keyring", True)),
             )
             mfa_pending = pending_principal is not None
 
@@ -274,9 +299,33 @@ def auth_setup_endpoint(
     request: Request,
     response: Response,
 ) -> dict[str, Any]:
-    """Create the initial Admin account when no users exist yet."""
+    """Create the initial Admin account when no users exist yet.
+
+    Refuses remote setup unless the request originates from true loopback OR supplies
+    a valid bootstrap token matching MIRRORMERE_SETUP_TOKEN.
+    """
     if bool(getattr(request.app.state, "read_only_mode", False)):
-        raise HTTPException(status_code=503, detail="Cannot initialize accounts in read-only standby mode.")
+        raise HTTPException(
+            status_code=503, detail="Cannot initialize accounts in read-only standby mode."
+        )
+    if not is_request_true_loopback(request):
+        expected_setup_token = os.environ.get("MIRRORMERE_SETUP_TOKEN", "").strip()
+        provided_setup_token = (
+            request.headers.get(SETUP_TOKEN_HEADER, "").strip()
+            or (payload.setup_token or "").strip()
+        )
+        if (
+            not expected_setup_token
+            or not provided_setup_token
+            or not hmac.compare_digest(provided_setup_token, expected_setup_token)
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Remote initial account setup is disabled. Complete setup from localhost "
+                    "or configure MIRRORMERE_SETUP_TOKEN and supply X-Mirrormere-Setup-Token."
+                ),
+            )
     db: Database = request.app.state.db
     if auth_core.count_users(db) > 0:
         raise HTTPException(status_code=409, detail="Initial admin account has already been created.")
@@ -302,6 +351,43 @@ def auth_setup_endpoint(
     return {"user": user, "authenticated": True}
 
 
+def _issue_session_token(
+    request: Request,
+    *,
+    user_id: int,
+    username: str,
+    mfa_verified: bool,
+    created_ip: str,
+    ttl_minutes: int | None = None,
+) -> str:
+    """Issue a stateful DB session cookie normally, or a zero-write HMAC cookie in read-only standby."""
+    read_only = bool(getattr(request.app.state, "read_only_mode", False))
+    config = getattr(request.app.state, "config", None)
+    data_dir = config.data_dir if config is not None else None
+    use_keyring = bool(getattr(request.app.state, "use_keyring", True))
+    if read_only:
+        raw_tok, _ = auth_core.create_stateless_session_token(
+            user_id=user_id,
+            username=username,
+            mfa_verified=mfa_verified,
+            ttl_minutes=ttl_minutes,
+            data_dir=data_dir,
+            use_keyring=use_keyring,
+        )
+        return raw_tok
+
+    db: Database = request.app.state.db
+    raw_tok, _ = auth_core.create_session(
+        db,
+        user_id=user_id,
+        mfa_verified=mfa_verified,
+        user_agent=request.headers.get("user-agent", ""),
+        created_ip=created_ip,
+        ttl_minutes=ttl_minutes,
+    )
+    return raw_tok
+
+
 @router.post("/login")
 def auth_login_endpoint(
     payload: LoginRequest,
@@ -318,33 +404,35 @@ def auth_login_endpoint(
         )
 
     db: Database = request.app.state.db
-    user = auth_core.authenticate_password(db, payload.username, payload.password)
+    read_only = bool(getattr(request.app.state, "read_only_mode", False))
+    user = auth_core.authenticate_password(
+        db,
+        payload.username,
+        payload.password,
+        read_only_db=read_only,
+    )
     if user is None:
         raise HTTPException(status_code=401, detail="Invalid username or password.")
 
     _get_rate_limiter(request).reset(f"login:{ip}")
-    read_only = bool(getattr(request.app.state, "read_only_mode", False))
 
     if user["totp_enabled"]:
-        if read_only:
-            # Stateless fallback not needed when home is online; standby can still use local session DB if writable
-            pass
-        raw_mfa, _ = auth_core.create_session(
-            db,
-            user_id=user["id"],
+        raw_mfa = _issue_session_token(
+            request,
+            user_id=int(user["id"]),
+            username=str(user["username"]),
             mfa_verified=False,
-            user_agent=request.headers.get("user-agent", ""),
             created_ip=ip,
             ttl_minutes=auth_core.MFA_PENDING_TTL_MINUTES,
         )
         _set_mfa_cookie(response, request, raw_mfa)
         return {"authenticated": False, "mfa_required": True, "username": user["username"]}
 
-    raw_sess, _ = auth_core.create_session(
-        db,
-        user_id=user["id"],
+    raw_sess = _issue_session_token(
+        request,
+        user_id=int(user["id"]),
+        username=str(user["username"]),
         mfa_verified=True,
-        user_agent=request.headers.get("user-agent", ""),
         created_ip=ip,
     )
     _set_session_cookie(response, request, raw_sess)
@@ -367,21 +455,37 @@ def auth_mfa_verify_endpoint(
         )
 
     db: Database = request.app.state.db
+    read_only = bool(getattr(request.app.state, "read_only_mode", False))
+    config = getattr(request.app.state, "config", None)
+    data_dir = config.data_dir if config is not None else None
+    use_keyring = bool(getattr(request.app.state, "use_keyring", True))
+
     mfa_cookie = request.cookies.get(auth_core.MFA_COOKIE_NAME)
-    pending = auth_core.verify_session_token(db, mfa_cookie, require_mfa_verified=False)
+    pending = auth_core.verify_session_token(
+        db,
+        mfa_cookie,
+        require_mfa_verified=False,
+        data_dir=data_dir,
+        use_keyring=use_keyring,
+    )
     if pending is None:
         raise HTTPException(status_code=401, detail="MFA session expired. Please sign in again.")
 
-    if not auth_core.verify_totp_or_recovery(db, pending.user_id, payload.code):
+    if not auth_core.verify_totp_or_recovery(
+        db,
+        pending.user_id,
+        payload.code,
+        read_only_db=read_only,
+    ):
         raise HTTPException(status_code=401, detail="Invalid authenticator or recovery code.")
 
     _get_rate_limiter(request).reset(f"mfa:{ip}")
-    auth_core.revoke_session_token(db, mfa_cookie)
-    raw_sess, _ = auth_core.create_session(
-        db,
+    auth_core.revoke_session_token(db, mfa_cookie, read_only_db=read_only)
+    raw_sess = _issue_session_token(
+        request,
         user_id=pending.user_id,
+        username=pending.username,
         mfa_verified=True,
-        user_agent=request.headers.get("user-agent", ""),
         created_ip=ip,
     )
     response.delete_cookie(auth_core.MFA_COOKIE_NAME, path="/")
@@ -394,12 +498,13 @@ def auth_mfa_verify_endpoint(
 @router.post("/logout")
 def auth_logout_endpoint(request: Request, response: Response) -> dict[str, Any]:
     db: Database = request.app.state.db
+    read_only = bool(getattr(request.app.state, "read_only_mode", False))
     sess = request.cookies.get(auth_core.SESSION_COOKIE_NAME)
     mfa = request.cookies.get(auth_core.MFA_COOKIE_NAME)
     if sess:
-        auth_core.revoke_session_token(db, sess)
+        auth_core.revoke_session_token(db, sess, read_only_db=read_only)
     if mfa:
-        auth_core.revoke_session_token(db, mfa)
+        auth_core.revoke_session_token(db, mfa, read_only_db=read_only)
     response.delete_cookie(auth_core.SESSION_COOKIE_NAME, path="/")
     response.delete_cookie(auth_core.MFA_COOKIE_NAME, path="/")
     return {"ok": True}
@@ -541,11 +646,11 @@ def passkey_login_verify_endpoint(
         raise HTTPException(status_code=401, detail=f"Passkey verification failed: {exc}") from exc
 
     _get_rate_limiter(request).reset(f"passkey:{ip}")
-    raw_sess, _ = auth_core.create_session(
-        db,
-        user_id=user["id"],
+    raw_sess = _issue_session_token(
+        request,
+        user_id=int(user["id"]),
+        username=str(user["username"]),
         mfa_verified=True,
-        user_agent=request.headers.get("user-agent", ""),
         created_ip=ip,
     )
     _set_session_cookie(response, request, raw_sess)

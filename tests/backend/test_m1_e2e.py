@@ -334,11 +334,12 @@ def test_m1_end_to_end_live_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             assert live_detail["live_video_url"] is not None
             assert live_detail["live_video_url"].startswith("/media/original/")
 
-            # 10. Verify GET /media/proxy/{id}/grid_640 returns immutable WebP
+            # 10. Verify GET /media/proxy/{id}/grid_640 returns private WebP
             proxy_resp = client.get(f"/media/proxy/{gps_id}/grid_640")
             assert proxy_resp.status_code == 200
             assert proxy_resp.headers["content-type"] == "image/webp"
-            assert "immutable" in proxy_resp.headers["cache-control"]
+            assert "private" in proxy_resp.headers["cache-control"]
+            assert "public" not in proxy_resp.headers["cache-control"]
             assert proxy_resp.content[:4] == b"RIFF"
             assert proxy_resp.content[8:12] == b"WEBP"
 

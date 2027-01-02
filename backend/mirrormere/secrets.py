@@ -22,6 +22,23 @@ OPENAI_COMPAT_API_KEY_NAME = "openai_compat_api_key"
 TAILSCALE_AUTH_TOKEN_NAME = "tailscale_bearer_token"
 TOTP_ENCRYPTION_KEY_NAME = "totp_encryption_key"
 
+# Secrets required to survive headless systemd reboots when OS desktop keyring is locked/unavailable
+_HEADLESS_RESILIENT_SECRETS = frozenset(
+    {
+        TOTP_ENCRYPTION_KEY_NAME,
+        TAILSCALE_AUTH_TOKEN_NAME,
+    }
+)
+
+
+def _is_headless_fallback_enabled() -> bool:
+    """Return True when MIRRORMERE_HEADLESS_FALLBACK=1 keeps a 0600 secrets.json mirror alongside keyring."""
+    return os.environ.get("MIRRORMERE_HEADLESS_FALLBACK", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
 
 def mask_secret_hint(value: str | None) -> str | None:
     """Return a non-reversible masked hint (e.g. '...a1b2') without leaking plaintext."""
@@ -91,11 +108,12 @@ def set_secret(
         try:
             keyring.set_password(KEYRING_SERVICE, name, cleaned)
             stored_in_keyring = True
-        except (KeyringError, RuntimeError, OSError):
+        except (KeyringError, RuntimeError, OSError, TimeoutError):
             stored_in_keyring = False
 
     fb_path = _fallback_path(data_dir)
-    if stored_in_keyring:
+    keep_fallback_backup = _is_headless_fallback_enabled() or (name in _HEADLESS_RESILIENT_SECRETS)
+    if stored_in_keyring and not keep_fallback_backup:
         # Remove any stale fallback copy so only one source holds the secret.
         if fb_path.is_file():
             store = _read_fallback_store(fb_path)
@@ -122,7 +140,7 @@ def get_secret(
             val = keyring.get_password(KEYRING_SERVICE, name)
             if val:
                 return val
-        except (KeyringError, RuntimeError, OSError):
+        except (KeyringError, RuntimeError, OSError, TimeoutError):
             pass
 
     store = _read_fallback_store(_fallback_path(data_dir))

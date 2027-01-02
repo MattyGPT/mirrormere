@@ -44,11 +44,9 @@ from mirrormere.api.routes import (
 )
 from mirrormere.api.routes import auth as auth_routes
 from mirrormere.api.security import (
-    TEST_HOSTNAMES,
     LocalhostSecurityMiddleware,
-    _parse_host_header,
     generate_csrf_token,
-    is_loopback_host,
+    is_request_remote,
 )
 from mirrormere.api.theme import OmarchyThemeWatcher, load_theme
 from mirrormere.config import BootstrapConfig, get_repo_root, load_bootstrap_config
@@ -79,7 +77,7 @@ def create_app(
     csrf_token: str | None = None,
     allowed_ports: Iterable[int] | None = None,
     extra_allowed_hosts: Iterable[str] = (),
-    allow_test_hosts: bool = True,
+    allow_test_hosts: bool = False,
     bearer_token: str | None = None,
     read_only_mode: bool | None = None,
     theme_dir: Path | None = None,
@@ -104,14 +102,21 @@ def create_app(
     resolved_config = config if config is not None else load_bootstrap_config()
     owns_db = db is None
     database = db if db is not None else Database(resolved_config.catalog_db_path)
-    session_csrf = csrf_token if csrf_token is not None else generate_csrf_token()
-    event_hub = EventHub()
-
     resolved_read_only = (
         read_only_mode
         if read_only_mode is not None
         else os.environ.get("MIRRORMERE_READ_ONLY", "").strip().lower() in ("1", "true", "yes")
     )
+    if csrf_token is not None:
+        session_csrf = csrf_token
+    else:
+        derived_csrf = auth_core.derive_csrf_token(
+            read_only_mode=resolved_read_only,
+            data_dir=resolved_config.data_dir,
+            use_keyring=use_keyring,
+        )
+        session_csrf = derived_csrf if derived_csrf is not None else generate_csrf_token()
+    event_hub = EventHub()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -211,10 +216,7 @@ def create_app(
             request.app.state.theme_dir,
             allow_hyprctl=request.app.state.allow_hyprctl,
         )
-        raw_host = request.headers.get("host", "127.0.0.1").split(":", 1)[0].strip().lower()
-        is_remote = request.headers.get("x-mirrormere-edge") == "1" or (
-            not is_loopback_host(raw_host) and raw_host != "testserver"
-        )
+        is_remote = is_request_remote(request)
         return BootstrapResponse(
             app_name=APP_NAME,
             version=__version__,
@@ -291,25 +293,20 @@ def create_app(
             # On public remote hosts (e.g. https://mirrormere.app/), unauthenticated visitors at "/"
             # land on the public Mirrormere homepage (with a Sign In CTA to /app); authenticated
             # owners (valid mm_session cookie) and localhost users go straight into the SPA.
-            if normalized == "":
-                parsed = _parse_host_header(request.headers.get("host", ""))
-                host_name = parsed[0] if parsed is not None else "127.0.0.1"
-                is_remote_req = (
-                    request.headers.get("x-mirrormere-edge", "").strip() == "1"
-                    or (not is_loopback_host(host_name) and host_name not in TEST_HOSTNAMES)
-                )
-                if is_remote_req:
-                    sess_cookie = request.cookies.get(auth_core.SESSION_COOKIE_NAME)
-                    has_session = bool(
-                        sess_cookie
-                        and auth_core.verify_session_token(
-                            database,
-                            sess_cookie,
-                            require_mfa_verified=True,
-                        )
+            if normalized == "" and is_request_remote(request):
+                sess_cookie = request.cookies.get(auth_core.SESSION_COOKIE_NAME)
+                has_session = bool(
+                    sess_cookie
+                    and auth_core.verify_session_token(
+                        database,
+                        sess_cookie,
+                        require_mfa_verified=True,
+                        data_dir=resolved_config.data_dir,
+                        use_keyring=use_keyring,
                     )
-                    if not has_session:
-                        return public_site.render_homepage_response(request)
+                )
+                if not has_session:
+                    return public_site.render_homepage_response(request)
 
             no_cache_headers = {
                 "Cache-Control": "no-cache, no-store, must-revalidate",
@@ -348,6 +345,8 @@ def create_app(
         bearer_token=bearer_token,
         db=database,
         read_only_mode=resolved_read_only,
+        data_dir=resolved_config.data_dir,
+        use_keyring=use_keyring,
     )
 
     return app

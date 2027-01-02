@@ -274,11 +274,12 @@ def test_s2b_e2e_gate1_video_intel_search_timestamp_sprite_and_readonly(tmp_path
             assert analyze_data["keyframes_count"] >= 2
             assert analyze_data["sprite_url"] == f"/media/video-sprite/{vid_id}"
 
-            # Verify hover-scrub sprite WebP served immutably
+            # Verify hover-scrub sprite WebP served with private Cache-Control
             sprite_resp = client.get(f"/media/video-sprite/{vid_id}")
             assert sprite_resp.status_code == 200
             assert sprite_resp.headers["content-type"] == "image/webp"
-            assert "immutable" in sprite_resp.headers.get("cache-control", "")
+            assert "private" in sprite_resp.headers.get("cache-control", "")
+            assert "public" not in sprite_resp.headers.get("cache-control", "")
             assert sprite_resp.content[:4] == b"RIFF"
             assert sprite_resp.content[8:12] == b"WEBP"
 
@@ -385,7 +386,8 @@ def test_s2b_e2e_gate2_custom_cube_lut_cpu_mask_recipe_and_print_labs(tmp_path: 
             matte_resp = client.get(f"/media/mask/{photo_id}/subject")
             assert matte_resp.status_code == 200
             assert matte_resp.headers["content-type"] == "image/png"
-            assert "immutable" in matte_resp.headers.get("cache-control", "")
+            assert "private" in matte_resp.headers.get("cache-control", "")
+            assert "public" not in matte_resp.headers.get("cache-control", "")
             with Image.open(BytesIO(matte_resp.content)) as matte_img:
                 assert matte_img.mode == "L"
                 assert matte_img.width > 0 and matte_img.height > 0

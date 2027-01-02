@@ -797,7 +797,8 @@ def test_m4_e2e_nano_banana_3_variant_and_cli(tmp_path: Path) -> None:
         media_res = client.get(variant["variant_url"])
         assert media_res.status_code == 200
         assert media_res.headers["content-type"] == "image/png"
-        assert "immutable" in media_res.headers.get("cache-control", "")
+        assert "private" in media_res.headers.get("cache-control", "")
+        assert "public" not in media_res.headers.get("cache-control", "")
         with Image.open(io.BytesIO(media_res.content)) as served_im:
             assert served_im.format == "PNG"
             assert served_im.size == (640, 480)

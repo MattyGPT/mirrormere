@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Annotated, Any
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import Field
 
 from mirrormere.api.events import EventHub
+from mirrormere.api.routes.settings import _require_admin_request, validate_probe_target_url
+from mirrormere.api.security import is_request_remote
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import edits_cloud as edits_q
@@ -51,6 +55,81 @@ def _raise_for_guardrail(exc: CloudGuardrailError) -> None:
     raise HTTPException(status_code=status_code, detail=f"[{exc.code}] {exc}") from exc
 
 
+class CloudProviderTestPayload(CloudProviderTestRequest):
+    """Test request allowing optional caller-supplied raw api_key when probing an unsaved base_url."""
+
+    api_key: str | None = Field(default=None, max_length=4096)
+
+
+class CloudProviderModelsPayload(CloudProviderModelsRequest):
+    """Models refresh request allowing optional caller-supplied raw api_key when probing an unsaved base_url."""
+
+    api_key: str | None = Field(default=None, max_length=4096)
+
+
+def _canonicalize_base_url(url: str) -> str:
+    """Normalize an HTTP(S) base URL for strict comparison against saved admin configuration."""
+    cleaned = url.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{port}" if port is not None else host
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def _resolve_openai_compat_probe(
+    request: Request,
+    *,
+    requested_base_url: str | None,
+    requested_api_key: str | None,
+    saved_base_url: str,
+    stored_api_key: str | None,
+    has_mock_transport: bool,
+) -> tuple[str, str | None]:
+    """Validate probe URL against SSRF and refuse sending a stored keyring key to an unsaved base_url."""
+    explicit_url = requested_base_url.strip() if requested_base_url and requested_base_url.strip() else None
+    target_url = explicit_url or saved_base_url
+    is_remote = is_request_remote(request)
+
+    try:
+        validated_url = validate_probe_target_url(
+            target_url,
+            is_remote=is_remote,
+            resolve_dns=is_remote and not has_mock_transport,
+            label="OpenAI-compatible base URL",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"[CLOUD_SSRF_BLOCKED] {exc}") from exc
+
+    supplied_key = (
+        requested_api_key.strip() if requested_api_key and requested_api_key.strip() else None
+    )
+    if supplied_key:
+        return validated_url, supplied_key
+
+    if not stored_api_key:
+        return validated_url, None
+
+    if explicit_url is not None and (
+        _canonicalize_base_url(validated_url) != _canonicalize_base_url(saved_base_url)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "[CLOUD_BASE_URL_MISMATCH] Refusing to send stored API key to an unsaved base_url. "
+                "Save openai_compat_base_url in Settings first or supply api_key in the same request."
+            ),
+        )
+
+    return validated_url, stored_api_key
+
+
 @router.post("/api/cloud/estimate", response_model=CloudEstimateResponse)
 def estimate_cloud_endpoint(request: Request, body: CloudEstimateRequest) -> CloudEstimateResponse:
     """Compute local pre-flight token, payload, USD cost, budget, and privacy estimate."""
@@ -73,6 +152,7 @@ def estimate_cloud_endpoint(request: Request, body: CloudEstimateRequest) -> Clo
 @router.post("/api/cloud/approve", response_model=CloudApprovalOut)
 async def approve_cloud_endpoint(request: Request, body: CloudApproveRequest) -> CloudApprovalOut:
     """Enforce all 5 cloud guardrails, record immutable 30-min approval, enqueue (or sync-run) job."""
+    _require_admin_request(request)
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
     hub: EventHub = request.app.state.event_hub
@@ -266,9 +346,10 @@ def get_cloud_untagged_count_endpoint(
 @router.post("/api/cloud/models/refresh")
 async def refresh_cloud_models_endpoint(
     request: Request,
-    body: CloudProviderModelsRequest | None = None,
+    body: CloudProviderModelsPayload | None = None,
 ) -> dict[str, Any]:
     """Query active (or specified) cloud provider's models endpoint (blocked in offline_mode)."""
+    _require_admin_request(request)
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
     use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
@@ -294,11 +375,30 @@ async def refresh_cloud_models_endpoint(
     secret_name = (
         OPENAI_COMPAT_API_KEY_NAME if provider == "openai_compat" else GEMINI_API_KEY_NAME
     )
-    api_key = get_secret(
+    stored_api_key = get_secret(
         secret_name,
         data_dir=config.data_dir,
         use_keyring=use_keyring,
     )
+    transport = getattr(request.app.state, "cloud_transport", None)
+
+    base_url = saved_base_url
+    if provider == "openai_compat":
+        base_url, api_key = _resolve_openai_compat_probe(
+            request,
+            requested_base_url=body.base_url if body is not None else None,
+            requested_api_key=body.api_key if body is not None else None,
+            saved_base_url=saved_base_url,
+            stored_api_key=stored_api_key,
+            has_mock_transport=transport is not None,
+        )
+    else:
+        api_key = (
+            body.api_key.strip()
+            if body is not None and body.api_key and body.api_key.strip()
+            else stored_api_key
+        )
+
     if not api_key:
         label = "OpenAI-compatible" if provider == "openai_compat" else "Gemini"
         raise HTTPException(
@@ -314,12 +414,6 @@ async def refresh_cloud_models_endpoint(
     except ImportError as exc:
         raise HTTPException(status_code=503, detail="Cloud client is unavailable") from exc
 
-    transport = getattr(request.app.state, "cloud_transport", None)
-    base_url = (
-        body.base_url.strip()
-        if body is not None and body.base_url and body.base_url.strip()
-        else saved_base_url
-    )
     try:
         if provider == "openai_compat":
             models = await asyncio.to_thread(
@@ -342,6 +436,7 @@ async def refresh_cloud_models_endpoint(
 @router.post("/api/settings/secrets/gemini-api-key/test")
 async def test_gemini_api_key_endpoint(request: Request) -> dict[str, Any]:
     """Verify the stored Gemini API key without ever returning plaintext (blocked in offline_mode)."""
+    _require_admin_request(request)
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
     use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
@@ -374,9 +469,10 @@ async def test_gemini_api_key_endpoint(request: Request) -> dict[str, Any]:
 @router.post("/api/settings/secrets/openai-compat-api-key/test")
 async def test_openai_compat_api_key_endpoint(
     request: Request,
-    body: CloudProviderTestRequest | None = None,
+    body: CloudProviderTestPayload | None = None,
 ) -> dict[str, Any]:
-    """Verify stored OpenAI-compatible API key against GET <base_url>/models (blocked in offline_mode)."""
+    """Verify OpenAI-compatible API key against GET <base_url>/models (blocked in offline_mode)."""
+    _require_admin_request(request)
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
     use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
@@ -394,10 +490,19 @@ async def test_openai_compat_api_key_endpoint(
             or edits_q.DEFAULT_OPENAI_COMPAT_BASE_URL
         ).strip()
 
-    api_key = get_secret(
+    stored_api_key = get_secret(
         OPENAI_COMPAT_API_KEY_NAME,
         data_dir=config.data_dir,
         use_keyring=use_keyring,
+    )
+    transport = getattr(request.app.state, "cloud_transport", None)
+    base_url, api_key = _resolve_openai_compat_probe(
+        request,
+        requested_base_url=body.base_url if body is not None else None,
+        requested_api_key=body.api_key if body is not None else None,
+        saved_base_url=saved_base_url,
+        stored_api_key=stored_api_key,
+        has_mock_transport=transport is not None,
     )
     if not api_key:
         return {"valid": False, "message": "OpenAI-compatible API key is not configured."}
@@ -407,12 +512,6 @@ async def test_openai_compat_api_key_endpoint(
     except ImportError as exc:
         raise HTTPException(status_code=503, detail="Cloud client is unavailable") from exc
 
-    base_url = (
-        body.base_url.strip()
-        if body is not None and body.base_url and body.base_url.strip()
-        else saved_base_url
-    )
-    transport = getattr(request.app.state, "cloud_transport", None)
     try:
         valid, message = await asyncio.to_thread(
             test_cloud_api_key,

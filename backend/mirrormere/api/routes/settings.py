@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ipaddress
+import socket
 from typing import Any
 from urllib.parse import urlparse
 
@@ -9,7 +11,9 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from mirrormere import auth as auth_core
 from mirrormere.api.events import EventHub
+from mirrormere.api.security import is_request_remote
 from mirrormere.config import BootstrapConfig, detect_hardware_profile
 from mirrormere.db.connection import Database
 from mirrormere.db.geonames import get_geonames_status
@@ -52,6 +56,190 @@ for _fe_key, _db_key in SETTING_KEY_ALIASES:
     _ALIAS_MAP[_fe_key] = _db_key
     _ALIAS_MAP[_db_key] = _fe_key
 
+# Strict allowlist of safe mutable runtime settings accepted by PATCH /api/settings & POST /api/settings/import.
+# Explicitly FORBIDS oci_share_host, oci_share_dir, oci_share_ssh_key, share_public_origin,
+# secrets, auth tokens, and internal worker/schema keys.
+ALLOWED_MUTABLE_SETTINGS_KEYS: frozenset[str] = frozenset(
+    {
+        # General / UI / Offline / Theme
+        "offline_mode",
+        "theme_mode",
+        "omarchy_theme_sync",
+        "grid_density",
+        "live_photo_stacking",
+        "map_online_tiles",
+        "geonames_enrich_landmarks",
+        # Performance / Thermal / Storage / Backups
+        "performance_profile",
+        "pause_on_battery",
+        "proxy_cache_max_gib",
+        "disk_warn_free_gib",
+        "backup_keep_daily",
+        "backup_keep_weekly",
+        "thermal_guard_enabled",
+        "thermal_max_cpu_gpu_c",
+        "thermal_max_nvme_c",
+        "vlm_cooldown_seconds",
+        # Per-lane concurrency overrides
+        "lane_ui_urgent_concurrency",
+        "lane_ingest_fast_concurrency",
+        "lane_thumbs_concurrency",
+        "lane_visual_embed_cpu_concurrency",
+        "lane_face_cpu_concurrency",
+        "lane_ocr_cpu_concurrency",
+        "lane_audio_cpu_concurrency",
+        "lane_vlm_local_concurrency",
+        "lane_cloud_optin_concurrency",
+        # Local AI / VLM / Embeddings / OCR / Audio / Pets
+        "llama_base_url",
+        "vlm_base_url",
+        "vlm_backfill_policy",
+        "vlm_backfill_model",
+        "vlm_pinned_model",
+        "vlm_allow_model_swap",
+        "vlm_yield_on_busy",
+        "vlm_infer_missing_gps",
+        "vlm_missing_gps_fallback",
+        "vlm_location_min_confidence",
+        "text_embed_model",
+        "visual_embed_model",
+        "visual_text_model",
+        "ocr_enabled",
+        "audio_transcription_enabled",
+        "whisper_model",
+        "pet_reid_enabled",
+        # Bursts / Duplicates / Faces
+        "burst_window_seconds",
+        "near_dup_hamming_threshold",
+        "face_det_min_score",
+        "face_auto_assign_threshold",
+        "face_suggest_threshold",
+        "face_min_margin",
+        "face_cpu_threads",
+        # XMP / Edits
+        "xmp_export_default_mode",
+        "xmp_export_mode",
+        "xmp_naming_style",
+        "xmp_ai_provenance",
+        "likeness_refs_default",
+        # Cloud AI (non-secret provider/model/budget configuration)
+        "cloud_provider",
+        "cloud_provider_tagging",
+        "cloud_provider_reasoning",
+        "cloud_monthly_budget_usd",
+        "cloud_max_proxy_long_edge",
+        "cloud_model_reasoning",
+        "cloud_model_default",
+        "cloud_model_image",
+        "cloud_model_cleanup",
+        "cloud_tag_model",
+        "cloud_concurrency",
+        "gemini_reasoning_model",
+        "gemini_tag_model",
+        "openai_compat_base_url",
+        "openai_compat_model",
+        "openai_compat_reasoning_model",
+        "openai_compat_input_price_per_m",
+        "openai_compat_output_price_per_m",
+    }
+)
+
+_FORBIDDEN_SETTINGS_KEYS: frozenset[str] = frozenset(
+    {
+        "oci_share_host",
+        "oci_share_dir",
+        "oci_share_ssh_key",
+    }
+)
+
+_BLOCKED_SSRF_HOSTNAMES: frozenset[str] = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "instance-data",
+    }
+)
+
+
+def _require_admin_request(request: Request) -> None:
+    """Require role == 'admin' (defense-in-depth alongside LocalhostSecurityMiddleware)."""
+    principal = getattr(request.state, "principal", None)
+    if isinstance(principal, auth_core.AuthenticatedPrincipal):
+        if principal.role != "admin":
+            raise HTTPException(status_code=403, detail="Admin role required.")
+        return
+    if is_request_remote(request):
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+
+def _parse_obfuscated_ip(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse standard, IPv4-mapped IPv6, or decimal/hex/octal IPv4 literal hostnames."""
+    cleaned = hostname.strip().lower().strip("[]").rstrip(".")
+    if not cleaned:
+        return None
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(cleaned)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped
+        return addr
+    except ValueError:
+        pass
+    try:
+        packed = socket.inet_aton(cleaned)
+        return ipaddress.IPv4Address(packed)
+    except OSError:
+        return None
+
+
+def validate_probe_target_url(
+    base_url: str,
+    *,
+    is_remote: bool = False,
+    resolve_dns: bool = False,
+    label: str = "base URL",
+) -> str:
+    """Validate an HTTP(S) probe URL and block SSRF targets (cloud metadata, link-local, bad schemes)."""
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"Invalid {label}: only http:// and https:// URLs are permitted.")
+    if parsed.username or parsed.password:
+        raise ValueError(f"Invalid {label}: embedded credentials are not permitted.")
+
+    hostname = parsed.hostname.strip().lower().strip("[]").rstrip(".")
+    if hostname in _BLOCKED_SSRF_HOSTNAMES:
+        raise ValueError(f"Refusing to probe blocked metadata host {hostname!r}.")
+
+    def _check_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+        if addr.is_link_local or addr.is_unspecified or addr.is_multicast or addr.is_reserved:
+            raise ValueError(f"Refusing to probe restricted address {addr}.")
+        if is_remote and (addr.is_loopback or addr.is_private):
+            raise ValueError(f"Refusing to probe private/loopback address {addr} remotely.")
+
+    literal_ip = _parse_obfuscated_ip(hostname)
+    if literal_ip is not None:
+        _check_ip(literal_ip)
+    else:
+        if is_remote and (hostname == "localhost" or hostname.endswith(".localhost")):
+            raise ValueError(f"Refusing to probe loopback host {hostname!r} remotely.")
+        if resolve_dns:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            try:
+                infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+            except OSError:
+                infos = []
+            for info in infos:
+                sockaddr = info[4]
+                if sockaddr and sockaddr[0]:
+                    resolved = _parse_obfuscated_ip(str(sockaddr[0]))
+                    if resolved is not None:
+                        _check_ip(resolved)
+
+    return cleaned
+
 _VISION_NAME_HINTS = (
     "vl",
     "vision",
@@ -82,20 +270,38 @@ class LocalAiProbeRequest(BaseModel):
     base_url: str | None = None
 
 
-def expand_setting_aliases(updates: dict[str, str]) -> dict[str, str]:
-    """Expand any frontend/backend aliased keys so both canonical names stay synchronized in SQLite."""
+def expand_setting_aliases(
+    updates: dict[str, str],
+    *,
+    reject_disallowed: bool = True,
+) -> dict[str, str]:
+    """Validate against the safe allowlist and expand frontend/backend aliased keys."""
     expanded: dict[str, str] = {}
     for raw_key, raw_val in updates.items():
         key = str(raw_key).strip()
         if not key:
             continue
-        # Never allow secrets or auth tokens to be stored in plain app_settings
-        if "api_key" in key.lower() or "secret" in key.lower() or "bearer_token" in key.lower():
+        low = key.lower()
+        is_secret_like = (
+            "api_key" in low
+            or "secret" in low
+            or "bearer_token" in low
+            or "password" in low
+            or "ssh_key" in low
+            or "private_key" in low
+        )
+        if key in _FORBIDDEN_SETTINGS_KEYS or key not in ALLOWED_MUTABLE_SETTINGS_KEYS:
+            if reject_disallowed:
+                raise ValueError(f"Setting key {key!r} is not allowed.")
+            continue
+        if is_secret_like:
+            if reject_disallowed:
+                raise ValueError(f"Setting key {key!r} is not allowed.")
             continue
         val = str(raw_val)
         expanded[key] = val
         peer = _ALIAS_MAP.get(key)
-        if peer and peer not in updates:
+        if peer and peer in ALLOWED_MUTABLE_SETTINGS_KEYS and peer not in updates:
             expanded[peer] = val
 
     # Keep omarchy_theme_sync and theme_mode aligned when only one is toggled
@@ -186,6 +392,14 @@ def expand_setting_aliases(updates: dict[str, str]) -> dict[str, str]:
             )
         expanded["openai_compat_reasoning_model"] = norm_rm
 
+    if "openai_compat_base_url" in expanded:
+        expanded["openai_compat_base_url"] = validate_probe_target_url(
+            expanded["openai_compat_base_url"],
+            is_remote=False,
+            resolve_dns=False,
+            label="openai_compat_base_url",
+        )
+
     if "cloud_concurrency" in expanded:
         raw_cc = expanded["cloud_concurrency"].strip()
         try:
@@ -207,9 +421,11 @@ def mirror_setting_aliases(raw_settings: dict[str, str]) -> dict[str, str]:
     mirrored = {
         k: v
         for k, v in raw_settings.items()
-        if "api_key" not in k.lower()
+        if k not in _FORBIDDEN_SETTINGS_KEYS
+        and "api_key" not in k.lower()
         and "secret" not in k.lower()
         and "bearer_token" not in k.lower()
+        and "ssh_key" not in k.lower()
     }
     for fe_key, db_key in SETTING_KEY_ALIASES:
         if fe_key not in mirrored and db_key in mirrored:
@@ -292,18 +508,24 @@ def _model_is_loaded(entry: dict[str, Any], *, total_models: int) -> bool:
     return total_models == 1
 
 
-def _validate_probe_url(base_url: str) -> str:
-    cleaned = base_url.strip().rstrip("/")
-    parsed = urlparse(cleaned)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"Invalid llama-server base URL: {base_url!r}")
-    return cleaned
+def _validate_probe_url(base_url: str, *, is_remote: bool = False) -> str:
+    return validate_probe_target_url(
+        base_url,
+        is_remote=is_remote,
+        resolve_dns=is_remote,
+        label="llama-server base URL",
+    )
 
 
-async def probe_llama_models(base_url: str, *, timeout: float = 5.0) -> LlamaProbeResponse:
+async def probe_llama_models(
+    base_url: str,
+    *,
+    timeout: float = 5.0,
+    is_remote: bool = False,
+) -> LlamaProbeResponse:
     """Query GET <base_url>/v1/models and parse loaded + vision model capabilities."""
     try:
-        cleaned = _validate_probe_url(base_url)
+        cleaned = _validate_probe_url(base_url, is_remote=is_remote)
     except ValueError as exc:
         return LlamaProbeResponse(reachable=False, models=[], error=str(exc))
 
@@ -360,6 +582,7 @@ def _get_hardware_profile_out(request: Request) -> HardwareProfileOut:
 @router.get("", response_model=SettingsResponse)
 def get_settings_endpoint(request: Request) -> SettingsResponse:
     """Return runtime SQLite settings (with mirrored aliases), write-only secret hints, and hardware profile."""
+    _require_admin_request(request)
     db: Database = request.app.state.db
     config: BootstrapConfig = request.app.state.config
     use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
@@ -429,11 +652,12 @@ def _reset_vlm_circuit_breaker(conn: Any) -> bool:
 @router.patch("", response_model=SettingsPatchResponse)
 def patch_settings_endpoint(request: Request, body: SettingsPatch) -> SettingsPatchResponse:
     """Atomically patch app_settings, bump settings_version, and broadcast settings_updated SSE."""
+    _require_admin_request(request)
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
 
     try:
-        expanded = expand_setting_aliases(body.updates)
+        expanded = expand_setting_aliases(body.updates, reject_disallowed=True)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     touched_vlm = any(_is_vlm_setting_key(k) for k in expanded)
@@ -465,6 +689,7 @@ def patch_settings_endpoint(request: Request, body: SettingsPatch) -> SettingsPa
 @router.put("/secrets/gemini-api-key", response_model=SecretStatus)
 def set_gemini_api_key_endpoint(request: Request, body: GeminiApiKeyUpdate) -> SecretStatus:
     """Store Gemini API key write-only via keyring/0600 fallback; returns masked hint only."""
+    _require_admin_request(request)
     config: BootstrapConfig = request.app.state.config
     use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
     try:
@@ -481,6 +706,7 @@ def set_gemini_api_key_endpoint(request: Request, body: GeminiApiKeyUpdate) -> S
 @router.delete("/secrets/gemini-api-key", response_model=SecretStatus)
 def delete_gemini_api_key_endpoint(request: Request) -> SecretStatus:
     """Remove stored Gemini API key from keyring and fallback store."""
+    _require_admin_request(request)
     config: BootstrapConfig = request.app.state.config
     use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
     return delete_secret(
@@ -496,6 +722,7 @@ def set_openai_compat_api_key_endpoint(
     body: OpenAICompatKeyRequest,
 ) -> SecretStatus:
     """Store OpenAI-compatible API key write-only via keyring/0600 fallback; returns masked hint only."""
+    _require_admin_request(request)
     config: BootstrapConfig = request.app.state.config
     use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
     try:
@@ -512,6 +739,7 @@ def set_openai_compat_api_key_endpoint(
 @router.delete("/secrets/openai-compat-api-key", response_model=SecretStatus)
 def delete_openai_compat_api_key_endpoint(request: Request) -> SecretStatus:
     """Remove stored OpenAI-compatible API key from keyring and fallback store."""
+    _require_admin_request(request)
     config: BootstrapConfig = request.app.state.config
     use_keyring: bool = bool(getattr(request.app.state, "use_keyring", True))
     return delete_secret(
@@ -527,6 +755,7 @@ async def probe_local_ai_endpoint(
     body: LocalAiProbeRequest | None = None,
 ) -> LlamaProbeResponse:
     """Probe a local llama-server router's /v1/models endpoint."""
+    _require_admin_request(request)
     base_url = body.base_url.strip() if body and body.base_url else None
     if not base_url:
         db: Database = request.app.state.db
@@ -536,12 +765,17 @@ async def probe_local_ai_endpoint(
                 or settings_q.get_setting(conn, "vlm_base_url")
                 or "http://127.0.0.1:1234"
             )
-    return await probe_llama_models(base_url, timeout=5.0)
+    return await probe_llama_models(
+        base_url,
+        timeout=5.0,
+        is_remote=is_request_remote(request),
+    )
 
 
 @router.get("/geonames/status", response_model=GeoNamesStatusResponse)
 def geonames_status_endpoint(request: Request) -> GeoNamesStatusResponse:
     """Return offline GeoNames database installation and landmark enrichment status."""
+    _require_admin_request(request)
     config: BootstrapConfig = request.app.state.config
     return get_geonames_status(config.geonames_db_path)
 
@@ -549,6 +783,7 @@ def geonames_status_endpoint(request: Request) -> GeoNamesStatusResponse:
 @router.get("/export", response_model=SettingsExportPayload)
 def export_settings_endpoint(request: Request) -> SettingsExportPayload:
     """Export non-secret runtime settings as portable JSON (explicitly excludes all secrets/keys)."""
+    _require_admin_request(request)
     db: Database = request.app.state.db
     with db.read_conn() as conn:
         payload = settings_q.export_non_secret_settings(conn)
@@ -560,12 +795,13 @@ def import_settings_endpoint(
     request: Request,
     body: SettingsImportRequest,
 ) -> SettingsImportResponse:
-    """Import non-secret runtime settings JSON (filters secret keys, bumps settings_version & SSE)."""
+    """Import non-secret runtime settings JSON (enforces safe allowlist, bumps settings_version & SSE)."""
+    _require_admin_request(request)
     db: Database = request.app.state.db
     hub: EventHub = request.app.state.event_hub
 
     try:
-        expanded = expand_setting_aliases(body.settings)
+        expanded = expand_setting_aliases(body.settings, reject_disallowed=False)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     touched_vlm = any(_is_vlm_setting_key(k) for k in expanded)
