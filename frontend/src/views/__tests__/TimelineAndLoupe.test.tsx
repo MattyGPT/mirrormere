@@ -1,6 +1,7 @@
 import { createRef, useState } from 'react';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { apiClient } from '../../api/client';
 import type { AssetDetail, AssetSummary } from '../../api/types';
 import { LoupeView } from '../LoupeView';
 import { computeTimelineColumns, TimelineView } from '../TimelineView';
@@ -412,5 +413,73 @@ describe('TimelineView & LoupeView', () => {
         delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
       }
     }
+  });
+
+  it('opens Loupe on single-click, batch-rates/flags all selected items via atomic batchPatchAssets on keyboard 0-5 & p/x/u, and renders proportional draggable Date Scrubber', async () => {
+    const onOpenAsset = vi.fn();
+    const onFiltersChange = vi.fn();
+    const batchSpy = vi.spyOn(apiClient, 'batchPatchAssets').mockResolvedValue({
+      updated_ids: [101, 102],
+      updated_count: 2,
+      rating: 4,
+      flag: null,
+    });
+
+    render(
+      <TimelineView
+        assets={SAMPLE_ASSETS}
+        totalCount={2}
+        loading={false}
+        loadingMore={false}
+        hasMore={false}
+        selectedIndex={0}
+        columns={4}
+        onColumnsChange={vi.fn()}
+        onSelectIndex={vi.fn()}
+        onOpenAsset={onOpenAsset}
+        onLoadMore={vi.fn()}
+        filters={{ quickFilter: 'all', q: '', libraryId: null, year: null, month: null }}
+        onFiltersChange={onFiltersChange}
+        buckets={[
+          { year: 2024, month: 11, count: 90 },
+          { year: 2023, month: 6, count: 10 },
+        ]}
+        libraries={[{ id: 1, name: 'Personal', root_path: '/data/photos' }]}
+        offlineMode={false}
+        pipelineStatus={null}
+        searchInputRef={createRef<HTMLInputElement>()}
+      />,
+    );
+
+    // Single-click opens Loupe directly
+    fireEvent.click(screen.getByTestId('asset-tile-102'));
+    expect(onOpenAsset).toHaveBeenCalledWith(1);
+
+    // Ctrl+A selects all loaded photos, then pressing '4' and 'p' calls batchPatchAssets atomically
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    expect(screen.getByTestId('bulk-selected-count')).toHaveTextContent('2 selected');
+
+    fireEvent.keyDown(window, { key: '4' });
+    await waitFor(() => {
+      expect(batchSpy).toHaveBeenCalledWith({
+        asset_ids: expect.arrayContaining([101, 102]),
+        rating: 4,
+      });
+    });
+
+    fireEvent.keyDown(window, { key: 'p' });
+    await waitFor(() => {
+      expect(batchSpy).toHaveBeenCalledWith({
+        asset_ids: expect.arrayContaining([101, 102]),
+        flag: 'pick',
+      });
+    });
+
+    // Proportional Date Scrubber exposes photo-count proportions (90% vs 10%)
+    const scrubber = screen.getByTestId('date-scrubber');
+    const prop2024 = scrubber.querySelector('[data-photo-count="90"]');
+    const prop2023 = scrubber.querySelector('[data-photo-count="10"]');
+    expect(prop2024?.getAttribute('data-proportion')).toBe('0.900');
+    expect(prop2023?.getAttribute('data-proportion')).toBe('0.100');
   });
 });

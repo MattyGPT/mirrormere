@@ -7,6 +7,7 @@ import {
   Copy,
   FolderKanban,
   FolderTree,
+  HardDriveDownload,
   HelpCircle,
   Images,
   Inbox,
@@ -23,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import type { NavView } from '../keyboard/useVimRouter';
+import { useAppStore } from '../stores/appStore';
 
 interface LeftNavRailProps {
   activeView: NavView;
@@ -32,6 +34,7 @@ interface LeftNavRailProps {
   onOpenPipeline: () => void;
   onOpenHelp: () => void;
   onOpenSettings: () => void;
+  onOpenCardImport?: () => void;
   pipelineActiveCount?: number;
   inboxCount?: number;
   isRemote?: boolean;
@@ -40,22 +43,110 @@ interface LeftNavRailProps {
   onTriggerMobileUpload?: () => void;
 }
 
-const NAV_ITEMS: Array<{
+interface NavItemConfig {
   id: NavView;
   label: string;
+  ariaLabel: string;
+  title: string;
   shortcut: string;
   icon: typeof Images;
-}> = [
-  { id: 'timeline', label: 'Timeline', shortcut: 'g t', icon: Images },
-  { id: 'folders', label: 'Folders', shortcut: 'g l', icon: FolderTree },
-  { id: 'inbox', label: 'Inbox', shortcut: 'g i', icon: Inbox },
-  { id: 'people', label: 'People', shortcut: 'g f', icon: Users },
-  { id: 'collections', label: 'Collections', shortcut: 'g c', icon: FolderKanban },
-  { id: 'trips', label: 'Trips', shortcut: 'g r', icon: Compass },
-  { id: 'map', label: 'Map', shortcut: 'g m', icon: MapIcon },
-  { id: 'books', label: 'Books', shortcut: 'g b', icon: BookOpen },
-  { id: 'on_this_day', label: 'On This Day', shortcut: 'g o', icon: CalendarHeart },
-  { id: 'duplicates', label: 'Duplicates', shortcut: 'g d', icon: Copy },
+  section: 'library' | 'explore' | 'studio';
+}
+
+const NAV_ITEMS: NavItemConfig[] = [
+  // Library
+  {
+    id: 'timeline',
+    label: 'Photos',
+    ariaLabel: 'Photos (Timeline)',
+    title: 'Photos (g t)',
+    shortcut: 'g t',
+    icon: Images,
+    section: 'library',
+  },
+  {
+    id: 'inbox',
+    label: 'Inbox',
+    ariaLabel: 'Inbox',
+    title: 'Inbox (g i)',
+    shortcut: 'g i',
+    icon: Inbox,
+    section: 'library',
+  },
+  {
+    id: 'folders',
+    label: 'Folders',
+    ariaLabel: 'Folders',
+    title: 'Folders (g l)',
+    shortcut: 'g l',
+    icon: FolderTree,
+    section: 'library',
+  },
+  // Explore
+  {
+    id: 'people',
+    label: 'People',
+    ariaLabel: 'People',
+    title: 'People (g f)',
+    shortcut: 'g f',
+    icon: Users,
+    section: 'explore',
+  },
+  {
+    id: 'map',
+    label: 'Map',
+    ariaLabel: 'Map',
+    title: 'Map (g m)',
+    shortcut: 'g m',
+    icon: MapIcon,
+    section: 'explore',
+  },
+  {
+    id: 'collections',
+    label: 'Collections',
+    ariaLabel: 'Albums & Collections',
+    title: 'Albums & Memories (g c)',
+    shortcut: 'g c',
+    icon: FolderKanban,
+    section: 'explore',
+  },
+  {
+    id: 'on_this_day',
+    label: 'Memories',
+    ariaLabel: 'Memories (On This Day)',
+    title: 'On This Day Memories (g o)',
+    shortcut: 'g o',
+    icon: CalendarHeart,
+    section: 'explore',
+  },
+  {
+    id: 'trips',
+    label: 'Trips',
+    ariaLabel: 'Trips',
+    title: 'Trips (g r)',
+    shortcut: 'g r',
+    icon: Compass,
+    section: 'explore',
+  },
+  // Studio & Hygiene
+  {
+    id: 'books',
+    label: 'Studio',
+    ariaLabel: 'Print Studio (Photo Books)',
+    title: 'Print Studio — Photo Books (g b)',
+    shortcut: 'g b',
+    icon: BookOpen,
+    section: 'studio',
+  },
+  {
+    id: 'duplicates',
+    label: 'Duplicates',
+    ariaLabel: 'Clean Up (Duplicates & Clutter)',
+    title: 'Clean Up — Duplicates & Clutter (g d)',
+    shortcut: 'g d',
+    icon: Copy,
+    section: 'studio',
+  },
 ];
 
 const MOBILE_PRIMARY_IDS: NavView[] = ['timeline', 'map', 'inbox', 'people'];
@@ -68,6 +159,7 @@ export function LeftNavRail({
   onOpenPipeline,
   onOpenHelp,
   onOpenSettings,
+  onOpenCardImport,
   pipelineActiveCount = 0,
   inboxCount = 0,
   isRemote = false,
@@ -76,80 +168,127 @@ export function LeftNavRail({
   onTriggerMobileUpload,
 }: LeftNavRailProps) {
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const setCardImportOpen = useAppStore((s) => s.setCardImportOpen);
+
+  const handleOpenCardImport = () => {
+    setCardImportOpen(true);
+    onOpenCardImport?.();
+  };
+
+  const libraryItems = NAV_ITEMS.filter((i) => i.section === 'library');
+  const exploreItems = NAV_ITEMS.filter((i) => i.section === 'explore');
+  const studioItems = NAV_ITEMS.filter((i) => i.section === 'studio');
+
   const mobilePrimaryItems = NAV_ITEMS.filter((item) => MOBILE_PRIMARY_IDS.includes(item.id));
   const mobileOverflowItems = NAV_ITEMS.filter((item) => !MOBILE_PRIMARY_IDS.includes(item.id));
+
+  const renderDesktopItem = (item: NavItemConfig) => {
+    const Icon = item.icon;
+    const active = activeView === item.id;
+    return (
+      <button
+        key={item.id}
+        type="button"
+        onClick={() => onSelectView(item.id)}
+        aria-label={item.ariaLabel}
+        aria-current={active ? 'page' : undefined}
+        title={item.title}
+        data-testid={`nav-${item.id}`}
+        className={`group relative w-full py-1.5 flex flex-col items-center justify-center gap-0.5 mm-radius border transition-colors ${
+          active
+            ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/18 text-[var(--mm-accent)]'
+            : 'border-transparent text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60'
+        }`}
+      >
+        <Icon className="w-4 h-4 shrink-0" />
+        {item.id === 'inbox' && inboxCount > 0 && (
+          <span
+            data-testid="nav-inbox-count"
+            className="absolute top-1 right-1.5 min-w-[16px] h-[15px] px-1 rounded-full bg-[var(--mm-accent)] text-[var(--mm-accent-fg)] font-mono-tabular text-[0.6875rem] font-semibold flex items-center justify-center leading-none"
+          >
+            {inboxCount > 99 ? '99+' : inboxCount}
+          </span>
+        )}
+        <span className="text-[0.6875rem] font-medium leading-tight whitespace-nowrap">
+          {item.label}
+        </span>
+      </button>
+    );
+  };
 
   return (
     <>
       <aside
         aria-label="Primary navigation"
         data-testid="left-nav-rail"
-        className="hidden md:flex w-[72px] shrink-0 h-full border-r border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/85 flex-col items-center justify-between py-2.5 select-none"
+        className="hidden md:flex w-[72px] shrink-0 h-full border-r border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/85 flex-col items-center justify-between py-2 select-none"
       >
-        {/* Top: Brand + Primary Views */}
-        <div className="flex flex-col items-center gap-1.5 w-full px-1">
+        {/* Top: Brand + Calmly Grouped Primary Views */}
+        <div className="flex flex-col items-center gap-1 w-full px-1 overflow-y-auto min-h-0 flex-1">
           <button
             type="button"
             onClick={() => onSelectView('timeline')}
             title="Mirrormere"
+            aria-label="Mirrormere Home"
             data-testid="nav-brand-button"
-            className="w-9 h-9 mb-1.5 flex items-center justify-center rounded-md border border-[var(--mm-accent)]/35 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)]"
+            className="w-9 h-9 mb-1 shrink-0 flex items-center justify-center rounded-md border border-[var(--mm-accent)]/35 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)]"
           >
             <Sparkles className="w-4 h-4" />
           </button>
 
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = activeView === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onSelectView(item.id)}
-                aria-label={item.label}
-                aria-current={active ? 'page' : undefined}
-                title={`${item.label} (${item.shortcut})`}
-                data-testid={`nav-${item.id}`}
-                className={`group relative w-full py-2 flex flex-col items-center justify-center gap-0.5 mm-radius border transition-colors ${
-                  active
-                    ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/18 text-[var(--mm-accent)]'
-                    : 'border-transparent text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60'
-                }`}
-              >
-                <Icon className="w-4 h-4" />
-                {item.id === 'inbox' && inboxCount > 0 && (
-                  <span
-                    data-testid="nav-inbox-count"
-                    className="absolute top-1 right-1.5 min-w-[16px] h-[15px] px-1 rounded-full bg-[var(--mm-accent)] text-[#11121a] font-mono-tabular text-[9px] font-semibold flex items-center justify-center leading-none"
-                  >
-                    {inboxCount > 99 ? '99+' : inboxCount}
-                  </span>
-                )}
-                <span className="text-[9.5px] font-medium leading-none whitespace-nowrap">
-                  {item.id === 'on_this_day' ? 'Memory' : item.label}
-                </span>
-              </button>
-            );
-          })}
+          {/* Prominent Import SD Card CTA */}
+          {!readOnly && (
+            <button
+              type="button"
+              onClick={handleOpenCardImport}
+              aria-label="Import SD Card"
+              title="Import SD Card / Camera Shoot"
+              data-testid="nav-import-sd-card"
+              className="w-full py-1.5 mb-1 shrink-0 flex flex-col items-center justify-center gap-0.5 mm-radius border border-[var(--mm-accent)]/55 bg-[var(--mm-accent)]/14 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)] hover:text-[var(--mm-accent-fg)] transition-colors"
+            >
+              <HardDriveDownload className="w-4 h-4 shrink-0" />
+              <span className="text-[0.6875rem] font-semibold leading-tight whitespace-nowrap">
+                Import
+              </span>
+            </button>
+          )}
+
+          {/* Library */}
+          <div className="w-full flex flex-col gap-0.5">{libraryItems.map(renderDesktopItem)}</div>
+
+          <div className="w-9 h-px bg-[var(--mm-border)]/70 my-1 shrink-0" aria-hidden="true" />
+
+          {/* Explore (People, Map, Albums & Memories, Trips) */}
+          <div className="w-full flex flex-col gap-0.5">{exploreItems.map(renderDesktopItem)}</div>
+
+          <div className="w-9 h-px bg-[var(--mm-border)]/70 my-1 shrink-0" aria-hidden="true" />
+
+          {/* Studio, Clean Up & Shared Links */}
+          <div className="w-full flex flex-col gap-0.5">
+            {studioItems.map(renderDesktopItem)}
+            <button
+              type="button"
+              onClick={() => onSelectView('shared_links')}
+              aria-label="Shared Links"
+              aria-current={activeView === 'shared_links' ? 'page' : undefined}
+              title="Shared Links (g s)"
+              data-testid="nav-shared-links"
+              className={`w-full py-1.5 flex flex-col items-center justify-center gap-0.5 mm-radius border transition-colors ${
+                activeView === 'shared_links'
+                  ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/18 text-[var(--mm-accent)]'
+                  : 'border-transparent text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60'
+              }`}
+            >
+              <Link2 className="w-4 h-4 shrink-0" />
+              <span className="text-[0.6875rem] font-medium leading-tight whitespace-nowrap">
+                Shares
+              </span>
+            </button>
+          </div>
         </div>
 
-        {/* Bottom: Shared Links, Ask, Command Search, Pipeline, Help, Settings, Sign Out */}
-        <div className="flex flex-col items-center gap-1.5 w-full px-1 pt-2 border-t border-[var(--mm-border)]/70">
-          <button
-            type="button"
-            onClick={() => onSelectView('shared_links')}
-            aria-label="Shared Links"
-            aria-current={activeView === 'shared_links' ? 'page' : undefined}
-            title="Shared Links (g s)"
-            data-testid="nav-shared-links"
-            className={`w-9 h-8 flex items-center justify-center mm-radius border transition-colors ${
-              activeView === 'shared_links'
-                ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/18 text-[var(--mm-accent)]'
-                : 'border-transparent hover:border-[var(--mm-accent)]/50 text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)]'
-            }`}
-          >
-            <Link2 className="w-4 h-4" />
-          </button>
+        {/* Bottom: Ask, Command Search, Pipeline, Help, Settings, Sign Out */}
+        <div className="flex flex-col items-center gap-1 w-full px-1 pt-2 shrink-0 border-t border-[var(--mm-border)]/70">
           {onOpenAsk && (
             <button
               type="button"
@@ -185,7 +324,7 @@ export function LeftNavRail({
                 <span className="absolute top-1 right-2 w-1.5 h-1.5 rounded-full bg-[var(--mm-accent)]" />
                 <span
                   data-testid="topbar-pipeline-count"
-                  className="font-mono-tabular tabular-nums text-[9px] leading-none text-[var(--mm-accent)]"
+                  className="font-mono-tabular tabular-nums text-[0.6875rem] leading-none text-[var(--mm-accent)]"
                 >
                   {pipelineActiveCount.toLocaleString()}
                 </span>
@@ -228,7 +367,7 @@ export function LeftNavRail({
       {/* Mobile Overflow Sheet (< 768px) */}
       {mobileMoreOpen && (
         <div
-          className="md:hidden fixed inset-0 z-40 bg-black/65 backdrop-blur-xs flex items-end"
+          className="md:hidden fixed inset-0 z-40 bg-[var(--mm-scrim)] backdrop-blur-xs flex items-end"
           onClick={() => setMobileMoreOpen(false)}
           data-testid="mobile-more-sheet"
         >
@@ -237,7 +376,7 @@ export function LeftNavRail({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold">
+              <div className="flex items-center gap-2 mm-text-base font-semibold">
                 <Sparkles className="w-4 h-4 text-[var(--mm-accent)]" />
                 <span>More Views &amp; Actions</span>
               </div>
@@ -252,6 +391,21 @@ export function LeftNavRail({
             </div>
 
             <div className="grid grid-cols-3 gap-2">
+              {!readOnly && (
+                <button
+                  type="button"
+                  data-testid="mobile-import-sd-btn"
+                  onClick={() => {
+                    setMobileMoreOpen(false);
+                    handleOpenCardImport();
+                  }}
+                  className="py-2.5 px-2 flex flex-col items-center justify-center gap-1 border border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] mm-radius mm-text-xs font-medium"
+                >
+                  <HardDriveDownload className="w-4 h-4" />
+                  <span>Import SD</span>
+                </button>
+              )}
+
               {mobileOverflowItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeView === item.id;
@@ -264,16 +418,14 @@ export function LeftNavRail({
                       onSelectView(item.id);
                       setMobileMoreOpen(false);
                     }}
-                    className={`py-2.5 px-2 flex flex-col items-center justify-center gap-1 border mm-radius text-xs ${
+                    className={`py-2.5 px-2 flex flex-col items-center justify-center gap-1 border mm-radius mm-text-xs ${
                       active
                         ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
                         : 'border-[var(--mm-border)] bg-[var(--mm-bg)]/60 text-[var(--mm-fg)]'
                     }`}
                   >
                     <Icon className="w-4 h-4" />
-                    <span className="truncate max-w-full">
-                      {item.id === 'on_this_day' ? 'Memory' : item.label}
-                    </span>
+                    <span className="truncate max-w-full">{item.label}</span>
                   </button>
                 );
               })}
@@ -284,7 +436,7 @@ export function LeftNavRail({
                   onSelectView('shared_links');
                   setMobileMoreOpen(false);
                 }}
-                className="py-2.5 px-2 flex flex-col items-center justify-center gap-1 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 text-[var(--mm-fg)] mm-radius text-xs"
+                className="py-2.5 px-2 flex flex-col items-center justify-center gap-1 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 text-[var(--mm-fg)] mm-radius mm-text-xs"
               >
                 <Link2 className="w-4 h-4" />
                 <span>Shares</span>
@@ -297,7 +449,7 @@ export function LeftNavRail({
                     setMobileMoreOpen(false);
                     onOpenAsk();
                   }}
-                  className="py-2.5 px-2 flex flex-col items-center justify-center gap-1 border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/10 text-[var(--mm-accent)] mm-radius text-xs"
+                  className="py-2.5 px-2 flex flex-col items-center justify-center gap-1 border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/10 text-[var(--mm-accent)] mm-radius mm-text-xs"
                 >
                   <MessageSquare className="w-4 h-4" />
                   <span>Ask AI</span>
@@ -312,7 +464,7 @@ export function LeftNavRail({
                     setMobileMoreOpen(false);
                     onTriggerMobileUpload();
                   }}
-                  className="py-2.5 px-2 flex flex-col items-center justify-center gap-1 border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/10 text-[var(--mm-accent)] mm-radius text-xs"
+                  className="py-2.5 px-2 flex flex-col items-center justify-center gap-1 border border-[var(--mm-accent)]/40 bg-[var(--mm-accent)]/10 text-[var(--mm-accent)] mm-radius mm-text-xs"
                 >
                   <Upload className="w-4 h-4" />
                   <span>Upload</span>
@@ -325,7 +477,7 @@ export function LeftNavRail({
                   setMobileMoreOpen(false);
                   onOpenPipeline();
                 }}
-                className="py-2.5 px-2 flex flex-col items-center justify-center gap-1 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 text-[var(--mm-fg)] mm-radius text-xs"
+                className="py-2.5 px-2 flex flex-col items-center justify-center gap-1 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 text-[var(--mm-fg)] mm-radius mm-text-xs"
               >
                 <Activity className="w-4 h-4" />
                 <span>Tasks</span>
@@ -338,7 +490,7 @@ export function LeftNavRail({
                   setMobileMoreOpen(false);
                   onOpenSettings();
                 }}
-                className="py-2.5 px-2 flex flex-col items-center justify-center gap-1 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 text-[var(--mm-fg)] mm-radius text-xs"
+                className="py-2.5 px-2 flex flex-col items-center justify-center gap-1 border border-[var(--mm-border)] bg-[var(--mm-bg)]/60 text-[var(--mm-fg)] mm-radius mm-text-xs"
               >
                 <Settings className="w-4 h-4" />
                 <span>Settings</span>
@@ -351,7 +503,7 @@ export function LeftNavRail({
                     setMobileMoreOpen(false);
                     onLogout();
                   }}
-                  className="py-2.5 px-2 flex flex-col items-center justify-center gap-1 border border-[var(--mm-danger)]/40 bg-[var(--mm-danger)]/10 text-[var(--mm-danger)] mm-radius text-xs"
+                  className="py-2.5 px-2 flex flex-col items-center justify-center gap-1 border border-[var(--mm-danger)]/40 bg-[var(--mm-danger)]/10 text-[var(--mm-danger)] mm-radius mm-text-xs"
                 >
                   <LogOut className="w-4 h-4" />
                   <span>Sign Out</span>
@@ -386,11 +538,11 @@ export function LeftNavRail({
             >
               <Icon className="w-4 h-4 shrink-0" />
               {item.id === 'inbox' && inboxCount > 0 && (
-                <span className="absolute top-1 right-2 min-w-[14px] h-[14px] px-0.5 rounded-full bg-[var(--mm-accent)] text-[#11121a] font-mono-tabular text-[9px] font-semibold flex items-center justify-center leading-none">
+                <span className="absolute top-1 right-2 min-w-[14px] h-[14px] px-0.5 rounded-full bg-[var(--mm-accent)] text-[var(--mm-accent-fg)] font-mono-tabular text-[0.625rem] font-semibold flex items-center justify-center leading-none">
                   {inboxCount > 99 ? '99+' : inboxCount}
                 </span>
               )}
-              <span className="text-[10px] font-medium leading-none truncate max-w-full px-0.5">
+              <span className="text-[0.6875rem] font-medium leading-none truncate max-w-full px-0.5">
                 {item.label}
               </span>
             </button>
@@ -405,7 +557,7 @@ export function LeftNavRail({
           className="flex-1 min-w-0 py-1.5 flex flex-col items-center justify-center gap-0.5 mm-radius text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)] transition-colors"
         >
           <Search className="w-4 h-4 shrink-0" />
-          <span className="text-[10px] font-medium leading-none">Search</span>
+          <span className="text-[0.6875rem] font-medium leading-none">Search</span>
         </button>
 
         <button
@@ -420,7 +572,7 @@ export function LeftNavRail({
           }`}
         >
           <Menu className="w-4 h-4 shrink-0" />
-          <span className="text-[10px] font-medium leading-none">More</span>
+          <span className="text-[0.6875rem] font-medium leading-none">More</span>
         </button>
       </nav>
     </>

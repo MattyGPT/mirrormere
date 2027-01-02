@@ -3,8 +3,10 @@ import {
   ArrowLeft,
   FolderKanban,
   Globe,
+  LayoutGrid,
   Pencil,
   Plus,
+  Rows3,
   Share2,
   Sparkles,
   Trash2,
@@ -12,6 +14,7 @@ import {
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type {
+  AssetFlag,
   AssetSummary,
   CollectionOut,
   SearchFacetsResponse,
@@ -20,8 +23,12 @@ import type {
   SmartRuleField,
   SmartRuleOp,
 } from '../api/types';
+import { BatchDevelopBar } from '../components/BatchDevelopBar';
+import { Dialog } from '../components/Dialog';
 import { StaticGalleryModal } from '../components/StaticGalleryModal';
-import { StarRatingBadge } from '../components/StarRatingBadge';
+import { VirtualizedPhotoGrid } from '../components/VirtualizedPhotoGrid';
+import { hasBlockingDialogOpen } from '../keyboard/useVimRouter';
+import { useAppStore } from '../stores/appStore';
 import {
   formatCollectionKind,
   formatFlagLabel,
@@ -35,6 +42,7 @@ interface CollectionsViewProps {
   onOpenLoupeWithAssets: (assets: AssetSummary[], index: number) => void;
   refreshSignal?: number;
   onShareAssets?: (assetIds: number[], title?: string) => void;
+  onCompareAssets?: (assets: AssetSummary[]) => void;
 }
 
 type ExtendedRuleField = SmartRuleField | 'exclude_blinks' | 'exclude_clutter';
@@ -308,28 +316,11 @@ function isEditableElement(target: EventTarget | null): boolean {
   return Boolean(target.closest('input, textarea, select, [contenteditable="true"]'));
 }
 
-function getGridColumnCount(gridEl: HTMLDivElement | null): number {
-  if (gridEl && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-    const cols = window.getComputedStyle(gridEl).gridTemplateColumns;
-    if (cols && cols !== 'none') {
-      const count = cols
-        .trim()
-        .split(/\s+/)
-        .filter((token) => token.length > 0).length;
-      if (count > 0) return count;
-    }
-  }
-  if (typeof window !== 'undefined') {
-    if (window.innerWidth >= 1024) return 6;
-    if (window.innerWidth >= 640) return 4;
-  }
-  return 2;
-}
-
 export function CollectionsView({
   onOpenLoupeWithAssets,
   refreshSignal = 0,
   onShareAssets,
+  onCompareAssets,
 }: CollectionsViewProps) {
   const [collections, setCollections] = useState<CollectionOut[]>([]);
   const [loading, setLoading] = useState(true);
@@ -341,14 +332,17 @@ export function CollectionsView({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [loadingMoreDetail, setLoadingMoreDetail] = useState(false);
   const [galleryModalOpen, setGalleryModalOpen] = useState(false);
+  const [sharingAllBusy, setSharingAllBusy] = useState(false);
+
+  // Grid & Multi-select state in detail view
+  const [gridColumns, setGridColumns] = useState(5);
+  const [focusedAssetIdx, setFocusedAssetIdx] = useState<number>(0);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+  const gridLayoutMode = useAppStore((s) => s.gridLayoutMode);
+  const toggleGridLayoutMode = useAppStore((s) => s.toggleGridLayoutMode);
 
   // Inline Delete Confirmation State
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<number | null>(null);
-
-  // Keyboard Grid Focus State (detail view)
-  const [focusedAssetIdx, setFocusedAssetIdx] = useState<number>(0);
-  const detailGridRef = useRef<HTMLDivElement | null>(null);
-  const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const activeCollectionIdRef = useRef<number | null>(null);
 
   // Create / Edit Collection Modal State
@@ -402,6 +396,7 @@ export function CollectionsView({
     setSelectedCollection(col);
     setConfirmingDeleteId(null);
     setFocusedAssetIdx(0);
+    setSelectedIds(new Set());
     setDetailAssets([]);
     setDetailNextCursor(null);
     setDetailTotalCount(col.asset_count);
@@ -454,24 +449,6 @@ export function CollectionsView({
     }
   }, [selectedCollection, detailNextCursor, loadingMoreDetail]);
 
-  // IntersectionObserver auto-pagination in collection detail
-  useEffect(() => {
-    if (!selectedCollection || !detailNextCursor || loadingMoreDetail) return;
-    if (typeof IntersectionObserver === 'undefined') return;
-    const el = loadMoreRef.current;
-    if (!el) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          void loadMoreDetailAssets();
-        }
-      },
-      { rootMargin: '240px' },
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [selectedCollection, detailNextCursor, loadingMoreDetail, loadMoreDetailAssets]);
-
   // Clamp focused index if detailAssets shrinks
   useEffect(() => {
     setFocusedAssetIdx((prev) => {
@@ -480,16 +457,78 @@ export function CollectionsView({
     });
   }, [detailAssets.length]);
 
-  // Cross-view Vim / Arrow keyboard navigation in Collection Detail Grid
+  const applyDetailAssetsPatch = useCallback(
+    (assetIds: number[], patch: { rating?: number; flag?: AssetFlag }) => {
+      const idSet = new Set(assetIds);
+      setDetailAssets((prev) =>
+        prev.map((item) =>
+          idSet.has(item.id)
+            ? {
+                ...item,
+                rating: patch.rating !== undefined ? patch.rating : item.rating,
+                flag: patch.flag !== undefined ? patch.flag : item.flag,
+              }
+            : item,
+        ),
+      );
+    },
+    [],
+  );
+
+  const bumpDetailAssetsEditRev = useCallback((assetIds: number[]) => {
+    const idSet = new Set(assetIds);
+    setDetailAssets((prev) =>
+      prev.map((item) =>
+        idSet.has(item.id)
+          ? { ...item, edit_proxy_rev: (item.edit_proxy_rev ?? 0) + 1 }
+          : item,
+      ),
+    );
+  }, []);
+
+  // Cross-view Vim / Arrow keyboard navigation + Batch Rating/Flagging + Ctrl+A in Collection Detail Grid
   useEffect(() => {
     if (!selectedCollection || createOpen || galleryModalOpen || detailAssets.length === 0) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.defaultPrevented) return;
       if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+      if (hasBlockingDialogOpen()) return;
 
-      const cols = getGridColumnCount(detailGridRef.current);
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        setSelectedIds(new Set(detailAssets.map((a) => a.id)));
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const cols = Math.max(1, gridColumns);
       const maxIdx = detailAssets.length - 1;
+
+      if (e.key === 'Escape' && selectedIds.size > 0) {
+        e.preventDefault();
+        setSelectedIds(new Set());
+        return;
+      }
+
+      if (selectedIds.size > 0) {
+        const ids = Array.from(selectedIds);
+        if (e.key >= '0' && e.key <= '5') {
+          e.preventDefault();
+          const rating = Number(e.key);
+          applyDetailAssetsPatch(ids, { rating });
+          void apiClient.batchPatchAssets({ asset_ids: ids, rating }).catch(() => {});
+          return;
+        }
+        if (e.key === 'p' || e.key === 'x' || e.key === 'u') {
+          e.preventDefault();
+          const flag: AssetFlag = e.key === 'p' ? 'pick' : e.key === 'x' ? 'reject' : 'none';
+          applyDetailAssetsPatch(ids, { flag });
+          void apiClient.batchPatchAssets({ asset_ids: ids, flag }).catch(() => {});
+          return;
+        }
+      }
 
       if (e.key === 'l' || e.key === 'ArrowRight') {
         e.preventDefault();
@@ -518,7 +557,10 @@ export function CollectionsView({
     galleryModalOpen,
     detailAssets,
     focusedAssetIdx,
+    gridColumns,
+    selectedIds,
     onOpenLoupeWithAssets,
+    applyDetailAssetsPatch,
   ]);
 
   // Auto-load next page when keyboard focus advances near the end of loaded assets
@@ -541,6 +583,28 @@ export function CollectionsView({
     focusedAssetIdx,
     loadMoreDetailAssets,
   ]);
+
+  const handleShareFullCollection = useCallback(async () => {
+    if (!selectedCollection || !onShareAssets || sharingAllBusy) return;
+    setSharingAllBusy(true);
+    try {
+      const res = await apiClient.getAssetIds({ collection_id: selectedCollection.id });
+      if (res && Array.isArray(res.asset_ids) && res.asset_ids.length > 0) {
+        onShareAssets(res.asset_ids, selectedCollection.name);
+        return;
+      }
+    } catch {
+      // graceful fallback to loaded page IDs
+    } finally {
+      setSharingAllBusy(false);
+    }
+    if (detailAssets.length > 0) {
+      onShareAssets(
+        detailAssets.map((a) => a.id),
+        selectedCollection.name,
+      );
+    }
+  }, [selectedCollection, onShareAssets, sharingAllBusy, detailAssets]);
 
   const openCreateModal = () => {
     setEditingCollection(null);
@@ -651,6 +715,7 @@ export function CollectionsView({
       setDetailAssets([]);
       setDetailNextCursor(null);
       setDetailTotalCount(0);
+      setSelectedIds(new Set());
     }
   };
 
@@ -658,6 +723,12 @@ export function CollectionsView({
     if (!selectedCollection) return;
     await apiClient.removeCollectionItem(selectedCollection.id, assetId);
     setDetailAssets((prev) => prev.filter((a) => a.id !== assetId));
+    setSelectedIds((prev) => {
+      if (!prev.has(assetId)) return prev;
+      const next = new Set(prev);
+      next.delete(assetId);
+      return next;
+    });
     setDetailTotalCount((prev) => Math.max(0, prev - 1));
     setCollections((prev) =>
       prev.map((c) =>
@@ -666,27 +737,22 @@ export function CollectionsView({
     );
   };
 
+  const manualCollections = collections.filter((c) => c.kind === 'manual');
   const visible = collections.filter((c) => (kindFilter === 'all' ? true : c.kind === kindFilter));
 
   const renderCreateEditModal = () => {
-    if (!createOpen) return null;
     const isEditing = Boolean(editingCollection);
 
     return (
-      <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4"
-        role="dialog"
-        aria-modal="true"
-        aria-label={isEditing ? 'Edit Smart Collection' : 'New Collection'}
-        onClick={closeModal}
+      <Dialog
+        open={createOpen}
+        onClose={closeModal}
+        ariaLabel={isEditing ? 'Edit Smart Collection' : 'New Collection'}
+        className="w-full max-w-xl border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius overflow-hidden mm-text-xs"
       >
-        <form
-          onSubmit={(e) => void handleCreateOrEditSubmit(e)}
-          onClick={(e) => e.stopPropagation()}
-          className="w-full max-w-xl border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] shadow-2xl mm-radius overflow-hidden text-xs"
-        >
+        <form onSubmit={(e) => void handleCreateOrEditSubmit(e)}>
           <div className="px-4 py-3 border-b border-[var(--mm-border)] flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm font-semibold">
+            <div className="flex items-center gap-2 mm-text-base font-semibold">
               <Sparkles className="w-4 h-4 text-[var(--mm-accent)]" />
               <span>{isEditing ? 'Edit Smart Collection' : 'New Collection'}</span>
             </div>
@@ -749,7 +815,7 @@ export function CollectionsView({
               >
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <span className="text-[11px] text-[var(--mm-fg-muted)]">Match</span>
+                    <span className="mm-text-xs text-[var(--mm-fg-muted)]">Match</span>
                     <select
                       aria-label="Smart rule match mode"
                       value={smartMatch}
@@ -763,7 +829,7 @@ export function CollectionsView({
                   <button
                     type="button"
                     onClick={() => setSmartRules((prev) => [...prev, createDefaultRule()])}
-                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
+                    className="inline-flex items-center gap-1 px-2 py-1 mm-text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] mm-radius"
                   >
                     <Plus className="w-3 h-3" />
                     <span>Add Rule</span>
@@ -808,7 +874,7 @@ export function CollectionsView({
                                     : 4
                                   : nextMeta.type === 'boolean'
                                     ? true
-                                    : nextMeta.options?.[0]?.value ?? '';
+                                    : (nextMeta.options?.[0]?.value ?? '');
                             setSmartRules((prev) =>
                               prev.map((r, i) =>
                                 i === idx
@@ -971,7 +1037,7 @@ export function CollectionsView({
                                       );
                                       setActiveSuggestionRuleIdx(null);
                                     }}
-                                    className="w-full text-left px-2.5 py-1 text-[11px] hover:bg-[var(--mm-accent)]/20 hover:text-[var(--mm-accent)] truncate"
+                                    className="w-full text-left px-2.5 py-1 mm-text-xs hover:bg-[var(--mm-accent)]/20 hover:text-[var(--mm-accent)] truncate"
                                   >
                                     {opt.label}
                                   </button>
@@ -1018,7 +1084,7 @@ export function CollectionsView({
             <button
               type="submit"
               disabled={submitting || !newName.trim()}
-              className="px-3.5 py-1.5 font-medium bg-[var(--mm-accent)] text-[#11121a] mm-radius disabled:opacity-40"
+              className="px-3.5 py-1.5 font-medium bg-[var(--mm-accent)] text-[var(--mm-accent-fg)] mm-radius disabled:opacity-40"
             >
               {isEditing
                 ? submitting
@@ -1030,7 +1096,7 @@ export function CollectionsView({
             </button>
           </div>
         </form>
-      </div>
+      </Dialog>
     );
   };
 
@@ -1048,19 +1114,20 @@ export function CollectionsView({
                 activeCollectionIdRef.current = null;
                 setSelectedCollection(null);
                 setConfirmingDeleteId(null);
+                setSelectedIds(new Set());
               }}
-              className="flex items-center gap-1 px-2 py-1 text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius"
+              className="flex items-center gap-1 px-2 py-1 mm-text-xs border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] mm-radius"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Collections</span>
             </button>
-            <h1 className="text-sm font-semibold truncate">{selectedCollection.name}</h1>
-            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-accent)]">
+            <h1 className="mm-text-base font-semibold truncate">{selectedCollection.name}</h1>
+            <span className="px-1.5 py-0.5 text-[0.6875rem] font-medium rounded border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-accent)]">
               {formatCollectionKind(selectedCollection.kind)}
             </span>
             <span
               data-testid="collection-detail-count"
-              className="font-mono-tabular text-xs text-[var(--mm-fg-muted)] shrink-0"
+              className="font-mono-tabular mm-text-xs text-[var(--mm-fg-muted)] shrink-0"
             >
               {detailTotalCount > detailAssets.length
                 ? `${detailAssets.length.toLocaleString()} of ${detailTotalCount.toLocaleString()} photos`
@@ -1069,12 +1136,26 @@ export function CollectionsView({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={toggleGridLayoutMode}
+              aria-label="Toggle collection grid layout"
+              title="Toggle Justified / Square layout (V)"
+              className="p-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+            >
+              {gridLayoutMode === 'justified' ? (
+                <Rows3 className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+              ) : (
+                <LayoutGrid className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+              )}
+            </button>
+
             {selectedCollection.kind === 'smart' && (
               <button
                 type="button"
                 data-testid="collection-edit-rules-btn"
                 onClick={() => openEditSmartModal(selectedCollection)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 mm-text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius"
               >
                 <Pencil className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
                 <span>Edit Rules</span>
@@ -1085,16 +1166,12 @@ export function CollectionsView({
               <button
                 type="button"
                 data-testid="collection-share-btn"
-                onClick={() =>
-                  onShareAssets(
-                    detailAssets.map((a) => a.id),
-                    selectedCollection.name,
-                  )
-                }
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 mm-radius"
+                disabled={sharingAllBusy}
+                onClick={() => void handleShareFullCollection()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 mm-text-xs font-medium bg-[var(--mm-accent)] text-[var(--mm-accent-fg)] hover:opacity-90 mm-radius disabled:opacity-50"
               >
                 <Share2 className="w-3.5 h-3.5" />
-                <span>Share</span>
+                <span>{sharingAllBusy ? 'Loading…' : 'Share'}</span>
               </button>
             )}
 
@@ -1102,7 +1179,7 @@ export function CollectionsView({
               type="button"
               data-testid="collection-export-gallery-btn"
               onClick={() => setGalleryModalOpen(true)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 mm-text-xs font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/22 mm-radius"
             >
               <Globe className="w-3.5 h-3.5" />
               <span>Export Web Gallery</span>
@@ -1117,7 +1194,7 @@ export function CollectionsView({
                   type="button"
                   data-testid="collection-confirm-delete-btn"
                   onClick={() => void handleDeleteCollection(selectedCollection.id)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-[var(--mm-danger)] text-[#11121a] hover:opacity-90 mm-radius"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 mm-text-xs font-medium bg-[var(--mm-danger)] text-[var(--mm-danger-fg)] hover:opacity-90 mm-radius"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   <span>Confirm Delete</span>
@@ -1126,7 +1203,7 @@ export function CollectionsView({
                   type="button"
                   data-testid="collection-cancel-delete-btn"
                   onClick={() => setConfirmingDeleteId(null)}
-                  className="px-2 py-1 text-xs border border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+                  className="px-2 py-1 mm-text-xs border border-[var(--mm-border)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
                 >
                   Cancel
                 </button>
@@ -1136,7 +1213,7 @@ export function CollectionsView({
                 type="button"
                 data-testid="collection-delete-btn"
                 onClick={() => setConfirmingDeleteId(selectedCollection.id)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/12 mm-radius"
+                className="inline-flex items-center gap-1 px-2.5 py-1 mm-text-xs border border-[var(--mm-danger)]/50 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/12 mm-radius"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>Delete</span>
@@ -1145,94 +1222,90 @@ export function CollectionsView({
           </div>
         </header>
 
-        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        <div className="flex-1 flex flex-col min-h-0 relative">
           {loadingDetail ? (
-            <div className="text-xs text-[var(--mm-fg-muted)] py-8 text-center">
+            <div className="mm-text-xs text-[var(--mm-fg-muted)] py-8 text-center">
               Loading collection photos…
             </div>
           ) : detailAssets.length === 0 ? (
-            <div className="text-center py-12 text-xs text-[var(--mm-fg-muted)]">
+            <div className="text-center py-12 mm-text-xs text-[var(--mm-fg-muted)]">
               No photos in this collection yet.
             </div>
           ) : (
-            <>
-              <div
-                ref={detailGridRef}
-                data-testid="collection-detail-grid"
-                className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5"
-              >
-                {detailAssets.map((asset, idx) => {
-                  const isFocused = idx === focusedAssetIdx;
-                  return (
-                    <div
-                      key={asset.id}
-                      data-testid={`collection-asset-tile-${asset.id}`}
-                      data-focused={isFocused ? 'true' : 'false'}
-                      onClick={() => {
-                        setFocusedAssetIdx(idx);
-                        onOpenLoupeWithAssets(detailAssets, idx);
-                      }}
-                      className={`group relative aspect-square overflow-hidden mm-radius border cursor-pointer bg-[var(--mm-bg-elevated)] transition-colors ${
-                        isFocused
-                          ? 'border-[var(--mm-accent)] ring-2 ring-[var(--mm-accent)]/70'
-                          : 'border-[var(--mm-border)]/70 hover:border-[var(--mm-accent)]'
-                      }`}
+            <VirtualizedPhotoGrid
+              assets={detailAssets}
+              selectedIndex={focusedAssetIdx}
+              selectedIds={selectedIds}
+              onSelectIndex={setFocusedAssetIdx}
+              onOpenAsset={(idx) => {
+                setFocusedAssetIdx(idx);
+                onOpenLoupeWithAssets(detailAssets, idx);
+              }}
+              onSelectedIdsChange={setSelectedIds}
+              columns={gridColumns}
+              onColumnsChange={setGridColumns}
+              groupByDay={false}
+              selectionResetKey={String(selectedCollection.id)}
+              hasMore={false}
+              loadingMore={loadingMoreDetail}
+              scrollerTestId="collection-detail-grid"
+              tileTestIdPrefix="collection-asset-tile"
+              selectTestIdPrefix="collection-tile-select"
+              starTestIdPrefix="collection-tile-stars"
+              renderTileExtraActions={
+                selectedCollection.kind === 'manual'
+                  ? (asset) => (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleRemoveItem(asset.id);
+                        }}
+                        title="Remove from collection"
+                        aria-label={`Remove ${asset.filename} from collection`}
+                        className="p-1 rounded bg-black/75 text-white opacity-0 group-hover:opacity-100 transition-opacity"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )
+                  : undefined
+              }
+              footerSlot={
+                detailNextCursor ? (
+                  <div className="flex justify-center pt-4 pb-6">
+                    <button
+                      type="button"
+                      data-testid="collection-load-more-btn"
+                      disabled={loadingMoreDetail}
+                      onClick={() => void loadMoreDetailAssets()}
+                      className="px-4 py-1.5 mm-text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
                     >
-                      {asset.grid_url || asset.micro_url ? (
-                        <img
-                          src={asset.grid_url || asset.micro_url || ''}
-                          alt={asset.filename}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center text-[11px] font-mono-tabular text-[var(--mm-fg-muted)] px-2">
-                          {asset.filename}
-                        </div>
-                      )}
-                      {asset.rating > 0 && (
-                        <StarRatingBadge
-                          rating={asset.rating}
-                          testId={`collection-tile-stars-${asset.id}`}
-                          className="absolute bottom-1.5 right-1.5 z-10"
-                        />
-                      )}
-                      {selectedCollection.kind === 'manual' && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleRemoveItem(asset.id);
-                          }}
-                          title="Remove from collection"
-                          className="absolute top-1.5 right-1.5 p-1 rounded bg-black/75 text-white opacity-0 group-hover:opacity-100 transition-opacity"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-
-              {detailNextCursor && (
-                <div ref={loadMoreRef} className="flex justify-center pt-2 pb-4">
-                  <button
-                    type="button"
-                    data-testid="collection-load-more-btn"
-                    disabled={loadingMoreDetail}
-                    onClick={() => void loadMoreDetailAssets()}
-                    className="px-4 py-1.5 text-xs font-medium border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
-                  >
-                    {loadingMoreDetail
-                      ? 'Loading more photos…'
-                      : remainingCount > 0
-                        ? `Load More (${remainingCount.toLocaleString()} remaining)`
-                        : 'Load More'}
-                  </button>
-                </div>
-              )}
-            </>
+                      {loadingMoreDetail
+                        ? 'Loading more photos…'
+                        : remainingCount > 0
+                          ? `Load More (${remainingCount.toLocaleString()} remaining)`
+                          : 'Load More'}
+                    </button>
+                  </div>
+                ) : null
+              }
+            />
           )}
+
+          <BatchDevelopBar
+            assets={detailAssets}
+            selectedIds={selectedIds}
+            totalMatchingCount={detailTotalCount}
+            sourceContext="collections"
+            onSelectAllLoaded={() => setSelectedIds(new Set(detailAssets.map((a) => a.id)))}
+            onClearSelection={() => setSelectedIds(new Set())}
+            onAssetsPatched={applyDetailAssetsPatch}
+            onAssetsEdited={bumpDetailAssetsEditRev}
+            manualCollections={manualCollections}
+            onShareAssets={onShareAssets}
+            onShareAllMatching={onShareAssets ? handleShareFullCollection : undefined}
+            onCompareAssets={onCompareAssets}
+          />
         </div>
 
         <StaticGalleryModal
@@ -1255,7 +1328,7 @@ export function CollectionsView({
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-1.5">
             <FolderKanban className="w-4 h-4 text-[var(--mm-accent)]" />
-            <h1 className="text-sm font-semibold">Collections</h1>
+            <h1 className="mm-text-base font-semibold">Collections</h1>
           </div>
           <div className="flex items-center gap-1">
             {(['all', 'manual', 'smart'] as const).map((k) => (
@@ -1263,7 +1336,7 @@ export function CollectionsView({
                 key={k}
                 type="button"
                 onClick={() => setKindFilter(k)}
-                className={`px-2 py-0.5 text-[11px] capitalize mm-radius border ${
+                className={`px-2 py-0.5 mm-text-xs capitalize mm-radius border ${
                   kindFilter === k
                     ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
                     : 'border-transparent text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
@@ -1278,7 +1351,7 @@ export function CollectionsView({
         <button
           type="button"
           onClick={openCreateModal}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 mm-radius"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 mm-text-xs font-medium bg-[var(--mm-accent)] text-[var(--mm-accent-fg)] hover:opacity-90 mm-radius"
         >
           <Plus className="w-3.5 h-3.5" />
           <span>New Collection</span>
@@ -1287,20 +1360,20 @@ export function CollectionsView({
 
       <div className="flex-1 overflow-y-auto p-4">
         {loading ? (
-          <div className="text-xs font-mono-tabular text-[var(--mm-fg-muted)] py-10 text-center">
+          <div className="mm-text-xs font-mono-tabular text-[var(--mm-fg-muted)] py-10 text-center">
             Loading collections…
           </div>
         ) : visible.length === 0 ? (
           <div className="max-w-md mx-auto mt-12 p-6 border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/60 mm-radius text-center space-y-3">
-            <p className="text-sm font-medium">No collections yet</p>
-            <p className="text-xs text-[var(--mm-fg-muted)]">
+            <p className="mm-text-base font-medium">No collections yet</p>
+            <p className="mm-text-xs text-[var(--mm-fg-muted)]">
               Group photos manually or create a Smart Collection that updates automatically from
               your rules.
             </p>
             <button
               type="button"
               onClick={openCreateModal}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[var(--mm-accent)] text-[#11121a] mm-radius"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 mm-text-xs font-medium bg-[var(--mm-accent)] text-[var(--mm-accent-fg)] mm-radius"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>Create Collection</span>
@@ -1322,10 +1395,7 @@ export function CollectionsView({
                     return url ? (
                       <img key={slot} src={url} alt="" className="w-full h-full object-cover" />
                     ) : (
-                      <div
-                        key={slot}
-                        className="w-full h-full bg-[var(--mm-bg-elevated)]/60"
-                      />
+                      <div key={slot} className="w-full h-full bg-[var(--mm-bg-elevated)]/60" />
                     );
                   })}
                 </div>
@@ -1333,9 +1403,9 @@ export function CollectionsView({
                 <div className="p-3 flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                      <h2 className="text-xs font-semibold truncate">{col.name}</h2>
+                      <h2 className="mm-text-sm font-semibold truncate">{col.name}</h2>
                       <span
-                        className={`px-1.5 py-0.5 text-[9px] font-mono-tabular uppercase rounded border shrink-0 ${
+                        className={`px-1.5 py-0.5 text-[0.6875rem] font-mono-tabular uppercase rounded border shrink-0 ${
                           col.kind === 'smart'
                             ? 'border-[var(--mm-accent)]/50 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)]'
                             : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)]'
@@ -1345,11 +1415,11 @@ export function CollectionsView({
                       </span>
                     </div>
                     {col.description && (
-                      <p className="text-[11px] text-[var(--mm-fg-muted)] truncate mt-0.5">
+                      <p className="mm-text-xs text-[var(--mm-fg-muted)] truncate mt-0.5">
                         {col.description}
                       </p>
                     )}
-                    <div className="font-mono-tabular text-[11px] text-[var(--mm-fg-muted)] mt-1">
+                    <div className="font-mono-tabular mm-text-xs text-[var(--mm-fg-muted)] mt-1">
                       {col.asset_count.toLocaleString()} photos
                     </div>
                   </div>

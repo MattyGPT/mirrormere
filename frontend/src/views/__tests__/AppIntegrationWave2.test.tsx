@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { App } from '../../App';
+import { App, navViewToPath, parseAppRoute } from '../../App';
 import { apiClient } from '../../api/client';
 import type {
   AssetDetail,
@@ -9,6 +10,8 @@ import type {
   PipelineStatusResponse,
 } from '../../api/types';
 import { ShortcutOverlay } from '../../keyboard/ShortcutOverlay';
+import { resetAppStore, useAppStore } from '../../stores/appStore';
+import { CollectionsView } from '../CollectionsView';
 import { MapView } from '../MapView';
 
 function makeAsset(id: number, overrides: Partial<AssetSummary> = {}): AssetSummary {
@@ -304,5 +307,78 @@ describe('Wave-2 App Integration & Smart Wiring', () => {
     expect(screen.getByText(/Timeline tile density/i)).toBeInTheDocument();
     expect(screen.getByText(/Range multi-select photos/i)).toBeInTheDocument();
     expect(screen.getByText(/Reset any edit slider or label to default/i)).toBeInTheDocument();
+    expect(screen.getByText(/Justified Aspect-Ratio vs\. Square/i)).toBeInTheDocument();
+    expect(screen.getByText(/Cycle tile badge density/i)).toBeInTheDocument();
+    expect(screen.getByText(/Select all loaded photos/i)).toBeInTheDocument();
+  });
+
+  it('maps clean URLs via react-router, supports Import SD Card store button, and shares all collection IDs via apiClient.getAssetIds', async () => {
+    resetAppStore();
+    expect(navViewToPath('timeline')).toBe('/');
+    expect(navViewToPath('on_this_day')).toBe('/memories');
+    expect(navViewToPath('duplicates')).toBe('/cleanup');
+    expect(navViewToPath('shared_links')).toBe('/shares');
+    expect(parseAppRoute('/cleanup')).toEqual({ view: 'duplicates', isSettings: false, photoId: null });
+    expect(parseAppRoute('/duplicates')).toEqual({ view: 'duplicates', isSettings: false, photoId: null });
+    expect(parseAppRoute('/memories')).toEqual({ view: 'on_this_day', isSettings: false, photoId: null });
+    expect(parseAppRoute('/settings')).toEqual({ view: null, isSettings: true, photoId: null });
+    expect(parseAppRoute('/photo/42')).toEqual({ view: null, isSettings: false, photoId: 42 });
+
+    // Mounting App inside MemoryRouter on /cleanup opens DuplicatesView directly
+    stubCommonAppApis([makeAsset(1)]);
+    vi.spyOn(apiClient, 'getDuplicateGroups').mockResolvedValue({ items: [], total_count: 0 });
+    const renderSlot = vi.fn(({ open }: { open: boolean }) =>
+      open ? <div data-testid="card-import-modal-stub">Card Import Open</div> : null,
+    );
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/cleanup']}>
+        <App renderCardImportModal={renderSlot} />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('duplicates-view')).toBeInTheDocument());
+
+    // Clicking Import SD Card in LeftNavRail sets cardImportOpen = true in Zustand store
+    fireEvent.click(screen.getByTestId('nav-import-sd-card'));
+    expect(useAppStore.getState().cardImportOpen).toBe(true);
+    expect(screen.getByTestId('card-import-modal-stub')).toBeInTheDocument();
+    unmount();
+    resetAppStore();
+
+    // CollectionsView Share button fetches ALL matching IDs via apiClient.getAssetIds
+    vi.spyOn(apiClient, 'getCollections').mockResolvedValue({
+      items: [
+        {
+          id: 99,
+          name: 'Kyoto Full Archive',
+          description: null,
+          kind: 'manual',
+          asset_count: 350,
+          cover_urls: [],
+          updated_at: '2026-01-01T00:00:00Z',
+        },
+      ],
+    });
+    vi.spyOn(apiClient, 'getCollectionAssets').mockResolvedValue({
+      items: [makeAsset(1), makeAsset(2)],
+      next_cursor: 'next-page',
+      total_count: 350,
+    });
+    const getIdsSpy = vi.spyOn(apiClient, 'getAssetIds').mockResolvedValue({
+      asset_ids: [1, 2, 3, 4, 5],
+      total_count: 5,
+      truncated: false,
+    });
+    const onShareAssets = vi.fn();
+
+    render(<CollectionsView onOpenLoupeWithAssets={vi.fn()} onShareAssets={onShareAssets} />);
+    fireEvent.click(await screen.findByTestId('collection-card-99'));
+    fireEvent.click(await screen.findByTestId('collection-share-btn'));
+
+    await waitFor(() => {
+      expect(getIdsSpy).toHaveBeenCalledWith({ collection_id: 99 });
+      expect(onShareAssets).toHaveBeenCalledWith([1, 2, 3, 4, 5], 'Kyoto Full Archive');
+    });
   });
 });
