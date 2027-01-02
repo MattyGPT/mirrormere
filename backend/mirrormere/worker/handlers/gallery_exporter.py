@@ -14,13 +14,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pyvips
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries.collections import get_collection, get_collection_assets
-from mirrormere.models import StaticGalleryExportRequest, StaticGalleryExportResult
+from mirrormere.db.queries.edits_cloud import get_active_edit_stack
+from mirrormere.models import (
+    ParametricRecipe,
+    StaticGalleryExportRequest,
+    StaticGalleryExportResult,
+)
+from mirrormere.worker.handlers.edit_renderer import apply_parametric_recipe_fullres
 from mirrormere.worker.handlers.proxies import ensure_proxy
 
 logger = logging.getLogger(__name__)
@@ -80,6 +87,23 @@ def _normalize_vips_srgb(img: pyvips.Image) -> pyvips.Image:
     return out
 
 
+def _vips_to_rgb_u8(img: pyvips.Image) -> np.ndarray:
+    norm = _normalize_vips_srgb(img)
+    if norm.bands == 1:
+        norm = norm.colourspace("srgb")
+    elif norm.bands == 2:
+        norm = norm.extract_band(0).colourspace("srgb")
+    elif norm.bands > 3:
+        norm = norm.extract_band(0, n=3)
+    if norm.format != "uchar":
+        norm = norm.cast("uchar")
+    raw = norm.write_to_memory()
+    arr = np.frombuffer(raw, dtype=np.uint8).reshape((int(norm.height), int(norm.width), int(norm.bands)))
+    if arr.shape[2] == 1:
+        arr = np.repeat(arr, 3, axis=2)
+    return np.ascontiguousarray(arr[:, :, :3])
+
+
 def _render_stripped_gallery_webp(
     db: Database,
     config: BootstrapConfig,
@@ -90,36 +114,80 @@ def _render_stripped_gallery_webp(
     is_raw: bool,
     variant_path: Path | None,
     max_long_edge: int,
+    recipe: ParametricRecipe | None = None,
 ) -> tuple[bytes, bytes, int, int]:
-    """Render EXIF-stripped display WebP (<= max_long_edge) & thumbnail WebP strictly O_RDONLY."""
+    """Render EXIF-stripped display WebP (<= max_long_edge) & thumbnail WebP strictly O_RDONLY.
+
+    When `recipe` is supplied, applies the unified 32-bit linear darkroom via
+    `apply_parametric_recipe_fullres` before resizing and EXIF-stripping.
+    """
     clamped_edge = max(320, min(int(max_long_edge), 4096))
 
     # Prefer active accepted AI variant if present on disk; else read original O_RDONLY (or proxy for RAW/video)
     if variant_path is not None and variant_path.is_file():
         raw_bytes = _read_file_readonly(variant_path)
-        display_img = pyvips.Image.thumbnail_buffer(
-            raw_bytes,
-            clamped_edge,
-            size=pyvips.enums.Size.DOWN,
-            linear=False,
-        )
+        if recipe is not None:
+            src_img = pyvips.Image.new_from_buffer(raw_bytes, "").autorot()
+            rgb_u8 = _vips_to_rgb_u8(src_img)
+            edited_u8 = apply_parametric_recipe_fullres(
+                rgb_u8, recipe, asset_id=asset_id, config=config, db=db
+            )
+            eh, ew = int(edited_u8.shape[0]), int(edited_u8.shape[1])
+            display_img = pyvips.Image.new_from_memory(edited_u8.data, ew, eh, 3, "uchar")
+            if max(ew, eh) > clamped_edge:
+                display_img = display_img.thumbnail_image(
+                    clamped_edge, size=pyvips.enums.Size.DOWN, linear=False
+                )
+        else:
+            display_img = pyvips.Image.thumbnail_buffer(
+                raw_bytes,
+                clamped_edge,
+                size=pyvips.enums.Size.DOWN,
+                linear=False,
+            )
     elif media_type == "photo" and not is_raw and src_path.is_file():
         raw_bytes = _read_file_readonly(src_path)
-        display_img = pyvips.Image.thumbnail_buffer(
-            raw_bytes,
-            clamped_edge,
-            size=pyvips.enums.Size.DOWN,
-            linear=False,
-        )
+        if recipe is not None:
+            src_img = pyvips.Image.new_from_buffer(raw_bytes, "").autorot()
+            rgb_u8 = _vips_to_rgb_u8(src_img)
+            edited_u8 = apply_parametric_recipe_fullres(
+                rgb_u8, recipe, asset_id=asset_id, config=config, db=db
+            )
+            eh, ew = int(edited_u8.shape[0]), int(edited_u8.shape[1])
+            display_img = pyvips.Image.new_from_memory(edited_u8.data, ew, eh, 3, "uchar")
+            if max(ew, eh) > clamped_edge:
+                display_img = display_img.thumbnail_image(
+                    clamped_edge, size=pyvips.enums.Size.DOWN, linear=False
+                )
+        else:
+            display_img = pyvips.Image.thumbnail_buffer(
+                raw_bytes,
+                clamped_edge,
+                size=pyvips.enums.Size.DOWN,
+                linear=False,
+            )
     else:
         proxy_path = ensure_proxy(db, config, asset_id, "loupe_2560")
         raw_bytes = _read_file_readonly(proxy_path)
-        display_img = pyvips.Image.thumbnail_buffer(
-            raw_bytes,
-            clamped_edge,
-            size=pyvips.enums.Size.DOWN,
-            linear=False,
-        )
+        if recipe is not None:
+            src_img = pyvips.Image.new_from_buffer(raw_bytes, "").autorot()
+            rgb_u8 = _vips_to_rgb_u8(src_img)
+            edited_u8 = apply_parametric_recipe_fullres(
+                rgb_u8, recipe, asset_id=asset_id, config=config, db=db
+            )
+            eh, ew = int(edited_u8.shape[0]), int(edited_u8.shape[1])
+            display_img = pyvips.Image.new_from_memory(edited_u8.data, ew, eh, 3, "uchar")
+            if max(ew, eh) > clamped_edge:
+                display_img = display_img.thumbnail_image(
+                    clamped_edge, size=pyvips.enums.Size.DOWN, linear=False
+                )
+        else:
+            display_img = pyvips.Image.thumbnail_buffer(
+                raw_bytes,
+                clamped_edge,
+                size=pyvips.enums.Size.DOWN,
+                linear=False,
+            )
 
     display_img = _normalize_vips_srgb(display_img)
     width = int(display_img.width)
@@ -144,27 +212,61 @@ def _render_stripped_gallery_webp(
     return display_webp, thumb_webp, width, height
 
 
-def encrypt_gallery_payload(payload: dict[str, Any], password: str) -> dict[str, Any]:
-    """Encrypt gallery JSON payload with PBKDF2-HMAC-SHA256 (200,000 iters) + AES-256-GCM."""
+def derive_gallery_key(
+    password: str,
+    salt: bytes,
+    iterations: int = PBKDF2_ITERATIONS,
+) -> bytes:
+    """Derive a 32-byte AES-256 key from password + salt using PBKDF2-HMAC-SHA256."""
     if not password:
         raise ValueError("Password must not be empty for encrypted gallery export")
-    plaintext = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    salt = os.urandom(PBKDF2_SALT_BYTES)
-    iv = os.urandom(AES_GCM_IV_BYTES)
-    key = hashlib.pbkdf2_hmac(
+    return hashlib.pbkdf2_hmac(
         "sha256",
         password.encode("utf-8"),
         salt,
-        PBKDF2_ITERATIONS,
+        int(iterations),
         dklen=32,
     )
-    ciphertext = AESGCM(key).encrypt(iv, plaintext, None)
+
+
+def encrypt_gallery_binary(data: bytes, key: bytes) -> bytes:
+    """Encrypt binary payload (e.g. WebP bytes) as `iv (12 bytes) || AES-256-GCM ciphertext+tag`."""
+    iv = os.urandom(AES_GCM_IV_BYTES)
+    ciphertext = AESGCM(key).encrypt(iv, data, None)
+    return iv + ciphertext
+
+
+def decrypt_gallery_binary(enc_bytes: bytes, key: bytes) -> bytes:
+    """Decrypt a binary `.webp.enc` file created by `encrypt_gallery_binary`."""
+    if len(enc_bytes) <= AES_GCM_IV_BYTES + 16:
+        raise ValueError("Encrypted gallery binary payload is too short")
+    iv = enc_bytes[:AES_GCM_IV_BYTES]
+    ciphertext = enc_bytes[AES_GCM_IV_BYTES:]
+    return AESGCM(key).decrypt(iv, ciphertext, None)
+
+
+def encrypt_gallery_payload(
+    payload: dict[str, Any],
+    password: str,
+    *,
+    salt: bytes | None = None,
+    key: bytes | None = None,
+    version: int = 2,
+) -> dict[str, Any]:
+    """Encrypt gallery JSON payload with PBKDF2-HMAC-SHA256 (200,000 iters) + AES-256-GCM."""
+    if not password and key is None:
+        raise ValueError("Password must not be empty for encrypted gallery export")
+    plaintext = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    eff_salt = salt if salt is not None else os.urandom(PBKDF2_SALT_BYTES)
+    iv = os.urandom(AES_GCM_IV_BYTES)
+    eff_key = key if key is not None else derive_gallery_key(password, eff_salt, PBKDF2_ITERATIONS)
+    ciphertext = AESGCM(eff_key).encrypt(iv, plaintext, None)
     return {
-        "v": 1,
+        "v": int(version),
         "kdf": "PBKDF2-SHA256",
         "iterations": PBKDF2_ITERATIONS,
         "cipher": "AES-256-GCM",
-        "salt_b64": base64.b64encode(salt).decode("ascii"),
+        "salt_b64": base64.b64encode(eff_salt).decode("ascii"),
         "iv_b64": base64.b64encode(iv).decode("ascii"),
         "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
     }
@@ -176,13 +278,7 @@ def decrypt_gallery_envelope(envelope: dict[str, Any], password: str) -> dict[st
     iv = base64.b64decode(str(envelope["iv_b64"]))
     ciphertext = base64.b64decode(str(envelope["ciphertext_b64"]))
     iterations = int(envelope.get("iterations", PBKDF2_ITERATIONS))
-    key = hashlib.pbkdf2_hmac(
-        "sha256",
-        password.encode("utf-8"),
-        salt,
-        iterations,
-        dklen=32,
-    )
+    key = derive_gallery_key(password, salt, iterations)
     plaintext = AESGCM(key).decrypt(iv, ciphertext, None)
     parsed = json.loads(plaintext.decode("utf-8"))
     if not isinstance(parsed, dict):
@@ -529,7 +625,8 @@ def _render_unencrypted_html(manifest: dict[str, Any]) -> str:
 """
 
 
-def _render_encrypted_html(envelope: dict[str, Any]) -> str:
+def _render_inline_encrypted_html(envelope: dict[str, Any]) -> str:
+    """Backward-compatible single-file encrypted HTML renderer (used by share_renderer.py)."""
     envelope_json = _safe_json_for_script(envelope)
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -607,8 +704,7 @@ def _render_encrypted_html(envelope: dict[str, Any]) -> str:
         aesKey,
         b64ToBytes(ENCRYPTED_GALLERY.ciphertext_b64)
       );
-      const jsonStr = new TextDecoder().decode(plainBuf);
-      return JSON.parse(jsonStr);
+      return JSON.parse(new TextDecoder().decode(plainBuf));
     }}
     document.getElementById("unlock-form").addEventListener("submit", async (ev) => {{
       ev.preventDefault();
@@ -622,6 +718,271 @@ def _render_encrypted_html(envelope: dict[str, Any]) -> str:
         const manifest = await unlockGallery(pw);
         document.getElementById("lock-screen").classList.add("hidden");
         renderGallery(manifest);
+      }} catch (_err) {{
+        errEl.textContent = "Incorrect password or corrupted gallery payload.";
+      }} finally {{
+        btn.disabled = false;
+        btn.textContent = "Unlock Gallery";
+      }}
+    }});
+  </script>
+</body>
+</html>
+"""
+
+
+def _render_encrypted_html(manifest_or_envelope: str | dict[str, Any] = "manifest.enc") -> str:
+    if isinstance(manifest_or_envelope, dict):
+        return _render_inline_encrypted_html(manifest_or_envelope)
+    manifest_rel_path = str(manifest_or_envelope)
+    config_json = _safe_json_for_script(
+        {
+            "v": 2,
+            "manifest_src": manifest_rel_path,
+            "kdf": "PBKDF2-SHA256",
+            "iterations": PBKDF2_ITERATIONS,
+            "cipher": "AES-256-GCM",
+        }
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Protected Photo Gallery</title>
+  <style>{_SHARED_GALLERY_CSS}</style>
+</head>
+<body>
+  <section id="lock-screen" class="lock-screen">
+    <form id="unlock-form" class="lock-card" autocomplete="off">
+      <h1>Protected Gallery</h1>
+      <p>Enter the gallery password to decrypt photos lazily in your browser (AES-256-GCM).</p>
+      <input id="pw-input" type="password" placeholder="Gallery password" required autofocus>
+      <button id="unlock-btn" class="btn btn-primary" type="submit">Unlock Gallery</button>
+      <div id="lock-err" class="lock-err" role="alert"></div>
+    </form>
+  </section>
+  <main id="gallery-root" class="hidden">
+    <header class="header">
+      <h1 id="gallery-title"></h1>
+      <p id="gallery-subtitle" class="hidden"></p>
+      <div id="gallery-meta" class="meta-line"></div>
+    </header>
+    <section id="gallery-grid" class="grid" aria-label="Gallery photos"></section>
+  </main>
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Photo lightbox">
+    <img id="lb-img" src="" alt="">
+    <div class="lb-bar">
+      <div id="lb-caption" class="lb-text"></div>
+      <div id="lb-counter"></div>
+      <div class="lb-controls">
+        <button id="lb-prev" class="btn" type="button">Prev</button>
+        <button id="lb-next" class="btn" type="button">Next</button>
+        <button id="lb-close" class="btn" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+  <script>
+    const ENCRYPTED_GALLERY_CONFIG = {config_json};
+    function b64ToBytes(b64) {{
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }}
+    async function decryptBinaryBlobUrl(url, aesKey, cache) {{
+      if (cache.has(url)) return cache.get(url);
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error("Failed to fetch encrypted media");
+      const raw = new Uint8Array(await resp.arrayBuffer());
+      const iv = raw.slice(0, 12);
+      const ct = raw.slice(12);
+      const plain = await window.crypto.subtle.decrypt({{ name: "AES-GCM", iv }}, aesKey, ct);
+      const blobUrl = URL.createObjectURL(new Blob([plain], {{ type: "image/webp" }}));
+      cache.set(url, blobUrl);
+      return blobUrl;
+    }}
+    function renderEncryptedGallery(manifest, aesKey) {{
+      const root = document.getElementById("gallery-root");
+      const titleEl = document.getElementById("gallery-title");
+      const subEl = document.getElementById("gallery-subtitle");
+      const metaEl = document.getElementById("gallery-meta");
+      const gridEl = document.getElementById("gallery-grid");
+      const lb = document.getElementById("lightbox");
+      const lbImg = document.getElementById("lb-img");
+      const lbCaption = document.getElementById("lb-caption");
+      const lbCounter = document.getElementById("lb-counter");
+
+      document.title = manifest.title || "Photo Gallery";
+      titleEl.textContent = manifest.title || "Photo Gallery";
+      if (manifest.subtitle) {{
+        subEl.textContent = manifest.subtitle;
+        subEl.classList.remove("hidden");
+      }} else {{
+        subEl.classList.add("hidden");
+      }}
+      const items = Array.isArray(manifest.items) ? manifest.items : [];
+      metaEl.textContent = items.length + (items.length === 1 ? " photo" : " photos");
+      gridEl.innerHTML = "";
+
+      const blobCache = new Map();
+      window.addEventListener("beforeunload", () => {{
+        for (const u of blobCache.values()) URL.revokeObjectURL(u);
+      }});
+
+      let activeIndex = -1;
+      async function openAt(idx) {{
+        if (!items.length) return;
+        activeIndex = (idx + items.length) % items.length;
+        const myIdx = activeIndex;
+        const it = items[activeIndex];
+        lbImg.alt = it.caption || ("Photo " + (activeIndex + 1));
+        const parts = [];
+        if (it.caption) parts.push(it.caption);
+        if (it.date) parts.push(it.date);
+        lbCaption.textContent = parts.join(" · ");
+        lbCounter.textContent = (activeIndex + 1) + " / " + items.length;
+        lb.classList.add("open");
+        try {{
+          const srcUrl = it.image_enc
+            ? await decryptBinaryBlobUrl(it.image_enc, aesKey, blobCache)
+            : (it.image_b64 ? ("data:image/webp;base64," + it.image_b64) : it.image_src);
+          if (activeIndex === myIdx) lbImg.src = srcUrl;
+        }} catch (_e) {{}}
+      }}
+      function closeLb() {{
+        lb.classList.remove("open");
+        activeIndex = -1;
+      }}
+
+      const observer = typeof IntersectionObserver !== "undefined"
+        ? new IntersectionObserver((entries) => {{
+            for (const entry of entries) {{
+              if (!entry.isIntersecting) continue;
+              const img = entry.target;
+              observer.unobserve(img);
+              const encSrc = img.dataset.thumbEnc;
+              if (encSrc) {{
+                decryptBinaryBlobUrl(encSrc, aesKey, blobCache)
+                  .then((u) => {{ img.src = u; }})
+                  .catch(() => {{}});
+              }}
+            }}
+          }}, {{ rootMargin: "240px" }})
+        : null;
+
+      items.forEach((it, idx) => {{
+        const card = document.createElement("article");
+        card.className = "card";
+        card.tabIndex = 0;
+        const img = document.createElement("img");
+        img.alt = it.caption || ("Photo " + (idx + 1));
+        if (it.thumb_enc) {{
+          img.dataset.thumbEnc = it.thumb_enc;
+          if (observer) {{
+            observer.observe(img);
+          }} else {{
+            decryptBinaryBlobUrl(it.thumb_enc, aesKey, blobCache)
+              .then((u) => {{ img.src = u; }})
+              .catch(() => {{}});
+          }}
+        }} else if (it.thumb_b64) {{
+          img.src = "data:image/webp;base64," + it.thumb_b64;
+        }} else if (it.thumb_src) {{
+          img.src = it.thumb_src;
+        }}
+        card.appendChild(img);
+
+        if (it.caption || it.date) {{
+          const body = document.createElement("div");
+          body.className = "card-body";
+          if (it.caption) {{
+            const cap = document.createElement("p");
+            cap.className = "card-caption";
+            cap.textContent = it.caption;
+            body.appendChild(cap);
+          }}
+          if (it.date) {{
+            const dt = document.createElement("div");
+            dt.className = "card-date";
+            dt.textContent = it.date;
+            body.appendChild(dt);
+          }}
+          card.appendChild(body);
+        }}
+
+        card.addEventListener("click", () => openAt(idx));
+        card.addEventListener("keydown", (ev) => {{
+          if (ev.key === "Enter" || ev.key === " ") {{
+            ev.preventDefault();
+            openAt(idx);
+          }}
+        }});
+        gridEl.appendChild(card);
+      }});
+
+      document.getElementById("lb-prev").onclick = () => openAt(activeIndex - 1);
+      document.getElementById("lb-next").onclick = () => openAt(activeIndex + 1);
+      document.getElementById("lb-close").onclick = closeLb;
+      lb.addEventListener("click", (ev) => {{
+        if (ev.target === lb) closeLb();
+      }});
+      document.addEventListener("keydown", (ev) => {{
+        if (!lb.classList.contains("open")) return;
+        if (ev.key === "Escape") closeLb();
+        else if (ev.key === "ArrowLeft") openAt(activeIndex - 1);
+        else if (ev.key === "ArrowRight") openAt(activeIndex + 1);
+      }});
+
+      root.classList.remove("hidden");
+    }}
+    async function unlockGallery(password) {{
+      if (!window.crypto || !window.crypto.subtle) {{
+        throw new Error("WebCrypto API (crypto.subtle) requires a secure context (HTTPS or localhost).");
+      }}
+      const envResp = await fetch(ENCRYPTED_GALLERY_CONFIG.manifest_src);
+      if (!envResp.ok) throw new Error("Failed to load encrypted manifest");
+      const envelope = await envResp.json();
+      const enc = new TextEncoder();
+      const baseKey = await window.crypto.subtle.importKey(
+        "raw",
+        enc.encode(password),
+        "PBKDF2",
+        false,
+        ["deriveKey"]
+      );
+      const aesKey = await window.crypto.subtle.deriveKey(
+        {{
+          name: "PBKDF2",
+          salt: b64ToBytes(envelope.salt_b64),
+          iterations: envelope.iterations || 200000,
+          hash: "SHA-256"
+        }},
+        baseKey,
+        {{ name: "AES-GCM", length: 256 }},
+        false,
+        ["decrypt"]
+      );
+      const plainBuf = await window.crypto.subtle.decrypt(
+        {{ name: "AES-GCM", iv: b64ToBytes(envelope.iv_b64) }},
+        aesKey,
+        b64ToBytes(envelope.ciphertext_b64)
+      );
+      const manifest = JSON.parse(new TextDecoder().decode(plainBuf));
+      return {{ manifest, aesKey }};
+    }}
+    document.getElementById("unlock-form").addEventListener("submit", async (ev) => {{
+      ev.preventDefault();
+      const errEl = document.getElementById("lock-err");
+      const btn = document.getElementById("unlock-btn");
+      const pw = document.getElementById("pw-input").value;
+      errEl.textContent = "";
+      btn.disabled = true;
+      btn.textContent = "Decrypting...";
+      try {{
+        const {{ manifest, aesKey }} = await unlockGallery(pw);
+        document.getElementById("lock-screen").classList.add("hidden");
+        renderEncryptedGallery(manifest, aesKey);
       }} catch (_err) {{
         errEl.textContent = "Incorrect password or corrupted gallery payload.";
       }} finally {{
@@ -659,6 +1020,7 @@ def export_static_web_gallery(
             cursor = page.next_cursor
 
         asset_records: list[dict[str, Any]] = []
+        recipes_by_asset: dict[int, ParametricRecipe | None] = {}
         for summary in asset_summaries:
             row = rconn.execute(
                 """
@@ -673,6 +1035,7 @@ def export_static_web_gallery(
                     l.root_path,
                     v.scene_summary,
                     av.rel_path AS variant_rel_path,
+                    av.variant_type AS variant_type,
                     av.status AS variant_status
                 FROM assets a
                 JOIN libraries l ON l.id = a.library_id
@@ -684,7 +1047,14 @@ def export_static_web_gallery(
             ).fetchone()
             if row is None:
                 continue
-            asset_records.append(dict(row))
+            rec_dict = dict(row)
+            asset_records.append(rec_dict)
+            active_stack = get_active_edit_stack(rconn, int(summary.id))
+            # Avoid double-applying recipe if active variant is already a rendered_export
+            is_rendered_export = str(rec_dict.get("variant_type") or "") == "rendered_export"
+            recipes_by_asset[int(summary.id)] = (
+                active_stack.recipe if (active_stack is not None and not is_rendered_export) else None
+            )
 
     utc_stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     if req.output_dir:
@@ -695,6 +1065,13 @@ def export_static_web_gallery(
 
     password = (req.password or "").strip()
     is_encrypted = bool(password)
+
+    # Derive gallery master AES-256 key once for per-photo binary .webp.enc + manifest.enc
+    enc_salt: bytes | None = None
+    enc_key: bytes | None = None
+    if is_encrypted:
+        enc_salt = os.urandom(PBKDF2_SALT_BYTES)
+        enc_key = derive_gallery_key(password, enc_salt, PBKDF2_ITERATIONS)
 
     gallery_title = (req.title or collection.name or f"Collection {collection_id}").strip()
     gallery_subtitle = (
@@ -724,6 +1101,7 @@ def export_static_web_gallery(
             is_raw=bool(rec["is_raw"]),
             variant_path=variant_path,
             max_long_edge=req.max_long_edge,
+            recipe=recipes_by_asset.get(aid),
         )
 
         caption = ""
@@ -732,6 +1110,14 @@ def export_static_web_gallery(
         date_str = _format_display_date(rec.get("captured_at_utc")) if req.include_dates else ""
 
         if is_encrypted:
+            assert enc_key is not None
+            img_enc_rel = f"images/{idx:04d}.webp.enc"
+            thumb_enc_rel = f"thumbs/{idx:04d}.webp.enc"
+            img_enc_path = output_dir / img_enc_rel
+            thumb_enc_path = output_dir / thumb_enc_rel
+            _write_bytes_atomic(img_enc_path, encrypt_gallery_binary(display_webp, enc_key))
+            _write_bytes_atomic(thumb_enc_path, encrypt_gallery_binary(thumb_webp, enc_key))
+            written_files.extend([img_enc_path, thumb_enc_path])
             manifest_items.append(
                 {
                     "index": idx,
@@ -739,8 +1125,8 @@ def export_static_web_gallery(
                     "height": h,
                     "caption": caption,
                     "date": date_str,
-                    "thumb_b64": base64.b64encode(thumb_webp).decode("ascii"),
-                    "image_b64": base64.b64encode(display_webp).decode("ascii"),
+                    "thumb_enc": thumb_enc_rel,
+                    "image_enc": img_enc_rel,
                 }
             )
         else:
@@ -771,8 +1157,14 @@ def export_static_web_gallery(
     }
 
     if is_encrypted:
-        envelope = encrypt_gallery_payload(manifest, password)
-        html_content = _render_encrypted_html(envelope)
+        envelope = encrypt_gallery_payload(manifest, password, salt=enc_salt, key=enc_key, version=2)
+        manifest_enc_path = output_dir / "manifest.enc"
+        _write_bytes_atomic(
+            manifest_enc_path,
+            json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+        )
+        written_files.append(manifest_enc_path)
+        html_content = _render_encrypted_html("manifest.enc")
     else:
         html_content = _render_unencrypted_html(manifest)
 

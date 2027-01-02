@@ -1,0 +1,71 @@
+"""Unified 32-bit linear darkroom, RAW AI denoise, and auto-horizon imaging package."""
+
+from __future__ import annotations
+
+from mirrormere.imaging.horizon import (
+    MAX_HORIZON_ANGLE_DEG,
+    detect_horizon_angle,
+    detect_horizon_for_asset,
+)
+from mirrormere.imaging.linear_pipeline import (
+    apply_linear_pipeline,
+    apply_parametric_recipe_linear,
+    bradford_wb_matrix,
+    decode_image_linear_f32,
+    decode_raw_linear_f32,
+    guided_filter_gray,
+    linear_to_srgb,
+    srgb_to_linear,
+)
+from mirrormere.imaging.raw_denoise import (
+    CLIPPED_RADIUS,
+    DEFAULT_DENOISE_MODEL_ID,
+    DenoiseModelSpec,
+    DenoiseResult,
+    PackedBayer,
+    blend_denoised_luminance,
+    camera_raw_amount_curve,
+    denoise_bayer_bm3d,
+    denoise_rgb_bm3d,
+    discover_denoise_models,
+    export_linear_dng,
+    get_denoise_status,
+    load_cached_denoise_linear,
+    match_midtone_gain,
+    pack_bayer_rggb,
+    protect_clipped_highlights,
+    run_raw_ai_denoise,
+    run_tiled_onnx_denoise,
+)
+
+__all__ = [
+    "CLIPPED_RADIUS",
+    "DEFAULT_DENOISE_MODEL_ID",
+    "MAX_HORIZON_ANGLE_DEG",
+    "DenoiseModelSpec",
+    "DenoiseResult",
+    "PackedBayer",
+    "apply_linear_pipeline",
+    "apply_parametric_recipe_linear",
+    "blend_denoised_luminance",
+    "bradford_wb_matrix",
+    "camera_raw_amount_curve",
+    "decode_image_linear_f32",
+    "decode_raw_linear_f32",
+    "denoise_bayer_bm3d",
+    "denoise_rgb_bm3d",
+    "detect_horizon_angle",
+    "detect_horizon_for_asset",
+    "discover_denoise_models",
+    "export_linear_dng",
+    "get_denoise_status",
+    "guided_filter_gray",
+    "linear_to_srgb",
+    "load_cached_denoise_linear",
+    "match_midtone_gain",
+    "pack_bayer_rggb",
+    "protect_clipped_highlights",
+    "run_raw_ai_denoise",
+    "run_tiled_onnx_denoise",
+    "srgb_to_linear",
+]

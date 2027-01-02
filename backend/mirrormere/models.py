@@ -169,6 +169,10 @@ class AssetSummary(BaseModel):
     date_conflict_year: int | None = None
     quality_issue: Literal["too_dark", "too_bright", "blurry", "low_contrast"] | None = None
     cleanup_dismissed: bool = False
+    edit_proxy_rev: int = 0
+    video_proxy_url: str | None = None
+    has_motion_photo: bool = False
+    motion_video_url: str | None = None
 
 
 class AssetListResponse(BaseModel):
@@ -328,6 +332,71 @@ class VideoIntelligenceOut(BaseModel):
     transcript_segments: list[VideoTranscriptSegmentOut] = Field(default_factory=list)
 
 
+class ToneCurveParametric(BaseModel):
+    """Parametric 4-zone tone curve plus optional per-channel point curves (normalized [0, 1])."""
+
+    highlights: float = Field(default=0.0, ge=-100.0, le=100.0)
+    lights: float = Field(default=0.0, ge=-100.0, le=100.0)
+    darks: float = Field(default=0.0, ge=-100.0, le=100.0)
+    shadows: float = Field(default=0.0, ge=-100.0, le=100.0)
+    rgb_points: list[tuple[float, float]] = Field(default_factory=list)
+    r_points: list[tuple[float, float]] = Field(default_factory=list)
+    g_points: list[tuple[float, float]] = Field(default_factory=list)
+    b_points: list[tuple[float, float]] = Field(default_factory=list)
+
+
+class HslChannelAdjustment(BaseModel):
+    """Per-hue-sector HSL adjustment (hue/saturation/luminance in [-100, +100])."""
+
+    hue: float = Field(default=0.0, ge=-100.0, le=100.0)
+    saturation: float = Field(default=0.0, ge=-100.0, le=100.0)
+    luminance: float = Field(default=0.0, ge=-100.0, le=100.0)
+
+
+class HslAdjustments(BaseModel):
+    """8-channel HSL Color Mixer (Red, Orange, Yellow, Green, Aqua, Blue, Purple, Magenta)."""
+
+    red: HslChannelAdjustment = Field(default_factory=HslChannelAdjustment)
+    orange: HslChannelAdjustment = Field(default_factory=HslChannelAdjustment)
+    yellow: HslChannelAdjustment = Field(default_factory=HslChannelAdjustment)
+    green: HslChannelAdjustment = Field(default_factory=HslChannelAdjustment)
+    aqua: HslChannelAdjustment = Field(default_factory=HslChannelAdjustment)
+    blue: HslChannelAdjustment = Field(default_factory=HslChannelAdjustment)
+    purple: HslChannelAdjustment = Field(default_factory=HslChannelAdjustment)
+    magenta: HslChannelAdjustment = Field(default_factory=HslChannelAdjustment)
+
+
+class ColorWheelGrade(BaseModel):
+    """Single 3-way Color Grading wheel (hue 0..360 deg, saturation 0..100, luminance -100..100)."""
+
+    hue: float = Field(default=0.0, ge=0.0, le=360.0)
+    saturation: float = Field(default=0.0, ge=0.0, le=100.0)
+    luminance: float = Field(default=0.0, ge=-100.0, le=100.0)
+
+
+class ColorGradingWheels(BaseModel):
+    """3-way Color Grading Wheels (Shadows / Midtones / Highlights + blending & balance)."""
+
+    shadows: ColorWheelGrade = Field(default_factory=ColorWheelGrade)
+    midtones: ColorWheelGrade = Field(default_factory=ColorWheelGrade)
+    highlights: ColorWheelGrade = Field(default_factory=ColorWheelGrade)
+    blending: float = Field(default=50.0, ge=0.0, le=100.0)
+    balance: float = Field(default=0.0, ge=-100.0, le=100.0)
+
+
+class SpotHealStroke(BaseModel):
+    """Non-destructive local spot-heal (inpaint) or feathered clone stamp stroke."""
+
+    x: float = Field(ge=0.0, le=1.0)
+    y: float = Field(ge=0.0, le=1.0)
+    radius: float = Field(default=0.02, gt=0.0, le=0.25)
+    mode: Literal["heal", "clone"] = "heal"
+    source_x: float | None = Field(default=None, ge=0.0, le=1.0)
+    source_y: float | None = Field(default=None, ge=0.0, le=1.0)
+    feather: float = Field(default=0.35, ge=0.0, le=1.0)
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+
+
 class ParametricRecipe(BaseModel):
     """Engine-neutral non-destructive Track 1 parametric edit recipe."""
 
@@ -355,6 +424,26 @@ class ParametricRecipe(BaseModel):
     lut_id: str | None = None
     lut_strength: float = Field(default=0.5, ge=0.0, le=1.0)
     masks: list[LocalMaskAdjustment] = Field(default_factory=list)
+    # V5 Extended 32-bit Linear Darkroom controls (all neutral/off by default)
+    tone_curve: ToneCurveParametric | None = None
+    hsl_adjustments: HslAdjustments | None = None
+    color_grading: ColorGradingWheels | None = None
+    dehaze: float = Field(default=0.0, ge=-100.0, le=100.0)
+    texture: float = Field(default=0.0, ge=-100.0, le=100.0)
+    sharpen_amount: float = Field(default=0.0, ge=0.0, le=150.0)
+    sharpen_radius: float = Field(default=1.0, ge=0.3, le=5.0)
+    sharpen_detail: float = Field(default=25.0, ge=0.0, le=100.0)
+    sharpen_masking: float = Field(default=20.0, ge=0.0, le=100.0)
+    defringe: float = Field(default=0.0, ge=0.0, le=100.0)
+    vignette_amount: float = Field(default=0.0, ge=-100.0, le=100.0)
+    vignette_midpoint: float = Field(default=50.0, ge=0.0, le=100.0)
+    vignette_feather: float = Field(default=50.0, ge=0.0, le=100.0)
+    grain_amount: float = Field(default=0.0, ge=0.0, le=100.0)
+    grain_size: float = Field(default=25.0, ge=5.0, le=100.0)
+    grain_roughness: float = Field(default=50.0, ge=0.0, le=100.0)
+    spot_heals: list[SpotHealStroke] = Field(default_factory=list)
+    denoise_ai_model: str | None = None
+    denoise_ai_amount: float = Field(default=0.0, ge=0.0, le=100.0)
 
     @model_validator(mode="after")
     def _validate_crop_bounds(self) -> ParametricRecipe:
@@ -1651,6 +1740,175 @@ class StaticGalleryExportResult(BaseModel):
     asset_count: int
     encrypted: bool = False
     total_bytes: int = 0
+
+
+# ============================================================================
+# V5 Batch Develop, Auto-Horizon, RAW AI Denoise, Virtual Copies, Presets,
+# SD Card Importer & Printable Calendar Models
+# ============================================================================
+
+
+class BatchEditRequest(BaseModel):
+    asset_ids: list[int] = Field(..., min_length=1, max_length=2000)
+    mode: Literal["relative", "absolute", "preset", "house_style"] = "relative"
+    recipe: ParametricRecipe | None = None
+    adjustments: dict[str, Any] = Field(default_factory=dict)
+    preset_id: int | None = None
+    preset_slug: str | None = None
+    note: str | None = Field(default=None, max_length=500)
+
+
+class BatchEditResponse(BaseModel):
+    updated_count: int = 0
+    asset_ids: list[int] = Field(default_factory=list)
+    skipped_asset_ids: list[int] = Field(default_factory=list)
+    preset_applied: str | None = None
+
+
+class AutoHorizonRequest(BaseModel):
+    asset_ids: list[int] = Field(..., min_length=1, max_length=500)
+    apply: bool = False
+    min_confidence: float = Field(default=0.35, ge=0.0, le=1.0)
+
+
+class AutoHorizonItemOut(BaseModel):
+    asset_id: int
+    angle_deg: float = 0.0
+    confidence: float = 0.0
+    applied: bool = False
+
+
+class AutoHorizonResponse(BaseModel):
+    items: list[AutoHorizonItemOut] = Field(default_factory=list)
+    applied_count: int = 0
+
+
+DenoiseDevice = Literal["auto", "cuda", "cpu"]
+DenoiseStatusState = Literal["none", "queued", "running", "cached", "failed"]
+
+
+class AiDenoiseRequest(BaseModel):
+    model_id: str | None = Field(default=None, max_length=120)
+    amount: float = Field(default=50.0, ge=0.0, le=100.0)
+    device: DenoiseDevice = "auto"
+    apply_to_stack: bool = True
+    sync_execute: bool = False
+
+
+class BatchAiDenoiseRequest(BaseModel):
+    asset_ids: list[int] = Field(..., min_length=1, max_length=500)
+    model_id: str | None = Field(default=None, max_length=120)
+    amount: float = Field(default=50.0, ge=0.0, le=100.0)
+    device: DenoiseDevice = "auto"
+    apply_to_stack: bool = True
+    sync_execute: bool = False
+
+
+class AiDenoiseStatus(BaseModel):
+    asset_id: int
+    status: DenoiseStatusState = "none"
+    model_id: str | None = None
+    amount: float = 0.0
+    provider: str | None = None
+    width: int | None = None
+    height: int | None = None
+    gain_scale: float | None = None
+    elapsed_ms: int | None = None
+    job_id: int | None = None
+    created_at: str | None = None
+
+
+class BatchAiDenoiseResponse(BaseModel):
+    queued_count: int = 0
+    cached_count: int = 0
+    items: list[AiDenoiseStatus] = Field(default_factory=list)
+
+
+class ExportLinearDngRequest(BaseModel):
+    model_id: str | None = Field(default=None, max_length=120)
+    amount: float = Field(default=100.0, ge=0.0, le=100.0)
+    output_dir: str | None = Field(default=None, max_length=1000)
+    run_denoise_if_missing: bool = True
+
+
+class ExportLinearDngResponse(BaseModel):
+    asset_id: int
+    output_path: str
+    filename: str
+    width: int
+    height: int
+    byte_size: int
+    model_id: str
+
+
+class ReferenceMatchLutRequest(BaseModel):
+    source_asset_id: int | None = None
+    reference_asset_id: int
+    name: str = Field(default="Matched Look", min_length=1, max_length=120)
+    strength: float = Field(default=1.0, ge=0.0, le=1.0)
+    apply_to_source: bool = False
+
+
+class VirtualCopyCreateRequest(BaseModel):
+    label: str = Field(..., min_length=1, max_length=120)
+    recipe: ParametricRecipe | None = None
+    activate: bool = False
+
+
+class VirtualCopyOut(BaseModel):
+    id: int
+    asset_id: int
+    label: str
+    recipe: ParametricRecipe
+    is_active: bool = False
+    created_at: str
+    updated_at: str
+
+
+class EditPresetCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    category: str = Field(default="custom", max_length=60)
+    recipe: ParametricRecipe
+    is_house_style: bool = False
+
+
+class EditPresetOut(BaseModel):
+    id: int
+    slug: str
+    name: str
+    category: str = "custom"
+    recipe: ParametricRecipe
+    is_house_style: bool = False
+    created_at: str
+    updated_at: str
+
+
+class SdImportVolumeOut(BaseModel):
+    name: str
+    mount_path: str
+    dcim_path: str | None = None
+    total_bytes: int = 0
+    free_bytes: int = 0
+    used_bytes: int = 0
+    has_dcim: bool = False
+    camera_folders: list[str] = Field(default_factory=list)
+
+
+class CalendarProjectOut(BaseModel):
+    id: int
+    title: str
+    year: int
+    start_month: int = Field(default=1, ge=1, le=12)
+    format_preset: str = "wall_11x17"
+    vendor_profile: str = "blurb"
+    theme: str = "editorial_paper"
+    week_start: Literal["sunday", "monday"] = "sunday"
+    holidays_country: str = "US"
+    custom_events: list[dict[str, Any]] = Field(default_factory=list)
+    cover_asset_id: int | None = None
+    months: list[dict[str, Any]] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
 
 
 # ============================================================================

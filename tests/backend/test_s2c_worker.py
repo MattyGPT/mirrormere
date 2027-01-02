@@ -14,7 +14,6 @@ import hashlib
 import io
 import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -56,7 +55,9 @@ from mirrormere.worker.handlers.cloud_gemini import (
 from mirrormere.worker.handlers.faces import run_face_clustering
 from mirrormere.worker.handlers.gallery_exporter import (
     PBKDF2_ITERATIONS,
+    decrypt_gallery_binary,
     decrypt_gallery_envelope,
+    derive_gallery_key,
     export_static_web_gallery,
 )
 from mirrormere.worker.handlers.pets import (
@@ -1075,36 +1076,49 @@ def test_static_web_gallery_unencrypted_and_aes256_gcm_encrypted(tmp_path: Path)
         assert enc_res.total_bytes > 0
 
         # ZERO plaintext .webp files anywhere in encrypted output directory!
-        all_enc_files = [p for p in enc_out.rglob("*") if p.is_file()]
-        assert [p.name for p in all_enc_files] == ["index.html"]
+        # V5 encrypted galleries store lightweight index.html + manifest.enc + per-photo binary .webp.enc files
+        all_enc_files = sorted(p.relative_to(enc_out).as_posix() for p in enc_out.rglob("*") if p.is_file())
+        assert not any(f.endswith(".webp") for f in all_enc_files), f"Plaintext WebP leaked: {all_enc_files}"
+        assert all_enc_files == [
+            "images/0001.webp.enc",
+            "images/0002.webp.enc",
+            "index.html",
+            "manifest.enc",
+            "thumbs/0001.webp.enc",
+            "thumbs/0002.webp.enc",
+        ]
 
         enc_index = Path(enc_res.index_html_path)
         raw_enc_bytes = enc_index.read_bytes()
         html_enc = raw_enc_bytes.decode("utf-8")
 
-        # Zero external CDN requests & native WebCrypto unlock present
+        # Zero external CDN requests & native lazy WebCrypto unlock (IntersectionObserver + Blob URLs)
         assert "http://" not in html_enc
         assert "https://" not in html_enc
         assert "crypto.subtle" in html_enc
         assert "PBKDF2" in html_enc
         assert "AES-GCM" in html_enc
+        assert "IntersectionObserver" in html_enc
+        assert "createObjectURL" in html_enc
+        assert "ENCRYPTED_GALLERY_CONFIG" in html_enc
 
         # ZERO plaintext captions, titles, subtitles, or WebP magic/base64 bytes on disk!
-        for forbidden in (
-            secret_caption_1,
-            secret_caption_2,
-            "Secret Title 8811",
-            "Secret Subtitle 8822",
-            "Private Trip Album",
-            "RIFF",
-            "UklGR",  # base64 prefix of "RIFF" WebP header
-        ):
-            assert forbidden not in html_enc, f"Plaintext leak found in encrypted bundle: {forbidden!r}"
+        manifest_raw_text = (enc_out / "manifest.enc").read_text(encoding="utf-8")
+        for blob_text in (html_enc, manifest_raw_text):
+            for forbidden in (
+                secret_caption_1,
+                secret_caption_2,
+                "Secret Title 8811",
+                "Secret Subtitle 8822",
+                "Private Trip Album",
+                "RIFF",
+                "UklGR",  # base64 prefix of "RIFF" WebP header
+            ):
+                assert forbidden not in blob_text, f"Plaintext leak found in encrypted bundle: {forbidden!r}"
 
-        # Parse embedded envelope and verify real PBKDF2 (200k) + AES-256-GCM decryption
-        m = re.search(r"const ENCRYPTED_GALLERY = (\{.*?\});", html_enc)
-        assert m is not None, "Missing ENCRYPTED_GALLERY JSON envelope in index.html"
-        envelope = json.loads(m.group(1))
+        # Parse manifest.enc envelope and verify real PBKDF2 (200k) + AES-256-GCM decryption
+        envelope = json.loads(manifest_raw_text)
+        assert envelope["v"] == 2
         assert envelope["kdf"] == "PBKDF2-SHA256"
         assert envelope["iterations"] == PBKDF2_ITERATIONS == 200_000
         assert envelope["cipher"] == "AES-256-GCM"
@@ -1113,14 +1127,19 @@ def test_static_web_gallery_unencrypted_and_aes256_gcm_encrypted(tmp_path: Path)
         with pytest.raises(InvalidTag):
             decrypt_gallery_envelope(envelope, "WrongPassword!")
 
-        # Correct password decrypts full gallery with captions & valid EXIF-stripped WebP payloads
+        # Correct password decrypts lightweight manifest with captions & per-photo .webp.enc pointers
         decrypted = decrypt_gallery_envelope(envelope, pw)
         assert decrypted["title"] == "Secret Title 8811"
         assert decrypted["subtitle"] == "Secret Subtitle 8822"
         assert len(decrypted["items"]) == 2
         assert {it["caption"] for it in decrypted["items"]} == {secret_caption_1, secret_caption_2}
 
-        dec_webp = base64.b64decode(decrypted["items"][0]["image_b64"])
+        # Decrypt per-photo binary .webp.enc payload using derived PBKDF2 key
+        salt = base64.b64decode(envelope["salt_b64"])
+        aes_key = derive_gallery_key(pw, salt, envelope["iterations"])
+        img_enc_bytes = (enc_out / decrypted["items"][0]["image_enc"]).read_bytes()
+        assert b"RIFF" not in img_enc_bytes[:16]
+        dec_webp = decrypt_gallery_binary(img_enc_bytes, aes_key)
         assert dec_webp[:4] == b"RIFF" and dec_webp[8:12] == b"WEBP"
         with Image.open(io.BytesIO(dec_webp)) as dim:
             assert max(dim.size) <= 960

@@ -48,6 +48,68 @@ _ROUND_DECIMALS: dict[str, int] = {
 }
 
 _VALID_RECIPE_FIELDS: frozenset[str] = frozenset(ParametricRecipe.model_fields.keys())
+_LUMA_BIN_CENTERS_SRGB = ((np.arange(LUMA_HIST_BINS, dtype=np.float64) + 0.5) / float(LUMA_HIST_BINS))
+_LUMA_BIN_CENTERS_LINEAR = np.where(
+    _LUMA_BIN_CENTERS_SRGB <= 0.04045,
+    _LUMA_BIN_CENTERS_SRGB / 12.92,
+    np.power((_LUMA_BIN_CENTERS_SRGB + 0.055) / 1.055, 2.4),
+)
+
+
+def _decode_luma_hist_blob(blob: bytes | memoryview | None) -> np.ndarray | None:
+    """Decode a cached 16-byte uint8[16] (or 64-byte float32[16]) luma_hist_16 blob to L1-normalized float32[16]."""
+    if blob is None:
+        return None
+    raw = bytes(blob)
+    if len(raw) == LUMA_HIST_BINS:
+        arr = np.frombuffer(raw, dtype=np.uint8).astype(np.float32)
+    elif len(raw) == LUMA_HIST_BINS * 4:
+        arr = np.frombuffer(raw, dtype=np.float32).copy()
+    else:
+        return None
+    total = float(arr.sum())
+    if total <= 0.0 or not np.all(np.isfinite(arr)):
+        return None
+    return (arr / np.float32(total)).astype(np.float32, copy=False)
+
+
+def _load_cached_luma_hists(
+    db: Database,
+    asset_ids: list[int],
+) -> dict[int, np.ndarray]:
+    """Batch-load cached 16-bin luminance histograms directly from `assets.luma_hist_16` (0 disk I/O)."""
+    if not asset_ids:
+        return {}
+    uniq = list(dict.fromkeys(int(aid) for aid in asset_ids))
+    result: dict[int, np.ndarray] = {}
+    with db.read_conn() as rconn:
+        for idx in range(0, len(uniq), 500):
+            chunk = uniq[idx : idx + 500]
+            ph = ",".join("?" for _ in chunk)
+            rows = rconn.execute(
+                f"""
+                SELECT id, luma_hist_16
+                FROM assets
+                WHERE id IN ({ph})
+                  AND luma_hist_16 IS NOT NULL
+                """,
+                chunk,
+            ).fetchall()
+            for r in rows:
+                hist = _decode_luma_hist_blob(r["luma_hist_16"])
+                if hist is not None:
+                    result[int(r["id"])] = hist
+    return result
+
+
+def _hist_tonal_stats(hist: np.ndarray) -> tuple[float, float]:
+    """Return `(linear_mean_luma, perceptual_std)` from a normalized 16-bin luminance histogram."""
+    h = np.asarray(hist, dtype=np.float64)
+    mu_lin = float(np.dot(h, _LUMA_BIN_CENTERS_LINEAR))
+    mu_srgb = float(np.dot(h, _LUMA_BIN_CENTERS_SRGB))
+    var_srgb = float(np.dot(h, np.square(_LUMA_BIN_CENTERS_SRGB - mu_srgb)))
+    sigma_srgb = float(np.sqrt(max(var_srgb, 0.0)))
+    return max(0.012, mu_lin), max(0.03, sigma_srgb)
 
 
 def _normalize_vec(vec: np.ndarray | None) -> np.ndarray | None:
@@ -314,17 +376,26 @@ def predict_personal_style(
             explanation="No accepted edit history yet; starting from neutral recipe.",
         )
 
-    # Resolve target micro_320 proxy (generate on demand if missing & source is reachable)
-    all_proxy_ids = [asset_id, *[int(s["asset_id"]) for s in pool[:64]]]
-    proxy_map = _lookup_cached_micro_proxies(db, config, all_proxy_ids)
-    target_proxy = proxy_map.get(asset_id)
-    if target_proxy is None:
-        try:
-            target_proxy = ensure_proxy(db, config, asset_id, "micro_320")
-        except Exception:
-            target_proxy = None
+    # 1. Batch-read cached `assets.luma_hist_16` across ALL 500 samples in ONE query (zero disk decode!)
+    all_asset_ids = [int(asset_id), *[int(s["asset_id"]) for s in pool]]
+    hist_map = _load_cached_luma_hists(db, all_asset_ids)
 
-    target_hist = _compute_luma_histogram_16(target_proxy) if target_proxy is not None else None
+    # Fallback to on-disk micro_320 ONLY for target or legacy samples whose `luma_hist_16` is NULL
+    missing_hist_ids = [aid for aid in all_asset_ids if aid not in hist_map]
+    proxy_map = _lookup_cached_micro_proxies(db, config, missing_hist_ids[:64]) if missing_hist_ids else {}
+
+    target_hist = hist_map.get(int(asset_id))
+    if target_hist is None:
+        target_proxy = proxy_map.get(int(asset_id))
+        if target_proxy is None:
+            try:
+                target_proxy = ensure_proxy(db, config, asset_id, "micro_320")
+            except Exception:
+                target_proxy = None
+        if target_proxy is not None:
+            target_hist = _compute_luma_histogram_16(target_proxy)
+            if target_hist is not None:
+                hist_map[int(asset_id)] = target_hist
 
     scored: list[tuple[float, dict[str, Any], dict[str, bool]]] = []
     for sample in pool:
@@ -342,14 +413,18 @@ def predict_personal_style(
             weight_total += 0.55
             signals["embedding"] = True
 
-        # 2. 16-bin luminance histogram intersection similarity
-        if target_hist is not None and s_aid in proxy_map:
+        # 2. 16-bin luminance histogram intersection similarity (from cached DB blob across all 500!)
+        s_hist = hist_map.get(s_aid)
+        if s_hist is None and s_aid in proxy_map:
             s_hist = _compute_luma_histogram_16(proxy_map[s_aid])
             if s_hist is not None:
-                hist_sim = float(np.minimum(target_hist, s_hist).sum())
-                weighted_sum += 0.30 * max(0.0, min(1.0, hist_sim))
-                weight_total += 0.30
-                signals["luma"] = True
+                hist_map[s_aid] = s_hist
+
+        if target_hist is not None and s_hist is not None:
+            hist_sim = float(np.minimum(target_hist, s_hist).sum())
+            weighted_sum += 0.30 * max(0.0, min(1.0, hist_sim))
+            weight_total += 0.30
+            signals["luma"] = True
 
         base_sim = (weighted_sum / weight_total) if weight_total > 0.0 else 0.5
 
@@ -379,12 +454,57 @@ def predict_personal_style(
     raw_weights = np.power(sims, 3.0) + 1e-4
     weights = raw_weights / float(raw_weights.sum())
 
+    target_stats = _hist_tonal_stats(target_hist) if target_hist is not None else None
+
     predicted_updates: dict[str, Any] = {}
     for slider in _TONAL_SLIDERS:
-        vals = np.array(
-            [float(getattr(item[1]["recipe"], slider)) for item in top_neighbors],
-            dtype=np.float64,
-        )
+        if slider == "exposure_ev" and target_stats is not None:
+            t_mu_lin, _ = target_stats
+            t_log2 = float(np.log2(t_mu_lin))
+            adj_vals: list[float] = []
+            for _, sample, _ in top_neighbors:
+                s_ev = float(sample["recipe"].exposure_ev)
+                s_hist = hist_map.get(int(sample["asset_id"]))
+                if s_hist is not None:
+                    s_mu_lin, _ = _hist_tonal_stats(s_hist)
+                    # Delta-aware target brightness: reach neighbor's post-edit linear luminance
+                    # without overexposing an already well-exposed target photo!
+                    target_log2_i = float(np.log2(s_mu_lin)) + s_ev
+                    raw_delta = target_log2_i - t_log2
+                    # Prevent opposite-sign overshoot when a dark-rescue neighbor (+EV) meets an
+                    # already well-exposed target (or vice versa)
+                    if 0.12 <= t_mu_lin <= 0.45 and s_ev * raw_delta < 0.0:
+                        raw_delta = 0.0
+                    adj_vals.append(float(np.clip(raw_delta, -1.5, 1.5)))
+                else:
+                    adj_vals.append(s_ev)
+            vals = np.array(adj_vals, dtype=np.float64)
+        elif slider == "contrast" and target_stats is not None:
+            _, t_sigma = target_stats
+            adj_c: list[float] = []
+            for _, sample, _ in top_neighbors:
+                s_c = float(sample["recipe"].contrast)
+                s_hist = hist_map.get(int(sample["asset_id"]))
+                if s_hist is not None:
+                    _, s_sigma = _hist_tonal_stats(s_hist)
+                    # Stable additive contrast delta with 16-bin quantization deadzone (+/- 0.025):
+                    # avoids amplifying histogram binning jitter on flat/similar shots while
+                    # preventing excessive contrast boost on already punchy high-contrast photos.
+                    sigma_diff = s_sigma - t_sigma
+                    if abs(sigma_diff) <= 0.025:
+                        adj_c.append(s_c)
+                    else:
+                        signed_excess = sigma_diff - (0.025 if sigma_diff > 0 else -0.025)
+                        delta_c = s_c + float(np.clip(signed_excess * 110.0, -25.0, 25.0))
+                        adj_c.append(float(np.clip(delta_c, -35.0, 35.0)))
+                else:
+                    adj_c.append(s_c)
+            vals = np.array(adj_c, dtype=np.float64)
+        else:
+            vals = np.array(
+                [float(getattr(item[1]["recipe"], slider)) for item in top_neighbors],
+                dtype=np.float64,
+            )
         blended = float(np.dot(weights, vals))
         decimals = _ROUND_DECIMALS.get(slider, 1)
         predicted_updates[slider] = round(blended, decimals)
