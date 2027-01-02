@@ -283,38 +283,48 @@ def get_asset_variant(conn: sqlite3.Connection, variant_id: int) -> AssetVariant
 
 
 _AI_APPROVALS_HAS_PROMPT_CACHE_MAX = 256
-_AI_APPROVALS_HAS_PROMPT_CACHE: OrderedDict[int, bool] = OrderedDict()
+_AI_APPROVALS_HAS_PROMPT_CACHE: OrderedDict[tuple[str, int], bool] = OrderedDict()
 _AI_APPROVALS_SCHEMA_LOCK = threading.Lock()
 
 
 def clear_edits_cloud_schema_cache() -> None:
-    """Clear the cached per-connection `ai_approvals.instruction_prompt` schema probe."""
+    """Clear the cached `ai_approvals.instruction_prompt` schema probe."""
     with _AI_APPROVALS_SCHEMA_LOCK:
         _AI_APPROVALS_HAS_PROMPT_CACHE.clear()
 
 
+def _ai_approvals_schema_key(conn: sqlite3.Connection) -> tuple[str, int]:
+    db_file = ""
+    for row in conn.execute("PRAGMA database_list").fetchall():
+        if row["name"] == "main":
+            db_file = str(row["file"] or "")
+            break
+    schema_ver = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+    return (db_file or f":memory:{id(conn)}", schema_ver)
+
+
 def _ai_approvals_has_instruction_prompt(conn: sqlite3.Connection) -> bool:
-    conn_key = id(conn)
+    conn_key = _ai_approvals_schema_key(conn)
     with _AI_APPROVALS_SCHEMA_LOCK:
         cached = _AI_APPROVALS_HAS_PROMPT_CACHE.get(conn_key)
-        if cached is True:
+        if cached is not None:
             _AI_APPROVALS_HAS_PROMPT_CACHE.move_to_end(conn_key)
-            return True
+            return cached
 
     cols = conn.execute("PRAGMA table_info(ai_approvals)").fetchall()
     has_col = any(str(row["name"]) == "instruction_prompt" for row in cols)
-    if has_col:
-        with _AI_APPROVALS_SCHEMA_LOCK:
-            _AI_APPROVALS_HAS_PROMPT_CACHE[conn_key] = True
-            _AI_APPROVALS_HAS_PROMPT_CACHE.move_to_end(conn_key)
-            while len(_AI_APPROVALS_HAS_PROMPT_CACHE) > _AI_APPROVALS_HAS_PROMPT_CACHE_MAX:
-                _AI_APPROVALS_HAS_PROMPT_CACHE.popitem(last=False)
+    with _AI_APPROVALS_SCHEMA_LOCK:
+        _AI_APPROVALS_HAS_PROMPT_CACHE[conn_key] = has_col
+        _AI_APPROVALS_HAS_PROMPT_CACHE.move_to_end(conn_key)
+        while len(_AI_APPROVALS_HAS_PROMPT_CACHE) > _AI_APPROVALS_HAS_PROMPT_CACHE_MAX:
+            _AI_APPROVALS_HAS_PROMPT_CACHE.popitem(last=False)
     return has_col
 
 
 def _invalidate_instruction_prompt_cache(conn: sqlite3.Connection) -> None:
+    conn_key = _ai_approvals_schema_key(conn)
     with _AI_APPROVALS_SCHEMA_LOCK:
-        _AI_APPROVALS_HAS_PROMPT_CACHE.pop(id(conn), None)
+        _AI_APPROVALS_HAS_PROMPT_CACHE.pop(conn_key, None)
 
 
 def normalize_instruction_prompt(text: str | None) -> str:

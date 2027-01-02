@@ -97,7 +97,7 @@ def _normalize_folder_search_text(dir_path: str | None, rel_path: str | None = N
 
 
 _ASSETS_V5_COLS_CACHE_MAX = 256
-_ASSETS_V5_COLS_CACHE: OrderedDict[int, bool] = OrderedDict()
+_ASSETS_V5_COLS_CACHE: OrderedDict[tuple[str, int], bool] = OrderedDict()
 _ASSETS_V5_COLS_LOCK = threading.Lock()
 
 V5_MEDIA_SELECT_SQL = (
@@ -108,22 +108,32 @@ V5_MEDIA_FALLBACK_SELECT_SQL = (
 )
 
 
+def _schema_cache_key(conn: sqlite3.Connection) -> tuple[str, int]:
+    db_file = ""
+    for row in conn.execute("PRAGMA database_list").fetchall():
+        if row["name"] == "main":
+            db_file = str(row["file"] or "")
+            break
+    schema_ver = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+    return (db_file or f":memory:{id(conn)}", schema_ver)
+
+
 def assets_has_v5_media_cols(conn: sqlite3.Connection) -> bool:
-    """Return True if `assets` has migration 0017 v5 media columns (cached once per connection)."""
-    conn_key = id(conn)
+    """Return True if `assets` has migration 0017 v5 media columns (cached per DB & schema_version)."""
+    conn_key = _schema_cache_key(conn)
     with _ASSETS_V5_COLS_LOCK:
-        if _ASSETS_V5_COLS_CACHE.get(conn_key) is True:
+        cached = _ASSETS_V5_COLS_CACHE.get(conn_key)
+        if cached is not None:
             _ASSETS_V5_COLS_CACHE.move_to_end(conn_key)
-            return True
+            return cached
 
     cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(assets)").fetchall()}
     has_v5 = {"edit_proxy_rev", "video_proxy_rel_path", "motion_photo_offset"}.issubset(cols)
-    if has_v5:
-        with _ASSETS_V5_COLS_LOCK:
-            _ASSETS_V5_COLS_CACHE[conn_key] = True
-            _ASSETS_V5_COLS_CACHE.move_to_end(conn_key)
-            while len(_ASSETS_V5_COLS_CACHE) > _ASSETS_V5_COLS_CACHE_MAX:
-                _ASSETS_V5_COLS_CACHE.popitem(last=False)
+    with _ASSETS_V5_COLS_LOCK:
+        _ASSETS_V5_COLS_CACHE[conn_key] = has_v5
+        _ASSETS_V5_COLS_CACHE.move_to_end(conn_key)
+        while len(_ASSETS_V5_COLS_CACHE) > _ASSETS_V5_COLS_CACHE_MAX:
+            _ASSETS_V5_COLS_CACHE.popitem(last=False)
     return has_v5
 
 
