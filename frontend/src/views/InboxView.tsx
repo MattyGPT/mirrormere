@@ -48,7 +48,6 @@ import {
 } from '../api/inbox';
 import type { AssetSummary } from '../api/types';
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
-import { formatCaptureMonthYear } from '../utils/captureDate';
 import { CompareSelectedModal } from '../components/CompareSelectedModal';
 import { deriveFolderName, FolderPickerModal } from '../components/FolderPickerModal';
 import {
@@ -81,9 +80,30 @@ interface GroupSuggestionSummary {
 
 type LibraryPickerTarget =
   | { kind: 'group'; group: InboxEventGroup }
-  | { kind: 'photo'; item: InboxItem; groupId: string };
+  | { kind: 'photo'; item: InboxItem; groupId: string }
+  | { kind: 'selected'; assetIds: number[] };
 
 const PAGE_LIMIT = 120;
+const IMMEDIATE_TRASH_STORAGE_KEY = 'mm_inbox_immediate_trash';
+
+function readImmediateTrashPref(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    return window.localStorage.getItem(IMMEDIATE_TRASH_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function writeImmediateTrashPref(enabled: boolean): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(IMMEDIATE_TRASH_STORAGE_KEY, String(enabled));
+    }
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
 
 function isAbortError(err: unknown): boolean {
   return err instanceof DOMException && err.name === 'AbortError';
@@ -94,14 +114,6 @@ function normalizeFolderInput(raw: string): string {
     .trim()
     .replace(/\\/g, '/')
     .replace(/^\/+|\/+$/g, '');
-}
-
-function fallbackFolderForAsset(asset: AssetSummary): string {
-  const info = formatCaptureMonthYear(asset.captured_at);
-  if (info) {
-    return `${info.year}/${info.monthName || 'Inbox'} ${info.year}`;
-  }
-  return 'Inbox';
 }
 
 function formatDuration(sec?: number | null): string {
@@ -245,10 +257,16 @@ export function InboxView({
   const [compareAssets, setCompareAssets] = useState<AssetSummary[] | null>(null);
 
   // Bottom bar execution state
+  const [immediateTrash, setImmediateTrash] = useState<boolean>(() => readImmediateTrashPref());
   const [normalizeFilenames, setNormalizeFilenames] = useState(false);
   const [filingBusy, setFilingBusy] = useState(false);
   const [confirmTrashOpen, setConfirmTrashOpen] = useState(false);
   const [trashingBusy, setTrashingBusy] = useState(false);
+
+  const handleToggleImmediateTrash = useCallback((checked: boolean) => {
+    setImmediateTrash(checked);
+    writeImmediateTrashPref(checked);
+  }, []);
 
   // Toast notice
   const [toast, setToast] = useState<ToastNotice | null>(null);
@@ -817,8 +835,81 @@ export function InboxView({
     });
   }, []);
 
+  const executeTrashIds = useCallback(
+    async (ids: number[], immediateMode: boolean) => {
+      if (ids.length === 0 || trashingBusy) return;
+      setTrashingBusy(true);
+      try {
+        const res = await trashInboxItems({
+          asset_ids: ids,
+          confirm: true,
+        });
+        const trashedIds = new Set(
+          res.results.filter((r) => r.status === 'trashed').map((r) => r.asset_id),
+        );
+        if (trashedIds.size > 0) {
+          setGroups((prev) => removeAssetsFromGroups(prev, trashedIds));
+          setTotalItems((prev) => Math.max(0, prev - trashedIds.size));
+          setIndexedSummary((prev) => ({
+            ...prev,
+            total: Math.max(0, prev.total - trashedIds.size),
+          }));
+          setStagedTrashIds((prev) => {
+            const next = new Set(prev);
+            for (const id of trashedIds) next.delete(id);
+            return next;
+          });
+          setStagedFileFolders((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            for (const id of trashedIds) {
+              if (id in next) {
+                delete next[id];
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+          setSelectedIds((prev) => {
+            const next = new Set(prev);
+            for (const id of trashedIds) next.delete(id);
+            return next;
+          });
+          onLibraryChanged?.();
+        }
+        setConfirmTrashOpen(false);
+        if (res.failed_count > 0) {
+          const firstErr = res.results.find((r) => r.status === 'failed')?.error;
+          showToast(
+            'warning',
+            `Moved ${res.trashed_count} photo${res.trashed_count === 1 ? '' : 's'} to ${immediateMode ? 'OS Trash' : 'Trash'}; ${res.failed_count} failed${firstErr ? ` (${firstErr})` : ''}.`,
+          );
+        } else {
+          showToast(
+            'success',
+            immediateMode
+              ? `Moved ${res.trashed_count} photo${res.trashed_count === 1 ? '' : 's'} to OS Trash.`
+              : `Moved ${res.trashed_count} photo${res.trashed_count === 1 ? '' : 's'} safely to Trash.`,
+          );
+        }
+      } catch (err) {
+        showToast(
+          'error',
+          `Move to Trash failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        setTrashingBusy(false);
+      }
+    },
+    [onLibraryChanged, showToast, trashingBusy],
+  );
+
   const toggleAssetTrashStaging = useCallback(
     (assetId: number) => {
+      if (immediateTrash) {
+        void executeTrashIds([assetId], true);
+        return;
+      }
       if (stagedTrashIds.has(assetId)) {
         setStagedTrashIds((prev) => {
           const next = new Set(prev);
@@ -829,8 +920,15 @@ export function InboxView({
         stageAssetsForTrash([assetId]);
       }
     },
-    [stageAssetsForTrash, stagedTrashIds],
+    [executeTrashIds, immediateTrash, stageAssetsForTrash, stagedTrashIds],
   );
+
+  const handleClearAllStaged = useCallback(() => {
+    setStagedFileFolders({});
+    setStagedTrashIds(new Set());
+    setConfirmTrashOpen(false);
+    showToast('success', 'Cleared all staged filing and trash decisions.');
+  }, [showToast]);
 
   const handleAcceptGroupSuggestion = useCallback(
     (group: InboxEventGroup, consensus: GroupSuggestionSummary) => {
@@ -870,31 +968,25 @@ export function InboxView({
 
   const handleStageSelectedForFiling = useCallback(() => {
     if (selectedIds.size === 0) return;
-    const entries: Array<{ assetId: number; folder: string }> = [];
-    for (const id of selectedIds) {
-      const info = itemByAssetId.get(id);
-      if (!info) continue;
-      const folder =
-        (id in stagedFileFolders ? stagedFileFolders[id] : undefined) ??
-        suggestionsByAssetId[id]?.suggested_folder ??
-        groupOverrideDrafts[info.groupId] ??
-        fallbackFolderForAsset(info.item.asset);
-      entries.push({ assetId: id, folder });
+    if (!targetMainLibrary) {
+      showToast('warning', 'Configure a main photo library first to choose a destination folder.');
+      return;
     }
-    stageAssetsForFiling(entries);
-  }, [
-    groupOverrideDrafts,
-    itemByAssetId,
-    selectedIds,
-    stageAssetsForFiling,
-    stagedFileFolders,
-    suggestionsByAssetId,
-  ]);
+    setLibraryPickerTarget({
+      kind: 'selected',
+      assetIds: Array.from(selectedIds),
+    });
+  }, [selectedIds, showToast, targetMainLibrary]);
 
   const handleStageSelectedForTrash = useCallback(() => {
     if (selectedIds.size === 0) return;
-    stageAssetsForTrash(Array.from(selectedIds));
-  }, [selectedIds, stageAssetsForTrash]);
+    const ids = Array.from(selectedIds);
+    if (immediateTrash) {
+      void executeTrashIds(ids, true);
+      return;
+    }
+    stageAssetsForTrash(ids);
+  }, [executeTrashIds, immediateTrash, selectedIds, stageAssetsForTrash]);
 
   const handleShareSelected = useCallback(() => {
     if (!onShareAssets || selectedIds.size === 0) return;
@@ -1082,56 +1174,8 @@ export function InboxView({
   const handleConfirmMoveToTrash = useCallback(async () => {
     const ids = Array.from(stagedTrashIds);
     if (ids.length === 0) return;
-    setTrashingBusy(true);
-    try {
-      const res = await trashInboxItems({
-        asset_ids: ids,
-        confirm: true,
-      });
-      const trashedIds = new Set(
-        res.results.filter((r) => r.status === 'trashed').map((r) => r.asset_id),
-      );
-      if (trashedIds.size > 0) {
-        setGroups((prev) => removeAssetsFromGroups(prev, trashedIds));
-        setTotalItems((prev) => Math.max(0, prev - trashedIds.size));
-        setIndexedSummary((prev) => ({
-          ...prev,
-          total: Math.max(0, prev.total - trashedIds.size),
-        }));
-        setStagedTrashIds((prev) => {
-          const next = new Set(prev);
-          for (const id of trashedIds) next.delete(id);
-          return next;
-        });
-        setSelectedIds((prev) => {
-          const next = new Set(prev);
-          for (const id of trashedIds) next.delete(id);
-          return next;
-        });
-        onLibraryChanged?.();
-      }
-      setConfirmTrashOpen(false);
-      if (res.failed_count > 0) {
-        const firstErr = res.results.find((r) => r.status === 'failed')?.error;
-        showToast(
-          'warning',
-          `Moved ${res.trashed_count} photo${res.trashed_count === 1 ? '' : 's'} to Trash; ${res.failed_count} failed${firstErr ? ` (${firstErr})` : ''}.`,
-        );
-      } else {
-        showToast(
-          'success',
-          `Moved ${res.trashed_count} photo${res.trashed_count === 1 ? '' : 's'} safely to Trash.`,
-        );
-      }
-    } catch (err) {
-      showToast(
-        'error',
-        `Move to Trash failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    } finally {
-      setTrashingBusy(false);
-    }
-  }, [onLibraryChanged, showToast, stagedTrashIds]);
+    await executeTrashIds(ids, false);
+  }, [executeTrashIds, stagedTrashIds]);
 
   const openGroupFolderPicker = useCallback((group: InboxEventGroup) => {
     setLibraryPickerTarget({ kind: 'group', group });
@@ -1159,6 +1203,10 @@ export function InboxView({
 
       if (target.kind === 'group') {
         handleApplyFolderToGroup(target.group, cleaned);
+      } else if (target.kind === 'selected') {
+        stageAssetsForFiling(
+          target.assetIds.map((assetId) => ({ assetId, folder: cleaned })),
+        );
       } else {
         stageAssetsForFiling([{ assetId: target.item.asset.id, folder: cleaned }]);
       }
@@ -1202,16 +1250,69 @@ export function InboxView({
       };
     }
 
+    if (libraryPickerTarget.kind === 'selected') {
+      const { assetIds } = libraryPickerTarget;
+      const stagedValues = new Set<string>();
+      const suggested: SuggestedFolderOption[] = [];
+      const seenGroupIds = new Set<string>();
+      for (const assetId of assetIds) {
+        if (assetId in stagedFileFolders) {
+          stagedValues.add(stagedFileFolders[assetId] ?? '');
+        }
+        const perPhoto = suggestionsByAssetId[assetId];
+        if (perPhoto) {
+          suggested.push({
+            folder: perPhoto.suggested_folder,
+            is_new_folder: perPhoto.is_new_folder,
+            reason: perPhoto.reason,
+          });
+          for (const alt of perPhoto.alternatives ?? []) {
+            suggested.push({
+              folder: alt.folder,
+              is_new_folder: alt.is_new_folder,
+              reason: alt.reason,
+            });
+          }
+        }
+        const info = itemByAssetId.get(assetId);
+        if (info && !seenGroupIds.has(info.groupId)) {
+          seenGroupIds.add(info.groupId);
+          const groupObj = groups.find((g) => g.group_id === info.groupId);
+          const consensus = groupObj
+            ? summarizeGroupSuggestion(groupObj, suggestionsByAssetId)
+            : null;
+          if (consensus) {
+            suggested.push({
+              folder: consensus.suggested_folder,
+              is_new_folder: consensus.is_new_folder,
+              reason: consensus.reason,
+            });
+          }
+        }
+      }
+      const singleItem =
+        assetIds.length === 1 && assetIds[0] !== undefined
+          ? itemByAssetId.get(assetIds[0])?.item
+          : null;
+      const sharedStagedFolder =
+        stagedValues.size === 1 && assetIds.every((id) => id in stagedFileFolders)
+          ? Array.from(stagedValues)[0] ?? ''
+          : '';
+      return {
+        title: singleItem
+          ? `Choose Folder for ${singleItem.asset.filename}`
+          : `Choose Folder for ${assetIds.length} Selected Photos`,
+        currentFolder: sharedStagedFolder,
+        suggestedFolders: suggested,
+      };
+    }
+
     const { item, groupId } = libraryPickerTarget;
     const assetId = item.asset.id;
     const perPhoto = suggestionsByAssetId[assetId];
     const groupObj = groups.find((g) => g.group_id === groupId);
     const consensus = groupObj ? summarizeGroupSuggestion(groupObj, suggestionsByAssetId) : null;
-    const current =
-      (assetId in stagedFileFolders ? stagedFileFolders[assetId] : undefined) ??
-      perPhoto?.suggested_folder ??
-      groupOverrideDrafts[groupId] ??
-      '';
+    const current = assetId in stagedFileFolders ? (stagedFileFolders[assetId] ?? '') : '';
     const suggested: SuggestedFolderOption[] = [];
     if (perPhoto) {
       suggested.push({
@@ -1239,7 +1340,7 @@ export function InboxView({
       currentFolder: current,
       suggestedFolders: suggested,
     };
-  }, [groupOverrideDrafts, groups, libraryPickerTarget, stagedFileFolders, suggestionsByAssetId]);
+  }, [groupOverrideDrafts, groups, itemByAssetId, libraryPickerTarget, stagedFileFolders, suggestionsByAssetId]);
 
   // =========================================================================
   // Loading initial state
@@ -1442,6 +1543,24 @@ export function InboxView({
                 </select>
               </label>
             )}
+
+            <label
+              title="When enabled, clicking Trash moves photos directly to OS Trash without staging"
+              className={`inline-flex items-center gap-1.5 h-7 px-2.5 text-xs border cursor-pointer select-none transition-colors mm-radius ${
+                immediateTrash
+                  ? 'border-[var(--mm-danger)]/60 bg-[var(--mm-danger)]/14 text-[var(--mm-danger)] font-medium'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <input
+                type="checkbox"
+                data-testid="immediate-trash-toggle"
+                checked={immediateTrash}
+                onChange={(e) => handleToggleImmediateTrash(e.target.checked)}
+                className="accent-[var(--mm-danger)]"
+              />
+              <span>Immediate Trash (skip staging)</span>
+            </label>
 
             <button
               type="button"
@@ -2067,16 +2186,23 @@ export function InboxView({
                               <button
                                 type="button"
                                 data-testid={`photo-trash-toggle-${asset.id}`}
+                                disabled={trashingBusy}
                                 title={
-                                  isStagedTrash ? 'Remove from Trash staging' : 'Stage for Trash'
+                                  immediateTrash
+                                    ? 'Move immediately to OS Trash'
+                                    : isStagedTrash
+                                      ? 'Remove from Trash staging'
+                                      : 'Stage for Trash'
                                 }
                                 aria-label={
-                                  isStagedTrash
-                                    ? `Unstage ${asset.filename} from Trash`
-                                    : `Stage ${asset.filename} for Trash`
+                                  immediateTrash
+                                    ? `Move ${asset.filename} immediately to Trash`
+                                    : isStagedTrash
+                                      ? `Unstage ${asset.filename} from Trash`
+                                      : `Stage ${asset.filename} for Trash`
                                 }
                                 onClick={() => toggleAssetTrashStaging(asset.id)}
-                                className={`p-1 rounded ${
+                                className={`p-1 rounded disabled:opacity-40 ${
                                   isStagedTrash
                                     ? 'text-[var(--mm-danger)] bg-[var(--mm-danger)]/15'
                                     : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] hover:bg-[var(--mm-bg-elevated)]'
@@ -2087,7 +2213,7 @@ export function InboxView({
                             </div>
                           </div>
 
-                          {/* Staged pill (click folder to re-open Library Folder Picker) */}
+                          {/* Staged pill (click folder to re-open Library Folder Picker; 1-click Unstage) */}
                           {hasStagedFolder && (
                             <div
                               data-testid={`staged-file-pill-${asset.id}`}
@@ -2112,11 +2238,13 @@ export function InboxView({
                               </button>
                               <button
                                 type="button"
+                                data-testid={`unstage-photo-btn-${asset.id}`}
                                 aria-label={`Unstage ${asset.filename}`}
                                 onClick={() => unstageAssetFromFiling(asset.id)}
-                                className="shrink-0 opacity-75 hover:opacity-100"
+                                className="inline-flex items-center gap-0.5 px-1 py-0.2 text-[9px] font-medium border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-200 rounded shrink-0"
                               >
                                 <X className="w-2.5 h-2.5" />
+                                <span>Unstage</span>
                               </button>
                             </div>
                           )}
@@ -2129,34 +2257,48 @@ export function InboxView({
                               <span className="text-[10px] font-medium">Staged for Trash</span>
                               <button
                                 type="button"
+                                data-testid={`unstage-photo-btn-${asset.id}`}
                                 aria-label={`Cancel trash staging for ${asset.filename}`}
                                 onClick={() => toggleAssetTrashStaging(asset.id)}
-                                className="shrink-0 opacity-75 hover:opacity-100"
+                                className="inline-flex items-center gap-0.5 px-1 py-0.2 text-[9px] font-medium border border-[var(--mm-danger)]/45 bg-[var(--mm-danger)]/15 hover:bg-[var(--mm-danger)]/30 text-[var(--mm-danger)] rounded shrink-0"
                               >
                                 <X className="w-2.5 h-2.5" />
+                                <span>Unstage</span>
                               </button>
                             </div>
                           )}
 
-                          {!hasStagedFolder &&
-                            !isStagedTrash &&
-                            perPhotoSuggestion && (
+                          {!hasStagedFolder && !isStagedTrash && (
+                            <div className="space-y-1">
                               <button
                                 type="button"
-                                onClick={() =>
-                                  stageAssetsForFiling([
-                                    {
-                                      assetId: asset.id,
-                                      folder: perPhotoSuggestion.suggested_folder,
-                                    },
-                                  ])
-                                }
-                                className="text-left truncate text-[10px] font-mono-tabular text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)]"
-                                title={`Click to stage for ${perPhotoSuggestion.suggested_folder}`}
+                                data-testid={`photo-stage-file-btn-${asset.id}`}
+                                disabled={!targetMainLibrary}
+                                onClick={() => openPhotoFolderPicker(item, group.group_id)}
+                                className="inline-flex items-center gap-1 text-[10px] text-[var(--mm-fg-muted)] hover:text-emerald-300 disabled:opacity-40"
                               >
-                                + {perPhotoSuggestion.suggested_folder}
+                                <FolderInput className="w-3 h-3" />
+                                <span>Stage for Filing</span>
                               </button>
-                            )}
+                              {perPhotoSuggestion && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    stageAssetsForFiling([
+                                      {
+                                        assetId: asset.id,
+                                        folder: perPhotoSuggestion.suggested_folder,
+                                      },
+                                    ])
+                                  }
+                                  className="block w-full text-left truncate text-[10px] font-mono-tabular text-[var(--mm-fg-muted)] hover:text-[var(--mm-accent)]"
+                                  title={`Optional AI suggestion: click to stage for ${perPhotoSuggestion.suggested_folder}`}
+                                >
+                                  + {perPhotoSuggestion.suggested_folder}
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </article>
                     );
@@ -2252,12 +2394,13 @@ export function InboxView({
 
             <button
               type="button"
+              disabled={trashingBusy}
               data-testid="stage-selected-trash-btn"
               onClick={handleStageSelectedForTrash}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-danger)]/50 bg-[var(--mm-danger)]/14 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/24 transition-colors mm-radius whitespace-nowrap"
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[var(--mm-danger)]/50 bg-[var(--mm-danger)]/14 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/24 disabled:opacity-45 transition-colors mm-radius whitespace-nowrap"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              <span>Stage for Trash</span>
+              <span>{immediateTrash ? 'Move to OS Trash' : 'Stage for Trash'}</span>
             </button>
 
             <button
@@ -2333,6 +2476,18 @@ export function InboxView({
               {stagedTrashCount} Staged for Trash
             </span>
           </div>
+
+          {(readyToFileCount > 0 || stagedTrashCount > 0) && (
+            <button
+              type="button"
+              data-testid="clear-all-staged-btn"
+              onClick={handleClearAllStaged}
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:border-[var(--mm-danger)]/60 transition-colors mm-radius"
+            >
+              <X className="w-3 h-3" />
+              <span>Clear All Staged</span>
+            </button>
+          )}
 
           <label className="inline-flex items-center gap-2 text-xs text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] cursor-pointer select-none">
             <input

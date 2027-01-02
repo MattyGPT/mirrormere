@@ -485,7 +485,7 @@ describe('ShareModal & SharedLinksView (Sharing Suite)', () => {
       '/exports/static-album',
     );
 
-    // 3. Hosted Server -> S3 / R2 add destination + publish
+    // 3. Hosted Server -> S3 / R2 streamlined saved destinations dropdown + publish
     mockedPublishShare.mockResolvedValueOnce({
       provider: 's3_r2',
       published_count: 2,
@@ -495,40 +495,24 @@ describe('ShareModal & SharedLinksView (Sharing Suite)', () => {
     });
 
     fireEvent.click(screen.getByTestId('hosted-mode-s3'));
-    expect(await screen.findByTestId('s3-destination-row-7')).toHaveTextContent(
-      'Cloudflare R2 Family',
-    );
+    const destSelect = (await screen.findByTestId(
+      's3-destination-select',
+    )) as HTMLSelectElement;
+    expect(destSelect.value).toBe('7');
+    expect(destSelect).toHaveTextContent('Cloudflare R2 Family (family-albums)');
 
-    // Add a new destination
-    fireEvent.click(screen.getByTestId('s3-toggle-add-btn'));
-    fireEvent.change(screen.getByTestId('s3-dest-name-input'), {
-      target: { value: 'Backblaze B2' },
-    });
-    fireEvent.change(screen.getByTestId('s3-dest-endpoint-input'), {
-      target: { value: 'https://s3.us-west-004.backblazeb2.com' },
-    });
-    fireEvent.change(screen.getByTestId('s3-dest-bucket-input'), {
-      target: { value: 'photo-shares' },
-    });
-    fireEvent.click(screen.getByTestId('s3-save-dest-btn'));
+    // Raw inline S3 credential form is no longer in ShareModal
+    expect(screen.queryByLabelText('Access Key ID')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Secret Access Key')).not.toBeInTheDocument();
 
-    await waitFor(() => {
-      expect(mockedCreateDestination).toHaveBeenCalledWith(
-        expect.objectContaining({
-          name: 'Backblaze B2',
-          provider: 's3_r2',
-        }),
-      );
-    });
-
-    // Publish to the newly selected destination (id 8)
+    // Publish to the saved destination (id 7)
     fireEvent.click(screen.getByTestId('s3-publish-btn'));
     await waitFor(() => {
       expect(mockedPublishShare).toHaveBeenCalledWith({
         provider: 's3_r2',
         title: 'Secret Album',
         asset_ids: [201, 202],
-        destination_id: 8,
+        destination_id: 7,
         strip_metadata: true,
         bake_edits: true,
         size_preset: '2k',
@@ -537,13 +521,66 @@ describe('ShareModal & SharedLinksView (Sharing Suite)', () => {
     expect(await screen.findByTestId('s3-publish-result')).toHaveTextContent(
       'Uploaded to Cloudflare R2.',
     );
+  });
 
-    // Delete a saved destination
-    fireEvent.click(screen.getByLabelText('Delete Cloudflare R2 Family'));
+  it('shows Settings -> Remote & Edge Sync callout when no S3/R2 destinations are configured', async () => {
+    mockedListDestinations.mockResolvedValueOnce({ destinations: [] });
+    const onOpenSettings = vi.fn();
+
+    render(
+      <ShareModal
+        isOpen={true}
+        assetIds={[201, 202]}
+        defaultTitle="Empty S3 Test"
+        onClose={vi.fn()}
+        onOpenSettings={onOpenSettings}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('share-tab-hosted'));
+    fireEvent.click(screen.getByTestId('hosted-mode-s3'));
+
+    const callout = await screen.findByTestId('s3-no-destinations-callout');
+    expect(callout).toHaveTextContent(/Settings → Remote & Edge Sync/i);
+    expect(screen.getByTestId('s3-publish-btn')).toBeDisabled();
+
+    fireEvent.click(screen.getByTestId('s3-open-settings-btn'));
+    expect(onOpenSettings).toHaveBeenCalledWith('remote_edge_sync');
+  });
+
+  it('sends Guest Proofing Pick Goal (pick_goal_count) when entered and omits it when left blank', async () => {
+    render(
+      <ShareModal
+        isOpen={true}
+        assetIds={[401, 402]}
+        defaultTitle="Wedding Proofing"
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('share-tab-link'));
+    const pickGoalInput = screen.getByTestId('link-pick-goal-input') as HTMLInputElement;
+    expect(pickGoalInput.value).toBe('');
+    expect(
+      screen.getByText(/Ask guests to pick up to 30 favorites for our album/i),
+    ).toBeInTheDocument();
+
+    fireEvent.change(pickGoalInput, { target: { value: '30' } });
+    fireEvent.click(screen.getByTestId('create-share-link-btn'));
+
     await waitFor(() => {
-      expect(mockedDeleteDestination).toHaveBeenCalledWith(7);
+      expect(mockedCreateLink).toHaveBeenCalledWith({
+        title: 'Wedding Proofing',
+        asset_ids: [401, 402],
+        strip_metadata: true,
+        bake_edits: true,
+        size_preset: '2k',
+        allow_download: true,
+        password: null,
+        expires_in_hours: 168,
+        pick_goal_count: 30,
+      });
     });
-    expect(screen.queryByTestId('s3-destination-row-7')).not.toBeInTheDocument();
   });
 
   it('lists shared links with cover thumbnails & badges, filters by status, copies URL, and revokes via inline confirmation', async () => {

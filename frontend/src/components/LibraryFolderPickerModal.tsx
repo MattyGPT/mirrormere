@@ -14,7 +14,13 @@ import {
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
-import { foldersApi, type FolderNode, type LibraryFolderRoot } from '../api/folders';
+import {
+  foldersApi,
+  type FolderMatchReason,
+  type FolderNode,
+  type FolderSearchHit,
+  type LibraryFolderRoot,
+} from '../api/folders';
 
 export interface SuggestedFolderOption {
   folder: string;
@@ -22,17 +28,40 @@ export interface SuggestedFolderOption {
   reason?: string;
 }
 
+export interface LibraryOption {
+  id: number;
+  name: string;
+  root_path?: string;
+}
+
 export interface LibraryFolderPickerModalProps {
   isOpen: boolean;
   libraryId: number;
   libraryName: string;
   libraryRootPath?: string;
+  libraries?: LibraryOption[];
   currentFolder: string;
   existingFolders: string[];
   suggestedFolders?: SuggestedFolderOption[];
   title?: string;
+  confirmLabel?: string;
   onSelect: (folderPath: string, isNewFolder: boolean) => void;
+  onSelectWithLibrary?: (targetLibraryId: number, folderPath: string, isNewFolder: boolean) => void;
   onClose: () => void;
+}
+
+function matchReasonBadgeClass(reason: FolderMatchReason): string {
+  switch (reason) {
+    case 'semantic':
+    case 'hybrid':
+      return 'border-purple-500/45 bg-purple-500/15 text-purple-300';
+    case 'fuzzy':
+      return 'border-amber-500/45 bg-amber-500/15 text-amber-300';
+    case 'tokens':
+      return 'border-sky-500/45 bg-sky-500/15 text-sky-300';
+    default:
+      return 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300';
+  }
 }
 
 interface PickerTreeNode {
@@ -264,18 +293,25 @@ export function LibraryFolderPickerModal({
   libraryId,
   libraryName,
   libraryRootPath,
+  libraries,
   currentFolder,
   existingFolders,
   suggestedFolders,
   title,
+  confirmLabel,
   onSelect,
+  onSelectWithLibrary,
   onClose,
 }: LibraryFolderPickerModalProps) {
+  const [activeLibraryId, setActiveLibraryId] = useState<number>(libraryId);
+  const [allApiRoots, setAllApiRoots] = useState<LibraryFolderRoot[]>([]);
   const [apiRoot, setApiRoot] = useState<LibraryFolderRoot | null>(null);
   const [loadingTree, setLoadingTree] = useState(false);
   const [treeError, setTreeError] = useState<string | null>(null);
 
   const [filterQuery, setFilterQuery] = useState('');
+  const [searchHits, setSearchHits] = useState<FolderSearchHit[]>([]);
+  const [searchingFolders, setSearchingFolders] = useState(false);
   const [selectedPath, setSelectedPath] = useState<string>('');
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => new Set());
   const [extraDiskFolders, setExtraDiskFolders] = useState<string[]>([]);
@@ -290,6 +326,29 @@ export function LibraryFolderPickerModal({
 
   const newFolderInputRef = useRef<HTMLInputElement | null>(null);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
+
+  const activeLibraryMeta = useMemo(() => {
+    const fromProp = libraries?.find((l) => l.id === activeLibraryId);
+    const fromApi = allApiRoots.find((l) => l.library_id === activeLibraryId);
+    return {
+      id: activeLibraryId,
+      name: fromProp?.name ?? fromApi?.library_name ?? libraryName,
+      rootPath:
+        fromProp?.root_path ??
+        fromApi?.root_path ??
+        (activeLibraryId === libraryId ? libraryRootPath : undefined) ??
+        '',
+    };
+  }, [activeLibraryId, allApiRoots, libraries, libraryId, libraryName, libraryRootPath]);
+
+  const emitSelect = useCallback(
+    (folderPath: string, isNewFolder: boolean, overrideLibraryId?: number) => {
+      const targetLibId = overrideLibraryId ?? activeLibraryId;
+      onSelectWithLibrary?.(targetLibId, folderPath, isNewFolder);
+      onSelect(folderPath, isNewFolder);
+    },
+    [activeLibraryId, onSelect, onSelectWithLibrary],
+  );
 
   const normalizedCurrent = useMemo(() => normalizeRelPath(currentFolder), [currentFolder]);
 
@@ -315,8 +374,11 @@ export function LibraryFolderPickerModal({
     if (!isOpen) return;
 
     const initialTarget = normalizeRelPath(currentFolder);
+    setActiveLibraryId(libraryId);
     setSelectedPath(initialTarget);
     setFilterQuery('');
+    setSearchHits([]);
+    setSearchingFolders(false);
     setCreatingNewFolder(false);
     setNewFolderName('');
     setDiskError(null);
@@ -331,8 +393,9 @@ export function LibraryFolderPickerModal({
       .getFolderTree(controller.signal)
       .then((res) => {
         if (controller.signal.aborted) return;
-        const matched =
-          res.libraries.find((lib) => lib.library_id === libraryId) ?? null;
+        const libs = res.libraries ?? [];
+        setAllApiRoots(libs);
+        const matched = libs.find((lib) => lib.library_id === libraryId) ?? null;
         setApiRoot(matched);
         if (matched && matched.children.length <= 6) {
           setExpandedPaths((prev) => {
@@ -365,6 +428,64 @@ export function LibraryFolderPickerModal({
       controller.abort();
     };
   }, [isOpen, libraryId, currentFolder]);
+
+  // Keep apiRoot synced when user switches target library inside modal
+  useEffect(() => {
+    if (!isOpen || allApiRoots.length === 0) return;
+    const matched = allApiRoots.find((lib) => lib.library_id === activeLibraryId) ?? null;
+    setApiRoot(matched);
+    if (matched && matched.children.length <= 6) {
+      setExpandedPaths((prev) => {
+        const next = new Set(prev);
+        for (const child of matched.children) {
+          const cleaned = normalizeRelPath(child.path);
+          if (cleaned) next.add(cleaned);
+        }
+        return next;
+      });
+    }
+  }, [isOpen, activeLibraryId, allApiRoots]);
+
+  // Debounced multi-token + semantic folder search via foldersApi.searchFolders
+  useEffect(() => {
+    if (!isOpen) return;
+    const q = filterQuery.trim();
+    if (q.length < 2) {
+      setSearchHits([]);
+      setSearchingFolders(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      setSearchingFolders(true);
+      void foldersApi
+        .searchFolders(q, {
+          libraryId: activeLibraryId,
+          limit: 20,
+          signal: controller.signal,
+        })
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          setSearchHits(res.items ?? []);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setSearchHits([]);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setSearchingFolders(false);
+          }
+        });
+    }, 200);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isOpen, filterQuery, activeLibraryId]);
 
   // Focus the inline new folder input whenever opened
   useEffect(() => {
@@ -431,7 +552,7 @@ export function LibraryFolderPickerModal({
     return filterTreeNodes(mergedNodes, trimmedFilter.toLowerCase());
   }, [mergedNodes, trimmedFilter]);
 
-  const effectiveRootPath = libraryRootPath || apiRoot?.root_path || '';
+  const effectiveRootPath = activeLibraryMeta.rootPath;
 
   const newFolderValidation = useMemo(
     () => validateNewFolderName(newFolderName),
@@ -475,21 +596,21 @@ export function LibraryFolderPickerModal({
       ? `${selectedPath}/${newFolderValidation.cleaned}`
       : newFolderValidation.cleaned;
     const isNew = !existingSet.has(nextPath);
-    onSelect(nextPath, isNew);
-  }, [existingSet, newFolderValidation, onSelect, selectedPath]);
+    emitSelect(nextPath, isNew);
+  }, [emitSelect, existingSet, newFolderValidation, selectedPath]);
 
   const handleConfirmSelection = useCallback(() => {
     if (creatingNewFolder && newFolderName.trim().length > 0) {
       handleConfirmNewFolder();
       return;
     }
-    onSelect(selectedPath, selectedPath !== '' && !existingSet.has(selectedPath));
+    emitSelect(selectedPath, selectedPath !== '' && !existingSet.has(selectedPath));
   }, [
     creatingNewFolder,
+    emitSelect,
     existingSet,
     handleConfirmNewFolder,
     newFolderName,
-    onSelect,
     selectedPath,
   ]);
 
@@ -548,8 +669,8 @@ export function LibraryFolderPickerModal({
 
   if (!isOpen) return null;
 
-  const modalTitle = title ?? `Choose Folder in ${libraryName}`;
-  const parentDisplayLabel = selectedPath || `${libraryName} (Library Root)`;
+  const modalTitle = title ?? `Choose Folder in ${activeLibraryMeta.name}`;
+  const parentDisplayLabel = selectedPath || `${activeLibraryMeta.name} (Library Root)`;
 
   const renderNewFolderCreator = (depth: number) => (
     <div
@@ -665,7 +786,7 @@ export function LibraryFolderPickerModal({
               setDiskError(null);
             }}
             onDoubleClick={() => {
-              onSelect(node.path, node.isNew);
+              emitSelect(node.path, node.isNew);
             }}
             className={`group flex items-center justify-between gap-2 pr-2.5 py-1.5 cursor-pointer select-none border transition-colors mm-radius ${
               isSelected
@@ -781,15 +902,34 @@ export function LibraryFolderPickerModal({
               </h2>
               <p
                 className="text-[11px] text-[var(--mm-fg-muted)] truncate font-mono-tabular"
-                title={effectiveRootPath || libraryName}
+                title={effectiveRootPath || activeLibraryMeta.name}
               >
-                {libraryName}
+                {activeLibraryMeta.name}
                 {effectiveRootPath ? ` · ${effectiveRootPath}` : ''}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {libraries && libraries.length > 1 && (
+              <select
+                aria-label="Target library"
+                data-testid="library-picker-library-select"
+                value={activeLibraryId}
+                onChange={(e) => {
+                  setActiveLibraryId(Number(e.target.value));
+                  setSelectedPath('');
+                  setDiskError(null);
+                }}
+                className="h-7 px-2 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] text-[var(--mm-fg)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius"
+              >
+                {libraries.map((lib) => (
+                  <option key={lib.id} value={lib.id}>
+                    {lib.name}
+                  </option>
+                ))}
+              </select>
+            )}
             <button
               type="button"
               data-testid="library-picker-browse-disk-btn"
@@ -826,7 +966,7 @@ export function LibraryFolderPickerModal({
               spellCheck={false}
               value={filterQuery}
               onChange={(e) => setFilterQuery(e.target.value)}
-              placeholder="Filter folders…"
+              placeholder="Search folders (fuzzy & semantic, e.g. evie's birthday)…"
               aria-label="Filter folders"
               data-testid="library-picker-filter-input"
               className="w-full h-7 pl-8 pr-7 text-xs bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none text-[var(--mm-fg)] placeholder:text-[var(--mm-fg-muted)] mm-radius"
@@ -875,11 +1015,11 @@ export function LibraryFolderPickerModal({
                 key={item.folder || '__root__'}
                 type="button"
                 data-testid={`library-picker-suggestion-${item.folder || 'root'}`}
-                title={item.reason || `Select ${item.folder || libraryName}`}
-                onClick={() => onSelect(item.folder, item.is_new_folder)}
+                title={item.reason || `Select ${item.folder || activeLibraryMeta.name}`}
+                onClick={() => emitSelect(item.folder, item.is_new_folder)}
                 className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-mono-tabular border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] hover:border-[var(--mm-accent)] text-[var(--mm-fg)] transition-colors mm-radius"
               >
-                <span>{item.folder || `${libraryName} (Root)`}</span>
+                <span>{item.folder || `${activeLibraryMeta.name} (Root)`}</span>
                 {item.is_new_folder && (
                   <span className="px-1 py-0.2 text-[9px] font-semibold uppercase tracking-wide border border-emerald-500/45 bg-emerald-500/15 text-emerald-300 rounded">
                     NEW
@@ -911,6 +1051,94 @@ export function LibraryFolderPickerModal({
           </div>
         )}
 
+        {/* Smart / Semantic Folder Search Hits */}
+        {trimmedFilter.length >= 2 && (searchingFolders || searchHits.length > 0) && (
+          <div
+            data-testid="library-picker-search-results"
+            className="shrink-0 px-3 py-2 border-b border-[var(--mm-border)]/70 bg-[var(--mm-bg)]/45 max-h-48 overflow-y-auto space-y-1"
+          >
+            <div className="flex items-center justify-between px-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--mm-fg-muted)]">
+              <span className="inline-flex items-center gap-1">
+                <Sparkles className="w-3 h-3 text-[var(--mm-accent)]" />
+                <span>Matching Folders ({searchHits.length})</span>
+              </span>
+              {searchingFolders && <Loader2 className="w-3 h-3 animate-spin text-[var(--mm-accent)]" />}
+            </div>
+            {searchHits.map((hit) => {
+              const hitPath = normalizeRelPath(hit.folder_path);
+              const isSelected = selectedPath === hitPath && activeLibraryId === hit.library_id;
+              const coverSrc =
+                hit.cover_url ||
+                (hit.cover_asset_id !== null ? foldersApi.folderCoverUrl(hit.cover_asset_id) : null);
+              return (
+                <div
+                  key={`${hit.library_id}:${hitPath}`}
+                  role="button"
+                  tabIndex={0}
+                  data-testid={`library-picker-search-hit-${hitPath || 'root'}`}
+                  onClick={() => {
+                    if (hit.library_id !== activeLibraryId) {
+                      setActiveLibraryId(hit.library_id);
+                    }
+                    setSelectedPath(hitPath);
+                    setExpandedPaths((prev) => {
+                      const next = new Set(prev);
+                      for (const anc of ancestorPaths(hitPath)) next.add(anc);
+                      return next;
+                    });
+                    setDiskError(null);
+                  }}
+                  onDoubleClick={() => emitSelect(hitPath, false, hit.library_id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      emitSelect(hitPath, false, hit.library_id);
+                    }
+                  }}
+                  className={`flex items-center justify-between gap-2 px-2 py-1.5 cursor-pointer border transition-colors mm-radius ${
+                    isSelected
+                      ? 'border-[var(--mm-accent)]/70 bg-[var(--mm-accent)]/15'
+                      : 'border-transparent hover:border-[var(--mm-border)] hover:bg-[var(--mm-bg)]/80'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    {coverSrc ? (
+                      <img
+                        src={coverSrc}
+                        alt=""
+                        className="w-7 h-7 rounded object-cover shrink-0 border border-[var(--mm-border)]/70"
+                      />
+                    ) : (
+                      <div className="w-7 h-7 rounded bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)]/70 flex items-center justify-center shrink-0">
+                        <Folder className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-medium text-[var(--mm-fg)] truncate">
+                        {hit.leaf_name || hit.library_name}
+                      </div>
+                      <div className="text-[10px] font-mono-tabular text-[var(--mm-fg-muted)] truncate">
+                        {hitPath || `${hit.library_name} (Root)`}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span
+                      data-testid={`library-picker-match-badge-${hit.match_reason}`}
+                      className={`px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide border mm-radius ${matchReasonBadgeClass(hit.match_reason)}`}
+                    >
+                      {hit.match_reason}
+                    </span>
+                    <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular text-[var(--mm-fg-muted)] bg-[var(--mm-bg)] border border-[var(--mm-border)]/70 mm-radius">
+                      {hit.asset_count}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
         {/* Browsable Nested Folder Tree */}
         <div
           data-testid="library-picker-tree"
@@ -925,7 +1153,7 @@ export function LibraryFolderPickerModal({
               setDiskError(null);
             }}
             onDoubleClick={() => {
-              onSelect('', false);
+              emitSelect('', false);
             }}
             className={`group flex items-center justify-between gap-2 px-2.5 py-1.5 cursor-pointer select-none border transition-colors mm-radius ${
               selectedPath === ''
@@ -935,7 +1163,7 @@ export function LibraryFolderPickerModal({
           >
             <div className="flex items-center gap-2 min-w-0">
               <HardDrive className="w-3.5 h-3.5 text-[var(--mm-accent)] shrink-0" />
-              <span className="font-semibold truncate">{libraryName}</span>
+              <span className="font-semibold truncate">{activeLibraryMeta.name}</span>
               <span className="text-[10px] text-[var(--mm-fg-muted)] uppercase tracking-wide">
                 Root
               </span>
@@ -962,7 +1190,7 @@ export function LibraryFolderPickerModal({
               <Loader2 className="w-4 h-4 animate-spin text-[var(--mm-accent)]" />
               <span>Loading library folders…</span>
             </div>
-          ) : trimmedFilter ? (
+          ) : trimmedFilter && searchHits.length === 0 && !searchingFolders ? (
             <div
               data-testid="library-picker-empty-filter"
               className="py-8 text-center space-y-2 text-xs text-[var(--mm-fg-muted)]"
@@ -976,7 +1204,7 @@ export function LibraryFolderPickerModal({
                 Clear Filter
               </button>
             </div>
-          ) : (
+          ) : trimmedFilter ? null : (
             <div className="py-6 text-center text-xs text-[var(--mm-fg-muted)]">
               No subfolders yet — click <strong>+ New Folder</strong> to create one.
             </div>
@@ -992,9 +1220,13 @@ export function LibraryFolderPickerModal({
             <Folder className="w-3.5 h-3.5 text-[var(--mm-accent)] shrink-0" />
             <span
               className="truncate font-mono-tabular text-[var(--mm-fg)]"
-              title={previewPath ? `${libraryName} / ${previewPath}` : `${libraryName} / (Root)`}
+              title={
+                previewPath
+                  ? `${activeLibraryMeta.name} / ${previewPath}`
+                  : `${activeLibraryMeta.name} / (Root)`
+              }
             >
-              <span className="text-[var(--mm-fg-muted)]">{libraryName} / </span>
+              <span className="text-[var(--mm-fg-muted)]">{activeLibraryMeta.name} / </span>
               <span>{previewPath || '(Library Root)'}</span>
             </span>
             {selectedIsNew && (
@@ -1024,7 +1256,7 @@ export function LibraryFolderPickerModal({
               className="inline-flex items-center gap-1.5 h-8 px-3.5 text-xs font-semibold bg-[var(--mm-accent)] text-[#11121a] hover:opacity-90 disabled:opacity-45 transition-opacity mm-radius"
             >
               <Check className="w-3.5 h-3.5" />
-              <span>Use This Folder</span>
+              <span>{confirmLabel ?? 'Use This Folder'}</span>
             </button>
           </div>
         </div>

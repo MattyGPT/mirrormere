@@ -294,9 +294,20 @@ const SAMPLE_FOLDER_TREE: FolderTreeResponse = {
 describe('InboxView', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    try {
+      window.localStorage.removeItem('mm_inbox_immediate_trash');
+    } catch {
+      // ignore if localStorage unavailable
+    }
     mockedGetInboxItems.mockResolvedValue(POPULATED_RESPONSE);
     mockedSuggestInboxFolders.mockResolvedValue(SAMPLE_SUGGESTIONS);
     vi.spyOn(foldersApi, 'getFolderTree').mockResolvedValue(SAMPLE_FOLDER_TREE);
+    vi.spyOn(foldersApi, 'searchFolders').mockResolvedValue({
+      query: '',
+      items: [],
+      total: 0,
+      used_semantic: false,
+    });
   });
 
   it('shows onboarding empty state when no inbox library exists and adds one via native picker', async () => {
@@ -889,5 +900,216 @@ describe('InboxView', () => {
       '2026/Family/December 2026',
     );
     pickSpy.mockRestore();
+  });
+
+  it('Feedback #1: Immediate Trash toggle persists in localStorage and immediately moves single & selected photos to OS Trash without staging', async () => {
+    const storageMap = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      },
+      clear: () => storageMap.clear(),
+    };
+    const origLocalStorage = Object.getOwnPropertyDescriptor(window, 'localStorage');
+    Object.defineProperty(window, 'localStorage', {
+      value: fakeStorage,
+      configurable: true,
+    });
+
+    try {
+      const onLibraryChanged = vi.fn();
+      mockedTrashInboxItems
+        .mockResolvedValueOnce({
+          trashed_count: 1,
+          failed_count: 0,
+          results: [
+            {
+              asset_id: 503,
+              status: 'trashed',
+              trash_path: '/trash/files/IMG_503.JPG',
+              error: null,
+            },
+          ],
+        })
+        .mockResolvedValueOnce({
+          trashed_count: 2,
+          failed_count: 0,
+          results: [
+            {
+              asset_id: 501,
+              status: 'trashed',
+              trash_path: '/trash/files/IMG_501.JPG',
+              error: null,
+            },
+            {
+              asset_id: 502,
+              status: 'trashed',
+              trash_path: '/trash/files/IMG_502.JPG',
+              error: null,
+            },
+          ],
+        });
+
+      const { unmount } = render(
+        <InboxView onOpenAsset={vi.fn()} onLibraryChanged={onLibraryChanged} />,
+      );
+      await screen.findByTestId('inbox-tile-503');
+
+      // Default is false (staged review mode)
+      const toggle = screen.getByTestId('immediate-trash-toggle');
+      expect(toggle).not.toBeChecked();
+
+      // Enable Immediate Trash -> persists to localStorage
+      fireEvent.click(toggle);
+      expect(toggle).toBeChecked();
+      expect(storageMap.get('mm_inbox_immediate_trash')).toBe('true');
+
+      // Single-photo trash immediately calls API with confirm: true, zero staging queue
+      fireEvent.click(screen.getByTestId('photo-trash-toggle-503'));
+      await waitFor(() => {
+        expect(mockedTrashInboxItems).toHaveBeenCalledWith({
+          asset_ids: [503],
+          confirm: true,
+        });
+      });
+      expect(await screen.findByTestId('inbox-toast')).toHaveTextContent(
+        /Moved 1 photo to OS Trash/i,
+      );
+      expect(screen.queryByTestId('inbox-tile-503')).not.toBeInTheDocument();
+      expect(screen.getByTestId('inbox-staged-counts')).toHaveTextContent('0 Staged for Trash');
+
+      // Multi-select bulk trash also moves immediately to OS Trash
+      fireEvent.click(screen.getByTestId('inbox-checkbox-501'));
+      fireEvent.click(screen.getByTestId('inbox-checkbox-502'));
+      fireEvent.click(screen.getByTestId('stage-selected-trash-btn'));
+      await waitFor(() => {
+        expect(mockedTrashInboxItems).toHaveBeenCalledWith({
+          asset_ids: [501, 502],
+          confirm: true,
+        });
+      });
+      expect(await screen.findByTestId('inbox-toast')).toHaveTextContent(
+        /Moved 2 photos to OS Trash/i,
+      );
+      expect(onLibraryChanged).toHaveBeenCalledTimes(2);
+
+      // Remount preserves persisted Immediate Trash toggle state
+      unmount();
+      render(<InboxView onOpenAsset={vi.fn()} />);
+      await screen.findByTestId('inbox-tile-501');
+      expect(screen.getByTestId('immediate-trash-toggle')).toBeChecked();
+    } finally {
+      if (origLocalStorage) {
+        Object.defineProperty(window, 'localStorage', origLocalStorage);
+      }
+    }
+  });
+
+  it('Feedback #3: Stage for Filing opens LibraryFolderPickerModal with optional AI chips, plus 1-click Unstage and Clear All Staged', async () => {
+    render(<InboxView onOpenAsset={vi.fn()} />);
+    await screen.findByTestId('inbox-tile-501');
+
+    // Single-card "Stage for Filing" opens LibraryFolderPickerModal directly (never silently picks month folder)
+    fireEvent.click(screen.getByTestId('photo-stage-file-btn-501'));
+    const singlePicker = await screen.findByTestId('library-folder-picker-modal');
+    expect(singlePicker).toHaveTextContent('IMG_501.JPG');
+    fireEvent.click(within(singlePicker).getByTestId('library-picker-cancel-btn'));
+    expect(screen.queryByTestId('staged-file-pill-501')).not.toBeInTheDocument();
+
+    // Run Auto-Suggest so optional AI suggestion chips appear in picker
+    fireEvent.click(screen.getByTestId('auto-suggest-folders-btn'));
+    await screen.findByTestId('accept-suggestion-btn-2026-12-20_0');
+
+    // Select 2 photos and click "Stage for Filing" -> MUST open LibraryFolderPickerModal (not silently stage!)
+    fireEvent.click(screen.getByTestId('inbox-checkbox-501'));
+    fireEvent.click(screen.getByTestId('inbox-checkbox-502'));
+    fireEvent.click(screen.getByTestId('stage-selected-file-btn'));
+
+    const picker = await screen.findByTestId('library-folder-picker-modal');
+    expect(picker).toHaveTextContent('Choose Folder for 2 Selected Photos');
+    expect(within(picker).getByTestId('library-picker-suggestions')).toHaveTextContent(
+      '2026/Family/December 2026',
+    );
+    // Nothing silently staged before user confirms
+    expect(screen.getByTestId('inbox-staged-counts')).toHaveTextContent('0 Ready to File');
+
+    // User chooses an exact folder via optional chip or tree
+    fireEvent.click(within(picker).getByTestId('library-picker-suggestion-2026/Trips/Coast'));
+    expect(screen.queryByTestId('library-folder-picker-modal')).not.toBeInTheDocument();
+    expect(screen.getByTestId('staged-file-pill-501')).toHaveTextContent('2026/Trips/Coast');
+    expect(screen.getByTestId('staged-file-pill-502')).toHaveTextContent('2026/Trips/Coast');
+    expect(screen.getByTestId('inbox-staged-counts')).toHaveTextContent('2 Ready to File');
+
+    // 1-click "Unstage" button on photo 501 card unstages photo 501 cleanly
+    const unstageBtn501 = screen.getByTestId('unstage-photo-btn-501');
+    expect(unstageBtn501).toHaveTextContent('Unstage');
+    fireEvent.click(unstageBtn501);
+    expect(screen.queryByTestId('staged-file-pill-501')).not.toBeInTheDocument();
+    expect(screen.getByTestId('inbox-staged-counts')).toHaveTextContent('1 Ready to File');
+
+    // Also stage photo 503 for Trash and verify "Clear All Staged" clears both filing and trash staging
+    fireEvent.click(screen.getByTestId('photo-trash-toggle-503'));
+    expect(screen.getByTestId('inbox-staged-counts')).toHaveTextContent('1 Staged for Trash');
+
+    fireEvent.click(screen.getByTestId('clear-all-staged-btn'));
+    expect(screen.getByTestId('inbox-staged-counts')).toHaveTextContent('0 Ready to File');
+    expect(screen.getByTestId('inbox-staged-counts')).toHaveTextContent('0 Staged for Trash');
+    expect(screen.queryByTestId('staged-file-pill-502')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('staged-trash-pill-503')).not.toBeInTheDocument();
+  });
+
+  it('Feedback #2: LibraryFolderPickerModal performs debounced multi-token/semantic folder search', async () => {
+    const searchSpy = vi.spyOn(foldersApi, 'searchFolders').mockResolvedValue({
+      query: "evie's birthday",
+      items: [
+        {
+          library_id: MAIN_LIB.id,
+          library_name: MAIN_LIB.name,
+          folder_path: "2026/Family/Evie's 11th birthday",
+          leaf_name: "Evie's 11th birthday",
+          asset_count: 47,
+          direct_count: 47,
+          cover_asset_id: 777,
+          cover_url: '/media/proxy/777/micro_320',
+          score: 0.96,
+          match_reason: 'semantic',
+        },
+      ],
+      total: 1,
+      used_semantic: true,
+    });
+
+    render(<InboxView onOpenAsset={vi.fn()} />);
+    await screen.findByTestId('inbox-tile-501');
+
+    fireEvent.click(screen.getByTestId('photo-stage-file-btn-501'));
+    const picker = await screen.findByTestId('library-folder-picker-modal');
+
+    const filterInput = within(picker).getByTestId('library-picker-filter-input');
+    fireEvent.change(filterInput, { target: { value: "evie's birthday" } });
+
+    const hit = await within(picker).findByTestId(
+      "library-picker-search-hit-2026/Family/Evie's 11th birthday",
+    );
+    expect(searchSpy).toHaveBeenCalledWith(
+      "evie's birthday",
+      expect.objectContaining({ libraryId: MAIN_LIB.id }),
+    );
+    expect(hit).toHaveTextContent("Evie's 11th birthday");
+    expect(within(hit).getByTestId('library-picker-match-badge-semantic')).toHaveTextContent(
+      'semantic',
+    );
+    expect(hit).toHaveTextContent('47');
+
+    // Double-click selects the semantic match immediately
+    fireEvent.doubleClick(hit);
+    expect(screen.queryByTestId('library-folder-picker-modal')).not.toBeInTheDocument();
+    expect(screen.getByTestId('staged-file-pill-501')).toHaveTextContent(
+      "2026/Family/Evie's 11th birthday",
+    );
   });
 });

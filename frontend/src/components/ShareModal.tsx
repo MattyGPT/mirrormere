@@ -17,22 +17,19 @@ import {
   Link2,
   Lock,
   Palette,
-  Plus,
   Server,
+  Settings,
   Share2,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Star,
-  Trash2,
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import {
   copyAssetToClipboard,
-  createShareDestination,
   createShareLink,
-  deleteShareDestination,
   downloadShareZip,
   exportShareFolder,
   fetchRenderedShareFile,
@@ -62,6 +59,7 @@ export interface ShareModalProps {
   defaultTitle?: string;
   onClose: () => void;
   onOpenSharedLinks?: () => void;
+  onOpenSettings?: (tab?: string | number) => void;
 }
 
 type ChannelTab = 'quick' | 'link' | 'google_photos' | 'encrypted' | 'hosted';
@@ -211,6 +209,7 @@ export function ShareModal({
   defaultTitle,
   onClose,
   onOpenSharedLinks,
+  onOpenSettings,
 }: ShareModalProps) {
   // Shared header + privacy & quality controls
   const [activeTab, setActiveTab] = useState<ChannelTab>('quick');
@@ -242,6 +241,7 @@ export function ShareModal({
   const [linkExpiry, setLinkExpiry] = useState('168');
   const [allowDownload, setAllowDownload] = useState(true);
   const [allowFavorites, setAllowFavorites] = useState(true);
+  const [linkPickGoal, setLinkPickGoal] = useState('');
   const [linkTheme, setLinkTheme] = useState<ShareGalleryTheme>('obsidian');
   const [linkSlug, setLinkSlug] = useState('');
   const [linkDescription, setLinkDescription] = useState('');
@@ -270,15 +270,6 @@ export function ShareModal({
   const [destinations, setDestinations] = useState<ShareDestination[]>([]);
   const [destinationsLoading, setDestinationsLoading] = useState(false);
   const [selectedDestinationId, setSelectedDestinationId] = useState<number | null>(null);
-  const [showAddDestination, setShowAddDestination] = useState(false);
-  const [destName, setDestName] = useState('');
-  const [destEndpointUrl, setDestEndpointUrl] = useState('');
-  const [destBucket, setDestBucket] = useState('');
-  const [destRegion, setDestRegion] = useState('auto');
-  const [destPublicBaseUrl, setDestPublicBaseUrl] = useState('');
-  const [destAccessKeyId, setDestAccessKeyId] = useState('');
-  const [destSecretKey, setDestSecretKey] = useState('');
-  const [destSaving, setDestSaving] = useState(false);
   const [s3PublishBusy, setS3PublishBusy] = useState(false);
   const [s3PublishResult, setS3PublishResult] = useState<SharePublishResponse | null>(null);
   const [copiedPublishedUrl, setCopiedPublishedUrl] = useState(false);
@@ -309,6 +300,7 @@ export function ShareModal({
     setLinkExpiry('168');
     setAllowDownload(true);
     setAllowFavorites(true);
+    setLinkPickGoal('');
     setLinkTheme('obsidian');
     setLinkSlug('');
     setLinkDescription('');
@@ -320,7 +312,6 @@ export function ShareModal({
     setStaticResult(null);
     setS3PublishResult(null);
     setCopiedPublishedUrl(false);
-    setShowAddDestination(false);
     setError(null);
     setRevealMessage(null);
   }, [isOpen, defaultTitle, assetIds.length]);
@@ -663,7 +654,17 @@ export function ShareModal({
       if (!allowFavorites) {
         payload.allow_favorites = false;
       }
-      const res = await createShareLink(payload);
+      const trimmedPickGoal = linkPickGoal.trim();
+      const parsedPickGoal = /^\d+$/.test(trimmedPickGoal)
+        ? Number.parseInt(trimmedPickGoal, 10)
+        : Number.NaN;
+      const requestPayload: CreateShareLinkRequest & { pick_goal_count?: number } = {
+        ...payload,
+      };
+      if (allowFavorites && Number.isInteger(parsedPickGoal) && parsedPickGoal > 0) {
+        requestPayload.pick_goal_count = parsedPickGoal;
+      }
+      const res = await createShareLink(requestPayload as CreateShareLinkRequest);
       setCreatedLink(res);
     } catch (err) {
       setError(`Could not create share link: ${String(err)}`);
@@ -758,60 +759,6 @@ export function ShareModal({
       setError(`Could not build static album bundle: ${String(err)}`);
     } finally {
       setStaticBusy(false);
-    }
-  };
-
-  const handleSaveDestination = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!destName.trim() || !destEndpointUrl.trim() || !destBucket.trim()) {
-      setError('Destination name, endpoint URL, and bucket are required.');
-      return;
-    }
-    setDestSaving(true);
-    setError(null);
-    try {
-      const created = await createShareDestination({
-        name: destName.trim(),
-        provider: 's3_r2',
-        config: {
-          endpoint_url: destEndpointUrl.trim(),
-          bucket: destBucket.trim(),
-          region: destRegion.trim() || 'auto',
-          public_base_url: destPublicBaseUrl.trim() || undefined,
-          access_key_id: destAccessKeyId.trim() || undefined,
-          secret_access_key: destSecretKey.trim() || undefined,
-        },
-      });
-      setDestinations((prev) => [...prev, created]);
-      setSelectedDestinationId(created.id);
-      setShowAddDestination(false);
-      setDestName('');
-      setDestEndpointUrl('');
-      setDestBucket('');
-      setDestRegion('auto');
-      setDestPublicBaseUrl('');
-      setDestAccessKeyId('');
-      setDestSecretKey('');
-    } catch (err) {
-      setError(`Could not save S3/R2 destination: ${String(err)}`);
-    } finally {
-      setDestSaving(false);
-    }
-  };
-
-  const handleDeleteDestination = async (destId: number) => {
-    setError(null);
-    try {
-      await deleteShareDestination(destId);
-      setDestinations((prev) => {
-        const next = prev.filter((d) => d.id !== destId);
-        if (selectedDestinationId === destId) {
-          setSelectedDestinationId(next[0]?.id ?? null);
-        }
-        return next;
-      });
-    } catch (err) {
-      setError(`Could not delete destination: ${String(err)}`);
     }
   };
 
@@ -1468,6 +1415,37 @@ export function ShareModal({
                   </label>
                 </div>
 
+                {/* Guest Proofing Pick Goal */}
+                <div className="p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/50 mm-radius space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="share-link-pick-goal"
+                      className="space-y-0.5 flex-1 min-w-[200px]"
+                    >
+                      <span className="text-[10px] uppercase tracking-wider text-[var(--mm-fg-muted)] block">
+                        Guest Proofing Pick Goal (Optional)
+                      </span>
+                      <span className="text-[11px] text-[var(--mm-fg-muted)] block">
+                        Ask guests to pick up to 30 favorites for our album
+                      </span>
+                    </label>
+                    <input
+                      id="share-link-pick-goal"
+                      type="number"
+                      min={1}
+                      step={1}
+                      inputMode="numeric"
+                      aria-label="Guest Proofing Pick Goal"
+                      data-testid="link-pick-goal-input"
+                      disabled={!allowFavorites}
+                      value={linkPickGoal}
+                      onChange={(e) => setLinkPickGoal(e.target.value)}
+                      placeholder="e.g. 30"
+                      className="w-28 h-8 px-2.5 font-mono-tabular bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none disabled:opacity-45 mm-radius text-[var(--mm-fg)]"
+                    />
+                  </div>
+                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-3 p-3 border border-[var(--mm-border)] bg-[var(--mm-bg)]/50 mm-radius">
                   <div className="flex flex-wrap items-center gap-4">
                     <label className="flex items-center gap-2 cursor-pointer">
@@ -1934,209 +1912,121 @@ export function ShareModal({
                   </div>
                 )}
 
-                {/* S3 / R2 / B2 Destinations */}
+                {/* S3 / R2 / B2 Destinations (Streamlined Dropdown + Settings Link) */}
                 {hostedMode === 's3_r2' && (
                   <div
                     data-testid="hosted-s3-section"
                     className="p-4 border border-[var(--mm-border)] bg-[var(--mm-bg)]/45 mm-radius space-y-3"
                   >
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-semibold text-[var(--mm-fg)]">
-                        Saved S3 / R2 Destinations
+                        Saved S3 / R2 Destination
                       </span>
-                      <button
-                        type="button"
-                        data-testid="s3-toggle-add-btn"
-                        onClick={() => setShowAddDestination((prev) => !prev)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] text-[var(--mm-fg)] mm-radius"
-                      >
-                        <Plus className="w-3 h-3" />
-                        <span>{showAddDestination ? 'Close Form' : 'Add Destination'}</span>
-                      </button>
+                      {onOpenSettings && destinations.length > 0 && (
+                        <button
+                          type="button"
+                          data-testid="s3-manage-settings-btn"
+                          onClick={() => onOpenSettings('remote_edge_sync')}
+                          className="inline-flex items-center gap-1 text-[11px] text-[var(--mm-accent)] hover:underline font-medium"
+                        >
+                          <Settings className="w-3 h-3" />
+                          <span>Manage in Settings → Remote &amp; Edge Sync</span>
+                        </button>
+                      )}
                     </div>
-
-                    {showAddDestination && (
-                      <form
-                        data-testid="s3-add-destination-form"
-                        onSubmit={(e) => void handleSaveDestination(e)}
-                        className="p-3 border border-[var(--mm-accent)]/40 bg-[var(--mm-bg)]/70 mm-radius space-y-2.5"
-                      >
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                          <label className="space-y-1">
-                            <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
-                              Destination Name
-                            </span>
-                            <input
-                              type="text"
-                              aria-label="Destination Name"
-                              data-testid="s3-dest-name-input"
-                              value={destName}
-                              onChange={(e) => setDestName(e.target.value)}
-                              placeholder="Cloudflare R2 Family"
-                              className="w-full h-8 px-2 bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
-                            />
-                          </label>
-                          <label className="space-y-1">
-                            <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
-                              Bucket
-                            </span>
-                            <input
-                              type="text"
-                              aria-label="S3 Bucket"
-                              data-testid="s3-dest-bucket-input"
-                              spellCheck={false}
-                              value={destBucket}
-                              onChange={(e) => setDestBucket(e.target.value)}
-                              placeholder="shared-albums"
-                              className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
-                            />
-                          </label>
-                          <label className="space-y-1">
-                            <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
-                              Endpoint URL
-                            </span>
-                            <input
-                              type="text"
-                              aria-label="S3 Endpoint URL"
-                              data-testid="s3-dest-endpoint-input"
-                              spellCheck={false}
-                              value={destEndpointUrl}
-                              onChange={(e) => setDestEndpointUrl(e.target.value)}
-                              placeholder="https://account.r2.cloudflarestorage.com"
-                              className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
-                            />
-                          </label>
-                          <label className="space-y-1">
-                            <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
-                              Public Base URL
-                            </span>
-                            <input
-                              type="text"
-                              aria-label="Public Base URL"
-                              data-testid="s3-dest-public-url-input"
-                              spellCheck={false}
-                              value={destPublicBaseUrl}
-                              onChange={(e) => setDestPublicBaseUrl(e.target.value)}
-                              placeholder="https://albums.example.com"
-                              className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
-                            />
-                          </label>
-                          <label className="space-y-1">
-                            <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
-                              Region
-                            </span>
-                            <input
-                              type="text"
-                              aria-label="S3 Region"
-                              spellCheck={false}
-                              value={destRegion}
-                              onChange={(e) => setDestRegion(e.target.value)}
-                              placeholder="auto"
-                              className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
-                            />
-                          </label>
-                          <label className="space-y-1">
-                            <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
-                              Access Key ID
-                            </span>
-                            <input
-                              type="text"
-                              aria-label="Access Key ID"
-                              spellCheck={false}
-                              value={destAccessKeyId}
-                              onChange={(e) => setDestAccessKeyId(e.target.value)}
-                              className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
-                            />
-                          </label>
-                        </div>
-                        <label className="block space-y-1">
-                          <span className="text-[10px] uppercase text-[var(--mm-fg-muted)] block">
-                            Secret Access Key
-                          </span>
-                          <input
-                            type="password"
-                            autoComplete="new-password"
-                            aria-label="Secret Access Key"
-                            value={destSecretKey}
-                            onChange={(e) => setDestSecretKey(e.target.value)}
-                            className="w-full h-8 px-2 font-mono-tabular bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] mm-radius"
-                          />
-                        </label>
-                        <div className="flex justify-end gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setShowAddDestination(false)}
-                            className="px-3 py-1 border border-[var(--mm-border)] mm-radius text-[var(--mm-fg-muted)]"
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            type="submit"
-                            data-testid="s3-save-dest-btn"
-                            disabled={destSaving}
-                            className="px-3 py-1 font-medium bg-[var(--mm-accent)] text-[#11121a] disabled:opacity-40 mm-radius"
-                          >
-                            {destSaving ? 'Saving…' : 'Save Destination'}
-                          </button>
-                        </div>
-                      </form>
-                    )}
 
                     {destinationsLoading ? (
                       <div className="py-4 text-center text-[var(--mm-fg-muted)] font-mono-tabular">
                         Loading destinations…
                       </div>
                     ) : destinations.length === 0 ? (
-                      <div className="py-4 px-3 border border-dashed border-[var(--mm-border)] mm-radius text-center text-[var(--mm-fg-muted)]">
-                        No S3 / R2 destinations configured yet. Click{' '}
-                        <span className="text-[var(--mm-fg)] font-medium">Add Destination</span> to
-                        connect a bucket.
+                      <div
+                        data-testid="s3-no-destinations-callout"
+                        className="p-3.5 border border-dashed border-[var(--mm-border)] bg-[var(--mm-bg)]/60 mm-radius space-y-2.5"
+                      >
+                        <div className="space-y-1">
+                          <div className="font-semibold text-[var(--mm-fg)]">
+                            No S3 / R2 destination configured yet
+                          </div>
+                          <p className="text-[11px] text-[var(--mm-fg-muted)] leading-relaxed">
+                            S3, Cloudflare R2, and Backblaze B2 bucket credentials are managed
+                            centrally in{' '}
+                            <span className="text-[var(--mm-fg)] font-medium">
+                              Settings → Remote &amp; Edge Sync
+                            </span>
+                            . Add a bucket there, then pick it here to publish in one click.
+                          </p>
+                        </div>
+                        {onOpenSettings && (
+                          <button
+                            type="button"
+                            data-testid="s3-open-settings-btn"
+                            onClick={() => onOpenSettings('remote_edge_sync')}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/15 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/25 mm-radius"
+                          >
+                            <Settings className="w-3.5 h-3.5" />
+                            <span>Open Settings → Remote &amp; Edge Sync</span>
+                          </button>
+                        )}
                       </div>
                     ) : (
-                      <div className="space-y-1.5">
-                        {destinations.map((dest) => {
-                          const selected = selectedDestinationId === dest.id;
+                      <div className="space-y-2">
+                        <label className="block space-y-1">
+                          <span className="text-[10px] uppercase tracking-wider text-[var(--mm-fg-muted)] block">
+                            Target Bucket
+                          </span>
+                          <select
+                            aria-label="S3 / R2 Destination"
+                            data-testid="s3-destination-select"
+                            value={selectedDestinationId ?? ''}
+                            onChange={(e) => {
+                              const nextId = Number(e.target.value);
+                              setSelectedDestinationId(Number.isFinite(nextId) ? nextId : null);
+                            }}
+                            className="w-full h-9 px-2.5 bg-[var(--mm-bg)] border border-[var(--mm-border)] focus:border-[var(--mm-accent)] focus:outline-none mm-radius text-[var(--mm-fg)]"
+                          >
+                            {destinations.map((dest) => {
+                              const bucket =
+                                typeof dest.config?.bucket === 'string' ? dest.config.bucket : '';
+                              return (
+                                <option key={dest.id} value={dest.id}>
+                                  {dest.name}
+                                  {bucket ? ` (${bucket})` : ''}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </label>
+
+                        {(() => {
+                          const activeDest = destinations.find(
+                            (d) => d.id === selectedDestinationId,
+                          );
+                          if (!activeDest) return null;
                           const bucket =
-                            typeof dest.config?.bucket === 'string' ? dest.config.bucket : '';
+                            typeof activeDest.config?.bucket === 'string'
+                              ? activeDest.config.bucket
+                              : '';
                           const endpoint =
-                            typeof dest.config?.endpoint_url === 'string'
-                              ? dest.config.endpoint_url
+                            typeof activeDest.config?.endpoint_url === 'string'
+                              ? activeDest.config.endpoint_url
+                              : '';
+                          const publicBase =
+                            typeof activeDest.config?.public_base_url === 'string'
+                              ? activeDest.config.public_base_url
                               : '';
                           return (
                             <div
-                              key={dest.id}
-                              data-testid={`s3-destination-row-${dest.id}`}
-                              onClick={() => setSelectedDestinationId(dest.id)}
-                              className={`flex items-center justify-between gap-2 px-3 py-2 border mm-radius cursor-pointer transition-colors ${
-                                selected
-                                  ? 'border-[var(--mm-accent)] bg-[var(--mm-accent)]/12'
-                                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] hover:border-[var(--mm-fg-muted)]'
-                              }`}
+                              data-testid="s3-selected-destination-summary"
+                              className="px-3 py-2 border border-[var(--mm-border)] bg-[var(--mm-bg)]/70 mm-radius font-mono-tabular text-[10px] text-[var(--mm-fg-muted)] truncate"
                             >
-                              <div className="min-w-0">
-                                <div className="font-medium text-[var(--mm-fg)] truncate">
-                                  {dest.name}
-                                </div>
-                                <div className="font-mono-tabular text-[10px] text-[var(--mm-fg-muted)] truncate">
-                                  {bucket}
-                                  {bucket && endpoint ? ' · ' : ''}
-                                  {endpoint}
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                aria-label={`Delete ${dest.name}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleDeleteDestination(dest.id);
-                                }}
-                                className="p-1 text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] shrink-0"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                              {bucket}
+                              {bucket && endpoint ? ' · ' : ''}
+                              {endpoint}
+                              {publicBase ? ` → ${publicBase}` : ''}
                             </div>
                           );
-                        })}
+                        })()}
                       </div>
                     )}
 
