@@ -52,10 +52,12 @@ from mirrormere.worker.handlers.share_edge import (
     sync_share_bundle_to_oci,
 )
 from mirrormere.worker.handlers.share_gallery_html import (
-    render_editorial_album_html as render_album_html,
+    SHARE_STATIC_ASSET_MIME_TYPES,
+    get_share_static_dir,
+    render_password_prompt_html,
 )
 from mirrormere.worker.handlers.share_gallery_html import (
-    render_password_prompt_html,
+    render_editorial_album_html as render_album_html,
 )
 
 logger = logging.getLogger(__name__)
@@ -149,6 +151,7 @@ class ShareLinkCreateRequest(BaseModel):
     theme: ShareGalleryTheme = "obsidian"
     cover_asset_id: int | None = None
     publish_to_edge: bool = True
+    pick_goal_count: int | None = Field(default=None, ge=1, le=5000)
 
 
 class ShareLinkOut(BaseModel):
@@ -168,6 +171,7 @@ class ShareLinkOut(BaseModel):
     size_preset: str
     allow_download: bool
     allow_favorites: bool = True
+    pick_goal_count: int | None = None
     has_password: bool
     expires_at: str | None = None
     view_count: int
@@ -218,6 +222,7 @@ class ShareLinkFavoritesResponse(BaseModel):
 class PublicFavoriteToggleRequest(BaseModel):
     asset_id: int
     visitor_name: str | None = Field(default=None, max_length=80)
+    note: str | None = Field(default=None, max_length=300)
 
 
 class PublicFavoriteNameRequest(BaseModel):
@@ -347,6 +352,11 @@ def _to_share_link_out(
         size_preset=str(link["size_preset"]),
         allow_download=bool(link["allow_download"]),
         allow_favorites=bool(link.get("allow_favorites", True)),
+        pick_goal_count=(
+            int(link["pick_goal_count"])
+            if isinstance(link.get("pick_goal_count"), int) and int(link["pick_goal_count"]) > 0
+            else None
+        ),
         has_password=bool(link["has_password"]),
         expires_at=link["expires_at"],
         view_count=int(link["view_count"]),
@@ -1094,6 +1104,18 @@ async def create_share_link_endpoint(
     # Pre-render immutable tiered WebP / JPEG / MP4 / OG cover bundle
     try:
         manifest = await asyncio.to_thread(build_share_bundle, db, config, link_id)
+        if body.pick_goal_count is not None:
+            manifest["pick_goal_count"] = int(body.pick_goal_count)
+            manifest_path = config.shares_dir / token / "manifest.json"
+            if manifest_path.is_file():
+                from mirrormere.worker.handlers.share_renderer import _write_bytes_atomic
+
+                await asyncio.to_thread(
+                    _write_bytes_atomic,
+                    manifest_path,
+                    json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
+                )
+            created["pick_goal_count"] = int(body.pick_goal_count)
         edge_status = "bundled"
         edge_synced_at: str | None = None
         edge_error: str | None = None
@@ -1127,6 +1149,8 @@ async def create_share_link_endpoint(
             )
             if updated is not None:
                 created = updated
+                if body.pick_goal_count is not None:
+                    created["pick_goal_count"] = int(body.pick_goal_count)
     except Exception as exc:
         logger.warning("Share bundle build failed for link %s: %s", link_id, exc)
         with contextlib.suppress(Exception), db.write_tx() as wconn:
@@ -1138,6 +1162,8 @@ async def create_share_link_endpoint(
             )
             if updated is not None:
                 created = updated
+                if body.pick_goal_count is not None:
+                    created["pick_goal_count"] = int(body.pick_goal_count)
 
     return _to_share_link_out(request, created)
 
@@ -1673,6 +1699,26 @@ def _asset_belongs_to_link(
     return None
 
 
+@public_router.get("/static/{asset_name}", include_in_schema=False)
+def public_share_static_asset(asset_name: str) -> FileResponse:
+    """Serve strictly allowlisted Vite-built JS/CSS bundles for public share & home pages."""
+    content_type = SHARE_STATIC_ASSET_MIME_TYPES.get(asset_name)
+    if content_type is None:
+        raise HTTPException(status_code=404, detail="Static share asset not found")
+    static_dir = get_share_static_dir()
+    candidate = (static_dir / asset_name).resolve()
+    if not candidate.is_relative_to(static_dir) or not candidate.is_file():
+        raise HTTPException(status_code=404, detail="Static share asset not found")
+    return FileResponse(
+        path=candidate,
+        media_type=content_type,
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @public_router.get("/{token}", response_class=HTMLResponse)
 def public_shared_album_page(
     request: Request,
@@ -1795,6 +1841,11 @@ def public_shared_album_page(
     allow_dl = bool(link.get("allow_download", True))
     allow_favs = bool(link.get("allow_favorites", True))
 
+    raw_pick_goal = link.get("pick_goal_count")
+    if raw_pick_goal is None and isinstance(bundle_manifest, dict):
+        raw_pick_goal = bundle_manifest.get("pick_goal_count")
+    pick_goal_count = int(raw_pick_goal) if isinstance(raw_pick_goal, int) and raw_pick_goal > 0 else None
+
     album_html = render_album_html(
         title=str(link["title"]),
         items=items,
@@ -1812,6 +1863,7 @@ def public_shared_album_page(
         cover_index=cover_index,
         qr_base_url=f"/s/{token}/qr.svg",
         home_url="/about",
+        pick_goal_count=pick_goal_count,
     )
     return HTMLResponse(
         content=album_html,
