@@ -192,6 +192,7 @@ export function ZoomPanViewport({
   });
   const [isPanning, setIsPanning] = useState(false);
   const [videoFallbackIdx, setVideoFallbackIdx] = useState(0);
+  const [videoReady, setVideoReady] = useState(false);
   const [originalFailedForAsset, setOriginalFailedForAsset] = useState<number | null>(null);
 
   const panStartRef = useRef<{ x: number; y: number; originX: number; originY: number } | null>(
@@ -203,9 +204,10 @@ export function ZoomPanViewport({
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const pinchStartRef = useRef<{ dist: number; initialZoom: number } | null>(null);
 
-  // Reset video fallback index on asset change
+  // Reset video fallback index and loading overlay on asset change
   useEffect(() => {
     setVideoFallbackIdx(0);
+    setVideoReady(false);
   }, [asset.id, videoCandidates.join('|')]);
 
   // Measure Loupe stage dimensions via ResizeObserver for true viewport Fit sizing
@@ -596,25 +598,42 @@ export function ZoomPanViewport({
           className="w-full h-full flex items-center justify-center"
         >
           {isVideo ? (
-            <video
-              ref={videoRef}
-              key={activeVideoSrc}
-              src={activeVideoSrc}
-              controls
-              playsInline
-              data-testid="loupe-video-player"
-              onLoadedMetadata={(e) => {
-                if (matchedTimestampSec !== null && matchedTimestampSec >= 0) {
-                  e.currentTarget.currentTime = matchedTimestampSec;
-                }
-              }}
-              onError={() => {
-                if (videoFallbackIdx + 1 < videoCandidates.length) {
-                  setVideoFallbackIdx((i) => i + 1);
-                }
-              }}
-              className="max-w-full max-h-full object-contain mm-radius shadow-2xl"
-            />
+            <div className="relative max-w-full max-h-full flex items-center justify-center">
+              <video
+                ref={videoRef}
+                key={activeVideoSrc}
+                src={activeVideoSrc}
+                poster={imageUrl ?? progressiveUnderlayUrl ?? undefined}
+                controls
+                playsInline
+                preload="auto"
+                data-testid="loupe-video-player"
+                onLoadedMetadata={(e) => {
+                  if (matchedTimestampSec !== null && matchedTimestampSec >= 0) {
+                    e.currentTarget.currentTime = matchedTimestampSec;
+                  }
+                }}
+                onLoadedData={() => setVideoReady(true)}
+                onCanPlay={() => setVideoReady(true)}
+                onPlaying={() => setVideoReady(true)}
+                onError={() => {
+                  if (videoFallbackIdx + 1 < videoCandidates.length) {
+                    setVideoFallbackIdx((i) => i + 1);
+                  } else {
+                    setVideoReady(true);
+                  }
+                }}
+                className="max-w-full max-h-full object-contain mm-radius shadow-2xl"
+              />
+              {!videoReady && activeVideoSrc?.includes('/media/video-proxy/') && (
+                <div
+                  data-testid="loupe-video-transcoding-pill"
+                  className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-black/75 border border-white/20 text-white text-xs font-medium shadow-lg backdrop-blur-xs"
+                >
+                  Preparing HD playback…
+                </div>
+              )}
+            </div>
           ) : playingLive && liveMotionUrl ? (
             <video
               ref={videoRef}

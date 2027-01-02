@@ -40,12 +40,19 @@ _FORMAT_EXT = {
 
 VALID_PROXY_TIERS = frozenset({"micro_320", "grid_640", "grid_1280", "loupe_2560", "vlm_1024"})
 MAX_CONCURRENT_PROXY_GENERATIONS = 4
+MAX_CONCURRENT_VIDEO_PROXY_GENERATIONS = 2
 PROXY_CACHE_CONTROL = "private, max-age=86400"
 PROXY_VERSIONED_CACHE_CONTROL = "private, max-age=31536000, immutable"
 STREAM_CHUNK_BYTES = 65_536
 
 _LOOP_PROXY_SEMAPHORES: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, asyncio.Semaphore
+] = weakref.WeakKeyDictionary()
+_LOOP_VIDEO_PROXY_SEMAPHORES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Semaphore
+] = weakref.WeakKeyDictionary()
+_LOOP_VIDEO_PROXY_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[int, asyncio.Lock]
 ] = weakref.WeakKeyDictionary()
 
 
@@ -60,6 +67,37 @@ def _get_proxy_gen_semaphore(request: Request) -> asyncio.Semaphore:
         sem = asyncio.Semaphore(MAX_CONCURRENT_PROXY_GENERATIONS)
         _LOOP_PROXY_SEMAPHORES[loop] = sem
     return sem
+
+
+def _get_video_proxy_gen_semaphore(request: Request) -> asyncio.Semaphore:
+    """Return the per-event-loop asyncio.Semaphore(2) guarding on-demand ffmpeg video transcodes."""
+    explicit = getattr(request.app.state, "video_proxy_gen_semaphore", None)
+    if isinstance(explicit, asyncio.Semaphore):
+        return explicit
+    loop = asyncio.get_running_loop()
+    sem = _LOOP_VIDEO_PROXY_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(MAX_CONCURRENT_VIDEO_PROXY_GENERATIONS)
+        _LOOP_VIDEO_PROXY_SEMAPHORES[loop] = sem
+    return sem
+
+
+def _get_video_proxy_asset_lock(asset_id: int) -> asyncio.Lock:
+    """Return a per-(event-loop, asset_id) singleflight lock to deduplicate concurrent Range probes."""
+    loop = asyncio.get_running_loop()
+    locks = _LOOP_VIDEO_PROXY_LOCKS.get(loop)
+    if locks is None:
+        locks = {}
+        _LOOP_VIDEO_PROXY_LOCKS[loop] = locks
+    lock = locks.get(asset_id)
+    if lock is None:
+        if len(locks) > 512:
+            # Prune unlocked entries so long-lived servers stay bounded in memory
+            for k in [k for k, lk in list(locks.items()) if not lk.locked()]:
+                locks.pop(k, None)
+        lock = asyncio.Lock()
+        locks[asset_id] = lock
+    return lock
 
 
 def _proxy_cache_control(request: Request) -> str:
@@ -668,22 +706,107 @@ def _serve_file_slice_with_range(
     )
 
 
-@router.api_route("/video-proxy/{asset_id}", methods=["GET", "HEAD"])
-def get_media_video_proxy(request: Request, asset_id: int) -> Response:
-    """Serve cached H.264/AAC faststart video proxy from CACHE_DIR/video_proxies/ with HTTP Range."""
-    db: Database = request.app.state.db
-    config: BootstrapConfig = request.app.state.config
-
+def _lookup_video_proxy_asset(
+    db: Database, asset_id: int
+) -> tuple[str | None, str | None, str | None] | None:
     with db.read_conn() as conn:
         row = conn.execute(
-            "SELECT video_proxy_rel_path FROM assets WHERE id = ?",
+            "SELECT media_type, status, video_proxy_rel_path FROM assets WHERE id = ?",
             (asset_id,),
         ).fetchone()
-    if row is None or not row["video_proxy_rel_path"]:
-        raise HTTPException(status_code=404, detail=f"Video proxy for asset {asset_id} not found")
+    if row is None:
+        return None
+    return (
+        str(row["media_type"] or ""),
+        str(row["status"] or ""),
+        str(row["video_proxy_rel_path"]) if row["video_proxy_rel_path"] else None,
+    )
 
-    rel_clean = _strip_subdir_prefix(str(row["video_proxy_rel_path"]), "video_proxies")
-    proxy_path = _resolve_safe_path(config.cache_dir / "video_proxies", rel_clean)
+
+@router.api_route("/video-proxy/{asset_id}", methods=["GET", "HEAD"])
+async def get_media_video_proxy(request: Request, asset_id: int) -> Response:
+    """Serve cached H.264/AAC faststart video proxy, transcoding on-demand (singleflight) when absent."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    proxies_root = config.cache_dir / "video_proxies"
+
+    info = await asyncio.to_thread(_lookup_video_proxy_asset, db, asset_id)
+    if info is None:
+        raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+    media_type, status, rel_path = info
+
+    proxy_path: Path | None = None
+    if rel_path:
+        rel_clean = _strip_subdir_prefix(rel_path, "video_proxies")
+        candidate = _resolve_safe_path(proxies_root, rel_clean)
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            proxy_path = candidate
+
+    if proxy_path is None:
+        if (
+            getattr(request.app.state, "read_only_mode", False)
+            or status != "active"
+            or media_type not in ("video", "live_photo_motion")
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail=f"Video proxy for asset {asset_id} not found",
+            )
+
+        asset_lock = _get_video_proxy_asset_lock(asset_id)
+        async with asset_lock:
+            # Re-check disk cache in case a sibling Range request already finished transcoding
+            refreshed = await asyncio.to_thread(_lookup_video_proxy_asset, db, asset_id)
+            if refreshed is not None and refreshed[2]:
+                rel_clean = _strip_subdir_prefix(refreshed[2], "video_proxies")
+                candidate = _resolve_safe_path(proxies_root, rel_clean)
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    proxy_path = candidate
+
+            if proxy_path is None:
+                try:
+                    from mirrormere.worker.handlers.video_intel import generate_video_proxy
+                except ImportError as exc:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Video proxy generator is not available",
+                    ) from exc
+
+                try:
+                    async with _get_video_proxy_gen_semaphore(request):
+                        result = await asyncio.to_thread(
+                            generate_video_proxy, db, config, asset_id
+                        )
+                except FileNotFoundError as exc:
+                    raise HTTPException(status_code=404, detail=str(exc)) from exc
+                except ValueError as exc:
+                    raise HTTPException(status_code=404, detail=str(exc)) from exc
+                except Exception as exc:
+                    logger.warning(
+                        "On-demand video proxy transcode failed for asset %d: %s",
+                        asset_id,
+                        exc,
+                    )
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Video proxy unavailable for asset {asset_id}",
+                    ) from exc
+
+                gen_rel = result.get("video_proxy_rel_path") if isinstance(result, dict) else None
+                if not gen_rel:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Video proxy skipped for asset {asset_id}",
+                    )
+                rel_clean = _strip_subdir_prefix(str(gen_rel), "video_proxies")
+                candidate = _resolve_safe_path(proxies_root, rel_clean)
+                if not candidate.is_file() or candidate.stat().st_size <= 0:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Generated video proxy file not found on disk",
+                    )
+                proxy_path = candidate
+
     return _serve_file_slice_with_range(
         request,
         proxy_path,

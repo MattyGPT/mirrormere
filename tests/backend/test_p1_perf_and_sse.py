@@ -1428,6 +1428,46 @@ async def test_media_proxy_semaphore_video_proxy_and_motion_video_o_rdonly(
                     assert mr.content == mp4_trailer[:16]
                     assert mr.headers["content-range"] == f"bytes 0-15/{len(mp4_trailer)}"
 
+                # 4. On-demand singleflight video proxy transcode when video_proxy_rel_path is NULL
+                with db.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE assets SET video_proxy_rel_path = NULL WHERE id = ?",
+                        (vid_asset_id,),
+                    )
+                if vp_path.exists():
+                    vp_path.unlink()
+
+                gen_calls = 0
+
+                def _fake_generate_video_proxy(_db: Any, _cfg: Any, aid: int) -> dict[str, Any]:
+                    nonlocal gen_calls
+                    gen_calls += 1
+                    time.sleep(0.05)
+                    rel = f"{aid % 256:02x}/{aid}.mp4"
+                    out_file = _cfg.cache_dir / "video_proxies" / rel
+                    out_file.parent.mkdir(parents=True, exist_ok=True)
+                    out_file.write_bytes(vid_proxy_bytes)
+                    with _db.write_tx() as wconn:
+                        wconn.execute(
+                            "UPDATE assets SET video_proxy_rel_path = ? WHERE id = ?",
+                            (rel, aid),
+                        )
+                    return {"asset_id": aid, "video_proxy_rel_path": rel, "byte_size": len(vid_proxy_bytes)}
+
+                with patch(
+                    "mirrormere.worker.handlers.video_intel.generate_video_proxy",
+                    side_effect=_fake_generate_video_proxy,
+                ):
+                    r1, r2, r3 = await asyncio.gather(
+                        client.get(f"/media/video-proxy/{vid_asset_id}", headers={"Range": "bytes=0-15"}),
+                        client.get(f"/media/video-proxy/{vid_asset_id}", headers={"Range": "bytes=16-31"}),
+                        client.head(f"/media/video-proxy/{vid_asset_id}"),
+                    )
+                    assert gen_calls == 1, f"Expected singleflight transcode (1 call), got {gen_calls}"
+                    assert r1.status_code == 206 and r1.content == vid_proxy_bytes[:16]
+                    assert r2.status_code == 206 and r2.content == vid_proxy_bytes[16:32]
+                    assert r3.status_code == 200 and r3.headers["content-length"] == str(len(vid_proxy_bytes))
+
                 assert len(open_flags_seen) >= 3
                 for fl in open_flags_seen:
                     assert (fl & (os.O_WRONLY | os.O_RDWR)) == 0, "motion-video MUST open strictly O_RDONLY"

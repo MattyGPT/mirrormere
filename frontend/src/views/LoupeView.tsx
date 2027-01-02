@@ -418,6 +418,11 @@ export function LoupeView({
       return matchingDetail?.motion_video_url ?? asset.motion_video_url ?? `/media/motion-video/${asset.id}`;
     }
     if (asset.has_live_photo && matchingDetail?.live_video_url) {
+      // Route Apple HEVC Live Photo .MOV companions through on-demand H.264 video-proxy for universal browser playback
+      const origMatch = /^\/media\/original\/(\d+)$/.exec(matchingDetail.live_video_url);
+      if (origMatch) {
+        return `/media/video-proxy/${origMatch[1]}`;
+      }
       return matchingDetail.live_video_url;
     }
     return null;

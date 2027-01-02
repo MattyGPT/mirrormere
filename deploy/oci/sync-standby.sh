@@ -74,7 +74,7 @@ for subdir in reference variants; do
 done
 
 echo "==> [3/4] Incrementally syncing WebP proxies (--delete), faces, crops, video sprites/keyframes, masks, and share bundles..."
-for csub in proxies faces face_crops video_sprites video_keyframes masks map_tiles; do
+for csub in proxies video_proxies faces face_crops video_sprites video_keyframes masks map_tiles; do
   if [[ -d "${CACHE_DIR}/${csub}" ]]; then
     rsync -az --delete --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r -e "ssh ${SSH_OPTS[*]}" -- \
       "${CACHE_DIR}/${csub}/" "${REMOTE_HOST}:${REMOTE_DIR}/cache/${csub}/"
