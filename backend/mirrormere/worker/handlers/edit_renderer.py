@@ -1067,6 +1067,7 @@ def render_local_file_to_encoded_bytes(
     max_edge: int | None = None,
     denoise_amount: float = 0.0,
     denoise_model_id: str | None = None,
+    iso: int | None = None,
     device: str = "auto",
     data_dir: Path | None = None,
     append_mirrormere_exif: bool = True,
@@ -1112,6 +1113,7 @@ def render_local_file_to_encoded_bytes(
                     packed.tensor,
                     spec,
                     device=device,
+                    iso=iso,
                 )
                 rgb_cam = crop_unpacked_bayer_rgb(raw_den_padded, packed)
                 denoised_raw = _camera_rgb_to_linear_srgb(rgb_cam, packed)
@@ -1123,6 +1125,7 @@ def render_local_file_to_encoded_bytes(
                     rgb_nchw,
                     spec,
                     device=device,
+                    iso=iso,
                 )
         else:
             provider_used = "cpu"

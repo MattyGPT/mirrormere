@@ -232,6 +232,7 @@ class RemoteGpuWorker:
             max_edge=max_edge,
             denoise_amount=eff_amount,
             denoise_model_id=denoise_model,
+            iso=iso,
             device="cuda" if self.caps["cuda_available"] else "auto",
             data_dir=self.config.data_dir,
             append_mirrormere_exif=True,
@@ -275,6 +276,7 @@ class RemoteGpuWorker:
         self._ensure_local_denoise_model(eff_model)
         spec = resolve_denoise_model(eff_model, self.config.data_dir)
         is_raw = bool(job.get("is_raw", False))
+        iso = int(job["iso"]) if job.get("iso") is not None else None
 
         ref_linear = decode_image_linear_f32(src_path, is_raw=is_raw)
         packed = None
@@ -287,7 +289,7 @@ class RemoteGpuWorker:
         if not spec.is_builtin and spec.onnx_path is not None:
             if spec.input_layout == "rggb_4ch" and packed is not None:
                 raw_den_padded, provider_used = run_tiled_onnx_denoise(
-                    packed.tensor, spec, device=device
+                    packed.tensor, spec, device=device, iso=iso
                 )
                 rgb_cam = crop_unpacked_bayer_rgb(raw_den_padded, packed)
                 denoised_raw = _camera_rgb_to_linear_srgb(rgb_cam, packed)
@@ -296,7 +298,7 @@ class RemoteGpuWorker:
                     np.float32, copy=False
                 )
                 denoised_raw, provider_used = run_tiled_onnx_denoise(
-                    rgb_nchw, spec, device=device
+                    rgb_nchw, spec, device=device, iso=iso
                 )
         else:
             denoised_raw = (

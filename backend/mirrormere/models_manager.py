@@ -135,41 +135,84 @@ _CATALOG_SPECS: tuple[ModelSpec, ...] = (
             "scale_factor": 2,
             "linear_input": True,
             "linear_output": True,
+            "output_scale": "match_gain",
             "clipped_radius": 8,
             "license": "CC-BY-4.0",
         },
         aliases=("rawnind_utnet2.onnx",),
     ),
     ModelSpec(
+        id="okeinla-v1.2-bayer",
+        name="Okeinla 1.2 NAFNet (Heavy Bayer)",
+        category="denoise",
+        filename="okeinla_v1_2_bayer.onnx",
+        download_url=(
+            "https://huggingface.co/AyedaOk/rawlab-models/resolve/main/"
+            "models/rawdenoise-okeinla-v1.2/1.2/model_bayer.onnx"
+        ),
+        sha256="7ea8dc9e562eb554e11ad808f551bdc8989258e222bb3846c23d21ce8acf9543",
+        size_bytes=117_179_233,
+        license_name="GPL-3.0",
+        commercial_ok=True,
+        description=(
+            "Okeinla 1.2 NAFNet Joint Bayer Demosaic + Denoise (112 MB, flagship high-ISO "
+            "RAW model derived from RawNIND — strongest open-source alternative to DeepPRIME)."
+        ),
+        manifest_spec={
+            "schema_version": 1,
+            "id": "okeinla-v1.2-bayer",
+            "name": "Okeinla 1.2 NAFNet (Heavy Bayer)",
+            "model_file": "okeinla_v1_2_bayer.onnx",
+            "task": "joint_demosaic_denoise",
+            "architecture": "nafnet",
+            "sensor_type": "bayer",
+            "cfa_layout": "rggb_4ch",
+            "input_channels": 4,
+            "output_channels": 3,
+            "input_layout": "NCHW",
+            "tile_size": 512,
+            "tile_overlap": 64,
+            "scale_factor": 2,
+            "linear_input": True,
+            "linear_output": True,
+            "output_scale": "match_gain",
+            "clipped_radius": 8,
+            "license": "GPL-3.0",
+        },
+        aliases=("okeinla_v1.2.onnx", "model_bayer_okeinla.onnx"),
+    ),
+    ModelSpec(
         id="rawforge-treenet-heavy",
-        name="RawForge TreeNet Heavy (Bayer)",
+        name="RawForge TreeNet Heavy (Linear RGB)",
         category="denoise",
         filename="rawforge_treenet_heavy.onnx",
         download_url=(
-            "https://huggingface.co/rawforge/models/resolve/main/"
-            "TreeNetDenoiseHeavy_bayer.onnx"
+            "https://huggingface.co/AyedaOk/rawlab-models/resolve/main/"
+            "models/rawdenoise-rawforge-shadowweightedl1-heavy/1.0/model.onnx"
         ),
-        sha256=None,
-        size_bytes=48_200_000,
+        sha256="0074e2f7bec359c613305811c2c4e7123f738010fb3a98ce67044c48ecfc0129",
+        size_bytes=21_863_084,
         license_name="MIT",
         commercial_ok=True,
         description=(
-            "RawForge TreeNet Heavy Bayer RAW Denoise model for extreme high-ISO "
-            "low-light photography."
+            "RawForge TreeNet Heavy ISO-conditioned linear RGB RAW Denoise model for extreme "
+            "high-ISO low-light photography (works on Bayer, X-Trans, and standard photos)."
         ),
         manifest_spec={
             "schema_version": 1,
             "id": "rawforge-treenet-heavy",
-            "name": "RawForge TreeNet Heavy (Bayer)",
+            "name": "RawForge TreeNet Heavy (Linear RGB)",
             "model_file": "rawforge_treenet_heavy.onnx",
             "task": "denoise",
             "architecture": "treenet_heavy",
-            "sensor_type": "bayer",
-            "cfa_layout": "rggb_4ch",
-            "input_channels": 4,
-            "output_channels": 4,
+            "sensor_type": "rgb",
+            "cfa_layout": "rgb_3ch",
+            "input_channels": 3,
+            "output_channels": 3,
             "input_layout": "NCHW",
-            "tile_size": 512,
+            "input_colorspace": "lin_rec2020",
+            "output_scale": "none",
+            "tile_size": 256,
             "tile_overlap": 64,
             "scale_factor": 1,
             "linear_input": True,
@@ -181,34 +224,37 @@ _CATALOG_SPECS: tuple[ModelSpec, ...] = (
     ),
     ModelSpec(
         id="rawforge-treenet-xtrans",
-        name="RawForge TreeNet Fuji X-Trans",
+        name="RawForge TreeNet Standard (Bayer & X-Trans)",
         category="denoise",
         filename="rawforge_treenet_xtrans.onnx",
         download_url=(
-            "https://huggingface.co/rawforge/models/resolve/main/"
-            "TreeNetDenoise_xtrans.onnx"
+            "https://huggingface.co/AyedaOk/rawlab-models/resolve/main/"
+            "models/rawdenoise-rawforge-shadowweightedl1/1.0/model.onnx"
         ),
-        sha256=None,
-        size_bytes=44_500_000,
+        sha256="76a07047a33dba3fa27330cec483b43bb57ecb1c1f10db8d979355ce110e34c9",
+        size_bytes=10_073_980,
         license_name="MIT",
         commercial_ok=True,
         description=(
-            "RawForge TreeNet Denoise tailored for Fujifilm 6x6 X-Trans CFA sensor mosaics."
+            "Fast ISO-conditioned RawForge TreeNet linear RGB denoiser compatible with "
+            "Fujifilm X-Trans, Sony/Canon/Nikon Bayer RAWs, and JPEGs."
         ),
         manifest_spec={
             "schema_version": 1,
             "id": "rawforge-treenet-xtrans",
-            "name": "RawForge TreeNet Fuji X-Trans",
+            "name": "RawForge TreeNet Standard (Bayer & X-Trans)",
             "model_file": "rawforge_treenet_xtrans.onnx",
             "task": "denoise",
-            "architecture": "treenet_xtrans",
-            "sensor_type": "xtrans",
-            "cfa_layout": "xtrans_6x6",
-            "input_channels": 9,
+            "architecture": "treenet",
+            "sensor_type": "rgb",
+            "cfa_layout": "rgb_3ch",
+            "input_channels": 3,
             "output_channels": 3,
             "input_layout": "NCHW",
-            "tile_size": 480,
-            "tile_overlap": 60,
+            "input_colorspace": "lin_rec2020",
+            "output_scale": "none",
+            "tile_size": 256,
+            "tile_overlap": 64,
             "scale_factor": 1,
             "linear_input": True,
             "linear_output": True,
@@ -219,38 +265,40 @@ _CATALOG_SPECS: tuple[ModelSpec, ...] = (
     ),
     ModelSpec(
         id="rawforge-deblur",
-        name="RawForge RealBlur Deblur / DeepSharpen",
+        name="RawForge DeepSharpen / Deblur",
         category="denoise",
         filename="rawforge_deblur.onnx",
         download_url=(
-            "https://huggingface.co/rawforge/models/resolve/main/"
-            "RealBlurDeblur.onnx"
+            "https://huggingface.co/AyedaOk/rawlab-models/resolve/main/"
+            "models/rawdenoise-rawforge-deblur-deep-24/1.0/model.onnx"
         ),
-        sha256=None,
-        size_bytes=36_800_000,
+        sha256="4b714af59026352990f5cc1b84af5dc01cf4a66abd0b5f8d845b0c43d99511a7",
+        size_bytes=9_961_220,
         license_name="MIT",
         commercial_ok=True,
         description=(
-            "RawForge RealBlur optical deblur and deep sharpening model for soft lenses "
+            "RawForge DeepSharpen optical deblur and deep sharpening model for soft lenses "
             "and slight handheld camera shake."
         ),
         manifest_spec={
             "schema_version": 1,
             "id": "rawforge-deblur",
-            "name": "RawForge RealBlur Deblur / DeepSharpen",
+            "name": "RawForge DeepSharpen / Deblur",
             "model_file": "rawforge_deblur.onnx",
             "task": "deblur",
-            "architecture": "realblur_deblur",
+            "architecture": "deep_sharpen",
             "sensor_type": "rgb",
             "cfa_layout": "rgb_3ch",
             "input_channels": 3,
             "output_channels": 3,
             "input_layout": "NCHW",
-            "tile_size": 512,
+            "input_colorspace": "lin_rec2020",
+            "output_scale": "none",
+            "tile_size": 256,
             "tile_overlap": 64,
             "scale_factor": 1,
-            "linear_input": False,
-            "linear_output": False,
+            "linear_input": True,
+            "linear_output": True,
             "license": "MIT",
         },
         aliases=("RealBlurDeblur.onnx",),
@@ -265,7 +313,7 @@ _CATALOG_SPECS: tuple[ModelSpec, ...] = (
             "onnx/model.onnx"
         ),
         sha256=None,
-        size_bytes=176_000_000,
+        size_bytes=224_005_088,
         license_name="MIT",
         commercial_ok=True,
         description=(
@@ -291,7 +339,7 @@ _CATALOG_SPECS: tuple[ModelSpec, ...] = (
             "onnx/model.onnx"
         ),
         sha256=None,
-        size_bytes=99_000_000,
+        size_bytes=99_060_839,
         license_name="Apache-2.0",
         commercial_ok=True,
         description=(
@@ -318,7 +366,7 @@ _CATALOG_SPECS: tuple[ModelSpec, ...] = (
             "mobile_sam_image_encoder.onnx"
         ),
         sha256=None,
-        size_bytes=24_500_000,
+        size_bytes=28_157_093,
         license_name="Apache-2.0",
         commercial_ok=True,
         description=(
@@ -345,7 +393,7 @@ _CATALOG_SPECS: tuple[ModelSpec, ...] = (
             "sam_mask_decoder_single.onnx"
         ),
         sha256=None,
-        size_bytes=16_500_000,
+        size_bytes=16_501_323,
         license_name="Apache-2.0",
         commercial_ok=True,
         description=(
@@ -367,10 +415,10 @@ _CATALOG_SPECS: tuple[ModelSpec, ...] = (
         category="pets",
         filename="yolo11n_pet.onnx",
         download_url=(
-            "https://huggingface.co/Kalray/yolo11n/resolve/main/yolo11n.onnx"
+            "https://huggingface.co/aaurelions/yolo11n.onnx/resolve/main/yolo11n.onnx"
         ),
         sha256=None,
-        size_bytes=10_800_000,
+        size_bytes=10_720_346,
         license_name="AGPL-3.0",
         commercial_ok=False,
         description=(
@@ -393,11 +441,11 @@ _CATALOG_SPECS: tuple[ModelSpec, ...] = (
         category="pets",
         filename="megadescriptor_pet.onnx",
         download_url=(
-            "https://huggingface.co/BVRA/MegaDescriptor-T-224/resolve/main/"
+            "https://huggingface.co/modiegimorudu/megadescriptor-t224-onnx/resolve/main/"
             "model.onnx"
         ),
         sha256=None,
-        size_bytes=114_000_000,
+        size_bytes=112_809_664,
         license_name="MIT",
         commercial_ok=True,
         description=(
@@ -423,7 +471,7 @@ _CATALOG_SPECS: tuple[ModelSpec, ...] = (
             "model.onnx"
         ),
         sha256=None,
-        size_bytes=352_000_000,
+        size_bytes=351_686_194,
         license_name="MIT",
         commercial_ok=True,
         description=(

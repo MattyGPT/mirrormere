@@ -101,6 +101,8 @@ class DenoiseModelSpec:
     sha256: str = ""
     input_name: str | None = None
     output_name: str | None = None
+    output_scale: str = "none"  # "match_gain" (signed per-tile gain recovery) | "none"
+    input_colorspace: str = ""  # "lin_rec2020" | "" (native/linear sRGB)
     is_builtin: bool = False
 
 
@@ -118,7 +120,8 @@ class PackedBayer:
     raw_pattern: np.ndarray  # 2x2 int pattern
     wb_gains: np.ndarray  # float32 [3] (R, G, B) normalized so G=1.0
     rgb_xyz_matrix: np.ndarray | None  # float32 [3, 3] or None
-    clipped_mask: np.ndarray  # bool [orig_h, orig_w]
+    clipped_mask: np.ndarray  # bool [H_oriented, W_oriented]
+    flip: int = 0  # LibRaw sizes.flip orientation code (0, 3=180, 5=90CCW, 6=90CW)
 
 
 @dataclass(slots=True)
@@ -183,9 +186,11 @@ def _parse_model_manifest(onnx_path: Path, manifest_data: dict[str, Any] | None)
     model_id = str(meta.get("id") or meta.get("model_id") or stem).strip()
     name = str(meta.get("name") or model_id).strip()
 
-    low = f"{model_id} {stem} {meta.get('cfa_type', '')}".lower()
+    low = f"{model_id} {stem} {meta.get('cfa_type', '')} {meta.get('sensor_type', '')}".lower()
     if "cfa_type" in meta:
         cfa_type = str(meta["cfa_type"]).strip().lower()
+    elif "sensor_type" in meta:
+        cfa_type = str(meta["sensor_type"]).strip().lower()
     elif "xtrans" in low:
         cfa_type = "xtrans"
     elif "deblur" in low or "sharpen" in low or "rgb" in low:
@@ -215,6 +220,14 @@ def _parse_model_manifest(onnx_path: Path, manifest_data: dict[str, Any] | None)
         raw_ov = meta.get("tile_overlap", DEFAULT_TILE_OVERLAP)
     overlap = max(8, min(tile_size // 2 - 8, int(raw_ov)))
     sha256 = str(meta.get("sha256") or "").strip()
+    raw_out_scale = str(meta.get("output_scale") or "").strip().lower()
+    if raw_out_scale in ("match_gain", "none"):
+        output_scale = raw_out_scale
+    elif input_layout == "rggb_4ch" and any(k in low for k in ("rawnind", "okeinla", "nind")):
+        output_scale = "match_gain"
+    else:
+        output_scale = "none"
+    input_colorspace = str(meta.get("input_colorspace") or "").strip().lower()
 
     return DenoiseModelSpec(
         model_id=model_id,
@@ -228,6 +241,8 @@ def _parse_model_manifest(onnx_path: Path, manifest_data: dict[str, Any] | None)
         sha256=sha256,
         input_name=str(meta["input_name"]) if meta.get("input_name") else None,
         output_name=str(meta["output_name"]) if meta.get("output_name") else None,
+        output_scale=output_scale,
+        input_colorspace=input_colorspace,
         is_builtin=False,
     )
 
@@ -256,6 +271,7 @@ def discover_denoise_models(data_dir: Path | None = None) -> list[DenoiseModelSp
             continue
         meta: dict[str, Any] | None = None
         for cand_json in (
+            onnx_path.with_name(f"{onnx_path.stem}.manifest.json"),
             onnx_path.with_suffix(".json"),
             onnx_path.parent / f"{onnx_path.stem}.denoise-model.json",
             onnx_path.parent / "denoise-model.json",
@@ -266,12 +282,14 @@ def discover_denoise_models(data_dir: Path | None = None) -> list[DenoiseModelSp
                     if isinstance(loaded, dict):
                         if isinstance(loaded.get("models"), dict) and onnx_path.stem in loaded["models"]:
                             meta = loaded["models"][onnx_path.stem]
-                        elif loaded.get("filename") in (None, onnx_path.name):
+                            break
+                        declared_file = loaded.get("model_file") or loaded.get("filename")
+                        if declared_file in (None, onnx_path.name):
                             meta = loaded
-                        break
+                            break
                 except (OSError, json.JSONDecodeError):
                     continue
-        if meta is None and shared_manifest.get("filename") == onnx_path.name:
+        if meta is None and (shared_manifest.get("model_file") or shared_manifest.get("filename")) == onnx_path.name:
             meta = shared_manifest
 
         spec = _parse_model_manifest(onnx_path, meta)
@@ -317,6 +335,17 @@ def _normalize_raw_pattern(raw_pattern: np.ndarray) -> np.ndarray:
     return flat.reshape(2, 2)
 
 
+def _apply_raw_flip(arr: np.ndarray, flip: int) -> np.ndarray:
+    """Apply LibRaw `sizes.flip` orientation rotation (0=none, 3=180, 5=90CCW, 6=90CW)."""
+    if flip == 3:
+        return np.ascontiguousarray(np.rot90(arr, 2))
+    if flip == 5:
+        return np.ascontiguousarray(np.rot90(arr, 1))
+    if flip == 6:
+        return np.ascontiguousarray(np.rot90(arr, 3))
+    return arr
+
+
 def pack_bayer_rggb(
     raw_mosaic: np.ndarray,
     raw_pattern: np.ndarray,
@@ -325,6 +354,7 @@ def pack_bayer_rggb(
     *,
     wb_gains: np.ndarray | None = None,
     rgb_xyz_matrix: np.ndarray | None = None,
+    flip: int = 0,
 ) -> PackedBayer:
     """Normalize Bayer sensor mosaic `(raw - black) / (white - black)` & pack canonical `[1, 4, H/2, W/2]` RGGB.
 
@@ -427,17 +457,19 @@ def pack_bayer_rggb(
         raw_pattern=pat,
         wb_gains=wb3,
         rgb_xyz_matrix=cam_mat,
-        clipped_mask=clipped_mask,
+        clipped_mask=_apply_raw_flip(clipped_mask, int(flip)),
+        flip=int(flip),
     )
 
 
 def crop_unpacked_bayer_rgb(rgb_padded: np.ndarray, packed: PackedBayer) -> np.ndarray:
-    """Crop a full-resolution unpacked RGB array back to the original `(orig_h, orig_w)` frame."""
+    """Crop a full-resolution unpacked RGB array back to `(orig_h, orig_w)` and apply LibRaw flip."""
     y0 = packed.pad_top
     x0 = packed.pad_left
     y1 = y0 + packed.orig_h
     x1 = x0 + packed.orig_w
-    return np.ascontiguousarray(rgb_padded[y0:y1, x0:x1, :3], dtype=np.float32)
+    cropped = rgb_padded[y0:y1, x0:x1, :3]
+    return np.ascontiguousarray(_apply_raw_flip(cropped, packed.flip), dtype=np.float32)
 
 
 def _camera_rgb_to_linear_srgb(rgb_cam: np.ndarray, packed: PackedBayer) -> np.ndarray:
@@ -538,11 +570,63 @@ def _select_onnx_providers(device: str) -> tuple[list[Any], str]:
     return ["CPUExecutionProvider"], "cpu"
 
 
+_LIN_SRGB_TO_REC2020 = np.array(
+    [
+        [0.6274040, 0.3292820, 0.0433136],
+        [0.0690970, 0.9195400, 0.0113612],
+        [0.0163916, 0.0880132, 0.8955950],
+    ],
+    dtype=np.float32,
+)
+_LIN_REC2020_TO_SRGB = np.array(
+    [
+        [1.6604910, -0.5876411, -0.0728499],
+        [-0.1245505, 1.1328999, -0.0083494],
+        [-0.0181508, -0.1005789, 1.1187297],
+    ],
+    dtype=np.float32,
+)
+
+
+def _match_tile_signed_gain(
+    tile_in_nchw: np.ndarray,
+    tile_out_hwc: np.ndarray,
+    last_gain: list[float],
+) -> np.ndarray:
+    """Recover exact signed radiometric gain for scale-invariant models (RawNIND, Okeinla).
+
+    Uses RGB-equal channel weighting `(R + 0.5*(G1 + G2) + B) / 3` for 4-ch Bayer tiles so
+    strongly colored tiles don't shift brightness relative to neutral tiles across tile seams,
+    and preserves negative signs (e.g. Okeinla NAFNet) until after multiplication.
+    """
+    if tile_in_nchw.shape[1] == 4:
+        in_mean = float(
+            (
+                float(np.mean(tile_in_nchw[0, 0]))
+                + 0.5 * (float(np.mean(tile_in_nchw[0, 1])) + float(np.mean(tile_in_nchw[0, 2])))
+                + float(np.mean(tile_in_nchw[0, 3]))
+            )
+            / 3.0
+        )
+    else:
+        in_mean = float(np.mean(tile_in_nchw))
+    out_mean = float(np.mean(tile_out_hwc))
+    if abs(out_mean) > 1e-7 and in_mean > 1e-6:
+        gain = in_mean / out_mean
+        if math.isfinite(gain) and abs(gain) > 1e-12:
+            last_gain[0] = gain
+            return (tile_out_hwc * np.float32(gain)).astype(np.float32, copy=False)
+    if last_gain[0] != 0.0 and math.isfinite(last_gain[0]):
+        return (tile_out_hwc * np.float32(last_gain[0])).astype(np.float32, copy=False)
+    return tile_out_hwc
+
+
 def run_tiled_onnx_denoise(
     input_tensor: np.ndarray,
     model_spec: DenoiseModelSpec,
     *,
     device: str = "auto",
+    iso: int | None = None,
     tile_size: int | None = None,
     overlap: int | None = None,
     session_factory: Callable[[DenoiseModelSpec, str], tuple[Callable[[np.ndarray], np.ndarray], str]] | None = None,
@@ -566,18 +650,26 @@ def run_tiled_onnx_denoise(
     t_size = max(32, int(tile_size if tile_size is not None else model_spec.tile_size))
     t_ov = max(4, min(t_size // 2 - 4, int(overlap if overlap is not None else model_spec.overlap)))
 
+    use_rec2020 = model_spec.input_colorspace == "lin_rec2020" and _c == 3
+    if use_rec2020:
+        hwc_in = np.transpose(input_tensor[0], (1, 2, 0))
+        hwc_2020 = np.tensordot(hwc_in, _LIN_SRGB_TO_REC2020.T, axes=1).astype(np.float32, copy=False)
+        src_tensor = np.transpose(hwc_2020, (2, 0, 1))[None, ...]
+    else:
+        src_tensor = input_tensor
+
     # Pad small inputs up to multiple of 16 for UNet/UtNet2 skip-connection compatibility
     align = 16
     pad_h = (align - (h_in % align)) % align
     pad_w = (align - (w_in % align)) % align
     if pad_h or pad_w:
         work_in = np.pad(
-            input_tensor,
+            src_tensor,
             ((0, 0), (0, 0), (0, pad_h), (0, pad_w)),
             mode="reflect",
         )
     else:
-        work_in = np.ascontiguousarray(input_tensor, dtype=np.float32)
+        work_in = np.ascontiguousarray(src_tensor, dtype=np.float32)
 
     _, _, hp, wp = work_in.shape
     eff_tile_h = min(t_size, hp)
@@ -619,10 +711,37 @@ def run_tiled_onnx_denoise(
             )
             active_providers = ort_session.get_providers()
             provider_used = "cuda" if "CUDAExecutionProvider" in active_providers else "cpu"
-            in_name = model_spec.input_name or ort_session.get_inputs()[0].name
+            ort_inputs = ort_session.get_inputs()
+            primary_in = ort_inputs[0]
+            if model_spec.input_name:
+                for inp in ort_inputs:
+                    if inp.name == model_spec.input_name:
+                        primary_in = inp
+                        break
+            else:
+                for inp in ort_inputs:
+                    if len(inp.shape) == 4:
+                        primary_in = inp
+                        break
+            in_name = primary_in.name
+            in_dtype: Any = np.float16 if "float16" in str(primary_in.type or "").lower() else np.float32
             out_name = model_spec.output_name or ort_session.get_outputs()[0].name
 
-            in_shape = ort_session.get_inputs()[0].shape
+            extra_feeds: dict[str, np.ndarray] = {}
+            eff_iso = float(iso) if (iso is not None and iso > 0) else 3200.0
+            cond_scalar = min(eff_iso, 65535.0) / 6400.0
+            for inp in ort_inputs:
+                if inp.name == in_name:
+                    continue
+                low_name = str(inp.name or "").lower()
+                if low_name in ("cond", "iso", "noise_level", "sigma") or len(inp.shape) in (1, 2):
+                    c_dtype: Any = np.float16 if "float16" in str(inp.type or "").lower() else np.float32
+                    if len(inp.shape) == 1:
+                        extra_feeds[inp.name] = np.array([cond_scalar], dtype=c_dtype)
+                    else:
+                        extra_feeds[inp.name] = np.array([[cond_scalar]], dtype=c_dtype)
+
+            in_shape = primary_in.shape
             fixed_h = int(in_shape[2]) if len(in_shape) == 4 and isinstance(in_shape[2], int) and in_shape[2] > 0 else None
             fixed_w = int(in_shape[3]) if len(in_shape) == 4 and isinstance(in_shape[3], int) and in_shape[3] > 0 else None
 
@@ -635,8 +754,11 @@ def run_tiled_onnx_denoise(
                     if (pad_b or pad_r)
                     else tile_nchw
                 )
+                feed_dict: dict[str, np.ndarray] = {in_name: np.ascontiguousarray(feed, dtype=in_dtype)}
+                if extra_feeds:
+                    feed_dict.update(extra_feeds)
                 res = np.asarray(
-                    ort_session.run([out_name], {in_name: np.ascontiguousarray(feed, dtype=np.float32)})[0],
+                    ort_session.run([out_name], feed_dict)[0],
                     dtype=np.float32,
                 )
                 if pad_b or pad_r:
@@ -645,6 +767,7 @@ def run_tiled_onnx_denoise(
 
             runner = _ort_run
 
+        last_signed_gain = [0.0]
         for yi, y0 in enumerate(ys):
             for xi, x0 in enumerate(xs):
                 tile_in = work_in[:, :, y0 : y0 + eff_tile_h, x0 : x0 + eff_tile_w]
@@ -660,6 +783,9 @@ def run_tiled_onnx_denoise(
                     tile_hwc = tile_out
                 else:
                     raise ValueError(f"Unexpected ONNX tile output shape: {tile_out.shape}")
+
+                if model_spec.output_scale == "match_gain":
+                    tile_hwc = _match_tile_signed_gain(tile_in, tile_hwc, last_signed_gain)
 
                 oy0 = y0 * scale
                 ox0 = x0 * scale
@@ -684,7 +810,10 @@ def run_tiled_onnx_denoise(
     merged = acc / np.maximum(w_acc[..., None], np.float32(1e-12))
     final_h = h_in * scale
     final_w = w_in * scale
-    return np.ascontiguousarray(merged[:final_h, :final_w, :3], dtype=np.float32), provider_used
+    out_rgb = merged[:final_h, :final_w, :3]
+    if use_rec2020:
+        out_rgb = np.tensordot(out_rgb, _LIN_REC2020_TO_SRGB.T, axes=1).astype(np.float32, copy=False)
+    return np.ascontiguousarray(out_rgb, dtype=np.float32), provider_used
 
 
 # ============================================================================
@@ -1225,7 +1354,8 @@ def _extract_raw_bayer_readonly(src_path: Path) -> PackedBayer | None:
         wl = np.asarray(raw.camera_white_level_per_channel or [raw.white_level], dtype=np.float32)
         wb = np.asarray(raw.camera_whitebalance, dtype=np.float32)
         mat = np.asarray(raw.rgb_xyz_matrix, dtype=np.float32)
-        return pack_bayer_rggb(mosaic, pat, bl, wl, wb_gains=wb, rgb_xyz_matrix=mat)
+        raw_flip = int(getattr(getattr(raw, "sizes", None), "flip", 0) or 0)
+        return pack_bayer_rggb(mosaic, pat, bl, wl, wb_gains=wb, rgb_xyz_matrix=mat, flip=raw_flip)
 
 
 def run_raw_ai_denoise(
@@ -1249,9 +1379,10 @@ def run_raw_ai_denoise(
     with db.read_conn() as rconn:
         row = rconn.execute(
             """
-            SELECT a.id, a.rel_path, a.media_type, a.is_raw, l.root_path
+            SELECT a.id, a.rel_path, a.media_type, a.is_raw, l.root_path, m.iso
             FROM assets a
             JOIN libraries l ON l.id = a.library_id
+            LEFT JOIN asset_metadata m ON m.asset_id = a.id
             WHERE a.id = ?
             """,
             (int(asset_id),),
@@ -1271,6 +1402,7 @@ def run_raw_ai_denoise(
         raise FileNotFoundError(f"Original file not found on disk for asset {asset_id}")
 
     is_raw = bool(row["is_raw"]) or (src_path.suffix.lower() in _RAW_EXTENSIONS)
+    asset_iso = int(row["iso"]) if row["iso"] is not None else None
 
     # 1. Decode standard linear reference demosaic (for radiometric gain matching & highlight protection)
     ref_linear = decode_image_linear_f32(src_path, is_raw=is_raw)
@@ -1287,6 +1419,7 @@ def run_raw_ai_denoise(
                 packed.tensor,
                 spec,
                 device=eff_device,
+                iso=asset_iso,
                 session_factory=session_factory,
             )
             rgb_cam = crop_unpacked_bayer_rgb(raw_den_padded, packed)
@@ -1297,6 +1430,7 @@ def run_raw_ai_denoise(
                 rgb_nchw,
                 spec,
                 device=eff_device,
+                iso=asset_iso,
                 session_factory=session_factory,
             )
     else:

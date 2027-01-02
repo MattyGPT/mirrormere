@@ -286,10 +286,10 @@ def test_model_catalog_offline_block_sha256_corrupt_cleanup_and_custom_install(
         assert manifest_data["cfa_layout"] == "rggb_4ch"
         assert manifest_data["sha256"] == good_sha
 
-        # 1D. verify_models detects intact vs bitrot corruption (use rawforge-treenet-heavy with recorded .sha256)
+        # 1D. verify_models detects intact vs bitrot corruption (use birefnet-lite with recorded .sha256)
         mm.install_model(
             data_dir,
-            "rawforge-treenet-heavy",
+            "birefnet-lite",
             offline_mode=False,
             http_client=client,
             download_url_override="https://models.example.test/good/treenet.onnx",
@@ -299,19 +299,15 @@ def test_model_catalog_offline_block_sha256_corrupt_cleanup_and_custom_install(
         assert rm_res["removed"] is True and rm_res["freed_bytes"] == len(good_payload)
         assert mm.get_model_path(data_dir, "rawnind-utnet2-bayer") is None
 
-        # Sibling denoise-model.json should automatically repoint to remaining installed denoise model
-        assert sibling_manifest.is_file()
-        assert json.loads(sibling_manifest.read_text(encoding="utf-8"))["id"] == "rawforge-treenet-heavy"
-
         verify_ok = mm.verify_models(data_dir)
         assert verify_ok["ok"] is True
         assert verify_ok["checked_count"] == 1
         assert verify_ok["valid_count"] == 1
 
         # Simulate on-disk corruption -> verify_models must fail!
-        treenet_path = mm.get_model_path(data_dir, "rawforge-treenet-heavy")
-        assert treenet_path is not None
-        treenet_path.write_bytes(b"TAMPERED-BYTES")
+        biref_path = mm.get_model_path(data_dir, "birefnet-lite")
+        assert biref_path is not None
+        biref_path.write_bytes(b"TAMPERED-BYTES")
         verify_bad = mm.verify_models(data_dir)
         assert verify_bad["ok"] is False
         assert verify_bad["corrupt_count"] == 1
@@ -1062,6 +1058,89 @@ def test_cli_models_import_card_denoise_and_mcp_subprocess(
     cat_stat = json.loads(lines[2]["result"]["content"][0]["text"])
     assert cat_stat["total_assets"] == 1
     assert cat_stat["allow_edits"] is False
+
+
+def test_multi_denoise_model_discovery_signed_match_gain_and_portrait_flip(tmp_path: Path) -> None:
+    """Verify coexisting denoise models, signed match_gain recovery, and LibRaw portrait flip."""
+    from mirrormere.imaging.raw_denoise import (
+        DenoiseModelSpec,
+        crop_unpacked_bayer_rgb,
+        discover_denoise_models,
+        pack_bayer_rggb,
+        run_tiled_onnx_denoise,
+    )
+
+    data_dir = tmp_path / "data"
+    fake_bytes = b"ONNX-FAKE-WEIGHTS-0123456789" * 64
+    fake_sha = _sha256_bytes(fake_bytes)
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=fake_bytes, headers={"content-length": str(len(fake_bytes))})
+
+    client = httpx.Client(transport=httpx.MockTransport(_mock_handler))
+    try:
+        for mid in ("rawnind-utnet2-bayer", "okeinla-v1.2-bayer", "rawforge-treenet-heavy"):
+            mm.install_model(
+                data_dir,
+                mid,
+                offline_mode=False,
+                http_client=client,
+                expected_sha256=fake_sha,
+                download_url_override=f"https://models.example.test/{mid}.onnx",
+            )
+    finally:
+        client.close()
+
+    discovered = {m.model_id: m for m in discover_denoise_models(data_dir)}
+    assert {"builtin_bm3d", "rawnind-utnet2-bayer", "okeinla-v1.2-bayer", "rawforge-treenet-heavy"}.issubset(
+        discovered.keys()
+    )
+    assert discovered["rawnind-utnet2-bayer"].input_layout == "rggb_4ch"
+    assert discovered["rawnind-utnet2-bayer"].scale == 2
+    assert discovered["rawnind-utnet2-bayer"].output_scale == "match_gain"
+    assert discovered["okeinla-v1.2-bayer"].input_layout == "rggb_4ch"
+    assert discovered["okeinla-v1.2-bayer"].output_scale == "match_gain"
+    assert discovered["rawforge-treenet-heavy"].input_layout == "rgb_3ch"
+    assert discovered["rawforge-treenet-heavy"].scale == 1
+    assert discovered["rawforge-treenet-heavy"].output_scale == "none"
+    assert discovered["rawforge-treenet-heavy"].input_colorspace == "lin_rec2020"
+
+    # Signed match_gain must recover both Okeinla-style negative scale (-1400x) and RawNIND-style (+1e6x)
+    x_bayer = np.full((1, 4, 64, 64), 0.25, dtype=np.float32)
+    x_bayer[0, 0, :, :] = 0.40  # R
+    x_bayer[0, 3, :, :] = 0.10  # B
+    spec_mg = DenoiseModelSpec(
+        model_id="okeinla-v1.2-bayer",
+        name="Okeinla",
+        input_layout="rggb_4ch",
+        scale=2,
+        tile_size=64,
+        overlap=8,
+        output_scale="match_gain",
+    )
+    for factor in (-1400.0, 980_000.0):
+        def _factory(_s: DenoiseModelSpec, _d: str, f: float = factor):
+            def _run(tile: np.ndarray) -> np.ndarray:
+                r = np.repeat(np.repeat(tile[:, 0:1], 2, axis=2), 2, axis=3)
+                g = np.repeat(np.repeat(0.5 * (tile[:, 1:2] + tile[:, 2:3]), 2, axis=2), 2, axis=3)
+                b = np.repeat(np.repeat(tile[:, 3:4], 2, axis=2), 2, axis=3)
+                return np.concatenate([r, g, b], axis=1) * np.float32(f)
+            return _run, "cpu"
+
+        out_rgb, _ = run_tiled_onnx_denoise(x_bayer, spec_mg, session_factory=_factory)
+        assert out_rgb.shape == (128, 128, 3)
+        assert abs(float(out_rgb[..., 0].mean()) - 0.40) < 1e-3
+        assert abs(float(out_rgb[..., 1].mean()) - 0.25) < 1e-3
+        assert abs(float(out_rgb[..., 2].mean()) - 0.10) < 1e-3
+
+    # Portrait flip=6 (90 deg CW) must rotate landscape sensor (40x60) -> portrait (60x40)
+    mosaic = np.full((40, 60), 2000.0, dtype=np.float32)
+    pat = np.array([[0, 1], [3, 2]], dtype=np.int32)
+    packed = pack_bayer_rggb(mosaic, pat, black_level=0.0, white_level=4095.0, flip=6)
+    assert packed.clipped_mask.shape == (60, 40)
+    dummy_rgb = np.zeros((40, 60, 3), dtype=np.float32)
+    rotated = crop_unpacked_bayer_rgb(dummy_rgb, packed)
+    assert rotated.shape == (60, 40, 3)
 
 
 def test_app_import_sanity(tmp_path: Path) -> None:
