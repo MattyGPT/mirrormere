@@ -59,8 +59,8 @@ export function BeforeAfterSlider({
       }
       className={
         fittedSize && fittedSize.width > 0 && fittedSize.height > 0
-          ? 'relative inline-block select-none overflow-hidden mm-radius border border-[var(--mm-border)] cursor-ew-resize'
-          : 'relative inline-block max-w-full max-h-[calc(100vh-110px)] select-none overflow-hidden mm-radius border border-[var(--mm-border)] cursor-ew-resize'
+          ? 'relative inline-block select-none touch-none overflow-hidden mm-radius border border-[var(--mm-border)] cursor-ew-resize'
+          : 'relative inline-block max-w-full max-h-[calc(100vh-110px)] select-none touch-none overflow-hidden mm-radius border border-[var(--mm-border)] cursor-ew-resize'
       }
     >
       {/* Base Layer: Cleaned / Variant */}
