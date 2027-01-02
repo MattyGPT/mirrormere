@@ -7,7 +7,10 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
+from collections import OrderedDict
 from collections.abc import Iterable
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -25,6 +28,11 @@ from mirrormere.models import (
 )
 
 _FTS_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_POSSESSIVE_RE = re.compile(r"(\w)['’]s\b", re.IGNORECASE | re.UNICODE)
+_FOLDER_SEP_RE = re.compile(r"[/\\_\-]+")
+_APOSTROPHE_RE = re.compile(r"['’`]")
+_VALID_FLAGS = frozenset({"none", "pick", "reject"})
+MAX_ASSET_IDS_LIMIT = 10_000
 
 
 def encode_cursor(
@@ -61,10 +69,93 @@ def decode_cursor(cursor: str) -> tuple[str, int]:
 
 def sanitize_fts_query(raw_query: str) -> str | None:
     """Convert arbitrary user search text into a safe FTS5 prefix MATCH expression."""
-    tokens = _FTS_TOKEN_RE.findall(raw_query.strip())
+    cleaned = _POSSESSIVE_RE.sub(r"\1", raw_query.strip())
+    tokens = _FTS_TOKEN_RE.findall(cleaned)
     if not tokens:
         return None
     return " AND ".join(f'"{tok}"*' for tok in tokens[:12])
+
+
+def _normalize_folder_search_text(dir_path: str | None, rel_path: str | None = None) -> str:
+    """Normalize folder directory names for FTS5 + semantic search (handles /, _, -, and apostrophes)."""
+    raw_dir = (dir_path or "").strip()
+    if not raw_dir and rel_path and "/" in rel_path:
+        raw_dir = rel_path.rsplit("/", 1)[0].strip()
+    if not raw_dir:
+        return ""
+    spaced = " ".join(_FOLDER_SEP_RE.sub(" ", raw_dir).split())
+    if not spaced:
+        return ""
+    parts: list[str] = [spaced]
+    if _APOSTROPHE_RE.search(spaced):
+        no_possessive = " ".join(_POSSESSIVE_RE.sub(r"\1", spaced).split())
+        no_apos = " ".join(_APOSTROPHE_RE.sub("", spaced).split())
+        for variant in (no_possessive, no_apos):
+            if variant and variant not in parts:
+                parts.append(variant)
+    return " ".join(parts)
+
+
+_ASSETS_V5_COLS_CACHE_MAX = 256
+_ASSETS_V5_COLS_CACHE: OrderedDict[int, bool] = OrderedDict()
+_ASSETS_V5_COLS_LOCK = threading.Lock()
+
+V5_MEDIA_SELECT_SQL = (
+    "a.edit_proxy_rev, a.video_proxy_rel_path, a.motion_photo_offset"
+)
+V5_MEDIA_FALLBACK_SELECT_SQL = (
+    "0 AS edit_proxy_rev, NULL AS video_proxy_rel_path, NULL AS motion_photo_offset"
+)
+
+
+def assets_has_v5_media_cols(conn: sqlite3.Connection) -> bool:
+    """Return True if `assets` has migration 0017 v5 media columns (cached once per connection)."""
+    conn_key = id(conn)
+    with _ASSETS_V5_COLS_LOCK:
+        if _ASSETS_V5_COLS_CACHE.get(conn_key) is True:
+            _ASSETS_V5_COLS_CACHE.move_to_end(conn_key)
+            return True
+
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(assets)").fetchall()}
+    has_v5 = {"edit_proxy_rev", "video_proxy_rel_path", "motion_photo_offset"}.issubset(cols)
+    if has_v5:
+        with _ASSETS_V5_COLS_LOCK:
+            _ASSETS_V5_COLS_CACHE[conn_key] = True
+            _ASSETS_V5_COLS_CACHE.move_to_end(conn_key)
+            while len(_ASSETS_V5_COLS_CACHE) > _ASSETS_V5_COLS_CACHE_MAX:
+                _ASSETS_V5_COLS_CACHE.popitem(last=False)
+    return has_v5
+
+
+def v5_media_select_clause(conn: sqlite3.Connection) -> str:
+    """Return v5 media column SELECT fragment compatible with both v17+ and pre-0017 schemas."""
+    return V5_MEDIA_SELECT_SQL if assets_has_v5_media_cols(conn) else V5_MEDIA_FALLBACK_SELECT_SQL
+
+
+def _versioned_proxy_url(asset_id: int, tier: str, edit_proxy_rev: int) -> str:
+    base = f"/media/proxy/{asset_id}/{tier}"
+    return f"{base}?v={edit_proxy_rev}" if edit_proxy_rev > 0 else base
+
+
+def _extract_v5_media_fields(row: sqlite3.Row, asset_id: int) -> dict[str, Any]:
+    """Extract v5 edit_proxy_rev, video_proxy_url, and Android Motion Photo fields from an asset row."""
+    keys = set(row.keys())
+    raw_rev = row["edit_proxy_rev"] if "edit_proxy_rev" in keys and row["edit_proxy_rev"] is not None else 0
+    edit_proxy_rev = max(0, int(raw_rev))
+    raw_video_proxy_rel = row["video_proxy_rel_path"] if "video_proxy_rel_path" in keys else None
+    video_proxy_url = f"/media/video-proxy/{asset_id}" if raw_video_proxy_rel else None
+    raw_motion_offset = row["motion_photo_offset"] if "motion_photo_offset" in keys else None
+    has_motion_photo = bool(raw_motion_offset is not None and int(raw_motion_offset) > 0)
+    motion_video_url = f"/media/motion-video/{asset_id}" if has_motion_photo else None
+    return {
+        "edit_proxy_rev": edit_proxy_rev,
+        "micro_url": _versioned_proxy_url(asset_id, "micro_320", edit_proxy_rev),
+        "grid_url": _versioned_proxy_url(asset_id, "grid_640", edit_proxy_rev),
+        "loupe_url": _versioned_proxy_url(asset_id, "loupe_2560", edit_proxy_rev),
+        "video_proxy_url": video_proxy_url,
+        "has_motion_photo": has_motion_photo,
+        "motion_video_url": motion_video_url,
+    }
 
 
 def _parse_json_list(raw: str | None) -> list[str]:
@@ -173,6 +264,7 @@ def row_to_summary(row: sqlite3.Row) -> AssetSummary:
     raw_conflict = row["date_conflict_year"] if "date_conflict_year" in keys else None
     raw_quality = row["quality_issue"] if "quality_issue" in keys else None
     raw_dismissed = bool(row["cleanup_dismissed"]) if "cleanup_dismissed" in keys else False
+    v5_media = _extract_v5_media_fields(row, asset_id)
     return AssetSummary(
         id=asset_id,
         library_id=int(row["library_id"]),
@@ -200,8 +292,12 @@ def row_to_summary(row: sqlite3.Row) -> AssetSummary:
         ),
         scene_summary=row["scene_summary"],
         blurhash_or_color=_first_color(row["dominant_colors_json"]),
-        micro_url=f"/media/proxy/{asset_id}/micro_320",
-        grid_url=f"/media/proxy/{asset_id}/grid_640",
+        micro_url=v5_media["micro_url"],
+        grid_url=v5_media["grid_url"],
+        edit_proxy_rev=v5_media["edit_proxy_rev"],
+        video_proxy_url=v5_media["video_proxy_url"],
+        has_motion_photo=v5_media["has_motion_photo"],
+        motion_video_url=v5_media["motion_video_url"],
         duration_ms=row["duration_ms"],
         duration_sec=(
             round(row["duration_ms"] / 1000.0, 2) if row["duration_ms"] is not None else None
@@ -402,6 +498,7 @@ def list_assets(
 
     page_params.append(clamped_limit + 1)
 
+    v5_select_sql = v5_media_select_clause(conn)
     query_sql = f"""
         SELECT
             a.id,
@@ -436,6 +533,7 @@ def list_assets(
             a.cleanup_dismissed,
             a.video_sprite_rel_path,
             a.video_sprite_meta_json,
+            {v5_select_sql},
             l.city_name,
             l.admin1_name,
             l.country_name,
@@ -492,6 +590,213 @@ def list_assets(
     return AssetListResponse(items=items, next_cursor=next_cursor, total_count=total_count)
 
 
+def list_asset_ids(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = MAX_ASSET_IDS_LIMIT,
+    library_id: int | None = None,
+    media_type: str | None = None,
+    min_rating: int | None = None,
+    flag: str | None = None,
+    country: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+    q: str | None = None,
+    year: int | None = None,
+    month: int | None = None,
+    include_hidden: bool = False,
+    collapse_bursts: bool = False,
+    person_ids: list[int] | None = None,
+    min_aesthetic: float | None = None,
+    exclude_blinks: bool = False,
+    exclude_clutter: bool = False,
+    bbox: tuple[float, float, float, float] | None = None,
+    folder_path: str | None = None,
+    include_subfolders: bool = True,
+    collection_id: int | None = None,
+) -> tuple[list[int], int, bool]:
+    """Return up to 10,000 filtered active asset IDs without pagination truncation.
+
+    Returns `(asset_ids, total_count, truncated)`.
+    """
+    clamped_limit = max(1, min(int(limit), MAX_ASSET_IDS_LIMIT))
+
+    base_where: list[str] = ["a.primary_asset_id IS NULL"]
+    base_params: list[Any] = []
+
+    if include_hidden:
+        base_where.append("a.status IN ('active', 'hidden_in_app')")
+    else:
+        base_where.append("a.status = 'active'")
+
+    if library_id is not None:
+        base_where.append("a.library_id = ?")
+        base_params.append(library_id)
+
+    if media_type is not None:
+        base_where.append("a.media_type = ?")
+        base_params.append(media_type)
+
+    if min_rating is not None:
+        base_where.append("a.rating >= ?")
+        base_params.append(min_rating)
+
+    if flag is not None:
+        base_where.append("a.flag = ?")
+        base_params.append(flag)
+
+    if year is not None:
+        base_where.append("a.captured_year = ?")
+        base_params.append(year)
+
+    if month is not None:
+        base_where.append("a.captured_month = ?")
+        base_params.append(month)
+
+    need_location_join = any(x is not None for x in (country, region, city))
+    if country is not None:
+        base_where.append("(l.country_code = ? OR LOWER(l.country_name) = LOWER(?))")
+        base_params.extend([country.upper(), country])
+
+    if region is not None:
+        base_where.append("LOWER(l.admin1_name) = LOWER(?)")
+        base_params.append(region)
+
+    if city is not None:
+        base_where.append("LOWER(l.city_name) = LOWER(?)")
+        base_params.append(city)
+
+    if collapse_bursts:
+        base_where.append(
+            "(a.burst_group_id IS NULL OR a.id = COALESCE(bg.best_asset_id, bg.representative_asset_id, a.id))"
+        )
+
+    clean_person_ids = [int(pid) for pid in dict.fromkeys(person_ids or [])]
+    for pid in clean_person_ids:
+        base_where.append(
+            """EXISTS (
+                SELECT 1 FROM face_detections fd
+                WHERE fd.asset_id = a.id
+                  AND fd.person_id = ?
+                  AND fd.assignment_state IN ('auto_assigned', 'user_confirmed')
+            )"""
+        )
+        base_params.append(pid)
+
+    if q is not None and q.strip():
+        fts_expr = sanitize_fts_query(q)
+        if fts_expr:
+            base_where.append(
+                "a.id IN (SELECT rowid FROM fts_assets WHERE fts_assets MATCH ?)"
+            )
+            base_params.append(fts_expr)
+        else:
+            base_where.append("a.filename LIKE ?")
+            base_params.append(f"%{q.strip()}%")
+
+    if min_aesthetic is not None:
+        base_where.append("a.aesthetic_score >= ?")
+        base_params.append(float(min_aesthetic))
+
+    if exclude_blinks:
+        base_where.append(
+            "NOT EXISTS (SELECT 1 FROM face_detections fd_b WHERE fd_b.asset_id = a.id AND fd_b.is_blinking = 1)"
+        )
+
+    if exclude_clutter:
+        base_where.append("a.is_clutter_candidate = 0")
+
+    if bbox is not None:
+        b_min_lat, b_max_lat, b_min_lon, b_max_lon = bbox
+        if b_min_lat > b_max_lat:
+            b_min_lat, b_max_lat = b_max_lat, b_min_lat
+        if b_min_lon > b_max_lon:
+            b_min_lon, b_max_lon = b_max_lon, b_min_lon
+        base_where.append(
+            """a.id IN (
+                SELECT asset_id FROM rtree_asset_gps
+                WHERE max_lat >= ? AND min_lat <= ?
+                  AND max_lon >= ? AND min_lon <= ?
+            )"""
+        )
+        base_params.extend([float(b_min_lat), float(b_max_lat), float(b_min_lon), float(b_max_lon)])
+
+    if folder_path is not None:
+        norm_folder = folder_path.replace("\\", "/").strip("/")
+        if ".." in norm_folder.split("/"):
+            raise ValueError("Invalid folder_path")
+        if norm_folder == "":
+            if not include_subfolders:
+                base_where.append("a.dir_path = ''")
+        elif include_subfolders:
+            escaped = (
+                norm_folder.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            base_where.append("(a.dir_path = ? OR a.dir_path LIKE ? ESCAPE '\\')")
+            base_params.extend([norm_folder, f"{escaped}/%"])
+        else:
+            base_where.append("a.dir_path = ?")
+            base_params.append(norm_folder)
+
+    if collection_id is not None:
+        col_row = conn.execute(
+            "SELECT collection_type, smart_query_json FROM collections WHERE id = ?",
+            (int(collection_id),),
+        ).fetchone()
+        if col_row is None:
+            return [], 0, False
+        if str(col_row["collection_type"]) == "smart":
+            from mirrormere.db.queries.collections import evaluate_smart_query
+
+            smart_page = evaluate_smart_query(
+                conn,
+                col_row["smart_query_json"] or '{"match":"all","rules":[]}',
+                limit=MAX_ASSET_IDS_LIMIT,
+            )
+            smart_ids = [item.id for item in smart_page.items]
+            if not smart_ids:
+                return [], 0, False
+            ph = ",".join("?" for _ in smart_ids)
+            base_where.append(f"a.id IN ({ph})")
+            base_params.extend(smart_ids)
+        else:
+            base_where.append(
+                "EXISTS (SELECT 1 FROM collection_assets ca WHERE ca.collection_id = ? AND ca.asset_id = a.id)"
+            )
+            base_params.append(int(collection_id))
+
+    joins: list[str] = []
+    if need_location_join:
+        joins.append("LEFT JOIN asset_locations l ON l.asset_id = a.id")
+    if collapse_bursts:
+        joins.append("LEFT JOIN burst_groups bg ON bg.id = a.burst_group_id")
+    joins_sql = " ".join(joins)
+    where_sql = " AND ".join(base_where)
+
+    total_count = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM assets a {joins_sql} WHERE {where_sql}",
+            base_params,
+        ).fetchone()[0]
+    )
+    if total_count == 0:
+        return [], 0, False
+
+    rows = conn.execute(
+        f"""
+        SELECT a.id
+        FROM assets a
+        {joins_sql}
+        WHERE {where_sql}
+        ORDER BY a.captured_at_utc DESC, a.id DESC
+        LIMIT ?
+        """,
+        [*base_params, clamped_limit],
+    ).fetchall()
+    ids = [int(r["id"]) for r in rows]
+    return ids, total_count, total_count > len(ids)
+
+
 def get_timeline_buckets(
     conn: sqlite3.Connection,
     *,
@@ -526,8 +831,9 @@ def get_timeline_buckets(
 
 def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | None:
     """Fetch complete asset detail including metadata, location, active VLM, and pairs."""
+    v5_select_sql = v5_media_select_clause(conn)
     row = conn.execute(
-        """
+        f"""
         SELECT
             a.id,
             a.library_id,
@@ -561,6 +867,7 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
             a.cleanup_dismissed,
             a.video_sprite_rel_path,
             a.video_sprite_meta_json,
+            {v5_select_sql},
             a.user_caption,
             a.status,
             l.city_name,
@@ -776,6 +1083,8 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
             gemini_rationale=str(row["bg_gemini_rationale"]) if row["bg_gemini_rationale"] else None,
         )
 
+    v5_media = _extract_v5_media_fields(row, asset_id)
+
     return AssetDetail(
         id=asset_id,
         library_id=int(row["library_id"]),
@@ -803,8 +1112,12 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
         ),
         scene_summary=row["scene_summary"],
         blurhash_or_color=_first_color(row["dominant_colors_json"]),
-        micro_url=f"/media/proxy/{asset_id}/micro_320",
-        grid_url=f"/media/proxy/{asset_id}/grid_640",
+        micro_url=v5_media["micro_url"],
+        grid_url=v5_media["grid_url"],
+        edit_proxy_rev=v5_media["edit_proxy_rev"],
+        video_proxy_url=v5_media["video_proxy_url"],
+        has_motion_photo=v5_media["has_motion_photo"],
+        motion_video_url=v5_media["motion_video_url"],
         duration_ms=row["duration_ms"],
         duration_sec=(
             round(row["duration_ms"] / 1000.0, 2) if row["duration_ms"] is not None else None
@@ -823,7 +1136,7 @@ def get_asset_detail(conn: sqlite3.Connection, asset_id: int) -> AssetDetail | N
         has_blinking_face=has_blinking_face,
         video_sprite_url=video_sprite_url,
         video_sprite_meta=video_sprite_meta,
-        loupe_url=f"/media/proxy/{asset_id}/loupe_2560",
+        loupe_url=v5_media["loupe_url"],
         original_url=f"/media/original/{asset_id}",
         live_video_url=live_video_url,
         byte_size=int(row["file_size"]),
@@ -852,7 +1165,7 @@ def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> bool:
     allowing callers to enqueue incremental `text_embed` jobs only when text changes.
     """
     asset = conn.execute(
-        "SELECT id, rel_path, filename, user_caption FROM assets WHERE id = ?",
+        "SELECT id, rel_path, dir_path, filename, user_caption FROM assets WHERE id = ?",
         (asset_id,),
     ).fetchone()
     if asset is None:
@@ -927,6 +1240,12 @@ def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> bool:
         tag_items.extend(_parse_json_list(vlm["subjects_json"]))
         tag_items.extend(_parse_json_list(vlm["objects_json"]))
         tag_items.extend(_parse_json_list(vlm["mood_json"]))
+    folder_search_text = _normalize_folder_search_text(
+        asset["dir_path"],
+        asset["rel_path"],
+    )
+    if folder_search_text:
+        tag_items.append(folder_search_text)
     tags_text = " ".join(dict.fromkeys(t.strip() for t in tag_items if t and t.strip()))
 
     people_names = " ".join(str(r["display_name"]).strip() for r in people_rows)
@@ -953,7 +1272,10 @@ def sync_asset_search_doc(conn: sqlite3.Connection, asset_id: int) -> bool:
                 cam_parts.append(str(val).strip())
     camera_text = " ".join(dict.fromkeys(cam_parts))
 
-    path_text = f"{asset['rel_path']} {asset['filename']}".strip()
+    path_parts = [str(asset["rel_path"] or ""), str(asset["filename"] or "")]
+    if folder_search_text:
+        path_parts.append(folder_search_text)
+    path_text = " ".join(p.strip() for p in path_parts if p and p.strip())
     ocr_row = conn.execute(
         "SELECT full_text FROM asset_ocr WHERE asset_id = ?",
         (asset_id,),
@@ -1185,6 +1507,56 @@ def update_asset(
     return get_asset_detail(conn, asset_id)
 
 
+def batch_patch_assets(
+    conn: sqlite3.Connection,
+    asset_ids: Iterable[int],
+    *,
+    rating: int | None = None,
+    flag: str | None = None,
+) -> list[int]:
+    """Batch-update rating and/or flag across many assets inside a single transaction."""
+    unique_ids = list(dict.fromkeys(int(aid) for aid in asset_ids))
+    if not unique_ids:
+        return []
+
+    assignments: list[str] = []
+    set_params: list[Any] = []
+    if rating is not None:
+        r_val = int(rating)
+        if not (0 <= r_val <= 5):
+            raise ValueError("Rating must be between 0 and 5")
+        assignments.append("rating = ?")
+        set_params.append(r_val)
+    if flag is not None:
+        if flag not in _VALID_FLAGS:
+            raise ValueError(f"Invalid flag value: {flag!r}")
+        assignments.append("flag = ?")
+        set_params.append(flag)
+
+    if not assignments:
+        return []
+
+    assignments.append("updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
+    set_sql = ", ".join(assignments)
+
+    existing_ids: set[int] = set()
+    for start in range(0, len(unique_ids), 500):
+        chunk = unique_ids[start : start + 500]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(f"SELECT id FROM assets WHERE id IN ({ph})", chunk).fetchall()
+        found = [int(r["id"]) for r in rows]
+        if not found:
+            continue
+        existing_ids.update(found)
+        ph_found = ",".join("?" for _ in found)
+        conn.execute(
+            f"UPDATE assets SET {set_sql} WHERE id IN ({ph_found})",
+            [*set_params, *found],
+        )
+
+    return [aid for aid in unique_ids if aid in existing_ids]
+
+
 def get_asset_deletion_context(
     conn: sqlite3.Connection,
     asset_id: int,
@@ -1280,6 +1652,22 @@ def mark_assets_deleted(
         f"DELETE FROM asset_search_docs WHERE asset_id IN ({ph})",
         deleted_ids,
     )
+
+    # Evict ghost vectors and GPS R-Tree entries so deleted assets never haunt semantic/map searches
+    for vec_table in (
+        "vec_text_embeddings",
+        "vec_image_embeddings",
+        "vec_video_keyframes",
+        "rtree_asset_gps",
+    ):
+        with suppress(sqlite3.OperationalError):
+            conn.execute(f"DELETE FROM {vec_table} WHERE asset_id IN ({ph})", deleted_ids)
+
+    from mirrormere.db.queries.search import bump_text_embedding_revision
+    from mirrormere.db.queries.visual_search import bump_visual_embedding_revision
+
+    bump_text_embedding_revision(conn)
+    bump_visual_embedding_revision(conn)
 
     # Cancel any queued/paused jobs referencing these assets
     conn.execute(

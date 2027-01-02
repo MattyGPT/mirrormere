@@ -12,17 +12,26 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Collection
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
-from mirrormere.db.queries.assets import row_to_summary, sanitize_fts_query
+from mirrormere.db.queries.assets import (
+    row_to_summary,
+    sanitize_fts_query,
+    v5_media_select_clause,
+)
 from mirrormere.db.queries.video_intel import (
     find_transcript_match_timestamp,
     search_video_keyframes,
 )
-from mirrormere.db.queries.visual_search import search_visual_embeddings
+from mirrormere.db.queries.visual_search import (
+    VISUAL_EMBEDDING_DIM,
+    search_visual_embeddings,
+)
 from mirrormere.models import (
     SearchFacetsResponse,
     SearchMode,
@@ -34,7 +43,10 @@ _RRF_CANDIDATE_LIMIT = 250
 BLAS_CACHE_THRESHOLD = 5_000
 _VECTOR_CACHE_MAX_DBS = 2
 _EMBEDDING_DIM = 384
+_TEXT_EMBEDDING_REV_KEY = "text_embedding_revision"
+_SGEMV_CHUNK_ROWS = 8_192
 _QUERY_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_QUERY_POSSESSIVE_RE = re.compile(r"(\w)['’]s\b", re.IGNORECASE | re.UNICODE)
 
 
 def _build_snippet(row: sqlite3.Row, query_tokens: list[str]) -> str | None:
@@ -73,9 +85,10 @@ def _build_snippet(row: sqlite3.Row, query_tokens: list[str]) -> str | None:
 
 @dataclass(slots=True)
 class _VectorCacheEntry:
-    stamp: tuple[int, int, int]  # (data_version, local_write_gen, row_count)
+    stamp: tuple[int, int]  # (text_embedding_revision, row_count)
     asset_ids: np.ndarray  # int64[N], sorted by captured_year ASC
-    embeddings: np.ndarray  # float32[N, 384], L2-normalized, C-contiguous
+    asset_id_to_idx: dict[int, int]  # asset_id -> row index
+    embeddings: np.ndarray  # float16[N, 384], L2-normalized, C-contiguous
     library_ids: np.ndarray  # int64[N]
     captured_years: np.ndarray  # int32[N], sorted ascending for zero-copy BETWEEN slices
     media_types: np.ndarray  # int16[N] dictionary-encoded media_type
@@ -84,6 +97,7 @@ class _VectorCacheEntry:
 
 _VEC_CACHE_LOCK = threading.RLock()
 _VEC_CACHE: OrderedDict[str, _VectorCacheEntry] = OrderedDict()
+_VEC_LOAD_LOCKS: dict[str, threading.Lock] = {}
 _LOCAL_WRITE_GEN: int = 0
 _BLAS_THREADS_CONFIGURED: bool = False
 
@@ -144,13 +158,84 @@ def _get_vec_row_count(conn: sqlite3.Connection) -> int:
         return int(conn.execute("SELECT COUNT(*) FROM vec_text_embeddings").fetchone()[0])
 
 
-def _get_data_version(conn: sqlite3.Connection) -> int:
-    return int(conn.execute("PRAGMA data_version").fetchone()[0])
+def get_text_embedding_revision(conn: sqlite3.Connection) -> int:
+    """Read the explicit monotonic text_embedding_revision from app_settings."""
+    try:
+        row = conn.execute(
+            "SELECT value_json FROM app_settings WHERE key = ?",
+            (_TEXT_EMBEDDING_REV_KEY,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return 0
+    if row is None or row[0] is None:
+        return 0
+    try:
+        return int(str(row[0]).strip().strip('"'))
+    except ValueError:
+        return 0
+
+
+def bump_text_embedding_revision(conn: sqlite3.Connection) -> int:
+    """Atomically increment text_embedding_revision in app_settings and local write gen."""
+    next_rev = get_text_embedding_revision(conn) + 1
+    with suppress(sqlite3.OperationalError):
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value_json, updated_at)
+            VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            """,
+            (_TEXT_EMBEDDING_REV_KEY, str(next_rev)),
+        )
+    _bump_local_write_gen()
+    return next_rev
+
+
+def delete_text_embeddings(conn: sqlite3.Connection, asset_ids: Collection[int]) -> None:
+    """Delete matching rows from vec_text_embeddings and bump text_embedding_revision."""
+    unique_ids = [int(aid) for aid in dict.fromkeys(asset_ids)]
+    if not unique_ids:
+        return
+    for start in range(0, len(unique_ids), 900):
+        chunk = unique_ids[start : start + 900]
+        ph = ",".join("?" for _ in chunk)
+        try:
+            conn.execute(f"DELETE FROM vec_text_embeddings WHERE asset_id IN ({ph})", chunk)
+        except sqlite3.OperationalError:
+            return
+    bump_text_embedding_revision(conn)
+
+
+def _chunked_dot_f16(
+    embs_f16: np.ndarray,
+    q_f32: np.ndarray,
+    *,
+    chunk_rows: int = _SGEMV_CHUNK_ROWS,
+) -> np.ndarray:
+    """Compute float32 cosine dot products over a float16 matrix using bounded transient RAM."""
+    n = embs_f16.shape[0]
+    if n == 0:
+        return np.empty(0, dtype=np.float32)
+    if n <= chunk_rows:
+        return embs_f16.astype(np.float32, copy=False) @ q_f32
+    out = np.empty(n, dtype=np.float32)
+    buf = np.empty((chunk_rows, embs_f16.shape[1]), dtype=np.float32)
+    for start in range(0, n, chunk_rows):
+        end = min(start + chunk_rows, n)
+        if end - start == chunk_rows:
+            np.copyto(buf, embs_f16[start:end], casting="unsafe")
+            np.matmul(buf, q_f32, out=out[start:end])
+        else:
+            sub = embs_f16[start:end].astype(np.float32, copy=False)
+            np.matmul(sub, q_f32, out=out[start:end])
+    return out
 
 
 def _load_vector_cache_entry(
     conn: sqlite3.Connection,
-    stamp: tuple[int, int, int],
+    stamp: tuple[int, int],
 ) -> _VectorCacheEntry:
     rows = conn.execute(
         """
@@ -164,7 +249,8 @@ def _load_vector_cache_entry(
         return _VectorCacheEntry(
             stamp=stamp,
             asset_ids=np.empty(0, dtype=np.int64),
-            embeddings=np.empty((0, _EMBEDDING_DIM), dtype=np.float32),
+            asset_id_to_idx={},
+            embeddings=np.empty((0, _EMBEDDING_DIM), dtype=np.float16),
             library_ids=np.empty(0, dtype=np.int64),
             captured_years=np.empty(0, dtype=np.int32),
             media_types=np.empty(0, dtype=np.int16),
@@ -172,18 +258,25 @@ def _load_vector_cache_entry(
         )
 
     asset_ids = np.empty(n, dtype=np.int64)
-    embeddings = np.empty((n, _EMBEDDING_DIM), dtype=np.float32)
+    asset_id_to_idx: dict[int, int] = {}
+    embeddings = np.empty((n, _EMBEDDING_DIM), dtype=np.float16)
     library_ids = np.empty(n, dtype=np.int64)
     captured_years = np.empty(n, dtype=np.int32)
     media_types = np.empty(n, dtype=np.int16)
     vocab: dict[str, int] = {}
 
     for idx, row in enumerate(rows):
-        asset_ids[idx] = int(row[0])
+        aid = int(row[0])
+        asset_ids[idx] = aid
+        asset_id_to_idx[aid] = idx
         emb_raw = row[1]
         vec = np.frombuffer(emb_raw, dtype=np.float32)
         if vec.shape[0] == _EMBEDDING_DIM:
-            embeddings[idx] = vec
+            norm = float(np.linalg.norm(vec))
+            if norm > 0.0:
+                embeddings[idx] = (vec / np.float32(norm)).astype(np.float16)
+            else:
+                embeddings[idx] = 0.0
         else:
             embeddings[idx] = 0.0
         library_ids[idx] = int(row[2]) if row[2] is not None else 0
@@ -195,15 +288,11 @@ def _load_vector_cache_entry(
             vocab[mt] = mt_id
         media_types[idx] = mt_id
 
-    # Normalize once on load so cosine similarity is a pure SGEMV dot product
-    norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
-    nonzero = norms[:, 0] > 0.0
-    embeddings[nonzero] /= norms[nonzero]
-
     return _VectorCacheEntry(
         stamp=stamp,
         asset_ids=asset_ids,
-        embeddings=np.ascontiguousarray(embeddings, dtype=np.float32),
+        asset_id_to_idx=asset_id_to_idx,
+        embeddings=np.ascontiguousarray(embeddings, dtype=np.float16),
         library_ids=library_ids,
         captured_years=captured_years,
         media_types=media_types,
@@ -216,29 +305,44 @@ def _get_blas_cache_entry(
     *,
     threshold: int | None = None,
 ) -> _VectorCacheEntry | None:
-    """Return an up-to-date NumPy BLAS cache entry when vector count exceeds threshold."""
+    """Return an up-to-date float16 NumPy BLAS cache entry with singleflight reload protection."""
     effective_threshold = BLAS_CACHE_THRESHOLD if threshold is None else threshold
     row_count = _get_vec_row_count(conn)
     if row_count <= effective_threshold:
         return None
 
     db_key = _get_db_cache_key(conn)
-    data_ver = _get_data_version(conn)
+    emb_rev = get_text_embedding_revision(conn)
+    stamp = (emb_rev, row_count)
     with _VEC_CACHE_LOCK:
-        stamp = (data_ver, _LOCAL_WRITE_GEN, row_count)
         cached = _VEC_CACHE.get(db_key)
         if cached is not None and cached.stamp == stamp:
             _VEC_CACHE.move_to_end(db_key)
             return cached
+        load_lock = _VEC_LOAD_LOCKS.get(db_key)
+        if load_lock is None:
+            load_lock = threading.Lock()
+            _VEC_LOAD_LOCKS[db_key] = load_lock
 
-    entry = _load_vector_cache_entry(conn, stamp)
-    _configure_blas_threads_once()
-    with _VEC_CACHE_LOCK:
-        _VEC_CACHE[db_key] = entry
-        _VEC_CACHE.move_to_end(db_key)
-        while len(_VEC_CACHE) > _VECTOR_CACHE_MAX_DBS:
-            _VEC_CACHE.popitem(last=False)
-    return entry
+    with load_lock:
+        fresh_row_count = _get_vec_row_count(conn)
+        if fresh_row_count <= effective_threshold:
+            return None
+        fresh_stamp = (get_text_embedding_revision(conn), fresh_row_count)
+        with _VEC_CACHE_LOCK:
+            cached = _VEC_CACHE.get(db_key)
+            if cached is not None and cached.stamp == fresh_stamp:
+                _VEC_CACHE.move_to_end(db_key)
+                return cached
+
+        entry = _load_vector_cache_entry(conn, fresh_stamp)
+        _configure_blas_threads_once()
+        with _VEC_CACHE_LOCK:
+            _VEC_CACHE[db_key] = entry
+            _VEC_CACHE.move_to_end(db_key)
+            while len(_VEC_CACHE) > _VECTOR_CACHE_MAX_DBS:
+                _VEC_CACHE.popitem(last=False)
+        return entry
 
 
 def _blas_top_k(
@@ -250,13 +354,14 @@ def _blas_top_k(
     year_min: int | None = None,
     year_max: int | None = None,
     media_type: str | None = None,
+    allowed_asset_ids: Collection[int] | None = None,
 ) -> list[tuple[int, float, int]]:
-    """Compute exact cosine top-k via NumPy OpenBLAS SGEMV + argpartition (0 MiB VRAM).
+    """Compute cosine top-k via chunked float16->float32 SGEMV + pre-topK masking (0 MiB VRAM).
 
     Returns list of (asset_id, cosine_distance, 1_based_rank).
     """
     n = entry.asset_ids.shape[0]
-    if n == 0:
+    if n == 0 or k <= 0:
         return []
 
     q_vec = np.frombuffer(query_vector, dtype=np.float32)
@@ -273,6 +378,46 @@ def _blas_top_k(
     if lo >= hi:
         return []
 
+    mt_id: int | None = None
+    if media_type is not None and media_type.strip():
+        mt_id = entry.media_type_vocab.get(media_type.strip())
+        if mt_id is None:
+            return []
+
+    if allowed_asset_ids is not None:
+        if len(allowed_asset_ids) == 0:
+            return []
+        slice_len = hi - lo
+        if len(allowed_asset_ids) * 8 <= slice_len:
+            idx_map = entry.asset_id_to_idx
+            libs = entry.library_ids
+            mts = entry.media_types
+            matched_indices: list[int] = []
+            for aid in allowed_asset_ids:
+                idx = idx_map.get(int(aid))
+                if idx is None or idx < lo or idx >= hi:
+                    continue
+                if library_id is not None and int(libs[idx]) != library_id:
+                    continue
+                if mt_id is not None and int(mts[idx]) != mt_id:
+                    continue
+                matched_indices.append(idx)
+            if not matched_indices:
+                return []
+            valid_global = np.asarray(matched_indices, dtype=np.int64)
+            sims_valid = _chunked_dot_f16(entry.embeddings[valid_global], q_unit)
+            valid_count = sims_valid.shape[0]
+            top_k = min(k, valid_count)
+            if top_k < valid_count:
+                local_idx = np.argpartition(sims_valid, -top_k)[-top_k:]
+            else:
+                local_idx = np.arange(valid_count)
+            order = local_idx[np.argsort(-sims_valid[local_idx], kind="stable")]
+            return [
+                (int(entry.asset_ids[valid_global[i]]), max(0.0, 1.0 - float(sims_valid[i])), rank)
+                for rank, i in enumerate(order, start=1)
+            ]
+
     sub_ids = entry.asset_ids[lo:hi]
     sub_embs = entry.embeddings[lo:hi]
     sub_libs = entry.library_ids[lo:hi]
@@ -281,15 +426,20 @@ def _blas_top_k(
     mask: np.ndarray | None = None
     if library_id is not None:
         mask = sub_libs == library_id
-    if media_type is not None and media_type.strip():
-        mt_id = entry.media_type_vocab.get(media_type.strip())
-        if mt_id is None:
-            return []
+    if mt_id is not None:
         mt_mask = sub_mts == mt_id
         mask = mt_mask if mask is None else (mask & mt_mask)
+    if allowed_asset_ids is not None:
+        allowed_arr = np.fromiter(
+            (int(a) for a in allowed_asset_ids),
+            dtype=np.int64,
+            count=len(allowed_asset_ids),
+        )
+        allowed_mask = np.isin(sub_ids, allowed_arr)
+        mask = allowed_mask if mask is None else (mask & allowed_mask)
 
     if mask is None:
-        sims = sub_embs @ q_unit
+        sims = _chunked_dot_f16(sub_embs, q_unit)
         valid_count = sims.shape[0]
         if valid_count == 0:
             return []
@@ -310,7 +460,7 @@ def _blas_top_k(
         return []
 
     if valid_count < int(sub_embs.shape[0] * 0.55):
-        sims_valid = sub_embs[valid_idx] @ q_unit
+        sims_valid = _chunked_dot_f16(sub_embs[valid_idx], q_unit)
         top_k = min(k, valid_count)
         if top_k < valid_count:
             local_idx = np.argpartition(sims_valid, -top_k)[-top_k:]
@@ -322,7 +472,7 @@ def _blas_top_k(
             for rank, i in enumerate(order, start=1)
         ]
 
-    sims = sub_embs @ q_unit
+    sims = _chunked_dot_f16(sub_embs, q_unit)
     sims[~mask] = -2.0
     top_k = min(k, valid_count)
     if top_k < sims.shape[0]:
@@ -524,6 +674,129 @@ def _build_vec_where(
     return " AND ".join(clauses), params
 
 
+def _search_text_vec_allowed_subset(
+    conn: sqlite3.Connection,
+    query_vector: bytes,
+    allowed_asset_ids: Collection[int],
+    *,
+    k: int = _RRF_CANDIDATE_LIMIT,
+    library_id: int | None = None,
+    year_min: int | None = None,
+    year_max: int | None = None,
+    media_type: str | None = None,
+) -> list[tuple[int, float, int]]:
+    """Exact pre-filtered text cosine top-k over allowed_asset_ids when below BLAS threshold."""
+    unique_ids = [int(aid) for aid in dict.fromkeys(allowed_asset_ids)]
+    if not unique_ids or k <= 0:
+        return []
+    q_vec = np.frombuffer(query_vector, dtype=np.float32)
+    if q_vec.shape[0] != _EMBEDDING_DIM:
+        raise ValueError(f"Expected {_EMBEDDING_DIM}-d float32 query vector, got {q_vec.shape[0]}")
+    q_norm = float(np.linalg.norm(q_vec))
+    if q_norm == 0.0:
+        return []
+    q_unit = (q_vec / np.float32(q_norm)).astype(np.float32, copy=False)
+
+    clean_mt = media_type.strip() if (media_type is not None and media_type.strip()) else None
+    matched_ids: list[int] = []
+    matched_vecs: list[np.ndarray] = []
+
+    for start in range(0, len(unique_ids), 900):
+        chunk = unique_ids[start : start + 900]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT asset_id, embedding, library_id, captured_year, media_type
+            FROM vec_text_embeddings
+            WHERE asset_id IN ({ph})
+            """,
+            chunk,
+        ).fetchall()
+        for r in rows:
+            if library_id is not None and int(r["library_id"] or 0) != library_id:
+                continue
+            cy = int(r["captured_year"] or 0)
+            if year_min is not None and cy < year_min:
+                continue
+            if year_max is not None and cy > year_max:
+                continue
+            if clean_mt is not None and str(r["media_type"] or "") != clean_mt:
+                continue
+            vec = np.frombuffer(r["embedding"], dtype=np.float32)
+            if vec.shape[0] != _EMBEDDING_DIM:
+                continue
+            norm = float(np.linalg.norm(vec))
+            if norm <= 0.0:
+                continue
+            matched_ids.append(int(r["asset_id"]))
+            matched_vecs.append(vec / np.float32(norm))
+
+    if not matched_ids:
+        return []
+    mat = np.vstack(matched_vecs).astype(np.float32, copy=False)
+    sims = mat @ q_unit
+    n = sims.shape[0]
+    top_k = min(k, n)
+    cand_idx = np.argpartition(sims, -top_k)[-top_k:] if top_k < n else np.arange(n)
+    order = cand_idx[np.argsort(-sims[cand_idx], kind="stable")]
+    return [
+        (matched_ids[int(i)], max(0.0, 1.0 - float(sims[i])), rank)
+        for rank, i in enumerate(order, start=1)
+    ]
+
+
+def _search_video_keyframes_allowed_subset(
+    conn: sqlite3.Connection,
+    visual_query_vector: bytes,
+    allowed_asset_ids: Collection[int],
+    *,
+    top_k: int = _RRF_CANDIDATE_LIMIT,
+) -> list[tuple[int, float, float]]:
+    """Exact pre-filtered video keyframe cosine search over allowed_asset_ids (zero starvation)."""
+    unique_ids = [int(aid) for aid in dict.fromkeys(allowed_asset_ids)]
+    if not unique_ids or top_k <= 0:
+        return []
+    q_vec = np.frombuffer(visual_query_vector, dtype=np.float32)
+    if q_vec.shape[0] != VISUAL_EMBEDDING_DIM:
+        return []
+    q_norm = float(np.linalg.norm(q_vec))
+    if q_norm == 0.0:
+        return []
+    q_unit = (q_vec / np.float32(q_norm)).astype(np.float32, copy=False)
+
+    best_by_asset: dict[int, tuple[float, float]] = {}  # aid -> (sim, ts)
+    for start in range(0, len(unique_ids), 900):
+        chunk = unique_ids[start : start + 900]
+        ph = ",".join("?" for _ in chunk)
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT asset_id, timestamp_sec, embedding
+                FROM vec_video_keyframes
+                WHERE asset_id IN ({ph})
+                """,
+                chunk,
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        for r in rows:
+            vec = np.frombuffer(r["embedding"], dtype=np.float32)
+            if vec.shape[0] != VISUAL_EMBEDDING_DIM:
+                continue
+            norm = float(np.linalg.norm(vec))
+            if norm <= 0.0:
+                continue
+            sim = max(0.0, min(1.0, float(np.dot(vec / np.float32(norm), q_unit))))
+            aid = int(r["asset_id"])
+            ts = float(r["timestamp_sec"])
+            prev = best_by_asset.get(aid)
+            if prev is None or sim > prev[0]:
+                best_by_asset[aid] = (sim, ts)
+
+    ordered = sorted(best_by_asset.items(), key=lambda kv: (-kv[1][0], kv[0]))[:top_k]
+    return [(aid, ts, sim) for aid, (sim, ts) in ordered]
+
+
 def _build_vec_hits_cte(
     conn: sqlite3.Connection,
     query_vector: bytes,
@@ -532,13 +805,42 @@ def _build_vec_hits_cte(
     year_min: int | None,
     year_max: int | None,
     media_type: str | None,
+    allowed_asset_ids: Collection[int] | None = None,
 ) -> tuple[str, list[Any]]:
-    """Return (vec_hits_cte_body_sql, params) using BLAS cache (>5k) or native sqlite-vec (<=5k)."""
+    """Return (vec_hits_cte_body_sql, params) using BLAS cache (>5k), filtered subset, or native vec0."""
     blas_entry = _get_blas_cache_entry(conn)
     if blas_entry is not None:
         hits = _blas_top_k(
             blas_entry,
             query_vector,
+            k=_RRF_CANDIDATE_LIMIT,
+            library_id=library_id,
+            year_min=year_min,
+            year_max=year_max,
+            media_type=media_type,
+            allowed_asset_ids=allowed_asset_ids,
+        )
+        if not hits:
+            return (
+                "vec_hits(asset_id, distance, sem_rnk) AS ("
+                "SELECT NULL, NULL, NULL WHERE 0"
+                ")",
+                [],
+            )
+        placeholders = ",".join("(?, ?, ?)" for _ in hits)
+        params: list[Any] = []
+        for aid, dist, rank in hits:
+            params.extend([aid, dist, rank])
+        return (
+            f"vec_hits(asset_id, distance, sem_rnk) AS (VALUES {placeholders})",
+            params,
+        )
+
+    if allowed_asset_ids is not None:
+        hits = _search_text_vec_allowed_subset(
+            conn,
+            query_vector,
+            allowed_asset_ids,
             k=_RRF_CANDIDATE_LIMIT,
             library_id=library_id,
             year_min=year_min,
@@ -553,7 +855,7 @@ def _build_vec_hits_cte(
                 [],
             )
         placeholders = ",".join("(?, ?, ?)" for _ in hits)
-        params: list[Any] = []
+        params = []
         for aid, dist, rank in hits:
             params.extend([aid, dist, rank])
         return (
@@ -586,6 +888,7 @@ def _build_visual_hits_cte(
     year_min: int | None,
     year_max: int | None,
     media_type: str | None,
+    allowed_asset_ids: Collection[int] | None = None,
 ) -> tuple[str, list[Any], dict[int, float]]:
     """Return (vis_hits_cte_body_sql, params, video_matched_timestamps) from vec_image_embeddings + vec_video_keyframes."""
     photo_hits = search_visual_embeddings(
@@ -596,6 +899,7 @@ def _build_visual_hits_cte(
         year_max=year_max,
         library_id=library_id,
         media_type=media_type,
+        allowed_asset_ids=allowed_asset_ids,
     )
 
     video_matched_ts: dict[int, float] = {}
@@ -603,11 +907,19 @@ def _build_visual_hits_cte(
 
     clean_media = media_type.strip() if (media_type is not None and media_type.strip()) else None
     if clean_media is None or clean_media == "video":
-        kf_hits = search_video_keyframes(
-            conn,
-            visual_query_vector,
-            top_k=_RRF_CANDIDATE_LIMIT,
-        )
+        if allowed_asset_ids is not None:
+            kf_hits = _search_video_keyframes_allowed_subset(
+                conn,
+                visual_query_vector,
+                allowed_asset_ids,
+                top_k=_RRF_CANDIDATE_LIMIT,
+            )
+        else:
+            kf_hits = search_video_keyframes(
+                conn,
+                visual_query_vector,
+                top_k=_RRF_CANDIDATE_LIMIT,
+            )
         for aid, ts, sim in kf_hits:
             video_matched_ts[aid] = ts
             prev_sim = best_sim_by_asset.get(aid)
@@ -743,7 +1055,8 @@ def hybrid_search(
     offset = _decode_offset_cursor(cursor)
 
     fts_expr = sanitize_fts_query(q) if (q and q.strip()) else None
-    query_tokens = _QUERY_TOKEN_RE.findall(q.strip()) if (q and q.strip()) else []
+    cleaned_q_for_tokens = _QUERY_POSSESSIVE_RE.sub(r"\1", q.strip()) if (q and q.strip()) else ""
+    query_tokens = _QUERY_TOKEN_RE.findall(cleaned_q_for_tokens) if cleaned_q_for_tokens else []
     has_text_vec = query_vector is not None and len(query_vector) > 0
     has_visual_vec = visual_query_vector is not None and len(visual_query_vector) > 0
     has_any_vec = has_text_vec or has_visual_vec
@@ -806,7 +1119,48 @@ def hybrid_search(
         filter_joins.append("LEFT JOIN vlm_annotations v ON v.asset_id = a.id AND v.is_active = 1")
     filter_joins_sql = "\n            ".join(filter_joins)
 
+    has_selective_sql_filters = bool(
+        (person_ids and len(person_ids) > 0)
+        or (country is not None and country.strip())
+        or (region is not None and region.strip())
+        or (city is not None and city.strip())
+        or (camera is not None and camera.strip())
+        or (lens is not None and lens.strip())
+        or min_rating is not None
+        or (flag is not None and flag.strip())
+        or (tag is not None and tag.strip())
+        or bbox is not None
+        or min_aesthetic is not None
+        or exclude_blinks
+        or exclude_clutter
+        or (quality_sharpness is not None and quality_sharpness.strip())
+        or (quality_exposure is not None and quality_exposure.strip())
+        or (quality_framing is not None and quality_framing.strip())
+    )
+
+    allowed_asset_ids: set[int] | None = None
+    if has_selective_sql_filters and effective_mode in ("hybrid", "semantic"):
+        allowed_rows = conn.execute(
+            f"""
+            SELECT a.id
+            FROM assets a
+            {filter_joins_sql}
+            WHERE {where_sql}
+            """,
+            filter_params,
+        ).fetchall()
+        allowed_asset_ids = {int(r[0]) for r in allowed_rows}
+        if not allowed_asset_ids:
+            return SearchResponse(
+                items=[],
+                total_count=0,
+                mode=effective_mode,
+                query_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                next_cursor=None,
+            )
+
     visual_matched_ts: dict[int, float] = {}
+    asset_select_cols = f"{_ASSET_SELECT_COLS},\n    {v5_media_select_clause(conn)}"
 
     if effective_mode == "hybrid":
         assert fts_expr is not None
@@ -823,6 +1177,7 @@ def hybrid_search(
                 year_min=year_min,
                 year_max=year_max,
                 media_type=media_type,
+                allowed_asset_ids=allowed_asset_ids,
             )
             extra_ctes.append(vec_cte)
             extra_params.extend(vec_params)
@@ -837,6 +1192,7 @@ def hybrid_search(
                 year_min=year_min,
                 year_max=year_max,
                 media_type=media_type,
+                allowed_asset_ids=allowed_asset_ids,
             )
             extra_ctes.append(vis_cte)
             extra_params.extend(vis_params)
@@ -845,7 +1201,23 @@ def hybrid_search(
             )
         extra_ctes_sql = ",\n            ".join(extra_ctes)
         union_sql = "\n                    UNION ALL\n                    ".join(union_branches)
-        page_sql = f"""
+        if has_selective_sql_filters:
+            fts_raw_sql = f"""
+            WITH fts_raw AS (
+                SELECT
+                    fts_assets.rowid AS asset_id,
+                    bm25(fts_assets, 4.0, 2.5, 3.0, 5.0, 3.5, 1.5, 1.0, 1.5, 2.0) AS bm25_score
+                FROM fts_assets
+                JOIN assets a ON a.id = fts_assets.rowid
+                {filter_joins_sql}
+                WHERE fts_assets MATCH ?
+                  AND {where_sql}
+                ORDER BY bm25_score ASC
+                LIMIT {_RRF_CANDIDATE_LIMIT}
+            ),"""
+            fts_params: list[Any] = [fts_expr, *filter_params]
+        else:
+            fts_raw_sql = f"""
             WITH fts_raw AS (
                 SELECT
                     rowid AS asset_id,
@@ -854,7 +1226,10 @@ def hybrid_search(
                 WHERE fts_assets MATCH ?
                 ORDER BY bm25_score ASC
                 LIMIT {_RRF_CANDIDATE_LIMIT}
-            ),
+            ),"""
+            fts_params = [fts_expr]
+        page_sql = f"""
+            {fts_raw_sql}
             fts_hits AS (
                 SELECT
                     asset_id,
@@ -891,7 +1266,7 @@ def hybrid_search(
                 LIMIT ? OFFSET ?
             )
             SELECT
-                {_ASSET_SELECT_COLS},
+                {asset_select_cols},
                 ph.score,
                 ph.keyword_rank,
                 ph.semantic_rank,
@@ -904,12 +1279,28 @@ def hybrid_search(
         """
         rows = conn.execute(
             page_sql,
-            [fts_expr, *extra_params, float(k_rrf), *filter_params, clamped_limit + 1, offset],
+            [*fts_params, *extra_params, float(k_rrf), *filter_params, clamped_limit + 1, offset],
         ).fetchall()
 
     elif effective_mode == "keyword":
         assert fts_expr is not None
-        page_sql = f"""
+        if has_selective_sql_filters:
+            kw_fts_raw = f"""
+            WITH fts_raw AS (
+                SELECT
+                    fts_assets.rowid AS asset_id,
+                    bm25(fts_assets, 4.0, 2.5, 3.0, 5.0, 3.5, 1.5, 1.0, 1.5, 2.0) AS bm25_score
+                FROM fts_assets
+                JOIN assets a ON a.id = fts_assets.rowid
+                {filter_joins_sql}
+                WHERE fts_assets MATCH ?
+                  AND {where_sql}
+                ORDER BY bm25_score ASC
+                LIMIT {_RRF_CANDIDATE_LIMIT}
+            ),"""
+            kw_fts_params: list[Any] = [fts_expr, *filter_params]
+        else:
+            kw_fts_raw = f"""
             WITH fts_raw AS (
                 SELECT
                     rowid AS asset_id,
@@ -918,7 +1309,10 @@ def hybrid_search(
                 WHERE fts_assets MATCH ?
                 ORDER BY bm25_score ASC
                 LIMIT {_RRF_CANDIDATE_LIMIT}
-            ),
+            ),"""
+            kw_fts_params = [fts_expr]
+        page_sql = f"""
+            {kw_fts_raw}
             fts_hits AS (
                 SELECT
                     asset_id,
@@ -941,7 +1335,7 @@ def hybrid_search(
                 LIMIT ? OFFSET ?
             )
             SELECT
-                {_ASSET_SELECT_COLS},
+                {asset_select_cols},
                 ph.score,
                 ph.keyword_rank,
                 ph.semantic_rank,
@@ -954,7 +1348,7 @@ def hybrid_search(
         """
         rows = conn.execute(
             page_sql,
-            [fts_expr, float(k_rrf), *filter_params, clamped_limit + 1, offset],
+            [*kw_fts_params, float(k_rrf), *filter_params, clamped_limit + 1, offset],
         ).fetchall()
 
     elif effective_mode == "semantic":
@@ -967,6 +1361,7 @@ def hybrid_search(
                 year_min=year_min,
                 year_max=year_max,
                 media_type=media_type,
+                allowed_asset_ids=allowed_asset_ids,
             )
             vis_cte, vis_params, visual_matched_ts = _build_visual_hits_cte(
                 conn,
@@ -975,6 +1370,7 @@ def hybrid_search(
                 year_min=year_min,
                 year_max=year_max,
                 media_type=media_type,
+                allowed_asset_ids=allowed_asset_ids,
             )
             page_sql = f"""
                 WITH {vec_cte},
@@ -1008,7 +1404,7 @@ def hybrid_search(
                     LIMIT ? OFFSET ?
                 )
                 SELECT
-                    {_ASSET_SELECT_COLS},
+                    {asset_select_cols},
                     ph.score,
                     ph.keyword_rank,
                     ph.semantic_rank,
@@ -1032,6 +1428,7 @@ def hybrid_search(
                 year_min=year_min,
                 year_max=year_max,
                 media_type=media_type,
+                allowed_asset_ids=allowed_asset_ids,
             )
             page_sql = f"""
                 WITH {vec_cte},
@@ -1052,7 +1449,7 @@ def hybrid_search(
                     LIMIT ? OFFSET ?
                 )
                 SELECT
-                    {_ASSET_SELECT_COLS},
+                    {asset_select_cols},
                     ph.score,
                     ph.keyword_rank,
                     ph.semantic_rank,
@@ -1076,6 +1473,7 @@ def hybrid_search(
                 year_min=year_min,
                 year_max=year_max,
                 media_type=media_type,
+                allowed_asset_ids=allowed_asset_ids,
             )
             page_sql = f"""
                 WITH {vis_cte},
@@ -1095,7 +1493,7 @@ def hybrid_search(
                     LIMIT ? OFFSET ?
                 )
                 SELECT
-                    {_ASSET_SELECT_COLS},
+                    {asset_select_cols},
                     ph.score,
                     ph.keyword_rank,
                     ph.semantic_rank,
@@ -1114,7 +1512,7 @@ def hybrid_search(
     else:
         page_sql = f"""
             SELECT
-                {_ASSET_SELECT_COLS},
+                {asset_select_cols},
                 1.0 AS score,
                 NULL AS keyword_rank,
                 NULL AS semantic_rank,
@@ -1452,5 +1850,5 @@ def upsert_text_embedding(
         """,
         (doc_sha256, model_id, asset_id),
     )
-    _bump_local_write_gen()
+    bump_text_embedding_revision(conn)
     return mc_id
