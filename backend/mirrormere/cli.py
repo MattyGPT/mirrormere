@@ -57,6 +57,12 @@ app = typer.Typer(
     help="Mirrormere — local-first, AI-assisted photo library manager.",
     no_args_is_help=True,
 )
+models_app = typer.Typer(
+    name="models",
+    help="Manage optional local AI models with SHA-256 verification.",
+    no_args_is_help=True,
+)
+app.add_typer(models_app, name="models")
 
 
 def _open_migrated_db(config: BootstrapConfig) -> Database:
@@ -1434,6 +1440,466 @@ def install_desktop(
     typer.echo(f"Installed desktop entry: {desktop_dest}")
     typer.echo(f"Installed SVG icon:      {icon_dest}")
     typer.echo(f"Exec command:            {exec_cmd}")
+
+
+# ============================================================================
+# Phase 1 Studio CLI Commands: models, import-card, denoise & mcp
+# ============================================================================
+
+
+@models_app.command(name="list")
+def models_list(
+    category: Annotated[
+        str | None,
+        typer.Option("--category", help="Optional category filter: denoise, masks, pets, vision."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """List optional local AI models, SHA-256 verification metadata, and install status."""
+    from mirrormere import models_manager as mm
+
+    config = load_bootstrap_config()
+    try:
+        items = mm.list_models(config.data_dir, category=category)
+    except ValueError as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+
+    if as_json:
+        typer.echo(json.dumps({"models": items}, indent=2))
+        return
+
+    typer.echo(f"Local AI Models ({len(items)}):")
+    for m in items:
+        state = "INSTALLED" if m["installed"] else "available"
+        mb = m["size_bytes"] / (1024 * 1024) if m["size_bytes"] else 0.0
+        typer.echo(
+            f"  - {m['id']:<26} [{m['category']:<7}] {state:<9} "
+            f"{mb:5.1f} MB  ({m['license_name']})  {m['name']}"
+        )
+
+
+@models_app.command(name="install")
+def models_install(
+    model_id: Annotated[str, typer.Argument(help="Catalog model ID to download and verify.")],
+    offline: Annotated[
+        bool,
+        typer.Option("--offline", help="Force offline check (blocks network downloads)."),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Download, SHA-256 verify, and atomically install an optional local AI model."""
+    from mirrormere import models_manager as mm
+
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        with db.read_conn() as conn:
+            db_offline = settings_q.is_offline_mode(conn)
+    finally:
+        db.close()
+
+    try:
+        installed = mm.install_model(
+            config.data_dir,
+            model_id,
+            offline_mode=(offline or db_offline),
+        )
+    except (mm.OfflineModeError, mm.ModelNotFoundError, mm.ChecksumMismatchError, ValueError) as exc:
+        typer.secho(f"Model install failed: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        typer.secho(f"Model download error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(installed, indent=2))
+        return
+
+    typer.echo(
+        f"Installed {installed['id']} -> {installed['installed_path']} "
+        f"(sha256={installed['installed_sha256']})"
+    )
+
+
+@models_app.command(name="verify")
+def models_verify(
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Verify SHA-256 integrity of every installed local AI model on disk."""
+    from mirrormere import models_manager as mm
+
+    config = load_bootstrap_config()
+    report = mm.verify_models(config.data_dir)
+    if as_json:
+        typer.echo(json.dumps(report, indent=2))
+    else:
+        status_word = "OK" if report["ok"] else "FAILED"
+        typer.echo(
+            f"Model Verification: {status_word} "
+            f"(checked={report['checked_count']}, valid={report['valid_count']}, "
+            f"corrupt={report['corrupt_count']})"
+        )
+        for item in report["results"]:
+            typer.echo(f"  - {item['id']:<26} {item['status']:<18} {item['path']}")
+
+    if not report["ok"]:
+        raise typer.Exit(code=1)
+
+
+@models_app.command(name="remove")
+def models_remove(
+    model_id: Annotated[str, typer.Argument(help="Model ID to remove from DATA_DIR/models/.")],
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Remove an installed local AI model and its sidecar manifests."""
+    from mirrormere import models_manager as mm
+
+    config = load_bootstrap_config()
+    try:
+        res = mm.remove_model(config.data_dir, model_id)
+    except mm.ModelNotFoundError as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(res, indent=2))
+        return
+
+    if res["removed"]:
+        typer.echo(f"Removed model {res['id']} (freed {res['freed_bytes']:,} bytes).")
+    else:
+        typer.echo(f"Model {res['id']} was not installed.")
+
+
+@app.command(name="import-card")
+def import_card(
+    source_dir: Annotated[
+        Path,
+        typer.Argument(help="Mounted SD card or camera shoot directory to import from."),
+    ],
+    library_id: Annotated[
+        int,
+        typer.Option("--library-id", help="Destination Mirrormere library ID."),
+    ],
+    template: Annotated[
+        str,
+        typer.Option(
+            "--template",
+            help="Destination folder template ({YYYY}, {MM}, {DD}, {Month}, {Shoot}).",
+        ),
+    ] = "{YYYY}/{MM}/{YYYY}-{MM}-{DD}",
+    shoot: Annotated[
+        str,
+        typer.Option("--shoot", help="Optional shoot label for {Shoot} expansion."),
+    ] = "",
+    preset: Annotated[
+        str | None,
+        typer.Option("--preset", help="Optional edit preset ID or slug to apply on import."),
+    ] = None,
+    house_style: Annotated[
+        bool,
+        typer.Option("--house-style", help="Apply the configured House Style preset on import."),
+    ] = False,
+    auto_horizon: Annotated[
+        bool,
+        typer.Option("--auto-horizon", help="Run automatic horizon leveling on imported photos."),
+    ] = False,
+    ai_denoise: Annotated[
+        bool,
+        typer.Option("--ai-denoise", help="Enqueue RAW AI Denoise on high-ISO imported RAWs."),
+    ] = False,
+    min_denoise_iso: Annotated[
+        int,
+        typer.Option("--min-denoise-iso", help="Minimum ISO threshold for --ai-denoise."),
+    ] = 1600,
+    normalize_filenames: Annotated[
+        bool,
+        typer.Option("--normalize-filenames", help="Rename copied files to YYYYMMDD-HHMMSS_Camera.ext."),
+    ] = False,
+    include_duplicates: Annotated[
+        bool,
+        typer.Option("--include-duplicates", help="Import files even if already present in catalog."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Scan and report duplicates without copying files."),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Import photos & videos from an SD card / camera folder with pre-copy deduplication."""
+    from mirrormere.worker.handlers.sd_importer import (
+        SdImportRequest,
+        execute_card_import,
+        scan_import_source,
+    )
+
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        if dry_run:
+            try:
+                scan = scan_import_source(db, source_dir)
+            except (FileNotFoundError, PermissionError, ValueError) as exc:
+                typer.secho(f"Scan failed: {exc}", fg=typer.colors.RED, err=True)
+                raise typer.Exit(code=1) from exc
+            if as_json:
+                typer.echo(json.dumps(scan, indent=2))
+                return
+            typer.echo(
+                f"Dry-run scan of {scan['source_dir']}: "
+                f"total={scan['total_files']}, new={scan['new_files']}, "
+                f"duplicates={scan['duplicate_files']}, raw+jpeg_pairs={scan['raw_jpeg_pair_count']}, "
+                f"new_bytes={scan['new_bytes']:,}"
+            )
+            return
+
+        preset_id: int | None = None
+        preset_slug: str | None = None
+        if preset is not None and preset.strip():
+            if preset.strip().isdigit():
+                preset_id = int(preset.strip())
+            else:
+                preset_slug = preset.strip()
+
+        req = SdImportRequest(
+            source_dir=str(source_dir),
+            target_library_id=library_id,
+            skip_duplicates=not include_duplicates,
+            folder_template=template,
+            shoot_name=shoot,
+            normalize_filenames=normalize_filenames,
+            preset_id=preset_id,
+            preset_slug=preset_slug,
+            apply_house_style=house_style,
+            auto_horizon=auto_horizon,
+            enqueue_ai_denoise=ai_denoise,
+            min_denoise_iso=min_denoise_iso,
+        )
+        try:
+            result = execute_card_import(db, config, req)
+        except (FileNotFoundError, PermissionError, ValueError) as exc:
+            typer.secho(f"Import failed: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1) from exc
+
+        if as_json:
+            typer.echo(json.dumps(result, indent=2))
+            return
+
+        typer.echo(
+            f"Import {result['import_id']} complete: "
+            f"imported={result['imported_count']}, skipped_duplicates={result['skipped_duplicate_count']}, "
+            f"failed={result['failed_count']}, bytes={result['bytes_copied']:,}"
+        )
+    finally:
+        db.close()
+
+
+@app.command()
+def denoise(
+    asset_id_or_path: Annotated[
+        str,
+        typer.Argument(help="Catalog asset ID (integer) or path to an image/RAW file."),
+    ],
+    model: Annotated[
+        str,
+        typer.Option("--model", help="Denoise model ID ('auto', 'rawnind-utnet2-bayer', etc.)."),
+    ] = "auto",
+    strength: Annotated[
+        float,
+        typer.Option("--strength", min=0.0, max=100.0, help="Denoise strength 0-100."),
+    ] = 70.0,
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", help="Optional output path when denoising a standalone file."),
+    ] = None,
+    queue: Annotated[
+        bool,
+        typer.Option("--queue", help="Enqueue a background raw_ai_denoise job (catalog asset IDs)."),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Run or enqueue local RAW AI Denoise for a catalog asset ID or standalone image path."""
+    cleaned = asset_id_or_path.strip()
+    config = load_bootstrap_config()
+
+    if cleaned.isdigit():
+        asset_id = int(cleaned)
+        db = _open_migrated_db(config)
+        try:
+            with db.read_conn() as conn:
+                row = conn.execute(
+                    "SELECT id, filename, is_raw FROM assets WHERE id = ? AND status = 'active'",
+                    (asset_id,),
+                ).fetchone()
+            if row is None:
+                typer.secho(f"Asset {asset_id} not found.", fg=typer.colors.RED, err=True)
+                raise typer.Exit(code=1)
+
+            if not queue:
+                try:
+                    from mirrormere.imaging import raw_denoise as rd  # type: ignore[import-not-found]
+
+                    runner = (
+                        getattr(rd, "run_raw_ai_denoise", None)
+                        or getattr(rd, "process_raw_ai_denoise", None)
+                        or getattr(rd, "denoise_asset", None)
+                    )
+                    if callable(runner):
+                        resolved_model = None if model == "auto" else model
+                        res = runner(
+                            db,
+                            config,
+                            asset_id,
+                            model_id=resolved_model,
+                            amount=float(strength),
+                        )
+                        payload = res if isinstance(res, dict) else {"asset_id": asset_id, "result": str(res)}
+                        if as_json:
+                            typer.echo(json.dumps(payload, indent=2, default=str))
+                        else:
+                            typer.echo(f"Denoised asset #{asset_id} with model={model}")
+                        return
+                except ImportError:
+                    pass
+
+            with db.write_tx() as conn:
+                jid, created = jobs_q.enqueue_job(
+                    conn,
+                    lane="thumbs",
+                    job_type="raw_ai_denoise",
+                    dedupe_key=f"raw_ai_denoise:{asset_id}",
+                    priority=40,
+                    asset_id=asset_id,
+                    payload={
+                        "asset_id": asset_id,
+                        "model_id": None if model == "auto" else model,
+                        "device": "auto",
+                        "amount": float(strength),
+                        "source": "cli",
+                    },
+                )
+            payload = {
+                "asset_id": asset_id,
+                "job_id": int(jid),
+                "created": bool(created),
+                "model_id": model,
+                "strength": float(strength),
+                "status": "queued",
+            }
+            if as_json:
+                typer.echo(json.dumps(payload, indent=2))
+            else:
+                typer.echo(
+                    f"Queued raw_ai_denoise job #{jid} for asset #{asset_id} "
+                    f"(model={model}, strength={strength:.0f})"
+                )
+            return
+        finally:
+            db.close()
+
+    # Standalone file mode (strictly read-only on source, writes new output file)
+    src_path = Path(cleaned).expanduser().resolve()
+    if not src_path.is_file():
+        typer.secho(f"File not found: {cleaned}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2)
+
+    dest_path = (
+        output.expanduser().resolve()
+        if output is not None
+        else src_path.with_name(f"{src_path.stem}_denoised.png")
+    )
+    if dest_path == src_path:
+        typer.secho("Refusing to overwrite original file in place.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2)
+
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(src_path, open_flags)
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as im:
+            rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+    finally:
+        os.close(fd)
+
+    h_strength = max(1.0, min(15.0, float(strength) * 0.12))
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    denoised_bgr = cv2.fastNlMeansDenoisingColored(
+        bgr,
+        None,
+        h=h_strength,
+        hColor=h_strength,
+        templateWindowSize=7,
+        searchWindowSize=21,
+    )
+    denoised_rgb = cv2.cvtColor(denoised_bgr, cv2.COLOR_BGR2RGB)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = dest_path.parent / f".tmp.{dest_path.name}.{os.getpid()}"
+    try:
+        Image.fromarray(denoised_rgb, mode="RGB").save(tmp_out, format="PNG")
+        os.replace(tmp_out, dest_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            if tmp_out.exists():
+                tmp_out.unlink()
+        raise
+
+    out_payload = {
+        "source_path": str(src_path),
+        "output_path": str(dest_path),
+        "model_id": model,
+        "strength": float(strength),
+        "engine": "opencv_nlm_cpu",
+        "width": int(denoised_rgb.shape[1]),
+        "height": int(denoised_rgb.shape[0]),
+    }
+    if as_json:
+        typer.echo(json.dumps(out_payload, indent=2))
+    else:
+        typer.echo(f"Denoised {src_path.name} -> {dest_path} (engine=opencv_nlm_cpu)")
+
+
+@app.command()
+def mcp(
+    allow_edits: Annotated[
+        bool,
+        typer.Option(
+            "--allow-edits",
+            help="Opt in to non-destructive catalog edits/collections/denoise jobs (default read-only).",
+        ),
+    ] = False,
+) -> None:
+    """Run the local stdio JSON-RPC 2.0 Model Context Protocol (MCP) server (zero TCP ports)."""
+    from mirrormere.mcp_server import MirrormereMCPServer
+
+    config = load_bootstrap_config()
+    db = _open_migrated_db(config)
+    try:
+        server = MirrormereMCPServer(db, config, allow_edits=allow_edits)
+        server.serve_stdio()
+    finally:
+        db.close()
 
 
 if __name__ == "__main__":

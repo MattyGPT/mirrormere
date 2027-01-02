@@ -1,0 +1,1133 @@
+"""SD Card / Camera Shoot Importer: removable volume detection, pre-copy dedup, safe atomic copy & presets.
+
+Strictly reads source media via `O_RDONLY`, detects already-imported shots by `(file_size, quick_hash_64)`
+before copying a single byte, expands sanitized `{YYYY}/{MM}/{DD}/{Month}/{Shoot}` folder templates,
+preserves original `mtime` via `shutil.copystat`, ingests immediately into the target library,
+optionally applies House Style / Edit Presets, Auto-Horizon, and high-ISO RAW AI Denoise jobs,
+and streams live `import_progress` events into `event_journal`.
+"""
+
+from __future__ import annotations
+
+import calendar
+import contextlib
+import json
+import logging
+import math
+import os
+import platform
+import re
+import secrets
+import shutil
+import sqlite3
+import time
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from mirrormere.config import BootstrapConfig
+from mirrormere.db.connection import Database
+from mirrormere.db.queries import edits_cloud as edits_q
+from mirrormere.db.queries.jobs import enqueue_job
+from mirrormere.models import ParametricRecipe
+from mirrormere.worker.handlers.inbox_filer import (
+    build_normalized_filename,
+    validate_relative_target_folder,
+)
+from mirrormere.worker.handlers.scanner import (
+    DiscoveredFile,
+    classify_extension,
+    compute_quick_hash_64,
+    format_utc_iso,
+    ingest_single_path,
+    is_ignored_dir_name,
+    is_ignored_file_name,
+    mtime_ns_to_utc,
+    parse_timestamp_from_filename,
+    scan_directory_tree,
+)
+
+logger = logging.getLogger(__name__)
+
+_COPY_CHUNK_BYTES = 1024 * 1024  # 1 MiB copy buffer
+_SAFE_SHOOT_RE = re.compile(r"[^A-Za-z0-9 _.-]+")
+_EXIF_DT_RE = re.compile(r"^(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2}):(\d{2})")
+_SQLITE_IN_CHUNK = 400
+_MACOS_SKIP_VOLUMES = frozenset({"macintosh hd", "macintosh hd - data", "recovery", "preboot", "vm"})
+
+# Fast-probe EXIF tag IDs
+_TAG_MAKE = 0x010F
+_TAG_MODEL = 0x0110
+_TAG_DATETIME = 0x0132
+_TAG_EXIF_IFD = 0x8769
+_TAG_DATETIME_ORIGINAL = 0x9003
+_TAG_ISO = 0x8827
+
+
+@dataclass(slots=True)
+class SdImportRequest:
+    """Parameters for executing an SD card / camera shoot import."""
+
+    source_dir: str
+    target_library_id: int
+    selected_rel_paths: list[str] | None = None
+    skip_duplicates: bool = True
+    folder_template: str = "{YYYY}/{MM}/{YYYY}-{MM}-{DD}"
+    shoot_name: str = ""
+    normalize_filenames: bool = False
+    include_videos: bool = True
+    preset_id: int | None = None
+    preset_slug: str | None = None
+    apply_house_style: bool = False
+    auto_horizon: bool = False
+    enqueue_ai_denoise: bool = False
+    min_denoise_iso: int = 1600
+    denoise_model_id: str | None = None
+    enqueue_downstream: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class HorizonResult:
+    """Detected horizon correction angle in Mirrormere CW straighten_deg convention."""
+
+    angle_deg: float
+    confidence: float
+    line_count: int = 0
+    engine: str = "opencv_hough_horizon_cpu"
+
+
+# ============================================================================
+# Event Journal Helper (works standalone & with cross-process SSE broadcaster)
+# ============================================================================
+
+
+def _emit_import_journal_event(
+    db: Database,
+    payload: dict[str, Any],
+    *,
+    event_hub: Any | None = None,
+) -> None:
+    """Persist an `import_progress` row to `event_journal` and optionally push to EventHub."""
+    try:
+        with db.write_tx() as wconn:
+            try:
+                from mirrormere.api.events import publish_journal_event  # type: ignore[attr-defined]
+
+                publish_journal_event(wconn, "import_progress", payload)
+            except (ImportError, AttributeError):
+                encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+                now_ms = int(time.time() * 1000)
+                wconn.execute(
+                    """
+                    INSERT INTO event_journal (event_name, payload_json, created_at_ms)
+                    VALUES ('import_progress', ?, ?)
+                    """,
+                    (encoded, now_ms),
+                )
+                wconn.execute(
+                    """
+                    DELETE FROM event_journal
+                    WHERE seq <= (
+                        SELECT seq FROM event_journal
+                        ORDER BY seq DESC
+                        LIMIT 1 OFFSET 2000
+                    )
+                    """
+                )
+    except Exception as exc:
+        logger.debug("Failed to record import_progress event_journal entry: %s", exc)
+
+    if event_hub is not None and hasattr(event_hub, "publish"):
+        with contextlib.suppress(Exception):
+            event_hub.publish("import_progress", payload)
+
+
+# ============================================================================
+# Auto-Horizon Helper (delegates to imaging.horizon if present, else OpenCV CPU)
+# ============================================================================
+
+
+def detect_horizon_from_rgb(
+    rgb_u8: np.ndarray,
+    *,
+    max_angle_deg: float = 7.0,
+    min_confidence: float = 0.35,
+) -> HorizonResult:
+    """Estimate horizon straighten angle (degrees CW, clamped to [-7, +7]) with confidence."""
+    # Delegate cleanly to Phase 1 imaging.horizon if installed/merged
+    try:
+        from mirrormere.imaging import horizon as horizon_mod  # type: ignore[import-not-found]
+
+        for fn_name in ("detect_horizon_rgb", "detect_horizon", "estimate_horizon_angle"):
+            fn = getattr(horizon_mod, fn_name, None)
+            if callable(fn):
+                res = fn(rgb_u8)
+                if isinstance(res, tuple) and len(res) >= 2:
+                    ang = max(-max_angle_deg, min(max_angle_deg, float(res[0])))
+                    conf = max(0.0, min(1.0, float(res[1])))
+                    return HorizonResult(
+                        angle_deg=round(ang if conf >= min_confidence else 0.0, 2),
+                        confidence=round(conf, 3),
+                        engine="imaging_horizon_cpu",
+                    )
+                if hasattr(res, "angle_deg") and hasattr(res, "confidence"):
+                    ang = max(-max_angle_deg, min(max_angle_deg, float(res.angle_deg)))
+                    conf = max(0.0, min(1.0, float(res.confidence)))
+                    return HorizonResult(
+                        angle_deg=round(ang if conf >= min_confidence else 0.0, 2),
+                        confidence=round(conf, 3),
+                        engine="imaging_horizon_cpu",
+                    )
+    except Exception:
+        pass
+
+    if rgb_u8.ndim != 3 or rgb_u8.shape[0] < 32 or rgb_u8.shape[1] < 32:
+        return HorizonResult(angle_deg=0.0, confidence=0.0, line_count=0)
+
+    h, w = rgb_u8.shape[:2]
+    longest = max(h, w)
+    if longest > 640:
+        scale = 640.0 / float(longest)
+        work = cv2.resize(
+            rgb_u8,
+            (max(32, int(round(w * scale))), max(32, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        work = rgb_u8
+
+    wh, ww = work.shape[:2]
+    gray = cv2.cvtColor(work, cv2.COLOR_RGB2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 1.0)
+    edges = cv2.Canny(blurred, 50, 150, apertureSize=3)
+
+    min_len = max(24, int(round(ww * 0.10)))
+    lines = cv2.HoughLinesP(
+        edges,
+        rho=1.0,
+        theta=math.pi / 720.0,  # 0.25-degree angular resolution
+        threshold=max(25, int(round(ww * 0.07))),
+        minLineLength=min_len,
+        maxLineGap=max(6, int(round(ww * 0.03))),
+    )
+    if lines is None or len(lines) == 0:
+        return HorizonResult(angle_deg=0.0, confidence=0.0, line_count=0)
+
+    near_horiz: list[tuple[float, float]] = []
+    for seg in lines.reshape(-1, 4):
+        x1, y1, x2, y2 = float(seg[0]), float(seg[1]), float(seg[2]), float(seg[3])
+        dx = x2 - x1
+        dy = y2 - y1
+        if dx < 0.0:
+            dx, dy = -dx, -dy
+        length = math.hypot(dx, dy)
+        if length < float(min_len):
+            continue
+        ang_deg = math.degrees(math.atan2(dy, dx))
+        if abs(ang_deg) <= 12.0:
+            # Prefer longer lines and lines in the central 80% vertical band
+            mid_y_norm = ((y1 + y2) * 0.5) / float(wh)
+            band_weight = 1.0 if 0.12 <= mid_y_norm <= 0.88 else 0.55
+            near_horiz.append((ang_deg, length * band_weight))
+
+    if not near_horiz:
+        return HorizonResult(angle_deg=0.0, confidence=0.0, line_count=0)
+
+    # Find weighted consensus peak using 0.5-degree bin sliding window
+    total_weight = sum(wt for _, wt in near_horiz)
+    best_center = 0.0
+    best_cluster_wt = 0.0
+    for cand_ang, _ in near_horiz:
+        cluster_wt = sum(wt for ang, wt in near_horiz if abs(ang - cand_ang) <= 1.0)
+        if cluster_wt > best_cluster_wt:
+            best_cluster_wt = cluster_wt
+            best_center = cand_ang
+
+    inliers = [(ang, wt) for ang, wt in near_horiz if abs(ang - best_center) <= 1.0]
+    inlier_wt = sum(wt for _, wt in inliers)
+    if inlier_wt <= 0.0:
+        return HorizonResult(angle_deg=0.0, confidence=0.0, line_count=0)
+
+    consensus_line_deg = sum(ang * wt for ang, wt in inliers) / inlier_wt
+    coherence = inlier_wt / max(total_weight, 1e-6)
+    span_score = min(1.0, inlier_wt / max(float(ww) * 0.55, 1.0))
+    confidence = round(max(0.0, min(1.0, 0.55 * coherence + 0.45 * span_score)), 3)
+
+    if confidence < min_confidence or abs(consensus_line_deg) > max_angle_deg:
+        return HorizonResult(
+            angle_deg=0.0,
+            confidence=confidence,
+            line_count=len(inliers),
+        )
+
+    # Horizon sloping down-right (+deg in image y-down coords) needs CCW (-deg CW) rotation
+    correction_deg = round(max(-max_angle_deg, min(max_angle_deg, -consensus_line_deg)), 2)
+    if abs(correction_deg) < 0.05:
+        correction_deg = 0.0
+    return HorizonResult(
+        angle_deg=correction_deg,
+        confidence=confidence,
+        line_count=len(inliers),
+    )
+
+
+def detect_horizon_for_path(image_path: Path | str) -> HorizonResult:
+    """Load an image strictly O_RDONLY and detect its horizon straighten angle."""
+    path = Path(image_path)
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, open_flags)
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as im:
+            rgb_u8 = np.asarray(im.convert("RGB"), dtype=np.uint8)
+    finally:
+        os.close(fd)
+    return detect_horizon_from_rgb(rgb_u8)
+
+
+# ============================================================================
+# 1. Removable Volume / SD Card Auto-Detection
+# ============================================================================
+
+
+def _inspect_volume_dir(vol_path: Path) -> dict[str, Any] | None:
+    """Inspect a candidate mounted volume for DCIM/camera folders, media files, and disk usage."""
+    if not vol_path.is_dir() or not os.access(vol_path, os.R_OK | os.X_OK):
+        return None
+
+    dcim_dir: Path | None = None
+    camera_folders: list[str] = []
+    media_count = 0
+
+    try:
+        with os.scandir(vol_path) as it:
+            top_entries = list(it)
+    except OSError:
+        return None
+
+    for entry in top_entries:
+        name = entry.name
+        if is_ignored_dir_name(name) or is_ignored_file_name(name):
+            continue
+        with contextlib.suppress(OSError):
+            if entry.is_dir(follow_symlinks=False) and name.upper() == "DCIM":
+                dcim_dir = Path(entry.path)
+            elif entry.is_file(follow_symlinks=False) and "." in name:
+                _, ext = name.rsplit(".", 1)
+                if classify_extension(ext, include_videos=True) is not None:
+                    media_count += 1
+
+    if dcim_dir is not None:
+        with contextlib.suppress(OSError), os.scandir(dcim_dir) as dcim_it:
+            for sub in dcim_it:
+                if is_ignored_dir_name(sub.name):
+                    continue
+                with contextlib.suppress(OSError):
+                    if sub.is_dir(follow_symlinks=False):
+                        camera_folders.append(sub.name)
+                        with os.scandir(sub.path) as cam_it:
+                            for mf in cam_it:
+                                if is_ignored_file_name(mf.name) or "." not in mf.name:
+                                    continue
+                                _, ext = mf.name.rsplit(".", 1)
+                                if classify_extension(ext, include_videos=True) is not None:
+                                    media_count += 1
+                    elif sub.is_file(follow_symlinks=False) and "." in sub.name:
+                        _, ext = sub.name.rsplit(".", 1)
+                        if classify_extension(ext, include_videos=True) is not None:
+                            media_count += 1
+
+    # Also check Sony / Panasonic video folders (PRIVATE/M4ROOT/CLIP)
+    sony_clip = vol_path / "PRIVATE" / "M4ROOT" / "CLIP"
+    if sony_clip.is_dir():
+        camera_folders.append("PRIVATE/M4ROOT/CLIP")
+        with contextlib.suppress(OSError), os.scandir(sony_clip) as clip_it:
+            for cf in clip_it:
+                if "." in cf.name and classify_extension(
+                    cf.name.rsplit(".", 1)[1], include_videos=True
+                ):
+                    media_count += 1
+
+    # Skip mount directories with neither DCIM nor any discovered media
+    if dcim_dir is None and media_count == 0 and not camera_folders:
+        return None
+
+    total_bytes = used_bytes = free_bytes = 0
+    with contextlib.suppress(OSError):
+        usage = shutil.disk_usage(vol_path)
+        total_bytes = int(usage.total)
+        used_bytes = int(usage.used)
+        free_bytes = int(usage.free)
+
+    camera_folders.sort()
+    return {
+        "path": str(vol_path.resolve()),
+        "label": vol_path.name,
+        "has_dcim": dcim_dir is not None,
+        "dcim_path": str(dcim_dir.resolve()) if dcim_dir is not None else None,
+        "camera_folders": camera_folders,
+        "media_count_estimate": media_count,
+        "total_bytes": total_bytes,
+        "used_bytes": used_bytes,
+        "free_bytes": free_bytes,
+        "is_removable": True,
+    }
+
+
+def list_removable_volumes(
+    *,
+    extra_roots: Sequence[Path | str] | None = None,
+    platform_override: str | None = None,
+) -> list[dict[str, Any]]:
+    """Auto-detect mounted SD cards & DCIM camera volumes on Linux and macOS."""
+    system = platform_override or platform.system()
+    scan_roots: list[Path] = []
+
+    if extra_roots is not None:
+        scan_roots.extend(Path(r).expanduser() for r in extra_roots)
+    elif system == "Darwin":
+        scan_roots.append(Path("/Volumes"))
+    else:
+        user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+        if user:
+            scan_roots.append(Path(f"/run/media/{user}"))
+            scan_roots.append(Path(f"/media/{user}"))
+        scan_roots.extend([Path("/media"), Path("/mnt")])
+
+    seen_resolved: set[Path] = set()
+    volumes: list[dict[str, Any]] = []
+
+    for root in scan_roots:
+        if not root.is_dir():
+            continue
+        try:
+            with os.scandir(root) as it:
+                children = sorted(it, key=lambda e: e.name.lower())
+        except OSError:
+            continue
+
+        for entry in children:
+            if entry.name.startswith("."):
+                continue
+            if system == "Darwin" and entry.name.lower() in _MACOS_SKIP_VOLUMES:
+                continue
+            with contextlib.suppress(OSError):
+                if not entry.is_dir(follow_symlinks=True):
+                    continue
+                resolved = Path(entry.path).resolve()
+                if resolved in seen_resolved:
+                    continue
+                seen_resolved.add(resolved)
+                info = _inspect_volume_dir(Path(entry.path))
+                if info is not None:
+                    volumes.append(info)
+
+    volumes.sort(key=lambda v: (not bool(v["has_dcim"]), str(v["label"]).lower()))
+    return volumes
+
+
+# ============================================================================
+# 2. Fast Read-Only EXIF Probe & Source Scan with Pre-Copy Deduplication
+# ============================================================================
+
+
+def _fast_probe_exif_readonly(path: Path) -> tuple[datetime | None, str | None, str | None, int | None]:
+    """Read (captured_utc, camera_make, camera_model, iso) strictly O_RDONLY without heavy pixel decode."""
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, open_flags)
+    except OSError:
+        return None, None, None, None
+
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as im:
+            exif = im.getexif()
+            if not exif:
+                return None, None, None, None
+
+            make = exif.get(_TAG_MAKE)
+            model = exif.get(_TAG_MODEL)
+            dt_raw = exif.get(_TAG_DATETIME)
+            iso_val: int | None = None
+
+            with contextlib.suppress(Exception):
+                exif_ifd = exif.get_ifd(_TAG_EXIF_IFD)
+                if exif_ifd:
+                    dt_raw = exif_ifd.get(_TAG_DATETIME_ORIGINAL) or dt_raw
+                    raw_iso = exif_ifd.get(_TAG_ISO)
+                    if isinstance(raw_iso, (list, tuple)) and raw_iso:
+                        raw_iso = raw_iso[0]
+                    if raw_iso is not None:
+                        iso_val = int(raw_iso)
+
+            dt_utc: datetime | None = None
+            if dt_raw:
+                m = _EXIF_DT_RE.match(str(dt_raw).strip())
+                if m:
+                    with contextlib.suppress(ValueError):
+                        dt_utc = datetime(
+                            int(m.group(1)),
+                            int(m.group(2)),
+                            int(m.group(3)),
+                            int(m.group(4)),
+                            int(m.group(5)),
+                            int(m.group(6)),
+                            tzinfo=UTC,
+                        )
+
+            make_str = str(make).strip() if make else None
+            model_str = str(model).strip() if model else None
+            return dt_utc, make_str or None, model_str or None, iso_val
+    except Exception:
+        return None, None, None, None
+    finally:
+        os.close(fd)
+
+
+def _lookup_existing_duplicates(
+    conn: sqlite3.Connection,
+    candidates: list[tuple[int, int]],
+) -> dict[tuple[int, int], tuple[int, str]]:
+    """Query active catalog assets matching `(file_size, quick_hash_64)` in chunks."""
+    if not candidates:
+        return {}
+    unique_sizes = sorted({int(sz) for sz, _ in candidates})
+    candidate_set = {(int(sz), int(qh)) for sz, qh in candidates}
+    matches: dict[tuple[int, int], tuple[int, str]] = {}
+
+    for start in range(0, len(unique_sizes), _SQLITE_IN_CHUNK):
+        chunk = unique_sizes[start : start + _SQLITE_IN_CHUNK]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT file_size, quick_hash_64, MIN(id) AS asset_id, MIN(rel_path) AS rel_path
+            FROM assets
+            WHERE status = 'active'
+              AND quick_hash_64 IS NOT NULL
+              AND file_size IN ({ph})
+            GROUP BY file_size, quick_hash_64
+            """,
+            chunk,
+        ).fetchall()
+        for row in rows:
+            key = (int(row["file_size"]), int(row["quick_hash_64"]))
+            if key in candidate_set:
+                matches[key] = (int(row["asset_id"]), str(row["rel_path"]))
+    return matches
+
+
+def scan_import_source(
+    db: Database,
+    source_dir: Path | str,
+    *,
+    include_videos: bool = True,
+) -> dict[str, Any]:
+    """Fast strictly read-only scan of an SD card / camera folder with pre-copy deduplication."""
+    root = Path(source_dir).expanduser()
+    if not root.exists() or not root.is_dir():
+        raise FileNotFoundError(f"Import source directory not found: {source_dir}")
+    resolved_root = root.resolve()
+    if not os.access(resolved_root, os.R_OK | os.X_OK):
+        raise PermissionError(f"Import source directory is not readable: {resolved_root}")
+
+    discovered, _dir_count = scan_directory_tree(
+        resolved_root,
+        include_videos=include_videos,
+    )
+    discovered.sort(key=lambda f: f.rel_path.lower())
+
+    fingerprints: list[tuple[DiscoveredFile, int]] = []
+    for item in discovered:
+        try:
+            qhash = compute_quick_hash_64(item.abs_path, item.file_size)
+        except OSError as exc:
+            logger.warning("Skipping unreadable source file %s: %s", item.abs_path, exc)
+            continue
+        fingerprints.append((item, qhash))
+
+    with db.read_conn() as rconn:
+        dup_map = _lookup_existing_duplicates(
+            rconn,
+            [(item.file_size, qhash) for item, qhash in fingerprints],
+        )
+
+    # Detect RAW+JPEG pairs within same source directory + lowercase stem
+    by_dir_stem: dict[tuple[str, str], list[DiscoveredFile]] = {}
+    for item, _ in fingerprints:
+        by_dir_stem.setdefault((item.dir_path, item.stem.lower()), []).append(item)
+
+    pair_partner_by_rel: dict[str, str] = {}
+    raw_jpeg_pairs: list[dict[str, str]] = []
+    for group in by_dir_stem.values():
+        if len(group) < 2:
+            continue
+        raws = [f for f in group if f.is_raw]
+        jpegs = [f for f in group if f.ext in ("jpg", "jpeg")]
+        if raws and jpegs:
+            raw_item = raws[0]
+            jpg_item = jpegs[0]
+            pair_partner_by_rel[raw_item.rel_path] = jpg_item.rel_path
+            pair_partner_by_rel[jpg_item.rel_path] = raw_item.rel_path
+            raw_jpeg_pairs.append(
+                {
+                    "raw_rel_path": raw_item.rel_path,
+                    "jpeg_rel_path": jpg_item.rel_path,
+                    "stem": raw_item.stem,
+                }
+            )
+
+    files_out: list[dict[str, Any]] = []
+    date_buckets: dict[str, list[dict[str, Any]]] = {}
+    total_bytes = 0
+    new_bytes = 0
+    raw_count = 0
+    jpeg_count = 0
+    video_count = 0
+    dup_count = 0
+
+    for item, qhash in fingerprints:
+        exif_dt, camera_make, camera_model, iso = (
+            _fast_probe_exif_readonly(item.abs_path)
+            if item.media_type == "photo"
+            else (None, None, None, None)
+        )
+        fn_dt = parse_timestamp_from_filename(item.filename)
+        dt = exif_dt or fn_dt or mtime_ns_to_utc(item.mtime_ns)
+        captured_iso = format_utc_iso(dt)
+        shoot_date = dt.strftime("%Y-%m-%d")
+
+        dup_hit = dup_map.get((item.file_size, qhash))
+        already_imported = dup_hit is not None
+        if already_imported:
+            dup_count += 1
+        else:
+            new_bytes += item.file_size
+
+        total_bytes += item.file_size
+        if item.is_raw:
+            raw_count += 1
+        elif item.ext in ("jpg", "jpeg"):
+            jpeg_count += 1
+        elif item.media_type == "video":
+            video_count += 1
+
+        entry: dict[str, Any] = {
+            "rel_path": item.rel_path,
+            "filename": item.filename,
+            "stem": item.stem,
+            "ext": item.ext,
+            "media_type": item.media_type,
+            "is_raw": item.is_raw,
+            "file_size": item.file_size,
+            "mtime_ns": item.mtime_ns,
+            "quick_hash_64": qhash,
+            "captured_at_utc": captured_iso,
+            "shoot_date": shoot_date,
+            "camera_make": camera_make,
+            "camera_model": camera_model,
+            "iso": iso,
+            "already_imported": already_imported,
+            "existing_asset_id": dup_hit[0] if dup_hit is not None else None,
+            "existing_rel_path": dup_hit[1] if dup_hit is not None else None,
+            "pair_rel_path": pair_partner_by_rel.get(item.rel_path),
+        }
+        files_out.append(entry)
+        date_buckets.setdefault(shoot_date, []).append(entry)
+
+    date_groups: list[dict[str, Any]] = []
+    for date_key in sorted(date_buckets.keys(), reverse=True):
+        bucket = date_buckets[date_key]
+        b_dups = sum(1 for f in bucket if f["already_imported"])
+        date_groups.append(
+            {
+                "date": date_key,
+                "file_count": len(bucket),
+                "new_count": len(bucket) - b_dups,
+                "duplicate_count": b_dups,
+                "total_bytes": sum(int(f["file_size"]) for f in bucket),
+                "files": bucket,
+            }
+        )
+
+    return {
+        "source_dir": str(resolved_root),
+        "total_files": len(files_out),
+        "new_files": len(files_out) - dup_count,
+        "duplicate_files": dup_count,
+        "raw_count": raw_count,
+        "jpeg_count": jpeg_count,
+        "video_count": video_count,
+        "raw_jpeg_pair_count": len(raw_jpeg_pairs),
+        "total_bytes": total_bytes,
+        "new_bytes": new_bytes,
+        "date_groups": date_groups,
+        "raw_jpeg_pairs": raw_jpeg_pairs,
+        "files": files_out,
+    }
+
+
+# ============================================================================
+# 3. Folder Template Expansion, Atomic O_RDONLY Copy & Import Execution
+# ============================================================================
+
+
+def sanitize_shoot_name(shoot_name: str | None) -> str:
+    """Sanitize a user shoot label so it can never introduce path separators or traversal."""
+    if not shoot_name:
+        return ""
+    cleaned = shoot_name.replace("\x00", "").replace("/", "_").replace("\\", "_").replace("..", "_")
+    cleaned = _SAFE_SHOOT_RE.sub("_", cleaned).strip(" ._-")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned[:80]
+
+
+def expand_import_folder_template(
+    template: str,
+    *,
+    captured_dt: datetime,
+    shoot_name: str = "",
+) -> str:
+    """Expand `{YYYY}`, `{MM}`, `{DD}`, `{Month}`, `{Shoot}` safely with strict traversal defense."""
+    raw_tpl = (template or "{YYYY}/{MM}/{YYYY}-{MM}-{DD}").strip()
+    if "\x00" in raw_tpl:
+        raise ValueError("Invalid folder_template: null byte not allowed")
+    if raw_tpl.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", raw_tpl):
+        raise ValueError("Invalid folder_template: absolute paths are not allowed")
+    # Reject traversal before AND after expansion
+    if ".." in raw_tpl.replace("\\", "/").split("/"):
+        raise ValueError("Invalid folder_template: parent traversal ('..') is not allowed")
+
+    safe_shoot = sanitize_shoot_name(shoot_name)
+    month_name = calendar.month_name[max(1, min(12, captured_dt.month))]
+    expanded = (
+        raw_tpl.replace("{YYYY}", f"{captured_dt.year:04d}")
+        .replace("{MM}", f"{captured_dt.month:02d}")
+        .replace("{DD}", f"{captured_dt.day:02d}")
+        .replace("{Month}", month_name)
+        .replace("{Shoot}", safe_shoot)
+    )
+
+    # Clean up empty separators left behind when {Shoot} is blank (e.g. "2025-07-14_" -> "2025-07-14")
+    cleaned_segments: list[str] = []
+    for seg in expanded.replace("\\", "/").split("/"):
+        part = seg.strip().strip("_- ")
+        if part:
+            cleaned_segments.append(part)
+    candidate = "/".join(cleaned_segments)
+    return validate_relative_target_folder(candidate)
+
+
+def _atomic_copy_readonly_source(src_path: Path, dest_path: Path) -> int:
+    """Copy a file opening source strictly O_RDONLY -> atomic `.tmp` -> `shutil.copystat` -> `os.replace`."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.parent / f".mirrormere_sd_{os.getpid()}_{secrets.token_hex(6)}.tmp"
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    src_fd = os.open(src_path, open_flags)
+    bytes_copied = 0
+    try:
+        with os.fdopen(src_fd, "rb", closefd=False) as src_fh, open(tmp_path, "wb") as dst_fh:
+            while True:
+                chunk = src_fh.read(_COPY_CHUNK_BYTES)
+                if not chunk:
+                    break
+                dst_fh.write(chunk)
+                bytes_copied += len(chunk)
+            dst_fh.flush()
+            os.fsync(dst_fh.fileno())
+        shutil.copystat(src_path, tmp_path)
+        os.replace(tmp_path, dest_path)
+        return bytes_copied
+    except Exception:
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink()
+        raise
+    finally:
+        os.close(src_fd)
+
+
+def _allocate_dest_path(dest_dir: Path, desired_filename: str) -> Path:
+    parsed = Path(desired_filename)
+    stem = parsed.stem
+    suffix = parsed.suffix
+    for idx in range(1, 10_000):
+        name = desired_filename if idx == 1 else f"{stem}_{idx:02d}{suffix}"
+        candidate = dest_dir / name
+        if not candidate.exists():
+            return candidate
+    raise RuntimeError(f"Unable to allocate collision-free destination filename for {desired_filename}")
+
+
+def _resolve_import_preset(
+    conn: sqlite3.Connection,
+    *,
+    preset_id: int | None,
+    preset_slug: str | None,
+    apply_house_style: bool,
+) -> tuple[str, ParametricRecipe] | None:
+    """Resolve an import preset recipe from `edit_presets` (by id, slug, or is_house_style=1)."""
+    row: sqlite3.Row | None = None
+    if preset_id is not None:
+        row = conn.execute(
+            "SELECT name, recipe_json FROM edit_presets WHERE id = ?",
+            (int(preset_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Edit preset id={preset_id} not found")
+    elif preset_slug is not None and preset_slug.strip():
+        row = conn.execute(
+            "SELECT name, recipe_json FROM edit_presets WHERE slug = ?",
+            (preset_slug.strip(),),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Edit preset slug={preset_slug!r} not found")
+    elif apply_house_style:
+        row = conn.execute(
+            """
+            SELECT name, recipe_json FROM edit_presets
+            WHERE is_house_style = 1
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        if row is None:
+            return None
+    else:
+        return None
+
+    recipe = ParametricRecipe.model_validate_json(str(row["recipe_json"]))
+    return str(row["name"]), recipe
+
+
+def _coerce_request(req: SdImportRequest | dict[str, Any]) -> SdImportRequest:
+    if isinstance(req, SdImportRequest):
+        return req
+    if hasattr(req, "model_dump"):
+        data = req.model_dump()
+    elif isinstance(req, dict):
+        data = dict(req)
+    else:
+        raise TypeError(f"Unsupported import request type: {type(req)!r}")
+    allowed = set(SdImportRequest.__dataclass_fields__.keys())
+    filtered = {k: v for k, v in data.items() if k in allowed}
+    return SdImportRequest(**filtered)
+
+
+def execute_card_import(
+    db: Database,
+    config: BootstrapConfig,
+    req: SdImportRequest | dict[str, Any],
+    *,
+    event_hub: Any | None = None,
+) -> dict[str, Any]:
+    """Execute a safe SD card / camera shoot import with dedup, presets, auto-horizon & AI denoise."""
+    parsed = _coerce_request(req)
+    import_id = f"imp_{uuid.uuid4().hex[:12]}"
+
+    # Validate target library & preset before copying any files
+    with db.read_conn() as rconn:
+        lib_row = rconn.execute(
+            "SELECT id, name, root_path, is_available FROM libraries WHERE id = ?",
+            (int(parsed.target_library_id),),
+        ).fetchone()
+        if lib_row is None:
+            raise ValueError(f"Target library {parsed.target_library_id} not found")
+        resolved_preset = _resolve_import_preset(
+            rconn,
+            preset_id=parsed.preset_id,
+            preset_slug=parsed.preset_slug,
+            apply_house_style=parsed.apply_house_style,
+        )
+
+    target_root = Path(str(lib_row["root_path"])).expanduser().resolve()
+    if not target_root.is_dir():
+        raise FileNotFoundError(f"Target library root directory does not exist: {target_root}")
+
+    # Validate template early before iterating
+    expand_import_folder_template(
+        parsed.folder_template,
+        captured_dt=datetime.now(UTC),
+        shoot_name=parsed.shoot_name,
+    )
+
+    scan = scan_import_source(
+        db,
+        parsed.source_dir,
+        include_videos=parsed.include_videos,
+    )
+    source_root = Path(scan["source_dir"]).resolve()
+    selected_set = (
+        {str(p).strip() for p in parsed.selected_rel_paths if str(p).strip()}
+        if parsed.selected_rel_paths is not None
+        else None
+    )
+
+    queue_items: list[dict[str, Any]] = []
+    skipped_duplicate_count = 0
+    for item in scan["files"]:
+        if selected_set is not None and item["rel_path"] not in selected_set:
+            continue
+        if parsed.skip_duplicates and item["already_imported"]:
+            skipped_duplicate_count += 1
+            continue
+        queue_items.append(item)
+
+    total_to_copy = len(queue_items)
+    total_bytes_planned = sum(int(it["file_size"]) for it in queue_items)
+    _emit_import_journal_event(
+        db,
+        {
+            "import_id": import_id,
+            "phase": "started",
+            "source_dir": str(source_root),
+            "target_library_id": int(parsed.target_library_id),
+            "completed": 0,
+            "total": total_to_copy,
+            "imported_count": 0,
+            "skipped_duplicate_count": skipped_duplicate_count,
+            "failed_count": 0,
+            "bytes_copied": 0,
+            "total_bytes": total_bytes_planned,
+            "current_file": None,
+        },
+        event_hub=event_hub,
+    )
+
+    imported_count = 0
+    failed_count = 0
+    preset_applied_count = 0
+    horizon_adjusted_count = 0
+    denoise_queued_count = 0
+    bytes_copied = 0
+    imported_asset_ids: list[int] = []
+    results_items: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+
+    for idx, item in enumerate(queue_items, start=1):
+        rel_src = str(item["rel_path"])
+        src_path = (source_root / rel_src).resolve()
+        if not src_path.is_relative_to(source_root) or not src_path.is_file():
+            failed_count += 1
+            err = f"Source file escaped root or disappeared: {rel_src}"
+            errors.append({"rel_path": rel_src, "error": err})
+            results_items.append({"source_rel_path": rel_src, "status": "failed", "error": err})
+            continue
+
+        try:
+            dt = datetime.fromisoformat(str(item["captured_at_utc"]).replace("Z", "+00:00"))
+        except ValueError:
+            dt = datetime.now(UTC)
+
+        try:
+            rel_folder = expand_import_folder_template(
+                parsed.folder_template,
+                captured_dt=dt,
+                shoot_name=parsed.shoot_name,
+            )
+            dest_dir = (target_root / rel_folder).resolve() if rel_folder else target_root
+            if dest_dir != target_root and not dest_dir.is_relative_to(target_root):
+                raise ValueError("Expanded destination folder escapes target library root")
+
+            desired_name = (
+                build_normalized_filename(
+                    captured_at_utc=str(item["captured_at_utc"]),
+                    camera_model=item.get("camera_model"),
+                    camera_make=item.get("camera_make"),
+                    original_filename=str(item["filename"]),
+                )
+                if parsed.normalize_filenames
+                else str(item["filename"])
+            )
+            dest_path = _allocate_dest_path(dest_dir, desired_name)
+            if not dest_path.resolve().is_relative_to(target_root):
+                raise ValueError("Destination file path escapes target library root")
+
+            copied_sz = _atomic_copy_readonly_source(src_path, dest_path)
+            bytes_copied += copied_sz
+
+            asset_id = ingest_single_path(
+                db,
+                int(parsed.target_library_id),
+                dest_path,
+                enqueue_downstream=parsed.enqueue_downstream,
+            )
+            if asset_id is None:
+                raise RuntimeError(f"Catalog ingest declined imported file: {dest_path.name}")
+
+            imported_count += 1
+            imported_asset_ids.append(int(asset_id))
+
+            # Seed basic extracted EXIF (camera/ISO) if present so queries see it immediately
+            iso_val = item.get("iso")
+            cam_make = item.get("camera_make")
+            cam_model = item.get("camera_model")
+            if iso_val is not None or cam_make or cam_model:
+                with db.write_tx() as wconn:
+                    wconn.execute(
+                        """
+                        INSERT INTO asset_metadata (
+                            asset_id, camera_make, camera_model, iso, raw_exif_json, extractor_version
+                        )
+                        VALUES (?, ?, ?, ?, '{}', 'sd_importer_v1')
+                        ON CONFLICT(asset_id) DO UPDATE SET
+                            camera_make = COALESCE(asset_metadata.camera_make, excluded.camera_make),
+                            camera_model = COALESCE(asset_metadata.camera_model, excluded.camera_model),
+                            iso = COALESCE(asset_metadata.iso, excluded.iso)
+                        """,
+                        (int(asset_id), cam_make, cam_model, int(iso_val) if iso_val is not None else None),
+                    )
+
+            # Optional House Style / Edit Preset recipe
+            applied_recipe: ParametricRecipe | None = None
+            preset_applied = False
+            if resolved_preset is not None and item["media_type"] == "photo":
+                preset_name, preset_recipe = resolved_preset
+                with db.write_tx() as wconn:
+                    edits_q.save_edit_stack(
+                        wconn,
+                        int(asset_id),
+                        preset_recipe,
+                        source="preset",
+                        note=f"Import preset: {preset_name}",
+                    )
+                applied_recipe = preset_recipe
+                preset_applied = True
+                preset_applied_count += 1
+
+            # Optional Auto-Horizon straightening
+            horizon_deg: float | None = None
+            if parsed.auto_horizon and item["media_type"] == "photo" and not item["is_raw"]:
+                with contextlib.suppress(Exception):
+                    hres = detect_horizon_for_path(dest_path)
+                    if abs(hres.angle_deg) >= 0.25 and hres.confidence >= 0.35:
+                        base_rec = (
+                            applied_recipe.model_copy(deep=True)
+                            if applied_recipe is not None
+                            else ParametricRecipe()
+                        )
+                        merged_rec = base_rec.model_copy(update={"straighten_deg": hres.angle_deg})
+                        with db.write_tx() as wconn:
+                            edits_q.save_edit_stack(
+                                wconn,
+                                int(asset_id),
+                                merged_rec,
+                                source="local_auto",
+                                note=f"Auto-horizon ({hres.angle_deg:+.2f} deg)",
+                            )
+                        horizon_deg = hres.angle_deg
+                        horizon_adjusted_count += 1
+
+            # Optional high-ISO RAW AI Denoise job enqueue
+            denoise_job_id: int | None = None
+            if parsed.enqueue_ai_denoise and item["is_raw"]:
+                iso_ok = (
+                    (iso_val is not None and int(iso_val) >= int(parsed.min_denoise_iso))
+                    or int(parsed.min_denoise_iso) <= 0
+                )
+                if iso_ok:
+                    with db.write_tx() as wconn:
+                        jid, _created = enqueue_job(
+                            wconn,
+                            lane="thumbs",
+                            job_type="raw_ai_denoise",
+                            dedupe_key=f"raw_ai_denoise:{asset_id}",
+                            priority=60,
+                            asset_id=int(asset_id),
+                            payload={
+                                "asset_id": int(asset_id),
+                                "model_id": parsed.denoise_model_id,
+                                "device": "auto",
+                                "iso": int(iso_val) if iso_val is not None else None,
+                                "source": "sd_import",
+                            },
+                        )
+                    denoise_job_id = int(jid)
+                    denoise_queued_count += 1
+
+            dest_rel = dest_path.relative_to(target_root).as_posix()
+            results_items.append(
+                {
+                    "source_rel_path": rel_src,
+                    "dest_rel_path": dest_rel,
+                    "asset_id": int(asset_id),
+                    "status": "imported",
+                    "bytes_copied": copied_sz,
+                    "preset_applied": preset_applied,
+                    "horizon_deg": horizon_deg,
+                    "denoise_job_id": denoise_job_id,
+                }
+            )
+        except Exception as exc:
+            failed_count += 1
+            err_msg = str(exc)
+            errors.append({"rel_path": rel_src, "error": err_msg})
+            results_items.append(
+                {
+                    "source_rel_path": rel_src,
+                    "status": "failed",
+                    "error": err_msg,
+                }
+            )
+
+        _emit_import_journal_event(
+            db,
+            {
+                "import_id": import_id,
+                "phase": "copying",
+                "source_dir": str(source_root),
+                "target_library_id": int(parsed.target_library_id),
+                "completed": idx,
+                "total": total_to_copy,
+                "imported_count": imported_count,
+                "skipped_duplicate_count": skipped_duplicate_count,
+                "failed_count": failed_count,
+                "bytes_copied": bytes_copied,
+                "total_bytes": total_bytes_planned,
+                "current_file": item["filename"],
+            },
+            event_hub=event_hub,
+        )
+
+    _emit_import_journal_event(
+        db,
+        {
+            "import_id": import_id,
+            "phase": "completed",
+            "source_dir": str(source_root),
+            "target_library_id": int(parsed.target_library_id),
+            "completed": total_to_copy,
+            "total": total_to_copy,
+            "imported_count": imported_count,
+            "skipped_duplicate_count": skipped_duplicate_count,
+            "failed_count": failed_count,
+            "preset_applied_count": preset_applied_count,
+            "horizon_adjusted_count": horizon_adjusted_count,
+            "denoise_queued_count": denoise_queued_count,
+            "bytes_copied": bytes_copied,
+            "total_bytes": total_bytes_planned,
+            "current_file": None,
+        },
+        event_hub=event_hub,
+    )
+
+    return {
+        "import_id": import_id,
+        "source_dir": str(source_root),
+        "target_library_id": int(parsed.target_library_id),
+        "imported_count": imported_count,
+        "skipped_duplicate_count": skipped_duplicate_count,
+        "failed_count": failed_count,
+        "preset_applied_count": preset_applied_count,
+        "horizon_adjusted_count": horizon_adjusted_count,
+        "denoise_queued_count": denoise_queued_count,
+        "bytes_copied": bytes_copied,
+        "imported_asset_ids": imported_asset_ids,
+        "items": results_items,
+        "errors": errors,
+    }
