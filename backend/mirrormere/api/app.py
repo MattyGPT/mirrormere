@@ -52,11 +52,11 @@ from mirrormere.api.security import (
 )
 from mirrormere.api.theme import OmarchyThemeWatcher, load_theme
 from mirrormere.config import BootstrapConfig, load_bootstrap_config
-from mirrormere.resources import get_frontend_dist_dir
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import libraries as libs_q
 from mirrormere.db.queries import settings as settings_q
 from mirrormere.models import BootstrapResponse, ThemeResponse
+from mirrormere.resources import get_frontend_dist_dir
 
 
 def resolve_static_dir(explicit: Path | None = None) -> Path | None:

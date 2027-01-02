@@ -252,7 +252,6 @@ export function FocusPeakingCanvas({
       data-testid={`${testIdPrefix}-focus-peaking-canvas-${assetId}`}
       data-peaking-active="true"
       data-sharp-pixels={sharpCount}
-      aria-hidden="true"
       style={{
         transform,
         transformOrigin: 'center center',
