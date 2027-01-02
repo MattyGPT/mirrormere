@@ -6,11 +6,14 @@ import {
   CheckCircle2,
   Clock,
   Columns2,
+  Crosshair,
   ExternalLink,
+  FastForward,
   Flag,
   Maximize2,
   Minus,
   Plus,
+  ScanEye,
   Sparkles,
   Star,
   Trash2,
@@ -19,7 +22,8 @@ import {
   XCircle,
   ZoomIn,
 } from 'lucide-react';
-import type { AssetFlag, AssetSummary } from '../api/types';
+import { apiClient } from '../api/client';
+import type { AssetDetail, AssetFlag, AssetSummary, FaceDetectionOut } from '../api/types';
 
 export interface CompareSelectedModalProps {
   isOpen: boolean;
@@ -37,9 +41,250 @@ export interface CompareSelectedModalProps {
   onRejectAsset?: (assetId: number) => Promise<void> | void;
   onAskAiPickBest?: (assetIds: number[]) => void;
   onSynthesizeBestTake?: (assetIds: number[]) => void;
+  onAssetPatched?: (assetId: number, patch: { flag?: AssetFlag; rating?: number }) => void;
 }
 
 type ZoomMode = 'fit' | '100%';
+
+export interface EyeFocusAnchor {
+  x: number;
+  y: number;
+  source: 'face' | 'fallback';
+}
+
+export const DEFAULT_EYE_FOCUS_ANCHOR: EyeFocusAnchor = {
+  x: 0.5,
+  y: 0.42,
+  source: 'fallback',
+};
+
+function clampUnit(val: number, min = 0.04, max = 0.96): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+/**
+ * Compute normalized eye-line focus anchor (0..1, 0..1) from detected faces,
+ * falling back cleanly to portrait eye-line (0.5, 0.42) when no faces exist.
+ */
+export function extractEyeFocusCenter(
+  faces?: ReadonlyArray<Pick<FaceDetectionOut, 'bbox_x' | 'bbox_y' | 'bbox_w' | 'bbox_h' | 'det_score'>> | null,
+): EyeFocusAnchor {
+  if (!faces || faces.length === 0) {
+    return DEFAULT_EYE_FOCUS_ANCHOR;
+  }
+  let best = faces[0]!;
+  let bestScore = -1;
+  for (const f of faces) {
+    const area = Math.max(0, f.bbox_w) * Math.max(0, f.bbox_h);
+    const score = area * (Number.isFinite(f.det_score) ? Math.max(0.1, f.det_score) : 1);
+    if (score > bestScore) {
+      bestScore = score;
+      best = f;
+    }
+  }
+  const cx = clampUnit(best.bbox_x + best.bbox_w * 0.5);
+  const cy = clampUnit(best.bbox_y + best.bbox_h * 0.38);
+  return { x: Number(cx.toFixed(4)), y: Number(cy.toFixed(4)), source: 'face' };
+}
+
+/**
+ * Pure Sobel + Laplacian high-frequency focus-peaking edge detector over RGBA pixels.
+ * Highlights crisp edges in neon cyan and peak-focus micro-edges in vivid crimson/red.
+ */
+export function applyFocusPeakingToImageData(
+  src: Uint8ClampedArray,
+  width: number,
+  height: number,
+  threshold = 42,
+): { output: Uint8ClampedArray<ArrayBuffer>; sharpPixelCount: number; peakScore: number } {
+  const pixelCount = width * height;
+  const output = new Uint8ClampedArray(new ArrayBuffer(pixelCount * 4));
+  if (width < 3 || height < 3 || src.length < pixelCount * 4) {
+    return { output, sharpPixelCount: 0, peakScore: 0 };
+  }
+
+  const lum = new Float32Array(pixelCount);
+  for (let i = 0; i < pixelCount; i += 1) {
+    const off = i * 4;
+    lum[i] = 0.299 * src[off]! + 0.587 * src[off + 1]! + 0.114 * src[off + 2]!;
+  }
+
+  let sharpPixelCount = 0;
+  let peakSum = 0;
+  const strongThreshold = threshold * 1.8;
+
+  for (let y = 1; y < height - 1; y += 1) {
+    const rowUp = (y - 1) * width;
+    const row = y * width;
+    const rowDown = (y + 1) * width;
+    for (let x = 1; x < width - 1; x += 1) {
+      const tl = lum[rowUp + x - 1]!;
+      const tc = lum[rowUp + x]!;
+      const tr = lum[rowUp + x + 1]!;
+      const ml = lum[row + x - 1]!;
+      const mc = lum[row + x]!;
+      const mr = lum[row + x + 1]!;
+      const bl = lum[rowDown + x - 1]!;
+      const bc = lum[rowDown + x]!;
+      const br = lum[rowDown + x + 1]!;
+
+      const gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
+      const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+      const sobel = Math.hypot(gx, gy) * 0.25;
+      const laplacian = Math.abs(4 * mc - tc - bc - ml - mr) * 0.65;
+      const mag = sobel * 0.7 + laplacian * 0.3;
+
+      if (mag >= threshold) {
+        sharpPixelCount += 1;
+        peakSum += mag;
+        const outOff = (row + x) * 4;
+        if (mag >= strongThreshold) {
+          // Ultra-sharp peak focus edge -> vivid crimson red
+          output[outOff] = 255;
+          output[outOff + 1] = 42;
+          output[outOff + 2] = 92;
+          output[outOff + 3] = 240;
+        } else {
+          // Crisp focus edge -> glowing neon cyan
+          output[outOff] = 0;
+          output[outOff + 1] = 245;
+          output[outOff + 2] = 255;
+          output[outOff + 3] = 220;
+        }
+      }
+    }
+  }
+
+  const interior = Math.max(1, (width - 2) * (height - 2));
+  return {
+    output,
+    sharpPixelCount,
+    peakScore: Number((peakSum / interior).toFixed(2)),
+  };
+}
+
+export interface FocusPeakingCanvasProps {
+  assetId: number;
+  getImageEl: () => HTMLImageElement | null;
+  active: boolean;
+  imgSrc: string;
+  transform?: string;
+  transition?: string;
+  testIdPrefix?: string;
+}
+
+export function FocusPeakingCanvas({
+  assetId,
+  getImageEl,
+  active,
+  imgSrc,
+  transform,
+  transition,
+  testIdPrefix = 'compare',
+}: FocusPeakingCanvasProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [sharpCount, setSharpCount] = useState(0);
+
+  useEffect(() => {
+    if (!active) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const imageEl = getImageEl();
+
+    const renderPeaking = () => {
+      const targetImg = getImageEl();
+      if (
+        !targetImg ||
+        !targetImg.complete ||
+        targetImg.naturalWidth <= 0 ||
+        targetImg.naturalHeight <= 0
+      ) {
+        return;
+      }
+      try {
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+
+        const maxEdge = 320;
+        const scale = Math.min(
+          1,
+          maxEdge / Math.max(targetImg.naturalWidth, targetImg.naturalHeight),
+        );
+        const w = Math.max(4, Math.round(targetImg.naturalWidth * scale));
+        const h = Math.max(4, Math.round(targetImg.naturalHeight * scale));
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(targetImg, 0, 0, w, h);
+        const raw = ctx.getImageData(0, 0, w, h);
+        const { output, sharpPixelCount } = applyFocusPeakingToImageData(raw.data, w, h, 38);
+        const nextImg =
+          typeof ImageData !== 'undefined'
+            ? new ImageData(output, w, h)
+            : (() => {
+                const created = ctx.createImageData(w, h);
+                created.data.set(output);
+                return created;
+              })();
+        ctx.putImageData(nextImg, 0, 0);
+        setSharpCount(sharpPixelCount);
+      } catch {
+        // Safe guard when canvas 2D pixels are unavailable (jsdom / CORS tainted image)
+      }
+    };
+
+    renderPeaking();
+    if (imageEl) {
+      imageEl.addEventListener('load', renderPeaking);
+      return () => imageEl.removeEventListener('load', renderPeaking);
+    }
+    return undefined;
+  }, [active, getImageEl, imgSrc]);
+
+  if (!active) return null;
+
+  return (
+    <canvas
+      ref={canvasRef}
+      data-testid={`${testIdPrefix}-focus-peaking-canvas-${assetId}`}
+      data-peaking-active="true"
+      data-sharp-pixels={sharpCount}
+      aria-hidden="true"
+      style={{
+        transform,
+        transformOrigin: 'center center',
+        transition,
+        mixBlendMode: 'screen',
+      }}
+      className="pointer-events-none absolute inset-0 w-full h-full object-contain z-[5]"
+    />
+  );
+}
+
+export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return (
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    target.isContentEditable
+  );
+}
+
+function originalAssetUrl(
+  asset: AssetSummary,
+  originalUrlMap: Record<number, string>,
+): string {
+  const fromMap = originalUrlMap[asset.id];
+  if (fromMap) return fromMap;
+  const fromDetail = (asset as Partial<AssetDetail>).original_url;
+  if (fromDetail) return fromDetail;
+  return `/media/original/${asset.id}`;
+}
 
 function highResUrl(asset: AssetSummary): string {
   return `/media/proxy/${asset.id}/loupe_2560`;
@@ -87,10 +332,20 @@ export function CompareSelectedModal({
   onRejectAsset,
   onAskAiPickBest,
   onSynthesizeBestTake,
+  onAssetPatched,
 }: CompareSelectedModalProps) {
   const [zoomMode, setZoomMode] = useState<ZoomMode>('fit');
   const [zoomScale, setZoomScale] = useState<number>(1);
   const [zoomCenter, setZoomCenter] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
+  const [eyeLockActive, setEyeLockActive] = useState<boolean>(false);
+  const [eyeAnchors, setEyeAnchors] = useState<Record<number, EyeFocusAnchor>>({});
+  const [eyePanDelta, setEyePanDelta] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [originalUrlMap, setOriginalUrlMap] = useState<Record<number, string>>({});
+  const [origFailedIds, setOrigFailedIds] = useState<Set<number>>(() => new Set());
+  const [focusPeaking, setFocusPeaking] = useState<boolean>(false);
+  const [autoAdvance, setAutoAdvance] = useState<boolean>(true);
+  const [activeIndex, setActiveIndex] = useState<number>(0);
+
   const [anchorBestMode, setAnchorBestMode] = useState<boolean>(false);
   const [alternateIndex, setAlternateIndex] = useState<number>(0);
   const [exactBytes, setExactBytes] = useState<boolean>(false);
@@ -99,17 +354,21 @@ export function CompareSelectedModal({
     startX: number;
     startY: number;
     originCenter: { x: number; y: number };
+    originEyeDelta: { x: number; y: number };
     width: number;
     height: number;
   } | null>(null);
   const [fallbackImgIds, setFallbackImgIds] = useState<Set<number>>(() => new Set());
   const [localFlags, setLocalFlags] = useState<Record<number, AssetFlag>>({});
+  const [localRatings, setLocalRatings] = useState<Record<number, number>>({});
   const [localTrashedIds, setLocalTrashedIds] = useState<Set<number>>(() => new Set());
   const [actionBusy, setActionBusy] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const viewportRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const imgRefs = useRef<Map<number, HTMLImageElement>>(new Map());
+  const fetchedDetailIdsRef = useRef<Set<number>>(new Set());
   const syncingScrollRef = useRef(false);
 
   const assetIdsKey = useMemo(() => assets.map((a) => a.id).join(','), [assets]);
@@ -120,13 +379,22 @@ export function CompareSelectedModal({
     setZoomMode('fit');
     setZoomScale(1);
     setZoomCenter({ x: 0.5, y: 0.5 });
+    setEyeLockActive(false);
+    setEyeAnchors({});
+    setEyePanDelta({ x: 0, y: 0 });
+    setOriginalUrlMap({});
+    setOrigFailedIds(new Set());
+    setFocusPeaking(false);
+    setActiveIndex(0);
     setAnchorBestMode(false);
     setAlternateIndex(0);
     setExactBytes(false);
     setIsDraggingPan(false);
     dragPanRef.current = null;
+    fetchedDetailIdsRef.current = new Set();
     setFallbackImgIds(new Set());
     setLocalFlags({});
+    setLocalRatings({});
     setLocalTrashedIds(new Set());
     setActionBusy(false);
     setActionFeedback(null);
@@ -138,6 +406,8 @@ export function CompareSelectedModal({
     setZoomScale(clamped);
     setZoomMode(clamped > 1.01 ? '100%' : 'fit');
     if (clamped <= 1.01) {
+      setEyeLockActive(false);
+      setEyePanDelta({ x: 0, y: 0 });
       setZoomCenter({ x: 0.5, y: 0.5 });
     } else if (nextCenter) {
       setZoomCenter({
@@ -146,6 +416,60 @@ export function CompareSelectedModal({
       });
     }
   }, []);
+
+  // Lazily fetch face bounding boxes + original_url when Eye-Lock 1:1 is activated
+  const hydrateEyeAnchors = useCallback(() => {
+    const immediate: Record<number, EyeFocusAnchor> = {};
+    const toFetch: AssetSummary[] = [];
+
+    for (const a of assets) {
+      const detail = a as Partial<AssetDetail>;
+      if (Array.isArray(detail.faces) && detail.faces.length > 0) {
+        immediate[a.id] = extractEyeFocusCenter(detail.faces);
+        fetchedDetailIdsRef.current.add(a.id);
+      } else {
+        immediate[a.id] = eyeAnchors[a.id] ?? DEFAULT_EYE_FOCUS_ANCHOR;
+        if (!fetchedDetailIdsRef.current.has(a.id)) {
+          toFetch.push(a);
+        }
+      }
+    }
+    setEyeAnchors((prev) => ({ ...immediate, ...prev }));
+
+    if (toFetch.length === 0) return;
+
+    for (const a of toFetch) {
+      fetchedDetailIdsRef.current.add(a.id);
+      void Promise.resolve(apiClient.getAsset(a.id))
+        .then((detail) => {
+          if (!detail) return;
+          const anchor = extractEyeFocusCenter(detail.faces);
+          setEyeAnchors((prev) => ({ ...prev, [a.id]: anchor }));
+          if (detail.original_url) {
+            setOriginalUrlMap((prev) => ({ ...prev, [a.id]: detail.original_url! }));
+          }
+        })
+        .catch(() => {
+          // Graceful fallback to portrait eye-line (0.5, 0.42) when detail endpoint unavailable
+        });
+    }
+  }, [assets, eyeAnchors]);
+
+  const handleToggleEyeLock = useCallback(() => {
+    if (eyeLockActive) {
+      setEyeLockActive(false);
+      setEyePanDelta({ x: 0, y: 0 });
+      setZoomScale(1);
+      setZoomMode('fit');
+      setZoomCenter({ x: 0.5, y: 0.5 });
+    } else {
+      setEyeLockActive(true);
+      setEyePanDelta({ x: 0, y: 0 });
+      setZoomScale(3);
+      setZoomMode('100%');
+      hydrateEyeAnchors();
+    }
+  }, [eyeLockActive, hydrateEyeAnchors]);
 
   // Center scroll position when switching into 100% zoom so detail inspection starts cleanly
   useEffect(() => {
@@ -215,7 +539,71 @@ export function CompareSelectedModal({
     return [anchoredBestAsset, alternateAssets[safeIdx]!];
   }, [anchorBestMode, anchoredBestAsset, alternateAssets, alternateIndex, assets]);
 
-  // Close on Escape; step alternates with ArrowLeft/ArrowRight in Anchor Best mode
+  const safeActiveIndex = Math.max(0, Math.min(activeIndex, Math.max(0, visibleAssets.length - 1)));
+  const activeAsset = useMemo(() => {
+    if (anchorBestMode && visibleAssets.length >= 2 && activeIndex === 0) {
+      return visibleAssets[1]!;
+    }
+    return visibleAssets[safeActiveIndex] ?? visibleAssets[0] ?? null;
+  }, [anchorBestMode, visibleAssets, activeIndex, safeActiveIndex]);
+
+  const commitQuickCull = useCallback(
+    async (patch: { flag?: AssetFlag; rating?: number }) => {
+      if (!activeAsset || actionBusy) return;
+      setActionBusy(true);
+      setActionError(null);
+      try {
+        await apiClient.patchAsset(activeAsset.id, patch);
+        if (patch.flag !== undefined) {
+          setLocalFlags((prev) => ({ ...prev, [activeAsset.id]: patch.flag! }));
+        }
+        if (patch.rating !== undefined) {
+          setLocalRatings((prev) => ({ ...prev, [activeAsset.id]: patch.rating! }));
+        }
+        onAssetPatched?.(activeAsset.id, patch);
+
+        const label =
+          patch.flag === 'pick'
+            ? `Picked ${activeAsset.filename}`
+            : patch.flag === 'reject'
+              ? `Rejected ${activeAsset.filename}`
+              : `Rated ${activeAsset.filename} ${patch.rating}★`;
+
+        if (autoAdvance) {
+          if (anchorBestMode && alternateAssets.length > 1) {
+            const nextAltIdx = (alternateIndex + 1) % alternateAssets.length;
+            setAlternateIndex(nextAltIdx);
+            setActionFeedback(`${label} · Advanced to ${alternateAssets[nextAltIdx]!.filename}`);
+          } else if (safeActiveIndex + 1 < visibleAssets.length) {
+            const nextIdx = safeActiveIndex + 1;
+            setActiveIndex(nextIdx);
+            setActionFeedback(`${label} · Advanced to ${visibleAssets[nextIdx]!.filename}`);
+          } else {
+            setActionFeedback(label);
+          }
+        } else {
+          setActionFeedback(label);
+        }
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setActionBusy(false);
+      }
+    },
+    [
+      activeAsset,
+      actionBusy,
+      autoAdvance,
+      anchorBestMode,
+      alternateAssets,
+      alternateIndex,
+      safeActiveIndex,
+      visibleAssets,
+      onAssetPatched,
+    ],
+  );
+
+  // Keyboard shortcuts: Escape, Z (Eye-Lock 1:1), F (Focus Peaking), P/X/1-5 (Cull + Auto-Advance), Arrows
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -223,7 +611,38 @@ export function CompareSelectedModal({
         e.preventDefault();
         e.stopPropagation();
         onClose();
-      } else if (anchorBestMode && alternateAssets.length > 1) {
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey || isEditableKeyboardTarget(e.target)) {
+        return;
+      }
+      const lower = e.key.toLowerCase();
+      if (lower === 'z') {
+        e.preventDefault();
+        handleToggleEyeLock();
+        return;
+      }
+      if (lower === 'f') {
+        e.preventDefault();
+        setFocusPeaking((v) => !v);
+        return;
+      }
+      if (lower === 'p') {
+        e.preventDefault();
+        void commitQuickCull({ flag: 'pick' });
+        return;
+      }
+      if (lower === 'x') {
+        e.preventDefault();
+        void commitQuickCull({ flag: 'reject' });
+        return;
+      }
+      if (e.key >= '1' && e.key <= '5') {
+        e.preventDefault();
+        void commitQuickCull({ rating: Number(e.key) });
+        return;
+      }
+      if (anchorBestMode && alternateAssets.length > 1) {
         if (e.key === 'ArrowRight') {
           e.preventDefault();
           setAlternateIndex((i) => (i + 1) % alternateAssets.length);
@@ -231,11 +650,27 @@ export function CompareSelectedModal({
           e.preventDefault();
           setAlternateIndex((i) => (i - 1 + alternateAssets.length) % alternateAssets.length);
         }
+      } else if (visibleAssets.length > 1) {
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          setActiveIndex((i) => Math.min(visibleAssets.length - 1, i + 1));
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          setActiveIndex((i) => Math.max(0, i - 1));
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, onClose, anchorBestMode, alternateAssets.length]);
+  }, [
+    isOpen,
+    onClose,
+    handleToggleEyeLock,
+    commitQuickCull,
+    anchorBestMode,
+    alternateAssets.length,
+    visibleAssets.length,
+  ]);
 
   const allAssetIds = useMemo(() => assets.map((a) => a.id), [assets]);
 
@@ -335,6 +770,7 @@ export function CompareSelectedModal({
       startX: e.clientX,
       startY: e.clientY,
       originCenter: zoomCenter,
+      originEyeDelta: eyePanDelta,
       width: Math.max(1, rect.width),
       height: Math.max(1, rect.height),
     };
@@ -346,10 +782,17 @@ export function CompareSelectedModal({
     if (!drag) return;
     const dx = (e.clientX - drag.startX) / (drag.width * zoomScale);
     const dy = (e.clientY - drag.startY) / (drag.height * zoomScale);
-    setZoomCenter({
-      x: Math.max(0, Math.min(1, drag.originCenter.x - dx)),
-      y: Math.max(0, Math.min(1, drag.originCenter.y - dy)),
-    });
+    if (eyeLockActive) {
+      setEyePanDelta({
+        x: Math.max(-0.5, Math.min(0.5, drag.originEyeDelta.x - dx)),
+        y: Math.max(-0.5, Math.min(0.5, drag.originEyeDelta.y - dy)),
+      });
+    } else {
+      setZoomCenter({
+        x: Math.max(0, Math.min(1, drag.originCenter.x - dx)),
+        y: Math.max(0, Math.min(1, drag.originCenter.y - dy)),
+      });
+    }
   };
 
   const handlePanePointerEnd = () => {
@@ -413,6 +856,55 @@ export function CompareSelectedModal({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Eye-Lock 1:1 Focus-Peaking Culler Controls */}
+            <button
+              type="button"
+              data-testid="compare-eye-lock-btn"
+              aria-pressed={eyeLockActive}
+              onClick={handleToggleEyeLock}
+              title="Zoom all frames 1:1 locked directly onto each photo's detected eyes/face (Hotkey: Z)"
+              className={`inline-flex items-center gap-1 h-7 px-2.5 text-[11px] font-medium border mm-radius transition-colors ${
+                eyeLockActive
+                  ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <ScanEye className="w-3.5 h-3.5" />
+              <span>Eye-Lock 1:1 (Z)</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="compare-focus-peaking-btn"
+              aria-pressed={focusPeaking}
+              onClick={() => setFocusPeaking((v) => !v)}
+              title="Highlight sharpest edges in neon cyan/red over photos (Hotkey: F)"
+              className={`inline-flex items-center gap-1 h-7 px-2.5 text-[11px] font-medium border mm-radius transition-colors ${
+                focusPeaking
+                  ? 'border-rose-400 bg-rose-500/20 text-rose-200'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <Crosshair className="w-3.5 h-3.5" />
+              <span>Focus Peaking (F)</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="compare-auto-advance-btn"
+              aria-pressed={autoAdvance}
+              onClick={() => setAutoAdvance((v) => !v)}
+              title="Automatically advance to the next frame when pressing P (Pick), X (Reject), or 1-5 (Stars)"
+              className={`inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium border mm-radius transition-colors ${
+                autoAdvance
+                  ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-300'
+                  : 'border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+              }`}
+            >
+              <FastForward className="w-3 h-3" />
+              <span>Auto-Advance</span>
+            </button>
+
             {/* Anchor Best vs Multi-Grid Toggle */}
             {assets.length >= 3 && (
               <button
@@ -571,38 +1063,60 @@ export function CompareSelectedModal({
             data-testid="compare-grid"
             data-zoom-mode={zoomMode}
             data-zoom-scale={zoomScale}
+            data-eye-lock={eyeLockActive ? 'true' : 'false'}
+            data-focus-peaking={focusPeaking ? 'true' : 'false'}
             className={`grid gap-3.5 ${gridClassForCount(visibleAssets.length)}`}
           >
-            {visibleAssets.map((asset) => {
+            {visibleAssets.map((asset, cardIdx) => {
               const isSharpest =
                 sharpestScore !== null &&
                 typeof asset.sharpness_score === 'number' &&
                 asset.sharpness_score === sharpestScore;
+              const isActiveCard = activeAsset?.id === asset.id;
               const effectiveFlag: AssetFlag = localFlags[asset.id] ?? asset.flag;
+              const effectiveRating = localRatings[asset.id] ?? asset.rating;
               const isTrashed = mode === 'inbox' && isAssetTrashed(asset.id);
               const isRejected = effectiveFlag === 'reject';
               const captureTime = formatCaptureTime(asset.captured_at);
               const byteLabel = formatByteLabel(asset.byte_size ?? asset.file_size, exactBytes);
-              const imgSrc = fallbackImgIds.has(asset.id)
-                ? fallbackUrl(asset)
-                : highResUrl(asset);
+
+              const imgSrc =
+                eyeLockActive && !origFailedIds.has(asset.id)
+                  ? originalAssetUrl(asset, originalUrlMap)
+                  : fallbackImgIds.has(asset.id)
+                    ? fallbackUrl(asset)
+                    : highResUrl(asset);
+
+              const anchor = eyeAnchors[asset.id] ?? DEFAULT_EYE_FOCUS_ANCHOR;
+              const effectiveCenter = eyeLockActive
+                ? {
+                    x: Math.max(0, Math.min(1, anchor.x + eyePanDelta.x)),
+                    y: Math.max(0, Math.min(1, anchor.y + eyePanDelta.y)),
+                  }
+                : zoomCenter;
+
               const normalizedTransform =
                 zoomScale > 1.01
-                  ? `scale(${zoomScale}) translate(${((0.5 - zoomCenter.x) * 100).toFixed(2)}%, ${((0.5 - zoomCenter.y) * 100).toFixed(2)}%)`
+                  ? `scale(${zoomScale}) translate(${((0.5 - effectiveCenter.x) * 100).toFixed(2)}%, ${((0.5 - effectiveCenter.y) * 100).toFixed(2)}%)`
                   : undefined;
+              const transformTransition = isDraggingPan ? 'none' : 'transform 120ms ease-out';
 
               const cardBorderClass = isTrashed || isRejected
                 ? 'border-[var(--mm-danger)]/70 ring-1 ring-[var(--mm-danger)]/35'
                 : effectiveFlag === 'pick'
                   ? 'border-emerald-400/75 ring-1 ring-emerald-400/45'
-                  : isSharpest
-                    ? 'border-emerald-500/45'
-                    : 'border-[var(--mm-border)]';
+                  : isActiveCard
+                    ? 'border-[var(--mm-accent)] ring-1 ring-[var(--mm-accent)]/50'
+                    : isSharpest
+                      ? 'border-emerald-500/45'
+                      : 'border-[var(--mm-border)]';
 
               return (
                 <article
                   key={asset.id}
                   data-testid={`compare-card-${asset.id}`}
+                  data-active-cull={isActiveCard ? 'true' : 'false'}
+                  onClick={() => setActiveIndex(cardIdx)}
                   className={`flex flex-col overflow-hidden bg-[var(--mm-bg)] border mm-radius transition-colors ${cardBorderClass}`}
                 >
                   {/* Image Viewport */}
@@ -624,7 +1138,8 @@ export function CompareSelectedModal({
                       onPointerCancel={handlePanePointerEnd}
                       data-testid={`compare-viewport-${asset.id}`}
                       data-zoom-mode={zoomMode}
-                      className={`w-full aspect-[4/3] overflow-hidden flex items-center justify-center ${
+                      data-eye-center={`${effectiveCenter.x.toFixed(2)},${effectiveCenter.y.toFixed(2)}`}
+                      className={`relative w-full aspect-[4/3] overflow-hidden flex items-center justify-center ${
                         zoomMode === '100%'
                           ? isDraggingPan
                             ? 'cursor-grabbing'
@@ -633,17 +1148,34 @@ export function CompareSelectedModal({
                       }`}
                     >
                       <img
+                        ref={(el) => {
+                          if (el) {
+                            imgRefs.current.set(asset.id, el);
+                          } else {
+                            imgRefs.current.delete(asset.id);
+                          }
+                        }}
                         src={imgSrc}
                         alt={asset.filename}
+                        crossOrigin="anonymous"
                         draggable={false}
                         data-testid={`compare-img-${asset.id}`}
                         data-zoom-mode={zoomMode}
+                        data-eye-anchor-source={eyeLockActive ? anchor.source : undefined}
                         style={{
                           transform: normalizedTransform,
                           transformOrigin: 'center center',
-                          transition: isDraggingPan ? 'none' : 'transform 120ms ease-out',
+                          transition: transformTransition,
                         }}
                         onError={() => {
+                          if (eyeLockActive && !origFailedIds.has(asset.id)) {
+                            setOrigFailedIds((prev) => {
+                              const next = new Set(prev);
+                              next.add(asset.id);
+                              return next;
+                            });
+                            return;
+                          }
                           setFallbackImgIds((prev) => {
                             if (prev.has(asset.id)) return prev;
                             const next = new Set(prev);
@@ -654,6 +1186,15 @@ export function CompareSelectedModal({
                         className={`select-none w-full h-full object-contain transition-opacity ${
                           isTrashed || isRejected ? 'opacity-45 grayscale' : 'opacity-100'
                         }`}
+                      />
+                      <FocusPeakingCanvas
+                        assetId={asset.id}
+                        getImageEl={() => imgRefs.current.get(asset.id) ?? null}
+                        active={focusPeaking}
+                        imgSrc={imgSrc}
+                        transform={normalizedTransform}
+                        transition={transformTransition}
+                        testIdPrefix="compare"
                       />
                     </div>
 
@@ -666,6 +1207,15 @@ export function CompareSelectedModal({
                         >
                           <Award className="w-3 h-3" />
                           <span>Sharpest</span>
+                        </span>
+                      )}
+                      {eyeLockActive && (
+                        <span
+                          data-testid={`compare-eyelock-badge-${asset.id}`}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-mono-tabular font-semibold border border-cyan-400/60 bg-cyan-950/85 text-cyan-200 rounded-full shadow"
+                        >
+                          <ScanEye className="w-3 h-3" />
+                          <span>{anchor.source === 'face' ? 'Eye-Lock · Face' : 'Eye-Lock · 1:1'}</span>
                         </span>
                       )}
                       {effectiveFlag !== 'none' && (
@@ -703,7 +1253,8 @@ export function CompareSelectedModal({
                         data-testid={`compare-open-loupe-${asset.id}`}
                         aria-label={`Open ${asset.filename} in Loupe`}
                         title="Open in Loupe"
-                        onClick={() => {
+                        onClick={(e) => {
+                          e.stopPropagation();
                           onOpenAsset(asset, assets);
                           onClose();
                         }}
@@ -725,13 +1276,13 @@ export function CompareSelectedModal({
                         >
                           {asset.filename}
                         </span>
-                        {asset.rating > 0 && (
+                        {effectiveRating > 0 && (
                           <span
                             data-testid={`compare-rating-${asset.id}`}
                             className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-mono-tabular bg-amber-500/15 border border-amber-400/35 text-amber-300 rounded shrink-0"
                           >
                             <Star className="w-2.5 h-2.5 fill-amber-300" />
-                            <span>{asset.rating}</span>
+                            <span>{effectiveRating}</span>
                           </span>
                         )}
                       </div>
@@ -762,7 +1313,10 @@ export function CompareSelectedModal({
                           <button
                             type="button"
                             data-testid={`compare-filesize-${asset.id}`}
-                            onClick={() => setExactBytes((v) => !v)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExactBytes((v) => !v);
+                            }}
                             title="Click to toggle exact byte count"
                             className="px-1.5 py-0.5 border border-[var(--mm-border)] hover:border-[var(--mm-accent)] bg-[var(--mm-bg-elevated)] rounded transition-colors cursor-pointer"
                           >
@@ -794,7 +1348,10 @@ export function CompareSelectedModal({
                           type="button"
                           disabled={actionBusy}
                           data-testid={`compare-keep-one-${asset.id}`}
-                          onClick={() => void handlePickWinnerClick(asset, false)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handlePickWinnerClick(asset, false);
+                          }}
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium border border-emerald-500/50 bg-emerald-500/12 text-emerald-300 hover:bg-emerald-500/22 disabled:opacity-45 transition-colors mm-radius"
                         >
                           <Check className="w-3 h-3" />
@@ -809,7 +1366,10 @@ export function CompareSelectedModal({
                               type="button"
                               disabled={actionBusy}
                               data-testid={`compare-keep-trash-others-${asset.id}`}
-                              onClick={() => void handlePickWinnerClick(asset, true)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handlePickWinnerClick(asset, true);
+                              }}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold bg-emerald-500 text-[#0d1410] hover:bg-emerald-400 disabled:opacity-45 transition-colors mm-radius"
                             >
                               <Check className="w-3 h-3" />
@@ -821,7 +1381,10 @@ export function CompareSelectedModal({
                               type="button"
                               disabled={actionBusy}
                               data-testid={`compare-stage-trash-${asset.id}`}
-                              onClick={() => handleToggleTrashOne(asset)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleToggleTrashOne(asset);
+                              }}
                               className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium border transition-colors mm-radius disabled:opacity-45 ${
                                 isTrashed
                                   ? 'border-[var(--mm-danger)] bg-[var(--mm-danger)]/20 text-[var(--mm-danger)]'
@@ -840,7 +1403,10 @@ export function CompareSelectedModal({
                               type="button"
                               disabled={actionBusy}
                               data-testid={`compare-pick-reject-others-${asset.id}`}
-                              onClick={() => void handlePickWinnerClick(asset, true)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handlePickWinnerClick(asset, true);
+                              }}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold bg-emerald-500 text-[#0d1410] hover:bg-emerald-400 disabled:opacity-45 transition-colors mm-radius"
                             >
                               <Check className="w-3 h-3" />
@@ -852,7 +1418,10 @@ export function CompareSelectedModal({
                               type="button"
                               disabled={actionBusy}
                               data-testid={`compare-reject-${asset.id}`}
-                              onClick={() => void handleRejectOne(asset)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleRejectOne(asset);
+                              }}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium border border-[var(--mm-danger)]/45 bg-[var(--mm-danger)]/10 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/20 disabled:opacity-45 transition-colors mm-radius"
                             >
                               <XCircle className="w-3 h-3" />
@@ -901,6 +1470,20 @@ export function CompareSelectedModal({
               })}
             </div>
           )}
+
+          {/* Hotkey Hint Footer */}
+          <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono-tabular text-[var(--mm-fg-muted)]">
+            <span>
+              Shortcuts: <kbd className="px-1 border border-[var(--mm-border)] rounded">Z</kbd>{' '}
+              Eye-Lock 1:1 · <kbd className="px-1 border border-[var(--mm-border)] rounded">F</kbd>{' '}
+              Focus Peaking · <kbd className="px-1 border border-[var(--mm-border)] rounded">P</kbd>{' '}
+              Pick · <kbd className="px-1 border border-[var(--mm-border)] rounded">X</kbd> Reject ·{' '}
+              <kbd className="px-1 border border-[var(--mm-border)] rounded">1–5</kbd> Stars
+            </span>
+            {eyeLockActive && (
+              <span className="text-cyan-300">Drag any zoomed frame to pan all eyes in lockstep</span>
+            )}
+          </div>
         </div>
       </div>
     </div>

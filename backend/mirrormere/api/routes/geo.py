@@ -15,7 +15,7 @@ from mirrormere.api.events import EventHub
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import settings as settings_q
-from mirrormere.worker.handlers import geo_tagger
+from mirrormere.worker.handlers import geo_tagger, gpx_bridge
 
 router = APIRouter(prefix="/api/geo", tags=["geo"])
 
@@ -313,6 +313,55 @@ class UpsertSavedPlaceResponse(BaseModel):
     place: SavedPlaceOut
     items: list[SavedPlaceOut] = Field(default_factory=list)
     relabeled_count: int = 0
+
+
+class GpxBridgeMatchOut(BaseModel):
+    asset_id: int
+    filename: str
+    captured_at: str
+    camera_model: str | None = None
+    matched_lat: float
+    matched_lon: float
+    gap_seconds: float
+    reference_asset_id: int | None = None
+    source: str
+    display_path: str | None = None
+    place_name: str | None = None
+
+
+class GpxImportRequest(BaseModel):
+    gpx_xml: str = Field(min_length=1, max_length=25_000_000)
+    asset_ids: list[int] | None = None
+    max_gap_seconds: int = Field(default=1800, ge=1, le=86400)
+    clock_offset_seconds: int = Field(default=0, ge=-86400, le=86400)
+    apply: bool = False
+
+
+class GpxImportResponse(BaseModel):
+    track_point_count: int
+    track_start_utc: str | None = None
+    track_end_utc: str | None = None
+    matched_count: int
+    applied_count: int
+    applied: bool
+    source: str = "gpx_bridge"
+    matches: list[GpxBridgeMatchOut] = Field(default_factory=list)
+
+
+class CameraGpsBridgeRequest(BaseModel):
+    max_gap_seconds: int = Field(default=1800, ge=1, le=86400)
+    clock_offset_seconds: int = Field(default=0, ge=-86400, le=86400)
+    library_id: int | None = None
+    apply: bool = False
+
+
+class CameraGpsBridgeResponse(BaseModel):
+    reference_point_count: int
+    matched_count: int
+    applied_count: int
+    applied: bool
+    source: str = "phone_bridge"
+    matches: list[GpxBridgeMatchOut] = Field(default_factory=list)
 
 
 def _is_offline(db: Database) -> bool:
@@ -794,3 +843,72 @@ def geo_delete_saved_place_endpoint(
     db: Database = request.app.state.db
     remaining = geo_tagger.delete_saved_place(db, place_id)
     return SavedPlacesListResponse(items=remaining)
+
+
+@router.post("/import-gpx", response_model=GpxImportResponse)
+async def geo_import_gpx_endpoint(
+    request: Request,
+    payload: GpxImportRequest,
+) -> GpxImportResponse:
+    """Preview or apply GPS tags by matching photo timestamps against a GPX track."""
+    db: Database = request.app.state.db
+    hub: EventHub | None = getattr(request.app.state, "event_hub", None)
+    try:
+        result = await asyncio.to_thread(
+            gpx_bridge.match_assets_to_gpx,
+            db,
+            payload.gpx_xml,
+            asset_ids=payload.asset_ids,
+            max_gap_seconds=payload.max_gap_seconds,
+            clock_offset_seconds=payload.clock_offset_seconds,
+            apply=payload.apply,
+            geonames_db_path=_resolve_geonames_path(request),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if payload.apply and hub is not None:
+        for item in result["matches"]:
+            hub.publish(
+                "asset_updated",
+                {
+                    "id": item["asset_id"],
+                    "asset_id": item["asset_id"],
+                    "location_short": item.get("display_path"),
+                },
+            )
+    return GpxImportResponse(**result)
+
+
+@router.post("/bridge-camera-gps", response_model=CameraGpsBridgeResponse)
+async def geo_bridge_camera_gps_endpoint(
+    request: Request,
+    payload: CameraGpsBridgeRequest,
+) -> CameraGpsBridgeResponse:
+    """Preview or apply camera-to-phone GPS bridging for untagged mirrorless/DSLR shots."""
+    db: Database = request.app.state.db
+    hub: EventHub | None = getattr(request.app.state, "event_hub", None)
+    try:
+        result = await asyncio.to_thread(
+            gpx_bridge.bridge_camera_gps_from_phone,
+            db,
+            max_gap_seconds=payload.max_gap_seconds,
+            clock_offset_seconds=payload.clock_offset_seconds,
+            library_id=payload.library_id,
+            apply=payload.apply,
+            geonames_db_path=_resolve_geonames_path(request),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if payload.apply and hub is not None:
+        for item in result["matches"]:
+            hub.publish(
+                "asset_updated",
+                {
+                    "id": item["asset_id"],
+                    "asset_id": item["asset_id"],
+                    "location_short": item.get("display_path"),
+                },
+            )
+    return CameraGpsBridgeResponse(**result)
