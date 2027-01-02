@@ -18,7 +18,7 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from mirrormere.db.queries.assets import row_to_summary
-from mirrormere.models import AssetSummary
+from mirrormere.models import AssetSummary, FlagValue
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +80,7 @@ class FolderTreeResponse(BaseModel):
 class FolderAssetsResponse(BaseModel):
     items: list[AssetSummary] = Field(default_factory=list)
     total: int = 0
+    rejected_count: int = 0
     has_more: bool = False
     next_offset: int | None = None
 
@@ -406,6 +407,7 @@ def list_folder_assets(
     folder_path: str = "",
     include_subfolders: bool = True,
     sort: FolderSort = "newest",
+    flag: FlagValue | None = None,
     limit: int = 80,
     offset: int = 0,
 ) -> FolderAssetsResponse:
@@ -414,25 +416,39 @@ def list_folder_assets(
     clamped_limit = max(1, min(int(limit), 500))
     clamped_offset = max(0, int(offset))
 
-    where_clauses: list[str] = [
+    scope_clauses: list[str] = [
         "a.library_id = ?",
         "a.status = 'active'",
         "a.primary_asset_id IS NULL",
     ]
-    params: list[Any] = [int(library_id)]
+    scope_params: list[Any] = [int(library_id)]
 
     if norm_path:
         # ASCII '/' is 47 and '0' is 48, so [prefix, folder + '0') is an exact prefix range
         # using UNIQUE(library_id, rel_path) with zero LIKE wildcard hazards (%, _).
         prefix = f"{norm_path}/"
         upper_bound = f"{norm_path}0"
-        where_clauses.append("a.rel_path >= ? AND a.rel_path < ?")
-        params.extend([prefix, upper_bound])
+        scope_clauses.append("a.rel_path >= ? AND a.rel_path < ?")
+        scope_params.extend([prefix, upper_bound])
         if not include_subfolders:
-            where_clauses.append("instr(substr(a.rel_path, ?), '/') = 0")
-            params.append(len(prefix) + 1)
+            scope_clauses.append("instr(substr(a.rel_path, ?), '/') = 0")
+            scope_params.append(len(prefix) + 1)
     elif not include_subfolders:
-        where_clauses.append("instr(a.rel_path, '/') = 0")
+        scope_clauses.append("instr(a.rel_path, '/') = 0")
+
+    scope_where_sql = " AND ".join(scope_clauses)
+    rejected_count = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM assets a WHERE {scope_where_sql} AND a.flag = 'reject'",
+            scope_params,
+        ).fetchone()[0]
+    )
+
+    where_clauses = list(scope_clauses)
+    params = list(scope_params)
+    if flag is not None:
+        where_clauses.append("a.flag = ?")
+        params.append(flag)
 
     where_sql = " AND ".join(where_clauses)
 
@@ -524,6 +540,7 @@ def list_folder_assets(
     return FolderAssetsResponse(
         items=items,
         total=total,
+        rejected_count=rejected_count,
         has_more=has_more,
         next_offset=next_offset,
     )

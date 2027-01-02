@@ -51,6 +51,10 @@ import type {
   DarkroomBriefingResponse,
   DeadLetterBulkActionResponse,
   DeadLetterListResponse,
+  BatchDeleteAssetsRequest,
+  BatchDeleteAssetsResponse,
+  BatchDeletePreviewRequest,
+  BatchDeletePreviewResponse,
   DeleteAssetRequest,
   DeleteAssetResponse,
   DuplicateFilterType,
@@ -346,6 +350,24 @@ export const apiClient = {
 
   async deleteAsset(id: number, payload: DeleteAssetRequest): Promise<DeleteAssetResponse> {
     return request<DeleteAssetResponse>(`/api/assets/${encodeURIComponent(String(id))}/delete`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async previewBatchDelete(
+    payload: BatchDeletePreviewRequest,
+  ): Promise<BatchDeletePreviewResponse> {
+    return request<BatchDeletePreviewResponse>('/api/assets/batch-delete/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async batchDeleteAssets(
+    payload: BatchDeleteAssetsRequest,
+  ): Promise<BatchDeleteAssetsResponse> {
+    return request<BatchDeleteAssetsResponse>('/api/assets/batch-delete', {
       method: 'POST',
       body: JSON.stringify(payload),
     });

@@ -1,5 +1,5 @@
 import { apiRequest } from './client';
-import type { AssetSummary } from './types';
+import type { AssetFlag, AssetSummary } from './types';
 
 export type FolderSort = 'newest' | 'oldest' | 'filename';
 export type FolderMatchReason = 'exact' | 'tokens' | 'fuzzy' | 'semantic' | 'hybrid';
@@ -30,6 +30,7 @@ export interface FolderTreeResponse {
 export interface FolderAssetsResponse {
   items: AssetSummary[];
   total: number;
+  rejected_count?: number;
   has_more: boolean;
   next_offset: number | null;
 }
@@ -39,6 +40,7 @@ export interface FolderAssetsQueryParams {
   folder_path?: string;
   include_subfolders?: boolean;
   sort?: FolderSort;
+  flag?: AssetFlag;
   limit?: number;
   offset?: number;
 }
@@ -133,6 +135,9 @@ export async function getFolderAssets(
   }
   if (params.sort !== undefined) {
     search.set('sort', params.sort);
+  }
+  if (params.flag !== undefined) {
+    search.set('flag', params.flag);
   }
   if (params.limit !== undefined) {
     search.set('limit', String(params.limit));

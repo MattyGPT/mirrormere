@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import shutil
+from contextlib import suppress
 from pathlib import Path
 from typing import Annotated
 
@@ -12,18 +14,28 @@ from pydantic import BaseModel, Field
 from mirrormere.api.events import EventHub
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import assets as assets_q
+from mirrormere.db.queries import folders as folders_q
 from mirrormere.db.queries import jobs as jobs_q
 from mirrormere.db.queries import visual_search as visual_q
 from mirrormere.models import (
     AssetDetail,
     AssetListResponse,
     AssetUpdateRequest,
+    BatchDeleteAssetsRequest,
+    BatchDeleteAssetsResponse,
+    BatchDeleteFailedItem,
+    BatchDeletePreviewRequest,
+    BatchDeletePreviewResponse,
     DeleteAssetRequest,
     DeleteAssetResponse,
     FlagValue,
     MediaType,
     SimilarAssetsResponse,
     TimelineBucketsResponse,
+)
+from mirrormere.worker.handlers.folder_mover import (
+    _discover_db_sidecars_for_asset,
+    _discover_disk_sidecars_for_asset,
 )
 from mirrormere.worker.handlers.inbox_filer import _trash_file_xdg
 
@@ -288,6 +300,435 @@ def batch_patch_assets_endpoint(
         updated_count=len(updated_ids),
         rating=payload.rating,
         flag=payload.flag,
+    )
+
+
+def _chunked(seq: list[int], size: int = 400) -> list[list[int]]:
+    return [seq[i : i + size] for i in range(0, len(seq), size)]
+
+
+def _resolve_batch_delete_plan(
+    conn,
+    payload: BatchDeletePreviewRequest,
+) -> dict[str, object]:
+    """Resolve primary assets, companions, and safe-to-delete sidecars for batch deletion."""
+    primary_rows: list[dict] = []
+    if payload.rejected_only:
+        clauses: list[str] = [
+            "a.status = 'active'",
+            "a.primary_asset_id IS NULL",
+            "a.flag = 'reject'",
+        ]
+        params: list[object] = []
+        if payload.library_id is not None:
+            clauses.append("a.library_id = ?")
+            params.append(int(payload.library_id))
+        if payload.folder_path is not None and payload.folder_path.strip():
+            norm_path = folders_q.normalize_folder_path(payload.folder_path)
+            if norm_path:
+                prefix = f"{norm_path}/"
+                upper_bound = f"{norm_path}0"
+                clauses.append("a.rel_path >= ? AND a.rel_path < ?")
+                params.extend([prefix, upper_bound])
+                if not payload.include_subfolders:
+                    clauses.append("instr(substr(a.rel_path, ?), '/') = 0")
+                    params.append(len(prefix) + 1)
+        elif payload.folder_path is not None and not payload.include_subfolders:
+            clauses.append("instr(a.rel_path, '/') = 0")
+        if payload.year is not None:
+            clauses.append("a.captured_year = ?")
+            params.append(int(payload.year))
+        if payload.month is not None:
+            clauses.append("a.captured_month = ?")
+            params.append(int(payload.month))
+        if payload.q is not None and payload.q.strip():
+            fts_expr = assets_q.sanitize_fts_query(payload.q)
+            if fts_expr:
+                clauses.append(
+                    "a.id IN (SELECT rowid FROM fts_assets WHERE fts_assets MATCH ?)"
+                )
+                params.append(fts_expr)
+
+        where_sql = " AND ".join(clauses)
+        rows = conn.execute(
+            f"""
+            SELECT
+                a.id, a.library_id, a.rel_path, a.dir_path, a.filename, a.stem,
+                a.media_type, a.is_raw, a.status, a.file_size,
+                l.root_path AS library_root_path, l.role AS library_role
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE {where_sql}
+            ORDER BY a.captured_at_utc DESC, a.id DESC
+            LIMIT 10000
+            """,
+            params,
+        ).fetchall()
+        primary_rows = [dict(r) for r in rows]
+    else:
+        unique_ids = list(dict.fromkeys(int(aid) for aid in payload.asset_ids if int(aid) > 0))
+        if unique_ids:
+            by_id: dict[int, dict] = {}
+            for chunk in _chunked(unique_ids):
+                ph = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        a.id, a.library_id, a.rel_path, a.dir_path, a.filename, a.stem,
+                        a.media_type, a.is_raw, a.status, a.file_size,
+                        l.root_path AS library_root_path, l.role AS library_role
+                    FROM assets a
+                    JOIN libraries l ON l.id = a.library_id
+                    WHERE a.id IN ({ph}) AND a.status != 'ignored'
+                    """,
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    by_id[int(r["id"])] = dict(r)
+            primary_rows = [by_id[aid] for aid in unique_ids if aid in by_id]
+
+    primary_id_set = {int(r["id"]) for r in primary_rows}
+    companion_rows: list[dict] = []
+    if payload.include_paired_files and primary_rows:
+        for chunk in _chunked(list(primary_id_set)):
+            ph = ",".join("?" for _ in chunk)
+            comp = conn.execute(
+                f"""
+                SELECT
+                    a.id, a.library_id, a.rel_path, a.dir_path, a.filename, a.stem,
+                    a.media_type, a.is_raw, a.status, a.file_size, a.primary_asset_id,
+                    l.root_path AS library_root_path, l.role AS library_role
+                FROM assets a
+                JOIN libraries l ON l.id = a.library_id
+                WHERE a.primary_asset_id IN ({ph})
+                  AND a.status != 'ignored'
+                ORDER BY a.id ASC
+                """,
+                chunk,
+            ).fetchall()
+            for r in comp:
+                cid = int(r["id"])
+                if cid not in primary_id_set:
+                    companion_rows.append(dict(r))
+
+    all_targets = [*primary_rows, *companion_rows]
+    all_target_ids = {int(r["id"]) for r in all_targets}
+
+    # Pre-check which (library_id, dir_path, lower(stem)) keys still have a surviving active
+    # asset on disk so we NEVER delete a shared stem-matched sidecar (e.g. IMG_001.xmp) when
+    # a paired JPEG survives deletion of the RAW (or vice versa).
+    surviving_stem_keys: set[tuple[int, str, str]] = set()
+    if payload.include_sidecars and all_targets:
+        by_lib_dir: dict[tuple[int, str], set[str]] = {}
+        for item in all_targets:
+            stem_low = str(item.get("stem") or Path(str(item["filename"])).stem).lower()
+            by_lib_dir.setdefault(
+                (int(item["library_id"]), str(item.get("dir_path") or "")),
+                set(),
+            ).add(stem_low)
+        for (lib_id, dir_path), stems in by_lib_dir.items():
+            stem_list = list(stems)
+            for i in range(0, len(stem_list), 400):
+                chunk_stems = stem_list[i : i + 400]
+                ph = ",".join("?" for _ in chunk_stems)
+                peer_rows = conn.execute(
+                    f"""
+                    SELECT id, LOWER(stem) AS stem_low
+                    FROM assets
+                    WHERE library_id = ?
+                      AND dir_path = ?
+                      AND status != 'ignored'
+                      AND LOWER(stem) IN ({ph})
+                    """,
+                    [lib_id, dir_path, *chunk_stems],
+                ).fetchall()
+                for pr in peer_rows:
+                    if int(pr["id"]) not in all_target_ids:
+                        surviving_stem_keys.add((lib_id, dir_path, str(pr["stem_low"])))
+
+    target_entries: list[dict[str, object]] = []
+    claimed_sidecar_paths: set[Path] = set()
+    total_bytes = 0
+    total_sidecars = 0
+
+    for item in all_targets:
+        lib_root = Path(str(item["library_root_path"])).resolve()
+        source_path = (lib_root / str(item["rel_path"])).resolve()
+        valid_path = source_path.is_relative_to(lib_root) and not source_path.is_dir()
+
+        item_bytes = 0
+        if valid_path and source_path.is_file():
+            with suppress(OSError):
+                item_bytes = int(source_path.stat().st_size)
+        elif item.get("file_size"):
+            item_bytes = int(item["file_size"])
+        total_bytes += item_bytes
+
+        sidecars = []
+        if payload.include_sidecars and valid_path:
+            stem_str = str(item.get("stem") or Path(str(item["filename"])).stem)
+            stem_key = (
+                int(item["library_id"]),
+                str(item.get("dir_path") or ""),
+                stem_str.lower(),
+            )
+            has_surviving_peer = stem_key in surviving_stem_keys
+
+            discovered = [
+                *_discover_db_sidecars_for_asset(
+                    conn,
+                    asset_id=int(item["id"]),
+                    source_root=lib_root,
+                    filename=str(item["filename"]),
+                    stem=stem_str,
+                    claimed_paths=claimed_sidecar_paths,
+                ),
+                *_discover_disk_sidecars_for_asset(
+                    asset_id=int(item["id"]),
+                    library_id=int(item["library_id"]),
+                    source_root=lib_root,
+                    source_path=source_path,
+                    filename=str(item["filename"]),
+                    stem=stem_str,
+                    claimed_paths=claimed_sidecar_paths,
+                ),
+            ]
+            for sc in discovered:
+                # Only delete stem-matched sidecars when no surviving peer shares that stem
+                if sc.match_style == "stem" and has_surviving_peer:
+                    continue
+                sidecars.append(sc)
+                if sc.abs_path.is_file():
+                    with suppress(OSError):
+                        total_bytes += int(sc.abs_path.stat().st_size)
+            total_sidecars += len(sidecars)
+
+        target_entries.append(
+            {
+                "item": item,
+                "source_path": source_path,
+                "valid_path": valid_path,
+                "item_bytes": item_bytes,
+                "sidecars": sidecars,
+            }
+        )
+
+    raw_count = sum(1 for r in primary_rows if bool(r.get("is_raw")))
+    sample_filenames = [str(r["filename"]) for r in primary_rows[:6]]
+
+    return {
+        "primary_rows": primary_rows,
+        "companion_rows": companion_rows,
+        "target_entries": target_entries,
+        "raw_count": raw_count,
+        "sidecar_count": total_sidecars,
+        "total_bytes": total_bytes,
+        "sample_filenames": sample_filenames,
+    }
+
+
+@router.post("/batch-delete/preview", response_model=BatchDeletePreviewResponse)
+def preview_batch_delete_endpoint(
+    request: Request,
+    payload: BatchDeletePreviewRequest,
+) -> BatchDeletePreviewResponse:
+    """Dry-run summary of a bulk delete or 'Delete All Rejected' scope (counts, RAWs, bytes)."""
+    db: Database = request.app.state.db
+    try:
+        with db.read_conn() as conn:
+            plan = _resolve_batch_delete_plan(conn, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    primary_rows: list[dict] = plan["primary_rows"]  # type: ignore[assignment]
+    companion_rows: list[dict] = plan["companion_rows"]  # type: ignore[assignment]
+    return BatchDeletePreviewResponse(
+        asset_ids=[int(r["id"]) for r in primary_rows],
+        total_assets=len(primary_rows),
+        raw_count=int(plan["raw_count"]),  # type: ignore[arg-type]
+        companion_count=len(companion_rows),
+        sidecar_count=int(plan["sidecar_count"]),  # type: ignore[arg-type]
+        total_bytes=int(plan["total_bytes"]),  # type: ignore[arg-type]
+        sample_filenames=list(plan["sample_filenames"]),  # type: ignore[arg-type]
+    )
+
+
+@router.post("/batch-delete", response_model=BatchDeleteAssetsResponse)
+def batch_delete_assets_endpoint(
+    request: Request,
+    payload: BatchDeleteAssetsRequest,
+) -> BatchDeleteAssetsResponse:
+    """Delete selected assets (or all rejected assets in scope) via OS Trash or permanent unlink."""
+    if getattr(request.app.state, "read_only_mode", False):
+        raise HTTPException(
+            status_code=503,
+            detail="Mirrormere is currently in read-only mode.",
+        )
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit confirm=true is required to delete assets from disk",
+        )
+    if not payload.rejected_only and not payload.asset_ids:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide asset_ids or set rejected_only=true",
+        )
+
+    db: Database = request.app.state.db
+    hub: EventHub = request.app.state.event_hub
+    config = getattr(request.app.state, "config", None)
+    trash_fn = getattr(request.app.state, "asset_trash_fn", None)
+    trash_dir = getattr(request.app.state, "asset_trash_dir", None)
+
+    try:
+        with db.read_conn() as conn:
+            plan = _resolve_batch_delete_plan(conn, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    target_entries: list[dict[str, object]] = plan["target_entries"]  # type: ignore[assignment]
+    if not target_entries:
+        return BatchDeleteAssetsResponse(mode=payload.mode)
+
+    deleted_items: list[dict] = []
+    deleted_sidecar_db_ids: list[int] = []
+    deleted_sidecars_count = 0
+    failed: list[BatchDeleteFailedItem] = []
+    trash_paths: list[str] = []
+    freed_bytes = 0
+    already_missing_count = 0
+    touched_library_ids: set[int] = set()
+
+    for entry in target_entries:
+        item: dict = entry["item"]  # type: ignore[assignment]
+        source_path: Path = entry["source_path"]  # type: ignore[assignment]
+        valid_path = bool(entry["valid_path"])
+        sidecars = entry["sidecars"]  # type: ignore[assignment]
+        aid = int(item["id"])
+        fname = str(item.get("filename") or source_path.name)
+
+        if not valid_path:
+            failed.append(
+                BatchDeleteFailedItem(
+                    asset_id=aid,
+                    filename=fname,
+                    error="Asset path escapes its library root or is a directory",
+                )
+            )
+            continue
+
+        trash_path = ""
+        file_bytes = 0
+        if source_path.exists():
+            with suppress(OSError):
+                file_bytes = int(source_path.stat().st_size)
+            try:
+                if payload.mode == "permanent":
+                    source_path.unlink()
+                else:
+                    trash_path = _trash_file_xdg(
+                        source_path,
+                        trash_fn=trash_fn,
+                        trash_dir=trash_dir,
+                    )
+            except OSError as exc:
+                failed.append(
+                    BatchDeleteFailedItem(
+                        asset_id=aid,
+                        filename=fname,
+                        error=f"Failed to delete {fname}: {exc}",
+                    )
+                )
+                continue
+            freed_bytes += file_bytes
+            if trash_path:
+                trash_paths.append(trash_path)
+        else:
+            already_missing_count += 1
+
+        # Clean up owned companion sidecars (.xmp / .aae / .dop)
+        for sc in sidecars:
+            sc_path: Path = sc.abs_path
+            if sc_path.exists():
+                sc_bytes = 0
+                with suppress(OSError):
+                    sc_bytes = int(sc_path.stat().st_size)
+                try:
+                    if payload.mode == "permanent":
+                        sc_path.unlink()
+                    else:
+                        sc_trash = _trash_file_xdg(
+                            sc_path,
+                            trash_fn=trash_fn,
+                            trash_dir=trash_dir,
+                        )
+                        if sc_trash:
+                            trash_paths.append(sc_trash)
+                    freed_bytes += sc_bytes
+                    deleted_sidecars_count += 1
+                    if sc.db_id is not None:
+                        deleted_sidecar_db_ids.append(int(sc.db_id))
+                except OSError:
+                    # Non-fatal: primary asset was already removed
+                    pass
+            elif sc.db_id is not None:
+                deleted_sidecar_db_ids.append(int(sc.db_id))
+
+        # Prune any hidden replaced-original vault backup for this asset
+        if config is not None and getattr(config, "data_dir", None):
+            backup_dir = Path(config.data_dir) / "replaced_originals" / str(aid)
+            if backup_dir.is_dir():
+                with suppress(OSError):
+                    shutil.rmtree(backup_dir)
+
+        touched_library_ids.add(int(item["library_id"]))
+        deleted_items.append(
+            {
+                "asset_id": aid,
+                "library_id": int(item["library_id"]),
+                "rel_path": str(item["rel_path"]),
+                "library_role": str(item["library_role"]),
+                "trash_path": trash_path,
+            }
+        )
+
+    deleted_ids: list[int] = []
+    if deleted_items:
+        with db.write_tx() as conn:
+            for i in range(0, len(deleted_items), 400):
+                batch_chunk = deleted_items[i : i + 400]
+                deleted_ids.extend(assets_q.mark_assets_deleted(conn, deleted_items=batch_chunk))
+            if deleted_sidecar_db_ids:
+                for chunk in _chunked(deleted_sidecar_db_ids):
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"DELETE FROM asset_external_sidecars WHERE id IN ({ph})",
+                        chunk,
+                    )
+
+        hub.publish(
+            "asset_deleted",
+            {
+                "batch": True,
+                "deleted_asset_ids": deleted_ids,
+                "deleted_count": len(deleted_ids),
+                "library_ids": sorted(touched_library_ids),
+                "mode": payload.mode,
+                "freed_bytes": freed_bytes,
+            },
+        )
+
+    return BatchDeleteAssetsResponse(
+        deleted_count=len(deleted_ids),
+        deleted_asset_ids=deleted_ids,
+        failed_count=len(failed),
+        failed=failed,
+        mode=payload.mode,
+        freed_bytes=freed_bytes,
+        deleted_sidecars_count=deleted_sidecars_count,
+        already_missing_count=already_missing_count,
+        trash_paths=trash_paths,
     )
 
 

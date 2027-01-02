@@ -1701,6 +1701,20 @@ def mark_assets_deleted(
         [*deleted_ids, *deleted_ids],
     )
 
+    # Promote any surviving active companion (e.g. a kept JPEG when its paired RAW was deleted
+    # with include_paired_files=False) back to top-level visibility instead of leaving it orphaned.
+    conn.execute(
+        f"""
+        UPDATE assets
+        SET primary_asset_id = NULL,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE primary_asset_id IN ({ph})
+          AND status = 'active'
+          AND id NOT IN ({ph})
+        """,
+        [*deleted_ids, *deleted_ids],
+    )
+
     # Repair people cover_face_id if it pointed to a face on a deleted asset
     affected_people = conn.execute(
         f"""

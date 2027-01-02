@@ -19,6 +19,7 @@ from mirrormere.db.queries.folders import (
     FolderTreeResponse,
     LibraryFolderRoot,
 )
+from mirrormere.models import FlagValue
 from mirrormere.worker.handlers.folder_mover import move_assets_to_folder
 
 __all__ = [
@@ -150,6 +151,7 @@ def list_folder_assets_endpoint(
     folder_path: Annotated[str, Query()] = "",
     include_subfolders: Annotated[bool, Query()] = True,
     sort: Annotated[FolderSort, Query()] = "newest",
+    flag: Annotated[FlagValue | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 80,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> FolderAssetsResponse:
@@ -169,6 +171,7 @@ def list_folder_assets_endpoint(
                 folder_path=folder_path,
                 include_subfolders=include_subfolders,
                 sort=sort,
+                flag=flag,
                 limit=limit,
                 offset=offset,
             )

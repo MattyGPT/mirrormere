@@ -593,6 +593,52 @@ class DeleteAssetResponse(BaseModel):
     already_missing: bool = False
 
 
+class BatchDeletePreviewRequest(BaseModel):
+    asset_ids: list[int] = Field(default_factory=list, max_length=10_000)
+    rejected_only: bool = False
+    library_id: int | None = None
+    folder_path: str | None = None
+    include_subfolders: bool = True
+    year: int | None = None
+    month: int | None = Field(default=None, ge=1, le=12)
+    q: str | None = None
+    include_paired_files: bool = True
+    include_sidecars: bool = True
+
+
+class BatchDeletePreviewResponse(BaseModel):
+    asset_ids: list[int] = Field(default_factory=list)
+    total_assets: int = 0
+    raw_count: int = 0
+    companion_count: int = 0
+    sidecar_count: int = 0
+    total_bytes: int = 0
+    sample_filenames: list[str] = Field(default_factory=list)
+
+
+class BatchDeleteAssetsRequest(BatchDeletePreviewRequest):
+    confirm: bool = False
+    mode: DeleteAssetMode = "trash"
+
+
+class BatchDeleteFailedItem(BaseModel):
+    asset_id: int
+    filename: str = ""
+    error: str
+
+
+class BatchDeleteAssetsResponse(BaseModel):
+    deleted_count: int = 0
+    deleted_asset_ids: list[int] = Field(default_factory=list)
+    failed_count: int = 0
+    failed: list[BatchDeleteFailedItem] = Field(default_factory=list)
+    mode: DeleteAssetMode = "trash"
+    freed_bytes: int = 0
+    deleted_sidecars_count: int = 0
+    already_missing_count: int = 0
+    trash_paths: list[str] = Field(default_factory=list)
+
+
 class LaneState(BaseModel):
     lane: LaneName
     lane_order: int = 0

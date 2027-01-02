@@ -15,6 +15,7 @@ import {
   Search,
   Sparkles,
   Sunrise,
+  Trash2,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -28,6 +29,7 @@ import type {
   SearchMode,
   TimelineBucket,
 } from '../api/types';
+import type { BatchDeleteTarget } from '../components/BatchDeleteModal';
 import { BatchDevelopBar } from '../components/BatchDevelopBar';
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
 import {
@@ -47,7 +49,7 @@ import { formatSearchMode } from '../utils/labels';
 
 export { computeTimelineColumns };
 export type { TileDensity };
-export type QuickFilter = 'all' | 'picks' | 'four_plus' | 'videos' | 'unreviewed';
+export type QuickFilter = 'all' | 'picks' | 'four_plus' | 'videos' | 'unreviewed' | 'rejected';
 
 export interface TimelineFilterState {
   quickFilter: QuickFilter;
@@ -107,6 +109,7 @@ export interface TimelineViewProps {
   onEditDate?: (assets: AssetSummary[]) => void;
   onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
   onCompareAssets?: (assets: AssetSummary[]) => void;
+  onDeleteAssets?: (target: BatchDeleteTarget) => void;
   onFindSimilar?: (asset: AssetSummary) => void;
   initialScrollTop?: number;
   onScrollTopChange?: (scrollTop: number) => void;
@@ -183,6 +186,7 @@ export function TimelineView({
   onEditDate,
   onOpenCloudApproval,
   onCompareAssets,
+  onDeleteAssets,
   onFindSimilar,
   initialScrollTop,
   onScrollTopChange,
@@ -293,6 +297,34 @@ export function TimelineView({
           }
           return;
         }
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Backspace' && onDeleteAssets) {
+          if (selectedIds.size > 0) {
+            e.preventDefault();
+            const chosen = assets.filter((a) => selectedIds.has(a.id));
+            onDeleteAssets({
+              kind: 'selection',
+              assetIds: Array.from(selectedIds),
+              loadedAssets: chosen,
+            });
+            return;
+          }
+          if (filters.quickFilter === 'rejected' && totalCount > 0) {
+            e.preventDefault();
+            const activeLib =
+              filters.libraryId !== null
+                ? libraries.find((l) => l.id === filters.libraryId)?.name
+                : null;
+            onDeleteAssets({
+              kind: 'rejected',
+              libraryId: filters.libraryId,
+              year: filters.year,
+              month: filters.month,
+              q: filters.q.trim() || null,
+              scopeLabel: activeLib ? `Rejected in ${activeLib}` : 'All Rejected Photos',
+            });
+            return;
+          }
+        }
         if (!e.ctrlKey && !e.metaKey && !e.altKey) {
           if (e.key === 'v' || e.key === 'V') {
             e.preventDefault();
@@ -359,6 +391,10 @@ export function TimelineView({
     cycleBadgeOverlayMode,
     onBulkPatchAssets,
     onAssetsPatched,
+    onDeleteAssets,
+    filters,
+    totalCount,
+    libraries,
   ]);
 
   // Group timeline buckets by year descending + calculate proportional weights
@@ -537,6 +573,7 @@ export function TimelineView({
     else if (filters.quickFilter === 'four_plus') query.min_rating = 4;
     else if (filters.quickFilter === 'videos') query.media_type = 'video';
     else if (filters.quickFilter === 'unreviewed') query.flag = 'none';
+    else if (filters.quickFilter === 'rejected') query.flag = 'reject';
 
     if (activeSearch && hasActiveHybridCriteria(activeSearch)) {
       if (activeSearch.country) query.country = activeSearch.country;
@@ -584,6 +621,7 @@ export function TimelineView({
     { id: 'four_plus', label: '4+ Stars' },
     { id: 'videos', label: 'Videos' },
     { id: 'unreviewed', label: 'Unreviewed' },
+    { id: 'rejected', label: 'Rejected' },
   ];
 
   const hasActiveFilters =
@@ -609,21 +647,60 @@ export function TimelineView({
           <nav className="flex items-center gap-1 overflow-x-auto" aria-label="Quick filters">
             {quickPills.map((pill) => {
               const active = filters.quickFilter === pill.id;
+              const isRejectedPill = pill.id === 'rejected';
               return (
                 <button
                   key={pill.id}
                   type="button"
+                  data-testid={`quick-filter-${pill.id}`}
                   onClick={() => onFiltersChange({ ...filters, quickFilter: pill.id })}
                   className={`px-2 py-1 mm-text-xs font-medium mm-radius transition-colors whitespace-nowrap ${
                     active
-                      ? 'bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] border border-[var(--mm-accent)]/50'
-                      : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60 border border-transparent'
+                      ? isRejectedPill
+                        ? 'bg-[var(--mm-danger)]/20 text-[var(--mm-danger)] border border-[var(--mm-danger)]/55'
+                        : 'bg-[var(--mm-accent)]/20 text-[var(--mm-accent)] border border-[var(--mm-accent)]/50'
+                      : isRejectedPill
+                        ? 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/10 border border-transparent'
+                        : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] hover:bg-[var(--mm-bg)]/60 border border-transparent'
                   }`}
                 >
                   {pill.label}
                 </button>
               );
             })}
+
+            {filters.quickFilter === 'rejected' && totalCount > 0 && onDeleteAssets && (
+              <button
+                type="button"
+                data-testid="timeline-delete-all-rejected-btn"
+                onClick={() => {
+                  const activeLib =
+                    filters.libraryId !== null
+                      ? libraries.find((l) => l.id === filters.libraryId)?.name
+                      : null;
+                  const scopeParts = [
+                    activeLib ? activeLib : 'All Libraries',
+                    filters.year
+                      ? `${filters.year}${filters.month ? `-${String(filters.month).padStart(2, '0')}` : ''}`
+                      : null,
+                    filters.q.trim() ? `matching "${filters.q.trim()}"` : null,
+                  ].filter(Boolean);
+                  onDeleteAssets({
+                    kind: 'rejected',
+                    libraryId: filters.libraryId,
+                    year: filters.year,
+                    month: filters.month,
+                    q: filters.q.trim() || null,
+                    scopeLabel: `Rejected in ${scopeParts.join(' · ')}`,
+                  });
+                }}
+                title="Delete all rejected photos in this view from disk (Ctrl+Backspace)"
+                className="inline-flex items-center gap-1 px-2 py-1 mm-text-xs font-semibold border border-[var(--mm-danger)]/70 bg-[var(--mm-danger)]/15 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/25 mm-radius whitespace-nowrap shrink-0"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>Delete Rejected ({totalCount.toLocaleString()})…</span>
+              </button>
+            )}
 
             <span className="h-4 w-px bg-[var(--mm-border)] mx-0.5 shrink-0" aria-hidden="true" />
 
@@ -1376,6 +1453,16 @@ export function TimelineView({
           onEditDate={onEditDate}
           onOpenCloudApproval={onOpenCloudApproval}
           onCompareAssets={onCompareAssets}
+          onDeleteAssets={
+            onDeleteAssets
+              ? (chosen) =>
+                  onDeleteAssets({
+                    kind: 'selection',
+                    assetIds: chosen.map((a) => a.id),
+                    loadedAssets: chosen,
+                  })
+              : undefined
+          }
         />
 
         {/* Right-edge Photo-Count-Proportional Draggable Date Scrubber */}

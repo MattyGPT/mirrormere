@@ -25,6 +25,7 @@ import {
   Share2,
   Sparkles,
   Star,
+  Trash2,
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
@@ -41,6 +42,7 @@ import {
   type MoveUndoEntry,
 } from '../api/folders';
 import type { AssetFlag, AssetSummary, CollectionOut } from '../api/types';
+import type { BatchDeleteTarget } from '../components/BatchDeleteModal';
 import type { CloudApprovalLaunch } from '../components/CloudApprovalModal';
 import { LibraryFolderPickerModal } from '../components/LibraryFolderPickerModal';
 import { StarRatingBadge } from '../components/StarRatingBadge';
@@ -62,6 +64,7 @@ export interface FoldersViewProps {
   onEditDate?: (assets: AssetSummary[]) => void;
   onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
   onCompareAssets?: (assets: AssetSummary[]) => void;
+  onDeleteAssets?: (target: BatchDeleteTarget) => void;
   refreshSignal?: number;
 }
 
@@ -253,6 +256,7 @@ export function FoldersView({
   onEditDate,
   onOpenCloudApproval,
   onCompareAssets,
+  onDeleteAssets,
   refreshSignal = 0,
 }: FoldersViewProps) {
   const [libraries, setLibraries] = useState<LibraryFolderRoot[]>([]);
@@ -269,9 +273,11 @@ export function FoldersView({
 
   const [includeSubfolders, setIncludeSubfolders] = useState(true);
   const [sort, setSort] = useState<FolderSort>('newest');
+  const [flagFilter, setFlagFilter] = useState<'all' | 'pick' | 'reject'>('all');
 
   const [assets, setAssets] = useState<AssetSummary[]>([]);
   const [totalAssets, setTotalAssets] = useState(0);
+  const [rejectedCount, setRejectedCount] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
   const [loadingAssets, setLoadingAssets] = useState(false);
@@ -429,11 +435,21 @@ export function FoldersView({
     [],
   );
 
-  // Fetch first page whenever selection, includeSubfolders, sort, or refresh changes
+  // Clear stale selection whenever an external refresh (e.g. batch delete) triggers
+  useEffect(() => {
+    if (refreshSignal > 0) {
+      setSelectedIds(new Set());
+      setLastClickedIndex(null);
+      setBulkFeedback(null);
+    }
+  }, [refreshSignal]);
+
+  // Fetch first page whenever selection, includeSubfolders, sort, flagFilter, or refresh changes
   useEffect(() => {
     if (!selection) {
       setAssets([]);
       setTotalAssets(0);
+      setRejectedCount(0);
       setHasMore(false);
       setNextOffset(null);
       setLoadingAssets(false);
@@ -451,6 +467,7 @@ export function FoldersView({
         folder_path: selection.folderPath,
         include_subfolders: includeSubfolders,
         sort,
+        ...(flagFilter !== 'all' ? { flag: flagFilter } : {}),
         limit: PAGE_LIMIT,
         offset: 0,
       },
@@ -460,6 +477,7 @@ export function FoldersView({
         if (reqId !== assetReqIdRef.current) return;
         setAssets(res.items ?? []);
         setTotalAssets(res.total ?? 0);
+        setRejectedCount(res.rejected_count ?? 0);
         setHasMore(Boolean(res.has_more));
         setNextOffset(res.next_offset ?? null);
       })
@@ -467,6 +485,7 @@ export function FoldersView({
         if (isAbortError(err) || reqId !== assetReqIdRef.current) return;
         setAssets([]);
         setTotalAssets(0);
+        setRejectedCount(0);
         setHasMore(false);
         setNextOffset(null);
         setAssetsError(err instanceof Error ? err.message : 'Failed to load folder photos');
@@ -478,7 +497,7 @@ export function FoldersView({
       });
 
     return () => controller.abort();
-  }, [selection, includeSubfolders, sort, refreshSignal, localRefreshSeq]);
+  }, [selection, includeSubfolders, sort, flagFilter, refreshSignal, localRefreshSeq]);
 
   const handleLoadMore = useCallback(async () => {
     if (!selection || !hasMore || nextOffset === null || loadingMore || loadingAssets) {
@@ -492,6 +511,7 @@ export function FoldersView({
         folder_path: selection.folderPath,
         include_subfolders: includeSubfolders,
         sort,
+        ...(flagFilter !== 'all' ? { flag: flagFilter } : {}),
         limit: PAGE_LIMIT,
         offset: nextOffset,
       });
@@ -507,6 +527,9 @@ export function FoldersView({
         return merged;
       });
       setTotalAssets(res.total ?? 0);
+      if (typeof res.rejected_count === 'number') {
+        setRejectedCount(res.rejected_count);
+      }
       setHasMore(Boolean(res.has_more));
       setNextOffset(res.next_offset ?? null);
     } catch (err) {
@@ -518,7 +541,7 @@ export function FoldersView({
         setLoadingMore(false);
       }
     }
-  }, [selection, hasMore, nextOffset, loadingMore, loadingAssets, includeSubfolders, sort]);
+  }, [selection, hasMore, nextOffset, loadingMore, loadingAssets, includeSubfolders, sort, flagFilter]);
 
   // Auto-load next page when scrolling to bottom sentinel
   useEffect(() => {
@@ -588,6 +611,7 @@ export function FoldersView({
 
   const navigateToFolder = useCallback((libraryId: number, folderPath: string) => {
     setSelection({ libraryId, folderPath });
+    setFlagFilter('all');
     setFocusedIndex(null);
     setSelectedIds(new Set());
     setLastClickedIndex(null);
@@ -632,11 +656,35 @@ export function FoldersView({
     [assets, onOpenAsset, onOpenLoupeWithAssets],
   );
 
-  // Keyboard grid navigation (h/j/k/l, Arrow keys, Enter, Escape)
+  // Keyboard grid navigation (h/j/k/l, Arrow keys, Enter, Escape, Ctrl+Backspace delete)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (isEditableTarget(e.target)) return;
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Backspace' && onDeleteAssets) {
+        if (selectedIds.size > 0) {
+          e.preventDefault();
+          const chosen = assets.filter((a) => selectedIds.has(a.id));
+          onDeleteAssets({
+            kind: 'selection',
+            assetIds: Array.from(selectedIds),
+            loadedAssets: chosen,
+          });
+          return;
+        }
+        if (selection && rejectedCount > 0) {
+          e.preventDefault();
+          const label = selection.folderPath || selectedLibrary?.library_name || 'Folder';
+          onDeleteAssets({
+            kind: 'rejected',
+            libraryId: selection.libraryId,
+            folderPath: selection.folderPath,
+            includeSubfolders,
+            scopeLabel: `Rejected in ${label}`,
+          });
+          return;
+        }
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === 'Escape' && selectedIds.size > 0) {
         setSelectedIds(new Set());
         setLastClickedIndex(null);
@@ -669,7 +717,17 @@ export function FoldersView({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [assets, focusedIndex, handleOpenPhoto, selectedIds.size]);
+  }, [
+    assets,
+    focusedIndex,
+    handleOpenPhoto,
+    selectedIds,
+    onDeleteAssets,
+    selection,
+    rejectedCount,
+    selectedLibrary,
+    includeSubfolders,
+  ]);
 
   useEffect(() => {
     if (focusedIndex === null || !gridRef.current) return;
@@ -731,17 +789,26 @@ export function FoldersView({
     try {
       await Promise.all(ids.map((id) => apiClient.patchAsset(id, patch)));
       const idSet = new Set(ids);
+      let deltaRejected = 0;
       setAssets((prev) =>
-        prev.map((a) =>
-          idSet.has(a.id)
-            ? {
-                ...a,
-                ...(patch.rating !== undefined ? { rating: patch.rating } : {}),
-                ...(patch.flag !== undefined ? { flag: patch.flag } : {}),
-              }
-            : a,
-        ),
+        prev.map((a) => {
+          if (!idSet.has(a.id)) return a;
+          if (patch.flag !== undefined) {
+            const wasRejected = a.flag === 'reject';
+            const nowRejected = patch.flag === 'reject';
+            if (!wasRejected && nowRejected) deltaRejected += 1;
+            else if (wasRejected && !nowRejected) deltaRejected -= 1;
+          }
+          return {
+            ...a,
+            ...(patch.rating !== undefined ? { rating: patch.rating } : {}),
+            ...(patch.flag !== undefined ? { flag: patch.flag } : {}),
+          };
+        }),
       );
+      if (deltaRejected !== 0) {
+        setRejectedCount((c) => Math.max(0, c + deltaRejected));
+      }
       setBulkFeedback(`${label} (${ids.length})`);
     } catch (err) {
       setBulkFeedback(`Failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -1461,7 +1528,87 @@ export function FoldersView({
             )}
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {/* Folder Flag Filter Pills */}
+            {selection && (
+              <div
+                role="group"
+                aria-label="Filter folder photos by flag"
+                className="inline-flex items-center gap-0.5 p-0.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] mm-radius"
+              >
+                <button
+                  type="button"
+                  data-testid="folder-filter-all"
+                  onClick={() => {
+                    setFlagFilter('all');
+                    setSelectedIds(new Set());
+                  }}
+                  className={`px-2 h-6 text-[11px] font-medium mm-radius transition-colors ${
+                    flagFilter === 'all'
+                      ? 'bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
+                      : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                  }`}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  data-testid="folder-filter-pick"
+                  onClick={() => {
+                    setFlagFilter('pick');
+                    setSelectedIds(new Set());
+                  }}
+                  className={`px-2 h-6 text-[11px] font-medium mm-radius transition-colors ${
+                    flagFilter === 'pick'
+                      ? 'bg-[var(--mm-accent)]/20 text-[var(--mm-accent)]'
+                      : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)]'
+                  }`}
+                >
+                  Picks
+                </button>
+                <button
+                  type="button"
+                  data-testid="folder-filter-reject"
+                  onClick={() => {
+                    setFlagFilter('reject');
+                    setSelectedIds(new Set());
+                  }}
+                  className={`px-2 h-6 text-[11px] font-medium mm-radius transition-colors ${
+                    flagFilter === 'reject'
+                      ? 'bg-[var(--mm-danger)]/20 text-[var(--mm-danger)]'
+                      : 'text-[var(--mm-fg-muted)] hover:text-[var(--mm-danger)]'
+                  }`}
+                >
+                  Rejected{rejectedCount > 0 ? ` (${rejectedCount.toLocaleString()})` : ''}
+                </button>
+              </div>
+            )}
+
+            {selection && rejectedCount > 0 && onDeleteAssets && (
+              <button
+                type="button"
+                data-testid="folder-delete-rejected-btn"
+                onClick={() => {
+                  const folderTitle =
+                    breadcrumbs[breadcrumbs.length - 1]?.label ||
+                    selectedLibrary?.library_name ||
+                    'Folder';
+                  onDeleteAssets({
+                    kind: 'rejected',
+                    libraryId: selection.libraryId,
+                    folderPath: selection.folderPath,
+                    includeSubfolders,
+                    scopeLabel: `Rejected in ${folderTitle}${includeSubfolders ? ' (incl. subfolders)' : ''}`,
+                  });
+                }}
+                title="Delete all rejected photos in this folder from disk (Ctrl+Backspace)"
+                className="inline-flex items-center gap-1 px-2.5 h-7 text-[11px] font-semibold border border-[var(--mm-danger)]/70 bg-[var(--mm-danger)]/15 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/25 mm-radius whitespace-nowrap"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Rejected ({rejectedCount.toLocaleString()})…</span>
+              </button>
+            )}
+
             {onShareAssets && assets.length > 0 && (
               <button
                 type="button"
@@ -2169,6 +2316,29 @@ export function FoldersView({
               <RefreshCw className="w-3 h-3 text-[var(--mm-accent)]" />
               <span>Re-tag</span>
             </button>
+
+            {onDeleteAssets && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="bulk-delete-btn"
+                onClick={() => {
+                  const chosen = assets.filter((a) => selectedIds.has(a.id));
+                  if (chosen.length > 0) {
+                    onDeleteAssets({
+                      kind: 'selection',
+                      assetIds: chosen.map((a) => a.id),
+                      loadedAssets: chosen,
+                    });
+                  }
+                }}
+                title="Move selected photos to Trash or permanently delete from disk (Ctrl+Backspace)"
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[var(--mm-danger)]/60 bg-[var(--mm-danger)]/12 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/22 mm-radius disabled:opacity-50 whitespace-nowrap"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>Delete…</span>
+              </button>
+            )}
 
             {bulkFeedback && (
               <span

@@ -237,6 +237,52 @@ export interface DeleteAssetResponse {
   already_missing: boolean;
 }
 
+export interface BatchDeletePreviewRequest {
+  asset_ids?: number[];
+  rejected_only?: boolean;
+  library_id?: number | null;
+  folder_path?: string | null;
+  include_subfolders?: boolean;
+  year?: number | null;
+  month?: number | null;
+  q?: string | null;
+  include_paired_files?: boolean;
+  include_sidecars?: boolean;
+}
+
+export interface BatchDeletePreviewResponse {
+  asset_ids: number[];
+  total_assets: number;
+  raw_count: number;
+  companion_count: number;
+  sidecar_count: number;
+  total_bytes: number;
+  sample_filenames: string[];
+}
+
+export interface BatchDeleteAssetsRequest extends BatchDeletePreviewRequest {
+  confirm: boolean;
+  mode?: DeleteAssetMode;
+}
+
+export interface BatchDeleteFailedItem {
+  asset_id: number;
+  filename: string;
+  error: string;
+}
+
+export interface BatchDeleteAssetsResponse {
+  deleted_count: number;
+  deleted_asset_ids: number[];
+  failed_count: number;
+  failed: BatchDeleteFailedItem[];
+  mode: DeleteAssetMode;
+  freed_bytes: number;
+  deleted_sidecars_count: number;
+  already_missing_count: number;
+  trash_paths: string[];
+}
+
 export type LaneName =
   | 'ui_urgent'
   | 'ingest_fast'

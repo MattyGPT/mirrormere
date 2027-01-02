@@ -18,6 +18,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Star,
+  Trash2,
   Wand2,
   X,
 } from 'lucide-react';
@@ -59,6 +60,7 @@ export interface BatchDevelopBarProps {
   onEditDate?: (assets: AssetSummary[]) => void;
   onOpenCloudApproval?: (launch: CloudApprovalLaunch) => void;
   onCompareAssets?: (assets: AssetSummary[]) => void;
+  onDeleteAssets?: (assets: AssetSummary[]) => void;
 }
 
 export function BatchDevelopBar({
@@ -82,6 +84,7 @@ export function BatchDevelopBar({
   onEditDate,
   onOpenCloudApproval,
   onCompareAssets,
+  onDeleteAssets,
 }: BatchDevelopBarProps) {
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
@@ -1084,6 +1087,23 @@ export function BatchDevelopBar({
         <RefreshCw className="w-3 h-3 text-[var(--mm-accent)]" />
         <span>Re-tag</span>
       </button>
+
+      {/* Delete Selected from Disk (Move to Trash or Permanent) */}
+      {onDeleteAssets && (
+        <button
+          type="button"
+          disabled={bulkBusy}
+          data-testid="bulk-delete-btn"
+          onClick={() => {
+            if (selectedAssets.length > 0) onDeleteAssets(selectedAssets);
+          }}
+          title="Move selected photos to Trash or permanently delete from disk (Ctrl+Backspace)"
+          className="inline-flex items-center gap-1 px-2 py-0.5 mm-text-xs font-medium border border-[var(--mm-danger)]/60 bg-[var(--mm-danger)]/12 text-[var(--mm-danger)] hover:bg-[var(--mm-danger)]/22 mm-radius disabled:opacity-50 whitespace-nowrap"
+        >
+          <Trash2 className="w-3 h-3" />
+          <span>Delete…</span>
+        </button>
+      )}
 
       {bulkFeedback && (
         <span

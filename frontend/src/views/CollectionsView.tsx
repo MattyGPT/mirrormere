@@ -23,6 +23,7 @@ import type {
   SmartRuleField,
   SmartRuleOp,
 } from '../api/types';
+import type { BatchDeleteTarget } from '../components/BatchDeleteModal';
 import { BatchDevelopBar } from '../components/BatchDevelopBar';
 import { Dialog } from '../components/Dialog';
 import { StaticGalleryModal } from '../components/StaticGalleryModal';
@@ -43,6 +44,7 @@ interface CollectionsViewProps {
   refreshSignal?: number;
   onShareAssets?: (assetIds: number[], title?: string) => void;
   onCompareAssets?: (assets: AssetSummary[]) => void;
+  onDeleteAssets?: (target: BatchDeleteTarget) => void;
 }
 
 type ExtendedRuleField = SmartRuleField | 'exclude_blinks' | 'exclude_clutter';
@@ -321,6 +323,7 @@ export function CollectionsView({
   refreshSignal = 0,
   onShareAssets,
   onCompareAssets,
+  onDeleteAssets,
 }: CollectionsViewProps) {
   const [collections, setCollections] = useState<CollectionOut[]>([]);
   const [loading, setLoading] = useState(true);
@@ -1305,6 +1308,16 @@ export function CollectionsView({
             onShareAssets={onShareAssets}
             onShareAllMatching={onShareAssets ? handleShareFullCollection : undefined}
             onCompareAssets={onCompareAssets}
+            onDeleteAssets={
+              onDeleteAssets
+                ? (chosen) =>
+                    onDeleteAssets({
+                      kind: 'selection',
+                      assetIds: chosen.map((a) => a.id),
+                      loadedAssets: chosen,
+                    })
+                : undefined
+            }
           />
         </div>
 

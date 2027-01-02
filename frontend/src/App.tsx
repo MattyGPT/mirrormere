@@ -32,6 +32,11 @@ import type {
   TimelineBucket,
 } from './api/types';
 import { AuthGate } from './components/AuthGate';
+import {
+  BatchDeleteModal,
+  type BatchDeleteTarget,
+  formatDiskBytes,
+} from './components/BatchDeleteModal';
 import { BestShotReviewModal } from './components/BestShotReviewModal';
 import {
   type CloudApprovalLaunch,
@@ -209,6 +214,9 @@ function buildAssetQuery(
       break;
     case 'unreviewed':
       params.flag = 'none';
+      break;
+    case 'rejected':
+      params.flag = 'reject';
       break;
     default:
       break;
@@ -404,6 +412,7 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
   const [settingsOpen, setSettingsOpen] = useState(initialRoute.isSettings);
   const [settingsInitialTab, setSettingsInitialTab] = useState<number | string>(0);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [batchDeleteTarget, setBatchDeleteTarget] = useState<BatchDeleteTarget | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const assetReqIdRef = useRef(0);
@@ -1530,6 +1539,78 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
     ],
   );
 
+  const handleBatchAssetsDeleted = useCallback(
+    (result: {
+      deleted_count: number;
+      deleted_asset_ids: number[];
+      failed_count: number;
+      mode: 'trash' | 'permanent';
+      freed_bytes: number;
+      deleted_sidecars_count: number;
+    }) => {
+      const deletedSet = new Set(result.deleted_asset_ids);
+      if (deletedSet.size > 0) {
+        setAssets((prev) => {
+          const next = prev.filter((a) => !deletedSet.has(a.id));
+          if (next.length !== prev.length) {
+            setTotalCount((c) => Math.max(0, c - (prev.length - next.length)));
+          }
+          return next;
+        });
+        setTimelineSelectedIds((prev) => {
+          if (prev.size === 0) return prev;
+          const next = new Set(prev);
+          for (const id of deletedSet) next.delete(id);
+          return next;
+        });
+        setLoupeSourceAssets((prev) =>
+          prev ? prev.filter((a) => !deletedSet.has(a.id)) : prev,
+        );
+        setAskGridOverride((prev) =>
+          prev
+            ? { ...prev, assets: prev.assets.filter((a) => !deletedSet.has(a.id)) }
+            : prev,
+        );
+      }
+
+      setInboxRefreshSeq((s) => s + 1);
+      setFoldersRefreshSeq((s) => s + 1);
+      setPeopleRefreshSeq((s) => s + 1);
+      setCollectionsRefreshSeq((s) => s + 1);
+      void refreshBuckets(effectiveFilters.libraryId);
+      void refreshLibraries();
+      if (effectiveFilters.quickFilter === 'rejected') {
+        void fetchFirstPage(effectiveFilters, hybridSearch, collapseBursts);
+      }
+
+      const sizeLabel = result.freed_bytes > 0 ? ` (${formatDiskBytes(result.freed_bytes)})` : '';
+      const sidecarNote =
+        result.deleted_sidecars_count > 0
+          ? ` + ${result.deleted_sidecars_count} sidecar${result.deleted_sidecars_count === 1 ? '' : 's'}`
+          : '';
+      const failNote =
+        result.failed_count > 0 ? ` · ${result.failed_count} failed` : '';
+
+      setNanoToast({
+        id: Date.now(),
+        tone: result.failed_count > 0 && result.deleted_count === 0 ? 'error' : 'success',
+        title:
+          result.mode === 'permanent'
+            ? `Permanently deleted ${result.deleted_count.toLocaleString()} ${result.deleted_count === 1 ? 'file' : 'files'}${sizeLabel}`
+            : `Moved ${result.deleted_count.toLocaleString()} ${result.deleted_count === 1 ? 'file' : 'files'} to Trash${sizeLabel}`,
+        detail: `${sidecarNote}${failNote}`.replace(/^ · /, '').trim() || undefined,
+      });
+    },
+    [
+      effectiveFilters,
+      hybridSearch,
+      collapseBursts,
+      fetchFirstPage,
+      refreshBuckets,
+      refreshLibraries,
+    ],
+  );
+
   const openGeoTagModal = useCallback(
     (
       targetAssets: AssetSummary[],
@@ -2127,6 +2208,7 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
               onEditDate={openEditDateModal}
               onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
               onCompareAssets={(selected) => setCompareAssets(selected)}
+              onDeleteAssets={(target) => setBatchDeleteTarget(target)}
               onFindSimilar={(asset) => setSimilarTargetAsset(asset)}
               initialScrollTop={timelineScrollTopRef.current}
               onScrollTopChange={(scrollTop) => {
@@ -2153,6 +2235,7 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
               onEditDate={openEditDateModal}
               onOpenCloudApproval={(launch) => setCloudApprovalLaunch(launch)}
               onCompareAssets={(selected) => setCompareAssets(selected)}
+              onDeleteAssets={(target) => setBatchDeleteTarget(target)}
               refreshSignal={foldersRefreshSeq}
             />
           </Suspense>
@@ -2239,6 +2322,7 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
               refreshSignal={collectionsRefreshSeq}
               onShareAssets={openShareModal}
               onCompareAssets={(selected) => setCompareAssets(selected)}
+              onDeleteAssets={(target) => setBatchDeleteTarget(target)}
             />
           </Suspense>
         )}
@@ -2522,6 +2606,13 @@ function MirrormereShell({ renderCardImportModal }: AppProps) {
           setSettingsInitialTab(4);
           setSettingsOpen(true);
         }}
+      />
+
+      {/* Batch Delete / Delete All Rejected Confirmation Modal */}
+      <BatchDeleteModal
+        target={batchDeleteTarget}
+        onClose={() => setBatchDeleteTarget(null)}
+        onCompleted={handleBatchAssetsDeleted}
       />
 
       {/* Lazy-loaded SettingsView (mounted only when open to avoid loading on initial paint) */}
