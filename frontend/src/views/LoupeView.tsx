@@ -176,6 +176,14 @@ function formatBytes(bytes: number | null): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+function withMediaRev(url: string, rev: number): string {
+  if (!url || rev <= 0) return url;
+  if (/[?&]v=\d+/.test(url)) {
+    return url.replace(/([?&]v=)\d+/, `$1${rev}`);
+  }
+  return `${url}${url.includes('?') ? '&' : '?'}v=${rev}`;
+}
+
 export function LoupeView({
   summary,
   detail,
@@ -307,6 +315,11 @@ export function LoupeView({
   const history = useEditHistory(recipeDraft);
   const [autoSaveState, setAutoSaveState] = useState<AutoSaveState>('idle');
   const [savingEdit, setSavingEdit] = useState(false);
+  const [committingToFile, setCommittingToFile] = useState(false);
+  const [restoringOriginal, setRestoringOriginal] = useState(false);
+  const [mediaRevOverride, setMediaRevOverride] = useState<{ assetId: number; rev: number } | null>(
+    null,
+  );
   const [editNotice, setEditNotice] = useState<string | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
   const [xmpModalOpen, setXmpModalOpen] = useState(false);
@@ -1388,6 +1401,41 @@ export function LoupeView({
   };
 
   const handleVersionSaved = (res: RenderVersionResponse) => {
+    if (res.destination === 'replace_original') {
+      cancelAutoCommitDebounce();
+      const neutral = normalizeRecipe(DEFAULT_PARAMETRIC_RECIPE);
+      autoCommitBlockedByErrorRef.current = false;
+      lastFlushedKeyRef.current = `${summary.id}:${JSON.stringify(neutral)}`;
+      setRecipeDraft(neutral);
+      history.reset(neutral, 'Committed to File');
+      setSelectedVariantId(null);
+      setCompareMode('original');
+      const nextRev = res.edit_proxy_rev && res.edit_proxy_rev > 0 ? res.edit_proxy_rev : Date.now();
+      setMediaRevOverride({ assetId: summary.id, rev: nextRev });
+      setImgLoadState({ assetId: summary.id, failedUrls: [], loadedUrl: null });
+      setEditsData((prev) =>
+        prev
+          ? {
+              ...prev,
+              active_stack: null,
+              has_original_backup: Boolean(res.backup_path || prev.has_original_backup),
+              variants: [res.variant, ...prev.variants.filter((v) => v.id !== res.variant.id)],
+            }
+          : prev,
+      );
+      setEditError(null);
+      setEditNotice(`Committed edits to ${res.filename} (sliders reset to 0)`);
+      showAutoSaveToast(`Committed edits to ${res.filename}`);
+      void apiClient
+        .getAssetEdits(summary.id)
+        .then((refreshed) => {
+          setEditsData(refreshed);
+          setActiveCloudJobs(refreshed.active_cloud_jobs ?? []);
+        })
+        .catch(() => {});
+      return;
+    }
+
     setSelectedVariantId(res.variant.id);
     setEditsData((prev) =>
       prev
@@ -1414,6 +1462,120 @@ export function LoupeView({
         setActiveCloudJobs(refreshed.active_cloud_jobs ?? []);
       })
       .catch(() => {});
+  };
+
+  const canCommitToFile = Boolean(
+    !isVideo && /\.(jpe?g|png|webp)$/i.test(asset.filename || ''),
+  );
+  const hasOriginalBackup = Boolean(editsData?.has_original_backup);
+
+  const handleCommitToFile = async (keepBackup: boolean) => {
+    if (committingToFile || restoringOriginal || !canCommitToFile) return;
+    cancelAutoCommitDebounce();
+    setCommittingToFile(true);
+    setEditNotice(null);
+    setEditError(null);
+    try {
+      if (isRecipeDirty) {
+        await saveCurrentEdits();
+      }
+      const res = await apiClient.commitAssetEdits(summary.id, {
+        confirm: true,
+        keep_backup: keepBackup,
+        append_mirrormere_exif: true,
+        quality: 95,
+      });
+      const neutral = normalizeRecipe(DEFAULT_PARAMETRIC_RECIPE);
+      autoCommitBlockedByErrorRef.current = false;
+      lastFlushedKeyRef.current = `${summary.id}:${JSON.stringify(neutral)}`;
+      setRecipeDraft(neutral);
+      history.reset(neutral, 'Committed to File');
+      setSelectedVariantId(null);
+      setCompareMode('original');
+      setAutoSaveState('saved');
+      const nextRev = res.edit_proxy_rev > 0 ? res.edit_proxy_rev : Date.now();
+      setMediaRevOverride({ assetId: summary.id, rev: nextRev });
+      setImgLoadState({ assetId: summary.id, failedUrls: [], loadedUrl: null });
+      setEditsData((prev) =>
+        prev
+          ? {
+              ...prev,
+              active_stack: null,
+              has_original_backup: res.has_original_backup,
+            }
+          : {
+              asset_id: summary.id,
+              active_stack: null,
+              stack_history: [],
+              proposals,
+              variants,
+              shadow_xmp_exists: false,
+              has_original_backup: res.has_original_backup,
+            },
+      );
+      const msg = res.has_original_backup
+        ? `Committed edits to ${res.filename} (original safety backup saved)`
+        : `Committed edits to ${res.filename}`;
+      setEditNotice(msg);
+      showAutoSaveToast(`Committed to ${res.filename}`);
+      void apiClient
+        .getAssetEdits(summary.id)
+        .then((refreshed) => {
+          setEditsData(refreshed);
+          setActiveCloudJobs(refreshed.active_cloud_jobs ?? []);
+        })
+        .catch(() => {});
+    } catch (err) {
+      setEditError(`Could not commit edits to file: ${formatErrorMessage(err)}`);
+    } finally {
+      setCommittingToFile(false);
+    }
+  };
+
+  const handleRestoreOriginal = async () => {
+    if (restoringOriginal || committingToFile) return;
+    cancelAutoCommitDebounce();
+    setRestoringOriginal(true);
+    setEditNotice(null);
+    setEditError(null);
+    try {
+      const res = await apiClient.restoreAssetOriginal(summary.id);
+      const neutral = normalizeRecipe(DEFAULT_PARAMETRIC_RECIPE);
+      autoCommitBlockedByErrorRef.current = false;
+      lastFlushedKeyRef.current = `${summary.id}:${JSON.stringify(neutral)}`;
+      setRecipeDraft(neutral);
+      history.reset(neutral, 'Restored Original');
+      setSelectedVariantId(null);
+      setCompareMode('original');
+      setAutoSaveState('saved');
+      const nextRev = res.edit_proxy_rev > 0 ? res.edit_proxy_rev : Date.now();
+      setMediaRevOverride({ assetId: summary.id, rev: nextRev });
+      setImgLoadState({ assetId: summary.id, failedUrls: [], loadedUrl: null });
+      setEditsData((prev) =>
+        prev
+          ? {
+              ...prev,
+              active_stack: null,
+              has_original_backup: false,
+              original_backup_bytes: null,
+              original_backup_created_at: null,
+            }
+          : prev,
+      );
+      setEditNotice(`Restored original ${res.filename}`);
+      showAutoSaveToast(`Restored original ${res.filename}`);
+      void apiClient
+        .getAssetEdits(summary.id)
+        .then((refreshed) => {
+          setEditsData(refreshed);
+          setActiveCloudJobs(refreshed.active_cloud_jobs ?? []);
+        })
+        .catch(() => {});
+    } catch (err) {
+      setEditError(`Could not restore original: ${formatErrorMessage(err)}`);
+    } finally {
+      setRestoringOriginal(false);
+    }
   };
 
   const selectedLut = useMemo(
@@ -1837,6 +1999,9 @@ export function LoupeView({
   };
 
   // Image candidates & progressive underlay
+  const activeRevOverride =
+    mediaRevOverride && mediaRevOverride.assetId === asset.id ? mediaRevOverride.rev : 0;
+
   const imageCandidates = useMemo(() => {
     const raw = activeBurstFrame
       ? [
@@ -1853,14 +2018,18 @@ export function LoupeView({
     const seen = new Set<string>();
     const list: string[] = [];
     for (const url of raw) {
-      if (url && !seen.has(url)) {
-        seen.add(url);
-        list.push(url);
+      if (url) {
+        const versioned = activeRevOverride > 0 ? withMediaRev(url, activeRevOverride) : url;
+        if (!seen.has(versioned)) {
+          seen.add(versioned);
+          list.push(versioned);
+        }
       }
     }
     return list;
   }, [
     activeBurstFrame,
+    activeRevOverride,
     matchingDetail?.loupe_url,
     matchingDetail?.original_url,
     summary.grid_url,
@@ -2785,6 +2954,14 @@ export function LoupeView({
               onSaveEdit={() => void handleSaveEdit()}
               onRevertEdit={() => void handleRevertEdit()}
               onOpenSaveVersion={openSaveVersionModal}
+              canCommitToFile={canCommitToFile}
+              hasParametricChanges={hasParametricChanges}
+              hasOriginalBackup={hasOriginalBackup}
+              originalBackupBytes={editsData?.original_backup_bytes ?? null}
+              committingToFile={committingToFile}
+              restoringOriginal={restoringOriginal}
+              onCommitToFile={(keepBackup) => void handleCommitToFile(keepBackup)}
+              onRestoreOriginal={() => void handleRestoreOriginal()}
               onOpenXmpExport={() => setXmpModalOpen(true)}
               onToggleClipping={() => setShowClipping((v) => !v)}
               onToggleCropMode={() => {
@@ -2847,6 +3024,14 @@ export function LoupeView({
               onSaveEdit={() => void handleSaveEdit()}
               onRevertEdit={() => void handleRevertEdit()}
               onOpenSaveVersion={() => openSaveVersionModal()}
+              filename={asset.filename}
+              canCommitToFile={canCommitToFile}
+              hasParametricChanges={hasParametricChanges}
+              hasOriginalBackup={hasOriginalBackup}
+              committingToFile={committingToFile}
+              restoringOriginal={restoringOriginal}
+              onCommitToFile={(keepBackup) => void handleCommitToFile(keepBackup)}
+              onRestoreOriginal={() => void handleRestoreOriginal()}
               onOpenXmpExport={() => setXmpModalOpen(true)}
             />
           }

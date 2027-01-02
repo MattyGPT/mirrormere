@@ -9,6 +9,8 @@ import type {
   BatchAiDenoiseResponse,
   BatchAutoEnhanceRequest,
   BatchAutoEnhanceResponse,
+  BatchCommitEditsRequest,
+  BatchCommitEditsResponse,
   BatchEditRequest,
   BatchEditResponse,
   BatchExportStatusResponse,
@@ -68,6 +70,13 @@ export const studioApi = {
 
   async batchLensOptics(payload: BatchLensOpticsRequest): Promise<BatchLensOpticsResponse> {
     return apiRequest<BatchLensOpticsResponse>('/api/assets/batch-lens-optics', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async batchCommitEdits(payload: BatchCommitEditsRequest): Promise<BatchCommitEditsResponse> {
+    return apiRequest<BatchCommitEditsResponse>('/api/assets/batch-commit-edits', {
       method: 'POST',
       body: JSON.stringify(payload),
     });

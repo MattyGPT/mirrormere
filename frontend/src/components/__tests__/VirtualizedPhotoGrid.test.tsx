@@ -457,6 +457,26 @@ describe('VirtualizedPhotoGrid & BatchDevelopBar', () => {
       expect(denoiseSpy).toHaveBeenCalledWith({ asset_ids: [401, 402], amount: 50 });
     });
 
+    // 5b. Batch Commit Edits to File (with confirmation & safety backup)
+    const batchCommitSpy = vi.spyOn(studioApi, 'batchCommitEdits').mockResolvedValue({
+      committed_count: 2,
+      skipped_count: 0,
+      committed_asset_ids: [401, 402],
+      skipped: [],
+    });
+    fireEvent.click(screen.getByTestId('batch-commit-edits-btn'));
+    expect(screen.getByTestId('batch-commit-keep-backup')).toBeChecked();
+    fireEvent.click(screen.getByTestId('batch-commit-confirm-btn'));
+    await waitFor(() => {
+      expect(batchCommitSpy).toHaveBeenCalledWith({
+        asset_ids: [401, 402],
+        confirm: true,
+        keep_backup: true,
+        append_mirrormere_exif: true,
+        quality: 95,
+      });
+    });
+
     // 6. Copy & Paste/Sync Settings (persisted to sessionStorage mm_copied_recipe)
     fireEvent.click(screen.getByTestId('batch-copy-settings-btn'));
     await waitFor(() => {

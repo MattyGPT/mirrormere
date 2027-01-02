@@ -1162,6 +1162,61 @@ class RenderVersionResponse(BaseModel):
     byte_size: int
     software_tag: str | None = None
     backup_path: str | None = None
+    edit_proxy_rev: int = 0
+
+
+class CommitEditsRequest(BaseModel):
+    quality: int = Field(default=95, ge=60, le=100)
+    append_mirrormere_exif: bool = True
+    keep_backup: bool = True
+    confirm: bool = False
+
+
+class CommitEditsResponse(BaseModel):
+    asset_id: int
+    filename: str
+    saved_path: str
+    format: RenderFormat
+    width: int
+    height: int
+    byte_size: int
+    software_tag: str | None = None
+    backup_path: str | None = None
+    has_original_backup: bool = False
+    edit_proxy_rev: int = 0
+    active_stack: EditStackOut | None = None
+
+
+class RestoreOriginalResponse(BaseModel):
+    asset_id: int
+    filename: str
+    restored_path: str
+    width: int | None = None
+    height: int | None = None
+    byte_size: int
+    edit_proxy_rev: int = 0
+    active_stack: EditStackOut | None = None
+
+
+class BatchCommitEditsRequest(BaseModel):
+    asset_ids: list[int] = Field(..., min_length=1, max_length=2000)
+    quality: int = Field(default=95, ge=60, le=100)
+    append_mirrormere_exif: bool = True
+    keep_backup: bool = True
+    confirm: bool = False
+
+
+class BatchCommitSkippedItem(BaseModel):
+    asset_id: int
+    filename: str | None = None
+    reason: str
+
+
+class BatchCommitEditsResponse(BaseModel):
+    committed_count: int
+    skipped_count: int
+    committed_asset_ids: list[int] = Field(default_factory=list)
+    skipped: list[BatchCommitSkippedItem] = Field(default_factory=list)
 
 
 class AssetEditsResponse(BaseModel):
@@ -1172,6 +1227,9 @@ class AssetEditsResponse(BaseModel):
     variants: list[AssetVariantOut] = Field(default_factory=list)
     shadow_xmp_exists: bool = False
     active_cloud_jobs: list[ActiveCloudJobOut] = Field(default_factory=list)
+    has_original_backup: bool = False
+    original_backup_bytes: int | None = None
+    original_backup_created_at: str | None = None
 
 
 class XmpExportRequest(BaseModel):

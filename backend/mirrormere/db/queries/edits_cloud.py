@@ -529,6 +529,7 @@ def get_asset_edits(
     asset_id: int,
     *,
     sidecars_dir: Path | None = None,
+    data_dir: Path | None = None,
 ) -> AssetEditsResponse:
     """Return active parametric stack, version history, AI proposals, variants, and active cloud jobs."""
     stack_rows = conn.execute(
@@ -552,6 +553,26 @@ def get_asset_edits(
         else:
             shadow_exists = True
 
+    has_original_backup = False
+    original_backup_bytes: int | None = None
+    original_backup_created_at: str | None = None
+    if data_dir is not None:
+        backup_dir = (data_dir / "replaced_originals" / str(int(asset_id))).expanduser().resolve()
+        if backup_dir.is_dir():
+            candidates = [
+                p
+                for p in backup_dir.iterdir()
+                if p.is_file() and not p.name.startswith(".tmp.")
+            ]
+            if candidates:
+                candidates.sort(key=lambda p: (p.stat().st_mtime_ns, p.name))
+                st = candidates[0].stat()
+                has_original_backup = True
+                original_backup_bytes = int(st.st_size)
+                original_backup_created_at = _format_utc(
+                    datetime.fromtimestamp(st.st_mtime, tz=UTC)
+                )
+
     return AssetEditsResponse(
         asset_id=asset_id,
         active_stack=active_stack,
@@ -560,6 +581,9 @@ def get_asset_edits(
         variants=variants,
         shadow_xmp_exists=shadow_exists,
         active_cloud_jobs=active_cloud_jobs,
+        has_original_backup=has_original_backup,
+        original_backup_bytes=original_backup_bytes,
+        original_backup_created_at=original_backup_created_at,
     )
 
 

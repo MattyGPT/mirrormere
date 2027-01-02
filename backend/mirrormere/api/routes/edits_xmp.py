@@ -31,8 +31,13 @@ from mirrormere.models import (
     AutoHorizonResponse,
     BatchAiDenoiseRequest,
     BatchAiDenoiseResponse,
+    BatchCommitEditsRequest,
+    BatchCommitEditsResponse,
+    BatchCommitSkippedItem,
     BatchEditRequest,
     BatchEditResponse,
+    CommitEditsRequest,
+    CommitEditsResponse,
     EditPresetCreateRequest,
     EditPresetOut,
     EditStackOut,
@@ -45,6 +50,7 @@ from mirrormere.models import (
     ReferenceMatchLutRequest,
     RenderVersionRequest,
     RenderVersionResponse,
+    RestoreOriginalResponse,
     VirtualCopyCreateRequest,
     VirtualCopyOut,
     XmpExportRequest,
@@ -841,7 +847,12 @@ def get_asset_edits_endpoint(request: Request, asset_id: int) -> AssetEditsRespo
     with db.read_conn() as conn:
         if conn.execute("SELECT 1 FROM assets WHERE id = ?", (asset_id,)).fetchone() is None:
             raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
-        return edits_q.get_asset_edits(conn, asset_id, sidecars_dir=config.sidecars_dir)
+        return edits_q.get_asset_edits(
+            conn,
+            asset_id,
+            sidecars_dir=config.sidecars_dir,
+            data_dir=config.data_dir,
+        )
 
 
 @router.get("/api/assets/{asset_id}/cloud-jobs", response_model=list[ActiveCloudJobOut])
@@ -886,16 +897,176 @@ async def render_asset_version_endpoint(
         _raise_for_value_error(exc)
         raise  # pragma: no cover
 
+    event_payload: dict[str, Any] = {
+        "id": asset_id,
+        "asset_id": asset_id,
+        "variant_id": result.variant.id,
+        "replaced_original": body.destination == "replace_original",
+    }
+    if result.edit_proxy_rev > 0:
+        event_payload["edit_proxy_rev"] = result.edit_proxy_rev
+    hub.publish("asset_updated", event_payload)
+    return result
+
+
+@router.post("/api/assets/{asset_id}/commit-edits", response_model=CommitEditsResponse)
+async def commit_asset_edits_endpoint(
+    request: Request,
+    asset_id: int,
+    body: CommitEditsRequest,
+) -> CommitEditsResponse:
+    """Commit active non-destructive edits directly onto the JPG/PNG/WebP on disk & reset stack."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    hub: EventHub = request.app.state.event_hub
+
+    if not body.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Committing edits onto the original file requires confirm=true.",
+        )
+
+    from mirrormere.worker.handlers.edit_renderer import commit_edits_to_file
+
+    try:
+        result = await asyncio.to_thread(commit_edits_to_file, db, config, asset_id, body)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        _raise_for_value_error(exc)
+        raise  # pragma: no cover
+
     hub.publish(
         "asset_updated",
         {
             "id": asset_id,
             "asset_id": asset_id,
-            "variant_id": result.variant.id,
-            "replaced_original": body.destination == "replace_original",
+            "edit_proxy_rev": result.edit_proxy_rev,
+            "replaced_original": True,
         },
     )
     return result
+
+
+@router.post("/api/assets/{asset_id}/restore-original", response_model=RestoreOriginalResponse)
+async def restore_asset_original_endpoint(
+    request: Request,
+    asset_id: int,
+) -> RestoreOriginalResponse:
+    """Restore the untouched original file from Mirrormere's replaced_originals/ safety backup."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    hub: EventHub = request.app.state.event_hub
+
+    from mirrormere.worker.handlers.edit_renderer import restore_original_from_backup
+
+    try:
+        result = await asyncio.to_thread(restore_original_from_backup, db, config, asset_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        _raise_for_value_error(exc)
+        raise  # pragma: no cover
+
+    hub.publish(
+        "asset_updated",
+        {
+            "id": asset_id,
+            "asset_id": asset_id,
+            "edit_proxy_rev": result.edit_proxy_rev,
+            "restored_original": True,
+        },
+    )
+    return result
+
+
+@router.post("/api/assets/batch-commit-edits", response_model=BatchCommitEditsResponse)
+async def batch_commit_edits_endpoint(
+    request: Request,
+    body: BatchCommitEditsRequest,
+) -> BatchCommitEditsResponse:
+    """Commit active non-destructive edits in-place across N selected JPEGs/PNGs/WebPs, skipping RAWs/unedited."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    hub: EventHub = request.app.state.event_hub
+
+    if not body.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Batch committing edits onto files requires confirm=true.",
+        )
+
+    from mirrormere.worker.handlers.edit_renderer import commit_edits_to_file
+
+    def _run() -> tuple[list[int], list[BatchCommitSkippedItem], dict[int, int]]:
+        unique_ids = list(dict.fromkeys(int(aid) for aid in body.asset_ids))
+        committed: list[int] = []
+        skipped: list[BatchCommitSkippedItem] = []
+        revs: dict[int, int] = {}
+        single_req = CommitEditsRequest(
+            quality=body.quality,
+            append_mirrormere_exif=body.append_mirrormere_exif,
+            keep_backup=body.keep_backup,
+            confirm=True,
+        )
+
+        # Pre-fetch filenames for clean skip diagnostics
+        fn_map: dict[int, str] = {}
+        with db.read_conn() as rconn:
+            for chunk_start in range(0, len(unique_ids), 500):
+                chunk = unique_ids[chunk_start : chunk_start + 500]
+                ph = ",".join("?" for _ in chunk)
+                for r in rconn.execute(
+                    f"SELECT id, filename FROM assets WHERE id IN ({ph})",
+                    chunk,
+                ).fetchall():
+                    fn_map[int(r["id"])] = str(r["filename"])
+
+        for aid in unique_ids:
+            try:
+                res = commit_edits_to_file(db, config, aid, single_req)
+                committed.append(aid)
+                revs[aid] = res.edit_proxy_rev
+            except (ValueError, FileNotFoundError, PermissionError) as exc:
+                skipped.append(
+                    BatchCommitSkippedItem(
+                        asset_id=aid,
+                        filename=fn_map.get(aid),
+                        reason=str(exc),
+                    )
+                )
+            except Exception as exc:
+                logger.warning("Batch commit failed for asset %d: %s", aid, exc)
+                skipped.append(
+                    BatchCommitSkippedItem(
+                        asset_id=aid,
+                        filename=fn_map.get(aid),
+                        reason=str(exc),
+                    )
+                )
+        return committed, skipped, revs
+
+    committed_ids, skipped_items, revs = await asyncio.to_thread(_run)
+    for aid in committed_ids:
+        hub.publish(
+            "asset_updated",
+            {
+                "id": aid,
+                "asset_id": aid,
+                "edit_proxy_rev": revs.get(aid, 1),
+                "replaced_original": True,
+            },
+        )
+    return BatchCommitEditsResponse(
+        committed_count=len(committed_ids),
+        skipped_count=len(skipped_items),
+        committed_asset_ids=committed_ids,
+        skipped=skipped_items,
+    )
 
 
 @router.put("/api/assets/{asset_id}/edits", response_model=EditStackOut)

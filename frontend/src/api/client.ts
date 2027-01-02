@@ -38,6 +38,8 @@ import type {
   CollectionListResponse,
   CollectionOut,
   CollectionUpdateRequest,
+  CommitEditsRequest,
+  CommitEditsResponse,
   ConfirmAllGlobalSuggestionsResponse,
   ConfirmAllSuggestionsResponse,
   AutoDevelopRequest,
@@ -93,6 +95,7 @@ import type {
   RejectSuggestionsResponse,
   RenderVersionRequest,
   RenderVersionResponse,
+  RestoreOriginalResponse,
   SearchFacetsResponse,
   SearchQueryParams,
   SearchResponse,
@@ -988,6 +991,26 @@ export const apiClient = {
         method: 'POST',
         body: JSON.stringify(payload),
       },
+    );
+  },
+
+  async commitAssetEdits(
+    assetId: number,
+    payload: CommitEditsRequest,
+  ): Promise<CommitEditsResponse> {
+    return request<CommitEditsResponse>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/commit-edits`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  async restoreAssetOriginal(assetId: number): Promise<RestoreOriginalResponse> {
+    return request<RestoreOriginalResponse>(
+      `/api/assets/${encodeURIComponent(String(assetId))}/restore-original`,
+      { method: 'POST' },
     );
   },
 

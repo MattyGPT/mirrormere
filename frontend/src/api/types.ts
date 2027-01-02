@@ -1042,6 +1042,9 @@ export interface AssetEditsResponse {
   variants: AssetVariantOut[];
   shadow_xmp_exists: boolean;
   active_cloud_jobs?: ActiveCloudJobOut[];
+  has_original_backup?: boolean;
+  original_backup_bytes?: number | null;
+  original_backup_created_at?: string | null;
 }
 
 export type RenderVersionDestination =
@@ -1073,6 +1076,61 @@ export interface RenderVersionResponse {
   byte_size: number;
   software_tag?: string | null;
   backup_path?: string | null;
+  edit_proxy_rev?: number;
+}
+
+export interface CommitEditsRequest {
+  quality?: number;
+  append_mirrormere_exif?: boolean;
+  keep_backup?: boolean;
+  confirm: boolean;
+}
+
+export interface CommitEditsResponse {
+  asset_id: number;
+  filename: string;
+  saved_path: string;
+  format: RenderVersionFormat;
+  width: number;
+  height: number;
+  byte_size: number;
+  software_tag?: string | null;
+  backup_path?: string | null;
+  has_original_backup: boolean;
+  edit_proxy_rev: number;
+  active_stack: EditStackOut | null;
+}
+
+export interface RestoreOriginalResponse {
+  asset_id: number;
+  filename: string;
+  restored_path: string;
+  width?: number | null;
+  height?: number | null;
+  byte_size: number;
+  edit_proxy_rev: number;
+  active_stack: EditStackOut | null;
+}
+
+export interface BatchCommitEditsRequest {
+  asset_ids: number[];
+  quality?: number;
+  append_mirrormere_exif?: boolean;
+  keep_backup?: boolean;
+  confirm: boolean;
+}
+
+export interface BatchCommitSkippedItem {
+  asset_id: number;
+  filename?: string | null;
+  reason: string;
+}
+
+export interface BatchCommitEditsResponse {
+  committed_count: number;
+  skipped_count: number;
+  committed_asset_ids: number[];
+  skipped: BatchCommitSkippedItem[];
 }
 
 export type XmpExportMode = 'export_bundle' | 'sidecar_tree' | 'in_place';

@@ -40,10 +40,13 @@ from mirrormere.imaging.raw_denoise import (
     load_cached_denoise_linear,
 )
 from mirrormere.models import (
+    CommitEditsRequest,
+    CommitEditsResponse,
     ParametricRecipe,
     RenderFormat,
     RenderVersionRequest,
     RenderVersionResponse,
+    RestoreOriginalResponse,
 )
 from mirrormere.worker.handlers.proxies import (
     _RAW_SEMAPHORE,
@@ -548,12 +551,42 @@ def _sha256_file_readonly(path: Path) -> str:
         os.close(fd)
 
 
+def find_original_backup(
+    config: BootstrapConfig,
+    asset_id: int,
+) -> Path | None:
+    """Return the earliest untouched safety backup for `asset_id` if one exists in replaced_originals/."""
+    backup_dir = (config.data_dir / "replaced_originals" / str(int(asset_id))).expanduser().resolve()
+    if not backup_dir.is_dir():
+        return None
+    candidates = [
+        p
+        for p in backup_dir.iterdir()
+        if p.is_file() and not p.name.startswith(".tmp.")
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: (p.stat().st_mtime_ns, p.name))
+    return candidates[0].resolve()
+
+
+def _recipe_is_neutral(recipe: ParametricRecipe | None) -> bool:
+    if recipe is None:
+        return True
+    return recipe.model_dump() == ParametricRecipe().model_dump()
+
+
 def _backup_original_before_replace(
     config: BootstrapConfig,
     asset_id: int,
     orig_path: Path,
 ) -> Path:
     """Atomically back up the untouched original into <data_dir>/replaced_originals/<asset_id>/."""
+    # Preserve the true untouched camera original across multiple in-place commits
+    existing = find_original_backup(config, asset_id)
+    if existing is not None:
+        return existing
+
     orig_resolved = orig_path.expanduser().resolve()
     orig_sha = _sha256_file_readonly(orig_resolved)
     orig_prefix = orig_sha[:12]
@@ -936,6 +969,7 @@ def render_and_save_version(
         active_stack.note.strip() if active_stack is not None and active_stack.note else None
     ) or "Edited Version"
 
+    new_edit_proxy_rev = 0
     with db.write_tx() as wconn:
         variant = create_asset_variant(
             wconn,
@@ -964,7 +998,12 @@ def render_and_save_version(
             )
         if req.destination == "replace_original" and replaced_stat is not None:
             aspect_ratio = round(out_w / out_h, 6) if out_h > 0 else None
+            # Deactivate committed non-destructive stack so edits are never double-applied on reload
             wconn.execute(
+                "UPDATE asset_edit_stacks SET is_active = 0 WHERE asset_id = ? AND is_active = 1",
+                (int(asset_id),),
+            )
+            rev_row = wconn.execute(
                 """
                 UPDATE assets
                 SET file_size = ?,
@@ -980,8 +1019,11 @@ def render_and_save_version(
                     phash_64 = NULL,
                     dhash_64 = NULL,
                     sharpness_score = NULL,
+                    has_parametric_edits = 0,
+                    edit_proxy_rev = edit_proxy_rev + 1,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE id = ?
+                RETURNING edit_proxy_rev
                 """,
                 (
                     int(replaced_stat.st_size),
@@ -995,7 +1037,8 @@ def render_and_save_version(
                     replaced_quick_hash,
                     int(asset_id),
                 ),
-            )
+            ).fetchone()
+            new_edit_proxy_rev = int(rev_row["edit_proxy_rev"]) if rev_row is not None else 1
             wconn.execute("DELETE FROM asset_proxies WHERE asset_id = ?", (int(asset_id),))
             enqueue_job(
                 wconn,
@@ -1018,6 +1061,378 @@ def render_and_save_version(
         byte_size=byte_size,
         software_tag=software_tag,
         backup_path=str(backup_path) if backup_path is not None else None,
+        edit_proxy_rev=new_edit_proxy_rev,
+    )
+
+
+def commit_edits_to_file(
+    db: Database,
+    config: BootstrapConfig,
+    asset_id: int,
+    req: CommitEditsRequest,
+) -> CommitEditsResponse:
+    """Bake active non-destructive edits directly into the JPG/PNG/WebP on disk with zero extra copy.
+
+    - Protects RAW, HEIC, video, multi-frame, high-bit-depth, and HDR gain-map originals.
+    - Optionally saves a zero-regret safety backup in `<data_dir>/replaced_originals/<asset_id>/`
+      (preserving the earliest untouched camera original across repeated commits).
+    - Atomically replaces the file on disk with preserved EXIF + optional Mirrormere Software tag.
+    - Deactivates the committed edit stack (`has_parametric_edits = 0`) so edits are NEVER
+      double-applied, bumps `edit_proxy_rev`, invalidates cached proxies, and enqueues fresh thumbs.
+    """
+    if not req.confirm:
+        raise ValueError(
+            "Committing edits directly onto the file requires explicit confirmation (confirm=true)."
+        )
+
+    with db.read_conn() as rconn:
+        row = rconn.execute(
+            """
+            SELECT a.id, a.library_id, a.rel_path, a.filename, a.stem, a.media_type, a.is_raw,
+                   l.root_path, m.camera_make, m.camera_model, m.lens_model,
+                   m.focal_length_mm, m.aperture_fnumber, m.iso
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            LEFT JOIN asset_metadata m ON m.asset_id = a.id
+            WHERE a.id = ?
+            """,
+            (int(asset_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Asset {asset_id} not found")
+        active_stack = get_active_edit_stack(rconn, int(asset_id))
+        proxy_rows = rconn.execute(
+            "SELECT rel_path FROM asset_proxies WHERE asset_id = ?",
+            (int(asset_id),),
+        ).fetchall()
+
+    root_path = Path(str(row["root_path"])).expanduser().resolve()
+    orig_path = (root_path / str(row["rel_path"])).resolve()
+    if not orig_path.is_relative_to(root_path) or not orig_path.is_file():
+        raise FileNotFoundError(f"Original file not found on disk for asset {asset_id}")
+
+    media_type = str(row["media_type"] or "photo")
+    is_raw = bool(row["is_raw"])
+    orig_ext_lower = orig_path.suffix.lower()
+    if media_type != "photo" or is_raw or orig_ext_lower not in _REPLACEABLE_EXT_FORMAT:
+        ext_label = orig_ext_lower or media_type
+        raise ValueError(
+            f"Cannot commit edits directly to '{orig_path.name}' ({ext_label}): "
+            "RAW, HEIC, video, and non-raster originals are protected. "
+            "Use 'Export JPEGs' or 'Save New Version' instead."
+        )
+    if not os.access(orig_path.parent, os.W_OK) or not os.access(orig_path, os.W_OK):
+        raise PermissionError(
+            f"File or folder is read-only ({orig_path}); cannot overwrite in-place."
+        )
+    aux_block_reason = inspect_in_place_replace_safety(orig_path)
+    if aux_block_reason is not None:
+        raise ValueError(
+            f"Cannot overwrite '{orig_path.name}' in-place because it contains "
+            f"{aux_block_reason} that 8-bit sRGB export would discard."
+        )
+
+    if active_stack is None or _recipe_is_neutral(active_stack.recipe):
+        raise ValueError("No active edits to commit to file.")
+
+    effective_format: RenderFormat = _REPLACEABLE_EXT_FORMAT[orig_ext_lower]
+    ext = _FORMAT_EXT[effective_format]
+    recipe = active_stack.recipe
+
+    # 1. Decode full-res strictly read-only in 32-bit float linear light & apply pipeline
+    rgb_lin = decode_image_linear_f32(orig_path, is_raw=False)
+
+    if recipe.denoise_ai_amount > 1e-4:
+        cached_den = load_cached_denoise_linear(
+            db,
+            config,
+            int(asset_id),
+            model_id=recipe.denoise_ai_model,
+        )
+        if cached_den is not None:
+            rgb_lin = blend_denoised_luminance(
+                cached_den[0], rgb_lin, float(recipe.denoise_ai_amount)
+            )
+
+    from mirrormere.imaging.lens_optics import LensMetadata
+
+    lens_meta = LensMetadata(
+        camera_make=str(row["camera_make"]) if row["camera_make"] else None,
+        camera_model=str(row["camera_model"]) if row["camera_model"] else None,
+        lens_model=str(row["lens_model"]) if row["lens_model"] else None,
+        focal_length_mm=float(row["focal_length_mm"]) if row["focal_length_mm"] is not None else None,
+        aperture=float(row["aperture_fnumber"]) if row["aperture_fnumber"] is not None else None,
+        iso=int(row["iso"]) if row["iso"] is not None else None,
+    )
+    rendered_u8 = apply_linear_pipeline(
+        rgb_lin,
+        recipe,
+        asset_id=int(asset_id),
+        config=config,
+        lens_metadata=lens_meta,
+    )
+    del rgb_lin
+    out_h, out_w = int(rendered_u8.shape[0]), int(rendered_u8.shape[1])
+    encoded_bytes = _encode_rgb_image(rendered_u8, effective_format, req.quality)
+    del rendered_u8
+
+    # 2. Apply full EXIF preservation onto a scratch temp file (no managed variant copy!)
+    tmp_dir = (config.cache_dir / "commit_tmp").expanduser().resolve()
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_out = tmp_dir / f".tmp.commit.{int(asset_id)}.{uuid.uuid4().hex[:10]}.{os.getpid()}.{ext}"
+    software_tag: str | None = None
+    try:
+        with open(tmp_out, "wb") as fh:
+            fh.write(encoded_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        software_tag = apply_exif_and_software_tag(
+            original_path=orig_path,
+            rendered_path=tmp_out,
+            width=out_w,
+            height=out_h,
+            append_mirrormere_exif=bool(req.append_mirrormere_exif),
+        )
+        final_bytes = _read_bytes_readonly(tmp_out)
+    finally:
+        if tmp_out.exists():
+            with contextlib.suppress(OSError):
+                tmp_out.unlink()
+
+    byte_size = len(final_bytes)
+    sha256_hex = hashlib.sha256(final_bytes).hexdigest()
+
+    # 3. Optional safety backup BEFORE atomic in-place replace
+    backup_path: Path | None = None
+    if req.keep_backup:
+        backup_path = _backup_original_before_replace(config, int(asset_id), orig_path)
+
+    replaced_stat = _atomic_replace_original(orig_path=orig_path, data=final_bytes)
+    replaced_quick_hash: int | None = None
+    with contextlib.suppress(Exception):
+        from mirrormere.worker.handlers.scanner import compute_quick_hash_64
+
+        replaced_quick_hash = compute_quick_hash_64(orig_path)
+
+    _invalidate_cached_proxies_on_disk(
+        config,
+        int(asset_id),
+        [str(r["rel_path"]) for r in proxy_rows],
+    )
+
+    # 4. Reset active stack (prevent double-bake), update asset metadata & enqueue fresh proxies
+    with db.write_tx() as wconn:
+        aspect_ratio = round(out_w / out_h, 6) if out_h > 0 else None
+        wconn.execute(
+            "UPDATE asset_edit_stacks SET is_active = 0 WHERE asset_id = ? AND is_active = 1",
+            (int(asset_id),),
+        )
+        rev_row = wconn.execute(
+            """
+            UPDATE assets
+            SET file_size = ?,
+                sha256 = ?,
+                width = ?,
+                height = ?,
+                aspect_ratio = ?,
+                orientation = 1,
+                mtime_ns = ?,
+                ctime_ns = ?,
+                inode = ?,
+                quick_hash_64 = COALESCE(?, quick_hash_64),
+                phash_64 = NULL,
+                dhash_64 = NULL,
+                sharpness_score = NULL,
+                has_parametric_edits = 0,
+                edit_proxy_rev = edit_proxy_rev + 1,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+            RETURNING edit_proxy_rev
+            """,
+            (
+                int(replaced_stat.st_size),
+                sha256_hex,
+                out_w,
+                out_h,
+                aspect_ratio,
+                int(replaced_stat.st_mtime_ns),
+                int(replaced_stat.st_ctime_ns),
+                int(replaced_stat.st_ino),
+                replaced_quick_hash,
+                int(asset_id),
+            ),
+        ).fetchone()
+        new_edit_proxy_rev = int(rev_row["edit_proxy_rev"]) if rev_row is not None else 1
+        wconn.execute("DELETE FROM asset_proxies WHERE asset_id = ?", (int(asset_id),))
+        enqueue_job(
+            wconn,
+            lane="thumbs",
+            job_type="thumb_gen",
+            dedupe_key=f"thumb_gen:{int(asset_id)}:commit:{int(replaced_stat.st_mtime_ns)}",
+            priority=10,
+            asset_id=int(asset_id),
+            payload={"tiers": ["micro_320", "grid_640", "loupe_2560"]},
+        )
+
+    has_backup = find_original_backup(config, int(asset_id)) is not None
+    return CommitEditsResponse(
+        asset_id=int(asset_id),
+        filename=orig_path.name,
+        saved_path=str(orig_path),
+        format=effective_format,
+        width=out_w,
+        height=out_h,
+        byte_size=byte_size,
+        software_tag=software_tag,
+        backup_path=str(backup_path) if backup_path is not None else None,
+        has_original_backup=has_backup,
+        edit_proxy_rev=new_edit_proxy_rev,
+        active_stack=None,
+    )
+
+
+def restore_original_from_backup(
+    db: Database,
+    config: BootstrapConfig,
+    asset_id: int,
+) -> RestoreOriginalResponse:
+    """Atomically restore the untouched original file from Mirrormere's replaced_originals/ vault."""
+    backup_path = find_original_backup(config, int(asset_id))
+    if backup_path is None or not backup_path.is_file():
+        raise FileNotFoundError(
+            f"No safety backup found for asset {asset_id}; original cannot be restored."
+        )
+
+    with db.read_conn() as rconn:
+        row = rconn.execute(
+            """
+            SELECT a.id, a.rel_path, a.filename, l.root_path
+            FROM assets a
+            JOIN libraries l ON l.id = a.library_id
+            WHERE a.id = ?
+            """,
+            (int(asset_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Asset {asset_id} not found")
+        proxy_rows = rconn.execute(
+            "SELECT rel_path FROM asset_proxies WHERE asset_id = ?",
+            (int(asset_id),),
+        ).fetchall()
+
+    root_path = Path(str(row["root_path"])).expanduser().resolve()
+    orig_path = (root_path / str(row["rel_path"])).resolve()
+    if not orig_path.is_relative_to(root_path):
+        raise ValueError("Asset path escapes library root")
+    if not orig_path.parent.is_dir() or not os.access(orig_path.parent, os.W_OK):
+        raise PermissionError(f"Target folder is read-only ({orig_path.parent}); cannot restore original.")
+
+    backup_bytes = _read_bytes_readonly(backup_path)
+    restored_sha = hashlib.sha256(backup_bytes).hexdigest()
+    restored_stat = _atomic_replace_original(orig_path=orig_path, data=backup_bytes)
+
+    restored_w: int | None = None
+    restored_h: int | None = None
+    restored_orient = 1
+    with contextlib.suppress(Exception), Image.open(orig_path) as im:
+        raw_w, raw_h = im.size
+        exif_orient = int(im.getexif().get(274, 1) or 1)
+        if exif_orient in (1, 2, 3, 4, 5, 6, 7, 8):
+            restored_orient = exif_orient
+        if restored_orient in (5, 6, 7, 8):
+            restored_w, restored_h = int(raw_h), int(raw_w)
+        else:
+            restored_w, restored_h = int(raw_w), int(raw_h)
+
+    restored_quick_hash: int | None = None
+    with contextlib.suppress(Exception):
+        from mirrormere.worker.handlers.scanner import compute_quick_hash_64
+
+        restored_quick_hash = compute_quick_hash_64(orig_path)
+
+    # Prune vault backup now that the untouched original is safely back on disk
+    backup_dir = (config.data_dir / "replaced_originals" / str(int(asset_id))).expanduser().resolve()
+    if backup_dir.is_dir():
+        for entry in list(backup_dir.iterdir()):
+            if entry.is_file():
+                with contextlib.suppress(OSError):
+                    entry.unlink()
+        with contextlib.suppress(OSError):
+            backup_dir.rmdir()
+
+    _invalidate_cached_proxies_on_disk(
+        config,
+        int(asset_id),
+        [str(r["rel_path"]) for r in proxy_rows],
+    )
+
+    with db.write_tx() as wconn:
+        aspect_ratio = (
+            round(restored_w / restored_h, 6)
+            if restored_w and restored_h and restored_h > 0
+            else None
+        )
+        wconn.execute(
+            "UPDATE asset_edit_stacks SET is_active = 0 WHERE asset_id = ? AND is_active = 1",
+            (int(asset_id),),
+        )
+        rev_row = wconn.execute(
+            """
+            UPDATE assets
+            SET file_size = ?,
+                sha256 = ?,
+                width = COALESCE(?, width),
+                height = COALESCE(?, height),
+                aspect_ratio = COALESCE(?, aspect_ratio),
+                orientation = ?,
+                mtime_ns = ?,
+                ctime_ns = ?,
+                inode = ?,
+                quick_hash_64 = COALESCE(?, quick_hash_64),
+                phash_64 = NULL,
+                dhash_64 = NULL,
+                sharpness_score = NULL,
+                has_parametric_edits = 0,
+                edit_proxy_rev = edit_proxy_rev + 1,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+            RETURNING edit_proxy_rev
+            """,
+            (
+                int(restored_stat.st_size),
+                restored_sha,
+                restored_w,
+                restored_h,
+                aspect_ratio,
+                restored_orient,
+                int(restored_stat.st_mtime_ns),
+                int(restored_stat.st_ctime_ns),
+                int(restored_stat.st_ino),
+                restored_quick_hash,
+                int(asset_id),
+            ),
+        ).fetchone()
+        new_edit_proxy_rev = int(rev_row["edit_proxy_rev"]) if rev_row is not None else 1
+        wconn.execute("DELETE FROM asset_proxies WHERE asset_id = ?", (int(asset_id),))
+        enqueue_job(
+            wconn,
+            lane="thumbs",
+            job_type="thumb_gen",
+            dedupe_key=f"thumb_gen:{int(asset_id)}:restore:{int(restored_stat.st_mtime_ns)}",
+            priority=10,
+            asset_id=int(asset_id),
+            payload={"tiers": ["micro_320", "grid_640", "loupe_2560"]},
+        )
+
+    return RestoreOriginalResponse(
+        asset_id=int(asset_id),
+        filename=orig_path.name,
+        restored_path=str(orig_path),
+        width=restored_w,
+        height=restored_h,
+        byte_size=len(backup_bytes),
+        edit_proxy_rev=new_edit_proxy_rev,
+        active_stack=None,
     )
 
 

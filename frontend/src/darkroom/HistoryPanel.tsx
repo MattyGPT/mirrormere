@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Clock,
+  FileCheck2,
   FileCode2,
   History,
   ImageDown,
@@ -177,6 +178,14 @@ export interface HistoryPanelProps {
   onSaveEdit: () => void;
   onRevertEdit: () => void;
   onOpenSaveVersion: () => void;
+  filename?: string;
+  canCommitToFile?: boolean;
+  hasParametricChanges?: boolean;
+  hasOriginalBackup?: boolean;
+  committingToFile?: boolean;
+  restoringOriginal?: boolean;
+  onCommitToFile?: (keepBackup: boolean) => void;
+  onRestoreOriginal?: () => void;
   onOpenXmpExport: () => void;
 }
 
@@ -195,8 +204,19 @@ export function HistoryPanel({
   onSaveEdit,
   onRevertEdit,
   onOpenSaveVersion,
+  filename = 'this file',
+  canCommitToFile = false,
+  hasParametricChanges = false,
+  hasOriginalBackup = false,
+  committingToFile = false,
+  restoringOriginal = false,
+  onCommitToFile,
+  onRestoreOriginal,
   onOpenXmpExport,
 }: HistoryPanelProps) {
+  const [commitConfirmOpen, setCommitConfirmOpen] = useState(false);
+  const [commitKeepBackup, setCommitKeepBackup] = useState(true);
+  const [restoreConfirmOpen, setRestoreConfirmOpen] = useState(false);
   // Subtle time ticker only needed if formatting relative times; show HH:MM:SS cleanly
   const formatTime = (ts: number) => {
     try {
@@ -365,6 +385,119 @@ export function HistoryPanel({
             <span>XMP</span>
           </button>
         </div>
+
+        {onCommitToFile && (
+          <button
+            type="button"
+            data-testid="history-commit-to-file-btn"
+            disabled={
+              savingEdit ||
+              committingToFile ||
+              restoringOriginal ||
+              !canCommitToFile ||
+              !hasParametricChanges
+            }
+            onClick={() => {
+              setRestoreConfirmOpen(false);
+              setCommitConfirmOpen((v) => !v);
+            }}
+            title={
+              !canCommitToFile
+                ? 'Only JPEG, PNG, and WebP files can be overwritten in-place (RAW/HEIC originals are protected)'
+                : !hasParametricChanges
+                  ? 'Make an edit first to commit directly onto the file on disk'
+                  : `Bake edits directly into ${filename} on disk & reset sliders to 0`
+            }
+            className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 px-3 font-medium border border-[var(--mm-warning)]/60 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)] hover:bg-[var(--mm-warning)]/20 disabled:opacity-40 mm-radius"
+          >
+            {committingToFile ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <FileCheck2 className="w-3.5 h-3.5" />
+            )}
+            <span>{committingToFile ? 'Committing to File…' : 'Commit Edits to File'}</span>
+          </button>
+        )}
+
+        {commitConfirmOpen && onCommitToFile && (
+          <div
+            data-testid="history-commit-confirm"
+            className="p-2.5 border border-[var(--mm-warning)]/60 bg-[var(--mm-warning)]/10 mm-radius space-y-2 text-[11px]"
+          >
+            <div className="text-[var(--mm-fg)] leading-snug">
+              Overwrite <code className="font-mono-tabular font-semibold">{filename}</code> on disk
+              and reset sliders to 0?
+            </div>
+            <label className="flex items-start gap-1.5 text-[10px] text-[var(--mm-fg-muted)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={commitKeepBackup}
+                onChange={(e) => setCommitKeepBackup(e.target.checked)}
+                className="accent-[var(--mm-accent)] mt-0.5"
+              />
+              <span>Keep hidden safety backup (enables Restore Original)</span>
+            </label>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="history-confirm-commit-btn"
+                disabled={committingToFile}
+                onClick={() => {
+                  setCommitConfirmOpen(false);
+                  onCommitToFile(commitKeepBackup);
+                }}
+                className="flex-1 py-1.5 px-2 font-semibold bg-[var(--mm-warning)] text-[#11121a] hover:opacity-90 mm-radius"
+              >
+                Confirm Commit
+              </button>
+              <button
+                type="button"
+                onClick={() => setCommitConfirmOpen(false)}
+                className="px-2.5 py-1.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] mm-radius"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {hasOriginalBackup && onRestoreOriginal && (
+          <div className="flex items-center justify-between gap-2 p-2 border border-[var(--mm-accent)]/40 bg-[var(--mm-bg)]/80 mm-radius text-[10px]">
+            <span className="text-[var(--mm-fg-muted)]">Original backup available</span>
+            {!restoreConfirmOpen ? (
+              <button
+                type="button"
+                data-testid="history-restore-original-btn"
+                disabled={restoringOriginal || committingToFile}
+                onClick={() => setRestoreConfirmOpen(true)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 rounded"
+              >
+                <RotateCcw className="w-2.5 h-2.5" />
+                <span>{restoringOriginal ? 'Restoring…' : 'Restore Original'}</span>
+              </button>
+            ) : (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRestoreConfirmOpen(false);
+                    onRestoreOriginal();
+                  }}
+                  className="px-2 py-0.5 font-semibold bg-[var(--mm-accent)] text-[#11121a] rounded"
+                >
+                  Confirm
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRestoreConfirmOpen(false)}
+                  className="px-1.5 py-0.5 border border-[var(--mm-border)] text-[var(--mm-fg-muted)] rounded"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       {/* Persisted Backend Stack Versions */}

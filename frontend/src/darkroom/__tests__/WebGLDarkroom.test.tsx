@@ -974,4 +974,98 @@ describe('V5 Develop Accordions, History Stack, Auto-Commit & Viewport Features'
     expect((screen.getByLabelText('Smart Lighting') as HTMLInputElement).value).toBe('0');
     expect(screen.getByTestId('lens-correction-toggle')).not.toBeChecked();
   });
+
+  it('commits edits directly to JPEG on disk with safety backup, resets sliders to 0, and supports 1-click Restore Original', async () => {
+    stubCommonDarkroomApis();
+    vi.spyOn(apiClient, 'saveAssetEdits').mockResolvedValue({
+      id: 77,
+      asset_id: 950,
+      version: 1,
+      recipe: { ...DEFAULT_PARAMETRIC_RECIPE, exposure_ev: 0.5 },
+      source: 'user',
+      is_active: true,
+      created_at: '2027-01-02T14:00:00Z',
+    });
+    let committedBackup = false;
+    vi.spyOn(apiClient, 'getAssetEdits').mockImplementation(async () => ({
+      asset_id: 950,
+      active_stack: null,
+      stack_history: [],
+      proposals: [],
+      variants: [],
+      shadow_xmp_exists: false,
+      active_cloud_jobs: [],
+      has_original_backup: committedBackup,
+    }));
+    const commitSpy = vi.spyOn(apiClient, 'commitAssetEdits').mockImplementation(async () => {
+      committedBackup = true;
+      return {
+        asset_id: 950,
+        filename: 'DSC_0950.JPG',
+        saved_path: '/photos/DSC_0950.JPG',
+        format: 'jpeg',
+        width: 4000,
+        height: 3000,
+        byte_size: 2_500_000,
+        software_tag: 'Mirrormere',
+        backup_path: '/data/replaced_originals/950/abc_DSC_0950.JPG',
+        has_original_backup: true,
+        edit_proxy_rev: 3,
+        active_stack: null,
+      };
+    });
+    const restoreSpy = vi.spyOn(apiClient, 'restoreAssetOriginal').mockImplementation(async () => {
+      committedBackup = false;
+      return {
+        asset_id: 950,
+        filename: 'DSC_0950.JPG',
+        restored_path: '/photos/DSC_0950.JPG',
+        width: 4000,
+        height: 3000,
+        byte_size: 2_400_000,
+        edit_proxy_rev: 4,
+        active_stack: null,
+      };
+    });
+
+    const props = makeLoupeProps();
+    render(
+      <LoupeView
+        {...props}
+        summary={{ ...props.summary, filename: 'DSC_0950.JPG' }}
+        detail={{ ...props.detail!, filename: 'DSC_0950.JPG' }}
+      />,
+    );
+    await screen.findByTestId('lut-card-film_portra_subtle');
+
+    // Make an edit -> Commit to File becomes enabled
+    fireEvent.change(screen.getByLabelText('Exposure'), { target: { value: '0.5' } });
+    const commitBtn = screen.getByTestId('commit-to-file-btn');
+    expect(commitBtn).not.toBeDisabled();
+    fireEvent.click(commitBtn);
+
+    // Inline confirmation opens with safety backup checked by default
+    expect(screen.getByTestId('commit-keep-backup-checkbox')).toBeChecked();
+    fireEvent.click(screen.getByTestId('confirm-commit-to-file-btn'));
+
+    await waitFor(() => {
+      expect(commitSpy).toHaveBeenCalledWith(950, {
+        confirm: true,
+        keep_backup: true,
+        append_mirrormere_exif: true,
+        quality: 95,
+      });
+    });
+
+    // Sliders reset cleanly to 0 (zero double-bake) & Restore Original banner appears
+    await waitFor(() => {
+      expect((screen.getByLabelText('Exposure') as HTMLInputElement).value).toBe('0');
+    });
+    const restoreBtn = await screen.findByTestId('restore-original-btn');
+    fireEvent.click(restoreBtn);
+    fireEvent.click(screen.getByTestId('confirm-restore-original-btn'));
+    await waitFor(() => {
+      expect(restoreSpy).toHaveBeenCalledWith(950);
+    });
+  });
 });

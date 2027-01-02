@@ -16,6 +16,7 @@ import {
   Download,
   Eraser,
   Eye,
+  FileCheck2,
   FileCode2,
   FlipHorizontal2,
   FlipVertical2,
@@ -435,6 +436,14 @@ export interface DevelopPanelProps {
   onSaveEdit: () => void;
   onRevertEdit: () => void;
   onOpenSaveVersion: (preferredLabel?: string) => void;
+  canCommitToFile?: boolean;
+  hasParametricChanges?: boolean;
+  hasOriginalBackup?: boolean;
+  originalBackupBytes?: number | null;
+  committingToFile?: boolean;
+  restoringOriginal?: boolean;
+  onCommitToFile?: (keepBackup: boolean) => void;
+  onRestoreOriginal?: () => void;
   onOpenXmpExport: () => void;
   onToggleClipping: () => void;
   onToggleCropMode: () => void;
@@ -514,6 +523,14 @@ export function DevelopPanel({
   onSaveEdit,
   onRevertEdit,
   onOpenSaveVersion,
+  canCommitToFile = false,
+  hasParametricChanges = false,
+  hasOriginalBackup = false,
+  originalBackupBytes = null,
+  committingToFile = false,
+  restoringOriginal = false,
+  onCommitToFile,
+  onRestoreOriginal,
   onOpenXmpExport,
   onToggleClipping,
   onToggleCropMode,
@@ -565,6 +582,14 @@ export function DevelopPanel({
   const [sharpenMaskToggle, setSharpenMaskToggle] = useState(false);
   const [referenceLookOpen, setReferenceLookOpen] = useState(false);
   const [matchedExtraLuts, setMatchedExtraLuts] = useState<LutInfoOut[]>([]);
+  const [commitConfirmOpen, setCommitConfirmOpen] = useState(false);
+  const [commitKeepBackup, setCommitKeepBackup] = useState(true);
+  const [restoreConfirmOpen, setRestoreConfirmOpen] = useState(false);
+
+  useEffect(() => {
+    setCommitConfirmOpen(false);
+    setRestoreConfirmOpen(false);
+  }, [summary.id]);
 
   const mergedLuts = useMemo(() => {
     if (matchedExtraLuts.length === 0) return luts;
@@ -1038,26 +1063,159 @@ export function DevelopPanel({
           <ImageDown className="w-4 h-4" />
           <span>Save New Version…</span>
         </button>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
-            disabled={savingEdit}
+            disabled={savingEdit || committingToFile}
             onClick={onSaveEdit}
             className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 disabled:opacity-50 mm-radius"
           >
             <Save className="w-3.5 h-3.5" />
             <span>Save Edit</span>
           </button>
+          {onCommitToFile && (
+            <button
+              type="button"
+              data-testid="commit-to-file-btn"
+              disabled={
+                savingEdit ||
+                committingToFile ||
+                restoringOriginal ||
+                !canCommitToFile ||
+                !hasParametricChanges
+              }
+              onClick={() => {
+                setRestoreConfirmOpen(false);
+                setCommitConfirmOpen((v) => !v);
+              }}
+              title={
+                !canCommitToFile
+                  ? 'Only JPEG, PNG, and WebP files can be overwritten in-place (RAW/HEIC originals are protected)'
+                  : !hasParametricChanges
+                    ? 'Make an edit first to commit directly onto the file on disk'
+                    : `Bake edits directly into ${summary.filename} on disk & reset sliders to 0`
+              }
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium border border-[var(--mm-warning)]/60 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)] hover:bg-[var(--mm-warning)]/20 disabled:opacity-40 mm-radius"
+            >
+              {committingToFile ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <FileCheck2 className="w-3.5 h-3.5" />
+              )}
+              <span>{committingToFile ? 'Committing…' : 'Commit to File'}</span>
+            </button>
+          )}
           <button
             type="button"
-            disabled={savingEdit}
+            disabled={savingEdit || committingToFile}
             onClick={onRevertEdit}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-warning)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
+            className="inline-flex items-center gap-1 px-2 py-1.5 border border-[var(--mm-border)] hover:border-[var(--mm-warning)] bg-[var(--mm-bg)] text-[var(--mm-fg)] mm-radius disabled:opacity-50"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Revert</span>
           </button>
         </div>
+
+        {commitConfirmOpen && onCommitToFile && (
+          <div
+            data-testid="commit-to-file-confirm"
+            className="p-2.5 border border-[var(--mm-warning)]/60 bg-[var(--mm-warning)]/10 mm-radius space-y-2 text-[11px]"
+          >
+            <div className="text-[var(--mm-fg)] leading-snug">
+              Overwrite{' '}
+              <code className="font-mono-tabular font-semibold">{summary.filename}</code> on disk
+              with your current edits and reset sliders to 0?
+            </div>
+            <label className="flex items-start gap-1.5 text-[10px] text-[var(--mm-fg-muted)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={commitKeepBackup}
+                data-testid="commit-keep-backup-checkbox"
+                onChange={(e) => setCommitKeepBackup(e.target.checked)}
+                className="accent-[var(--mm-accent)] mt-0.5"
+              />
+              <span>
+                Keep hidden safety backup inside Mirrormere (enables 1-click Restore Original)
+              </span>
+            </label>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="confirm-commit-to-file-btn"
+                disabled={committingToFile}
+                onClick={() => {
+                  setCommitConfirmOpen(false);
+                  onCommitToFile(commitKeepBackup);
+                }}
+                className="flex-1 py-1.5 px-2.5 font-semibold bg-[var(--mm-warning)] text-[#11121a] hover:opacity-90 disabled:opacity-50 mm-radius"
+              >
+                Confirm Commit
+              </button>
+              <button
+                type="button"
+                onClick={() => setCommitConfirmOpen(false)}
+                className="px-2.5 py-1.5 border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {hasOriginalBackup && onRestoreOriginal && (
+          <div
+            data-testid="restore-original-banner"
+            className="p-2 border border-[var(--mm-accent)]/40 bg-[var(--mm-bg)]/80 mm-radius space-y-1.5 text-[11px]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] text-[var(--mm-fg-muted)] truncate">
+                Original backup saved
+                {originalBackupBytes ? ` (${formatBytes(originalBackupBytes)})` : ''}
+              </span>
+              {!restoreConfirmOpen ? (
+                <button
+                  type="button"
+                  data-testid="restore-original-btn"
+                  disabled={restoringOriginal || committingToFile}
+                  onClick={() => {
+                    setCommitConfirmOpen(false);
+                    setRestoreConfirmOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium border border-[var(--mm-accent)]/60 bg-[var(--mm-accent)]/12 text-[var(--mm-accent)] hover:bg-[var(--mm-accent)]/20 disabled:opacity-50 rounded shrink-0"
+                >
+                  {restoringOriginal ? (
+                    <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                  ) : (
+                    <RotateCcw className="w-2.5 h-2.5" />
+                  )}
+                  <span>{restoringOriginal ? 'Restoring…' : 'Restore Original'}</span>
+                </button>
+              ) : (
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="confirm-restore-original-btn"
+                    disabled={restoringOriginal}
+                    onClick={() => {
+                      setRestoreConfirmOpen(false);
+                      onRestoreOriginal();
+                    }}
+                    className="px-2 py-0.5 text-[10px] font-semibold bg-[var(--mm-accent)] text-[#11121a] rounded"
+                  >
+                    Confirm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRestoreConfirmOpen(false)}
+                    className="px-1.5 py-0.5 text-[10px] border border-[var(--mm-border)] text-[var(--mm-fg-muted)] rounded"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* 1. AI Noise Reduction (DeepPRIME-class RAW Denoise) */}

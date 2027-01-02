@@ -7,6 +7,7 @@ import {
   ClipboardPaste,
   Columns2,
   Compass,
+  FileCheck2,
   FileCode2,
   Flag,
   FolderPlus,
@@ -96,6 +97,8 @@ export function BatchDevelopBar({
   const [relTemp, setRelTemp] = useState(0);
   const [relSaturation, setRelSaturation] = useState(0);
   const [relVibrance, setRelVibrance] = useState(0);
+  const [batchCommitConfirmOpen, setBatchCommitConfirmOpen] = useState(false);
+  const [batchCommitKeepBackup, setBatchCommitKeepBackup] = useState(true);
 
   const copiedRecipe = useAppStore((s) => s.copiedRecipe);
   const setCopiedRecipe = useAppStore((s) => s.setCopiedRecipe);
@@ -131,6 +134,7 @@ export function BatchDevelopBar({
     if (selectedIds.size === 0) {
       setBulkCollectionOpen(false);
       setDevelopOpen(false);
+      setBatchCommitConfirmOpen(false);
       setBulkFeedback(null);
     }
   }, [selectedIds.size]);
@@ -380,6 +384,36 @@ export function BatchDevelopBar({
       );
     } catch (err) {
       setBulkFeedback(`AI Denoise failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const replaceableSelectedCount = selectedAssets.filter(
+    (a) => a.media_type !== 'video' && /\.(jpe?g|png|webp)$/i.test(a.filename || ''),
+  ).length;
+
+  const runBatchCommitEdits = async () => {
+    if (ids.length === 0 || bulkBusy) return;
+    setBatchCommitConfirmOpen(false);
+    setBulkBusy(true);
+    setBulkFeedback(null);
+    try {
+      const res = await studioApi.batchCommitEdits({
+        asset_ids: ids,
+        confirm: true,
+        keep_backup: batchCommitKeepBackup,
+        append_mirrormere_exif: true,
+        quality: 95,
+      });
+      if (res.committed_asset_ids.length > 0) {
+        onAssetsEdited?.(res.committed_asset_ids);
+      }
+      setBulkFeedback(
+        `Committed ${res.committed_count} to disk${res.skipped_count > 0 ? ` (${res.skipped_count} skipped)` : ''}`,
+      );
+    } catch (err) {
+      setBulkFeedback(`Commit failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBulkBusy(false);
     }
@@ -730,6 +764,65 @@ export function BatchDevelopBar({
                 <Sparkles className="w-3.5 h-3.5 text-[var(--mm-accent)]" />
                 <span>AI Denoise</span>
               </button>
+            </div>
+
+            {/* Commit Edits Directly to Disk (JPEGs/PNGs/WebPs, auto-skips RAWs & unedited) */}
+            <div className="pt-1 border-t border-[var(--mm-border)]/70 space-y-1.5">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                data-testid="batch-commit-edits-btn"
+                onClick={() => setBatchCommitConfirmOpen((v) => !v)}
+                title="Bake active Mirrormere edits directly onto selected JPG/PNG/WebP files on disk (auto-skips RAWs, videos, and unedited photos)"
+                className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 font-medium border border-[var(--mm-warning)]/60 bg-[var(--mm-warning)]/12 text-[var(--mm-warning)] hover:bg-[var(--mm-warning)]/20 mm-radius disabled:opacity-40"
+              >
+                <FileCheck2 className="w-3.5 h-3.5" />
+                <span>Commit Edits to File…</span>
+              </button>
+
+              {batchCommitConfirmOpen && (
+                <div
+                  data-testid="batch-commit-confirm-box"
+                  className="p-2 border border-[var(--mm-warning)]/60 bg-[var(--mm-warning)]/10 mm-radius space-y-2 text-[11px]"
+                >
+                  <div className="text-[var(--mm-fg)] leading-snug">
+                    Overwrite edited JPG/PNG/WebP files on disk and reset their edit stacks?
+                    {selectedAssets.length > 0 && replaceableSelectedCount < ids.length && (
+                      <span className="block text-[10px] text-[var(--mm-fg-muted)] mt-0.5">
+                        {replaceableSelectedCount} eligible raster(s); RAWs, videos &amp; unedited photos will be skipped automatically.
+                      </span>
+                    )}
+                  </div>
+                  <label className="flex items-start gap-1.5 text-[10px] text-[var(--mm-fg-muted)] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={batchCommitKeepBackup}
+                      data-testid="batch-commit-keep-backup"
+                      onChange={(e) => setBatchCommitKeepBackup(e.target.checked)}
+                      className="accent-[var(--mm-accent)] mt-0.5"
+                    />
+                    <span>Keep hidden safety backups inside Mirrormere</span>
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={bulkBusy}
+                      data-testid="batch-commit-confirm-btn"
+                      onClick={() => void runBatchCommitEdits()}
+                      className="flex-1 py-1 px-2 font-semibold bg-[var(--mm-warning)] text-[#11121a] hover:opacity-90 mm-radius disabled:opacity-50"
+                    >
+                      Commit Now
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBatchCommitConfirmOpen(false)}
+                      className="px-2.5 py-1 border border-[var(--mm-border)] bg-[var(--mm-bg)] text-[var(--mm-fg-muted)] hover:text-[var(--mm-fg)] mm-radius"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
