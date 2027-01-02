@@ -24,6 +24,7 @@ from mirrormere.db.queries.jobs import (
     clear_worker_thermal_status,
     current_time_ms,
     enqueue_job,
+    has_active_remote_gpu_workload,
     heartbeat_job,
     pause_lane_for_reason,
     reap_expired_cloud_approvals,
@@ -431,6 +432,10 @@ class _LaneWorkerSlot:
                 self.stop_event.wait(min(1.0, sup.poll_interval_s * 4))
                 continue
 
+            if self.lane == "vlm_local" and sup.should_yield_vlm_for_remote_gpu():
+                self.stop_event.wait(min(2.0, max(1.0, sup.poll_interval_s * 4)))
+                continue
+
             try:
                 res = process_one_job(
                     sup.context,
@@ -568,6 +573,8 @@ class WorkerSupervisor:
         self._idle_eviction_hooks: list[Callable[[], Any]] = []
         self._last_job_activity_at: float = self._clock()
         self._last_model_evict_at: float = self._last_job_activity_at
+        self._vlm_gpu_yield_cached: bool = False
+        self._vlm_gpu_yield_checked_at: float = -1e9
 
     @property
     def runtime_config(self) -> WorkerRuntimeConfig:
@@ -595,6 +602,23 @@ class WorkerSupervisor:
     def is_lane_thermal_paused(self, lane: str) -> bool:
         with self._state_lock:
             return lane in self._thermal_paused_lanes
+
+    def should_yield_vlm_for_remote_gpu(self) -> bool:
+        """Yield `vlm_local` while a remote GPU worker has active/queued CUDA denoise/export work."""
+        now = self._clock()
+        with self._state_lock:
+            if (now - self._vlm_gpu_yield_checked_at) < 1.0:
+                return self._vlm_gpu_yield_cached
+        yield_now = False
+        try:
+            with self.db.read_conn() as rconn:
+                yield_now = has_active_remote_gpu_workload(rconn)
+        except Exception:
+            yield_now = False
+        with self._state_lock:
+            self._vlm_gpu_yield_cached = yield_now
+            self._vlm_gpu_yield_checked_at = now
+        return yield_now
 
     @property
     def thermal_state(self) -> ThermalStateValue:

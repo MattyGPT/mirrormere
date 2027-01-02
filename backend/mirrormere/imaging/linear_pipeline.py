@@ -188,13 +188,17 @@ def decode_raw_linear_f32(
     with _get_raw_semaphore(), rawpy.imread(io.BytesIO(raw_bytes)) as raw:
         if preserve_headroom:
             try:
+                # NOTE: Never combine `HighlightMode.Blend` with `exp_shift=0.5` in LibRaw —
+                # LibRaw's Blend+exp_correc path leaves clipped highlights un-desaturated
+                # (severe magenta/pink cast on Sony/Canon/Nikon RAWs). `HighlightMode.Clip`
+                # with `exp_shift=0.5` preserves pure neutral white highlights AND linear headroom.
                 rgb16 = raw.postprocess(
                     output_bps=16,
                     gamma=(1, 1),
                     no_auto_bright=True,
                     use_camera_wb=True,
                     output_color=out_color,
-                    highlight_mode=rawpy.HighlightMode.Blend,
+                    highlight_mode=rawpy.HighlightMode.Clip,
                     exp_shift=0.5,
                     exp_preserve_highlights=0.0,
                 )

@@ -176,4 +176,80 @@ describe('BatchExportModal', () => {
     fireEvent.click(screen.getByTestId('batch-export-open-folder-btn'));
     expect(onOpenExportedFolder).toHaveBeenCalledWith(1, '2027/LifeTeen');
   });
+
+  it('does not wipe active export progress when libraries prop refreshes mid-export', async () => {
+    const onlineGpu = {
+      online: true,
+      worker_id: 'gpu:proartp16-1',
+      hostname: 'proartp16-1',
+      gpu_name: 'NVIDIA GeForce RTX 4070 Laptop GPU',
+      vram_mb: 8188,
+      cuda_available: true,
+      providers: ['CUDAExecutionProvider'],
+      models: ['builtin_bm3d'],
+      active_job_id: 99,
+      last_seen_ms: Date.now(),
+      last_seen_ago_sec: 1.0,
+    };
+    vi.spyOn(studioApi, 'getGpuWorkerStatus').mockResolvedValue(onlineGpu);
+    vi.spyOn(studioApi, 'listLocalModels').mockResolvedValue({ offline_mode: false, models: [] });
+    vi.spyOn(foldersApi, 'getFolderTree').mockResolvedValue({ libraries: [] });
+    vi.spyOn(studioApi, 'batchExportToLibrary').mockResolvedValue({
+      batch_id: 'exp_live_1',
+      target_library_id: 1,
+      queued_count: 13,
+      skipped_count: 0,
+      gpu_worker: onlineGpu,
+    });
+    vi.spyOn(studioApi, 'getBatchExportStatus').mockResolvedValue({
+      batch_id: 'exp_live_1',
+      total: 13,
+      queued: 10,
+      running: 1,
+      succeeded: 2,
+      failed: 0,
+      target_library_id: 1,
+      target_folder: '2026/Piano',
+      exported_asset_ids: [901, 902],
+      active_worker: 'gpu:proartp16-1',
+      providers_used: ['proartp16-1:cuda'],
+      errors: [],
+      gpu_worker: onlineGpu,
+    });
+
+    const { rerender } = render(
+      <BatchExportModal
+        open={true}
+        assets={ASSETS}
+        libraries={LIBRARIES}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await screen.findByTestId('batch-export-gpu-banner');
+    fireEvent.click(screen.getByTestId('batch-export-start-btn'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('batch-export-progress')).toHaveTextContent(
+        'Exporting 2 / 13 Photos',
+      );
+    });
+
+    // Simulate parent passing a brand-new libraries array reference after a live library refresh
+    const refreshedLibraries: Library[] = LIBRARIES.map((lib) => ({ ...lib }));
+    rerender(
+      <BatchExportModal
+        open={true}
+        assets={ASSETS}
+        libraries={refreshedLibraries}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Must remain on the live progress screen (never reset back to the start form!)
+    expect(screen.getByTestId('batch-export-progress')).toHaveTextContent(
+      'Exporting 2 / 13 Photos',
+    );
+    expect(screen.queryByTestId('batch-export-start-btn')).not.toBeInTheDocument();
+  });
 });

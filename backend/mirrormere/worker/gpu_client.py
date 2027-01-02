@@ -33,12 +33,17 @@ def detect_local_gpu_capabilities(data_dir: Path | None = None) -> dict[str, Any
     """Probe local NVIDIA GPU, ONNX Runtime execution providers, and installed denoise models."""
     gpu_name: str | None = None
     vram_mb: int | None = None
+    free_vram_mb: int | None = None
 
     nvidia_smi = shutil.which("nvidia-smi")
     if nvidia_smi:
         with contextlib.suppress(Exception):
             proc = subprocess.run(
-                [nvidia_smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                [
+                    nvidia_smi,
+                    "--query-gpu=name,memory.total,memory.free",
+                    "--format=csv,noheader,nounits",
+                ],
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -52,6 +57,9 @@ def detect_local_gpu_capabilities(data_dir: Path | None = None) -> dict[str, Any
                 if len(parts) >= 2:
                     with contextlib.suppress(ValueError):
                         vram_mb = int(float(parts[1]))
+                if len(parts) >= 3:
+                    with contextlib.suppress(ValueError):
+                        free_vram_mb = int(float(parts[2]))
 
     providers: list[str] = []
     cuda_available = False
@@ -77,10 +85,89 @@ def detect_local_gpu_capabilities(data_dir: Path | None = None) -> dict[str, Any
         "hostname": socket.gethostname(),
         "gpu_name": gpu_name,
         "vram_mb": vram_mb,
+        "free_vram_mb": free_vram_mb,
         "cuda_available": cuda_available,
         "providers": providers,
         "models": models,
     }
+
+
+def _query_local_free_vram_mb() -> int | None:
+    """Fast probe of free CUDA VRAM in MiB via nvidia-smi (returns None if unavailable)."""
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return None
+    with contextlib.suppress(Exception):
+        proc = subprocess.run(
+            [nvidia_smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return int(float(proc.stdout.strip().splitlines()[0].strip()))
+    return None
+
+
+def release_local_llama_vram(
+    *,
+    min_free_mb: int = 2500,
+    llama_base_url: str | None = None,
+) -> list[str]:
+    """Unload any loaded local llama-server router model when CUDA VRAM is tight before RAW denoise.
+
+    Opt out via `MIRRORMERE_AUTO_UNLOAD_LLAMA=0`. Safe no-op if llama-server is not running,
+    does not expose the router `/models/unload` endpoint, or VRAM already has >= `min_free_mb` free.
+    """
+    flag = os.environ.get("MIRRORMERE_AUTO_UNLOAD_LLAMA", "1").strip().lower()
+    if flag in ("0", "false", "no", "off"):
+        return []
+
+    free_mb = _query_local_free_vram_mb()
+    if free_mb is None or free_mb >= min_free_mb:
+        return []
+
+    base_url = (
+        llama_base_url
+        or os.environ.get("MIRRORMERE_LOCAL_LLAMA_URL")
+        or "http://127.0.0.1:1234"
+    ).rstrip("/")
+    unloaded: list[str] = []
+    with (
+        contextlib.suppress(Exception),
+        httpx.Client(timeout=httpx.Timeout(connect=1.5, read=4.0, write=2.0, pool=1.5)) as c,
+    ):
+        resp = c.get(f"{base_url}/models")
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        entries = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            return []
+        loaded_ids = [
+            str(entry["id"])
+            for entry in entries
+            if isinstance(entry, dict)
+            and entry.get("id")
+            and isinstance(entry.get("status"), dict)
+            and str(entry["status"].get("value") or "").lower() == "loaded"
+        ]
+        for mid in loaded_ids:
+            uresp = c.post(f"{base_url}/models/unload", json={"model": mid})
+            if uresp.status_code == 200:
+                unloaded.append(mid)
+    if unloaded:
+        time.sleep(0.5)
+        after_mb = _query_local_free_vram_mb()
+        logger.info(
+            "Unloaded local llama-server model(s) %s to free VRAM for CUDA RAW denoise "
+            "(free VRAM: %s MiB -> %s MiB)",
+            ", ".join(unloaded),
+            free_mb,
+            after_mb,
+        )
+    return unloaded
 
 
 class RemoteGpuWorker:
@@ -94,7 +181,7 @@ class RemoteGpuWorker:
         config: BootstrapConfig | None = None,
         worker_id: str | None = None,
         poll_interval_s: float = 2.0,
-        heartbeat_interval_s: float = 8.0,
+        heartbeat_interval_s: float = 5.0,
         http_client: httpx.Client | None = None,
     ) -> None:
         self.server_url = server_url.rstrip("/")
@@ -113,8 +200,13 @@ class RemoteGpuWorker:
             timeout=httpx.Timeout(connect=10.0, read=180.0, write=180.0, pool=10.0),
         )
         self._active_job_id: int | None = None
+        self._hb_lock = threading.Lock()
+        self._hb_thread: threading.Thread | None = None
 
     def close(self) -> None:
+        self.stop_event.set()
+        if self._hb_thread is not None and self._hb_thread.is_alive():
+            self._hb_thread.join(timeout=3.0)
         if self._owns_client:
             self._client.close()
 
@@ -124,25 +216,64 @@ class RemoteGpuWorker:
             base.update(extra)
         return base
 
-    def send_heartbeat(self) -> dict[str, Any] | None:
-        self.caps = detect_local_gpu_capabilities(self.config.data_dir)
+    def send_heartbeat(
+        self,
+        *,
+        client: httpx.Client | None = None,
+        refresh_caps: bool = True,
+    ) -> dict[str, Any] | None:
+        if refresh_caps:
+            self.caps = detect_local_gpu_capabilities(self.config.data_dir)
+        caps = self.caps
+        active_job_id = self._active_job_id
         payload = {
             "worker_id": self.worker_id,
-            "hostname": self.caps["hostname"],
-            "gpu_name": self.caps["gpu_name"],
-            "vram_mb": self.caps["vram_mb"],
-            "cuda_available": self.caps["cuda_available"],
-            "providers": self.caps["providers"],
-            "models": self.caps["models"],
-            "active_job_id": self._active_job_id,
+            "hostname": caps["hostname"],
+            "gpu_name": caps["gpu_name"],
+            "vram_mb": caps["vram_mb"],
+            "cuda_available": caps["cuda_available"],
+            "providers": caps["providers"],
+            "models": caps["models"],
+            "active_job_id": active_job_id,
         }
-        resp = self._client.post(
+        target_client = client if client is not None else self._client
+        resp = target_client.post(
             f"{self.server_url}/api/gpu-worker/heartbeat",
             json=payload,
             headers=self._headers(),
         )
         resp.raise_for_status()
+        if active_job_id is not None:
+            with contextlib.suppress(Exception):
+                target_client.post(
+                    f"{self.server_url}/api/gpu-worker/jobs/{active_job_id}/heartbeat",
+                    params={"worker_id": self.worker_id, "lease_ttl_ms": 300_000},
+                    headers=self._headers(),
+                )
         return resp.json()
+
+    def _heartbeat_loop(self) -> None:
+        """Dedicated background heartbeat thread so multi-minute 61-MP renders never drop heartbeats."""
+        hb_client: httpx.Client | None = None
+        if self._owns_client:
+            hb_client = httpx.Client(
+                base_url=self.server_url,
+                headers={"Authorization": f"Bearer {self.bearer_token}"},
+                timeout=httpx.Timeout(connect=5.0, read=12.0, write=12.0, pool=5.0),
+            )
+        try:
+            while not self.stop_event.wait(self.heartbeat_interval_s):
+                try:
+                    if hb_client is not None:
+                        self.send_heartbeat(client=hb_client, refresh_caps=False)
+                    else:
+                        with self._hb_lock:
+                            self.send_heartbeat(client=self._client, refresh_caps=False)
+                except Exception as exc:
+                    logger.debug("GPU worker background heartbeat error: %s", exc)
+        finally:
+            if hb_client is not None:
+                hb_client.close()
 
     def _claim_next_job(self) -> dict[str, Any] | None:
         payload = {
@@ -222,6 +353,8 @@ class RemoteGpuWorker:
             self._ensure_local_denoise_model(
                 denoise_model or (recipe.denoise_ai_model if recipe else None)
             )
+            if self.caps["cuda_available"]:
+                release_local_llama_vram()
 
         from mirrormere.imaging.lens_optics import LensMetadata
 
@@ -296,6 +429,8 @@ class RemoteGpuWorker:
                 packed = _extract_raw_bayer_readonly(src_path)
 
         device = "cuda" if self.caps["cuda_available"] else "auto"
+        if device == "cuda":
+            release_local_llama_vram()
         provider_used = "cpu"
         if not spec.is_builtin and spec.onnx_path is not None:
             if spec.input_layout == "rggb_4ch" and packed is not None:
@@ -415,31 +550,47 @@ class RemoteGpuWorker:
                 self._active_job_id = None
 
     def run_forever(self) -> None:
-        """Main daemon loop: heartbeat + claim + execute with resilient backoff on network blips."""
-        last_hb = 0.0
+        """Main daemon loop: background heartbeat thread + claim + execute with resilient backoff."""
         logger.info(
-            "Starting Mirrormere GPU worker (%s) -> %s | GPU=%s | CUDA=%s | models=%s",
+            "Starting Mirrormere GPU worker (%s) -> %s | GPU=%s | VRAM=%s MiB (free=%s MiB) | CUDA=%s | models=%s",
             self.worker_id,
             self.server_url,
             self.caps["gpu_name"] or "CPU",
+            self.caps.get("vram_mb"),
+            self.caps.get("free_vram_mb"),
             self.caps["cuda_available"],
             ",".join(self.caps["models"]),
         )
-        while not self.stop_event.is_set():
-            now = time.monotonic()
-            try:
-                if now - last_hb >= self.heartbeat_interval_s:
-                    self.send_heartbeat()
-                    last_hb = now
-                processed = self.run_once()
-                if processed is not None:
-                    last_hb = time.monotonic()
-                    continue  # immediately check for next job in batch
-            except Exception as exc:
-                logger.warning("GPU worker server poll error (%s); retrying...", exc)
-                self.stop_event.wait(min(10.0, self.poll_interval_s * 3))
-                continue
-            self.stop_event.wait(self.poll_interval_s)
+        with contextlib.suppress(Exception):
+            self.send_heartbeat(refresh_caps=True)
+
+        self._hb_thread = threading.Thread(
+            target=self._heartbeat_loop,
+            name="mirrormere-gpu-heartbeat",
+            daemon=True,
+        )
+        self._hb_thread.start()
+
+        last_caps_refresh = time.monotonic()
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    now = time.monotonic()
+                    if now - last_caps_refresh >= 60.0:
+                        self.caps = detect_local_gpu_capabilities(self.config.data_dir)
+                        last_caps_refresh = now
+                    processed = self.run_once()
+                    if processed is not None:
+                        continue  # immediately check for next job in batch
+                except Exception as exc:
+                    logger.warning("GPU worker server poll error (%s); retrying...", exc)
+                    self.stop_event.wait(min(10.0, self.poll_interval_s * 3))
+                    continue
+                self.stop_event.wait(self.poll_interval_s)
+        finally:
+            self.stop_event.set()
+            if self._hb_thread is not None and self._hb_thread.is_alive():
+                self._hb_thread.join(timeout=3.0)
 
 
 def run_gpu_worker_cli(

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -119,6 +119,10 @@ export function BatchExportModal({
   const [batchId, setBatchId] = useState<string | null>(null);
   const [batchStatus, setBatchStatus] = useState<BatchExportStatusResponse | null>(null);
 
+  const prevOpenRef = useRef(false);
+  const onExportCompleteRef = useRef(onExportComplete);
+  onExportCompleteRef.current = onExportComplete;
+
   const photoAssets = useMemo(
     () => assets.filter((a) => a.media_type === 'photo'),
     [assets],
@@ -145,42 +149,59 @@ export function BatchExportModal({
     }
   }, []);
 
+  // Only reset form/progress state when the modal freshly opens (false -> true).
+  // Never reset on `libraries` array refreshes while an export batch is actively running.
   useEffect(() => {
-    if (!open) return;
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!justOpened) return;
     setError(null);
     setBatchId(null);
     setBatchStatus(null);
     setSubmitting(false);
-    if (libraries.length > 0) {
-      const defaultLib = mainLibraries[0] ?? libraries[0]!;
-      setTargetLibraryId((prev) =>
-        libraries.some((l) => l.id === prev) ? prev : defaultLib.id,
-      );
-    }
     void loadMetadata();
-  }, [open, libraries, mainLibraries, loadMetadata]);
+  }, [open, loadMetadata]);
 
-  // Poll batch progress every 1.2s while running
+  // Keep default target library valid if libraries load or change, without touching active batch state.
+  useEffect(() => {
+    if (!open || libraries.length === 0) return;
+    const defaultLib = mainLibraries[0] ?? libraries[0]!;
+    setTargetLibraryId((prev) =>
+      libraries.some((l) => l.id === prev) ? prev : defaultLib.id,
+    );
+  }, [open, libraries, mainLibraries]);
+
+  // Poll batch progress every 1.2s while running; tolerate transient network blips.
   useEffect(() => {
     if (!open || !batchId) return;
     let cancelled = false;
     let timer: number | undefined;
+    let consecutiveFailures = 0;
+    const maxTransientFailures = 8;
 
     const poll = async () => {
       try {
         const st = await studioApi.getBatchExportStatus(batchId);
         if (cancelled) return;
+        consecutiveFailures = 0;
+        setError(null);
         setBatchStatus(st);
         setGpuWorker(st.gpu_worker);
         const done = st.queued === 0 && st.running === 0 && st.total > 0;
         if (done) {
-          onExportComplete?.(st);
+          onExportCompleteRef.current?.(st);
           return;
         }
       } catch (err) {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Failed to poll export status');
+        if (cancelled) return;
+        consecutiveFailures += 1;
+        const msg = err instanceof Error ? err.message : 'Failed to poll export status';
+        if (consecutiveFailures >= maxTransientFailures) {
+          setError(msg);
+          return;
         }
+        setError(`Temporary status poll error (${consecutiveFailures}/${maxTransientFailures}), retrying…`);
+        timer = window.setTimeout(() => void poll(), 2500);
         return;
       }
       if (!cancelled) {
@@ -193,7 +214,7 @@ export function BatchExportModal({
       cancelled = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [open, batchId, onExportComplete]);
+  }, [open, batchId]);
 
   // Escape closes unless nested picker is open
   useEffect(() => {

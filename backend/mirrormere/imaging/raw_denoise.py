@@ -56,6 +56,10 @@ CLIPPED_RADIUS = 8
 DEFAULT_TILE_SIZE = 512
 DEFAULT_TILE_OVERLAP = 64
 
+# Serialize heavy neural CPU denoise to 1 concurrent session per process so Homelab
+# never launches 4x 61-MP ONNX sessions simultaneously (preventing RAM/swap spikes & UI lag).
+_CPU_DENOISE_SEMAPHORE = threading.Semaphore(1)
+
 _SAFE_MODEL_ID_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 _RAW_EXTENSIONS = frozenset(
     {
@@ -385,9 +389,10 @@ def pack_bayer_rggb(
             white_2x2[dy, dx] = max(bl4[c] + 1.0, wl4[c])
 
     # Tile black/white across full sensor frame & build exact clipped sensor mask
+    # (0.985 catches Sony/Nikon/Canon near-ceiling non-linear rolloff cleanly before magenta WB shift)
     black_full = np.tile(black_2x2, ((orig_h + 1) // 2, (orig_w + 1) // 2))[:orig_h, :orig_w]
     white_full = np.tile(white_2x2, ((orig_h + 1) // 2, (orig_w + 1) // 2))[:orig_h, :orig_w]
-    clipped_mask = raw_f >= (white_full * np.float32(0.995))
+    clipped_mask = raw_f >= (white_full * np.float32(0.985))
 
     norm = (raw_f - black_full) / np.maximum(white_full - black_full, np.float32(1.0))
     # Preserve slight headroom > 1.0 while clamping extreme negative read noise safely
@@ -473,26 +478,34 @@ def crop_unpacked_bayer_rgb(rgb_padded: np.ndarray, packed: PackedBayer) -> np.n
 
 
 def _camera_rgb_to_linear_srgb(rgb_cam: np.ndarray, packed: PackedBayer) -> np.ndarray:
-    """Apply camera WB gains and optional XYZ->sRGB camera color matrix cleanly."""
+    """Apply camera WB gains, LibRaw-style highlight clip, and exact `cam_xyz_coeff` camera->sRGB matrix.
+
+    1. Clips WB-multiplied camera channels to `min(wb_gains)` (typically `1.0` for Green) BEFORE
+       the camera->sRGB matrix, matching `rawpy.HighlightMode.Clip`. Without this clip, bright
+       highlights where Green saturates at 1.0 before Red/Blue get boosted to e.g. `[1.86, 1.0, 1.89]`,
+       producing a strong neon pink/magenta cast on white shirts and skin highlights.
+    2. Normalizes the rows of `rgb_xyz_matrix @ srgb_to_xyz` BEFORE inverting so that neutral
+       D65 camera white `[1, 1, 1]` maps identically to `[1, 1, 1]` without crushing Green.
+    """
     out = rgb_cam * packed.wb_gains[None, None, :]
+    wb_clip = float(np.min(packed.wb_gains))
+    if math.isfinite(wb_clip) and wb_clip > 0.0:
+        out = np.clip(out, np.float32(0.0), np.float32(wb_clip))
     if packed.rgb_xyz_matrix is not None:
-        # rawpy rgb_xyz_matrix maps camera RGB -> XYZ D65; combine with XYZ -> linear sRGB
-        xyz_to_srgb = np.array(
+        srgb_to_xyz = np.array(
             [
-                [3.2404542, -1.5371385, -0.4985314],
-                [-0.9692660, 1.8760108, 0.0415560],
-                [0.0556434, -0.2040259, 1.0572252],
+                [0.4124564, 0.3575761, 0.1804375],
+                [0.2126729, 0.7151522, 0.0721750],
+                [0.0193339, 0.1191920, 0.9503041],
             ],
-            dtype=np.float32,
+            dtype=np.float64,
         )
-        # Note: rawpy rgb_xyz_matrix is typically XYZ->CamRGB (row-normalized); check invertibility
-        # We normalize rows so neutral gray [1, 1, 1] maps to [1, 1, 1].
         try:
-            cam_to_xyz = np.linalg.inv(packed.rgb_xyz_matrix.astype(np.float64))
-            cam_to_srgb = (xyz_to_srgb.astype(np.float64) @ cam_to_xyz).astype(np.float32)
-            row_sums = cam_to_srgb.sum(axis=1, keepdims=True)
+            srgb_to_cam = packed.rgb_xyz_matrix.astype(np.float64) @ srgb_to_xyz
+            row_sums = srgb_to_cam.sum(axis=1, keepdims=True)
             if np.all(np.abs(row_sums) > 1e-4):
-                cam_to_srgb = cam_to_srgb / row_sums
+                srgb_to_cam_norm = srgb_to_cam / row_sums
+                cam_to_srgb = np.linalg.inv(srgb_to_cam_norm).astype(np.float32)
                 out = np.tensordot(out, cam_to_srgb.T, axes=1).astype(np.float32, copy=False)
         except np.linalg.LinAlgError:
             pass
@@ -549,7 +562,58 @@ def _tile_starts(length: int, tile: int, overlap: int) -> list[int]:
     return starts
 
 
-def _select_onnx_providers(device: str) -> tuple[list[Any], str]:
+def _detect_free_cuda_vram_mb() -> int | None:
+    """Return currently free NVIDIA CUDA VRAM in MiB via nvidia-smi, or None if unavailable."""
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return None
+    with contextlib.suppress(Exception):
+        proc = subprocess.run(
+            [nvidia_smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            first = proc.stdout.strip().splitlines()[0].strip()
+            return max(0, int(float(first)))
+    return None
+
+
+def _is_cuda_oom_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "bfc_arena",
+            "failed to allocate memory",
+            "out of memory",
+            "cudaerroroutofmemory",
+            "cudamalloc",
+            "cudnn_status_alloc_failed",
+        )
+    )
+
+
+def _adapt_tile_for_free_vram(requested_tile: int, free_vram_mb: int | None) -> int:
+    """Scale down CUDA tile size cleanly when coexisting with llama-server or desktop apps."""
+    if free_vram_mb is None:
+        return requested_tile
+    if free_vram_mb >= 2600:
+        return requested_tile
+    if free_vram_mb >= 1400:
+        return min(requested_tile, 256)
+    if free_vram_mb >= 800:
+        return min(requested_tile, 192)
+    return min(requested_tile, 128)
+
+
+def _select_onnx_providers(
+    device: str,
+    *,
+    free_vram_mb: int | None = None,
+) -> tuple[list[Any], str]:
     import onnxruntime as ort  # type: ignore[import-not-found]
 
     if hasattr(ort, "preload_dlls"):
@@ -559,9 +623,19 @@ def _select_onnx_providers(device: str) -> tuple[list[Any], str]:
     available = list(ort.get_available_providers())
     want_cuda = device in ("auto", "cuda") and "CUDAExecutionProvider" in available
     if want_cuda:
+        # If another process (e.g. llama-server) leaves <384 MiB free VRAM, skip straight to CPU
+        # instead of immediately OOMing inside BFCArena.
+        if free_vram_mb is not None and free_vram_mb < 384:
+            logger.info(
+                "Only %d MiB free VRAM available (<384 MiB); using CPUExecutionProvider cleanly",
+                free_vram_mb,
+            )
+            return ["CPUExecutionProvider"], "cpu"
+        # Cap CUDA arena safely below available free VRAM (leaving 256 MiB desktop/driver headroom)
+        limit_mb = max(256, min(2048, free_vram_mb - 256)) if free_vram_mb is not None else 2048
         cuda_opts = {
             "arena_extend_strategy": "kSameAsRequested",
-            "gpu_mem_limit": str(2048 * 1024 * 1024),
+            "gpu_mem_limit": str(limit_mb * 1024 * 1024),
             "cudnn_conv_algo_search": "HEURISTIC",
             "cudnn_conv_use_max_workspace": "0",
             "do_copy_in_default_stream": True,
@@ -647,8 +721,8 @@ def run_tiled_onnx_denoise(
 
     _, _c, h_in, w_in = input_tensor.shape
     scale = max(1, int(model_spec.scale))
-    t_size = max(32, int(tile_size if tile_size is not None else model_spec.tile_size))
-    t_ov = max(4, min(t_size // 2 - 4, int(overlap if overlap is not None else model_spec.overlap)))
+    base_tile = max(32, int(tile_size if tile_size is not None else model_spec.tile_size))
+    base_overlap = int(overlap if overlap is not None else model_spec.overlap)
 
     use_rec2020 = model_spec.input_colorspace == "lin_rec2020" and _c == 3
     if use_rec2020:
@@ -672,142 +746,214 @@ def run_tiled_onnx_denoise(
         work_in = np.ascontiguousarray(src_tensor, dtype=np.float32)
 
     _, _, hp, wp = work_in.shape
-    eff_tile_h = min(t_size, hp)
-    eff_tile_w = min(t_size, wp)
-    # Keep effective tile divisible by align when possible
-    if eff_tile_h > align:
-        eff_tile_h = (eff_tile_h // align) * align
-    if eff_tile_w > align:
-        eff_tile_w = (eff_tile_w // align) * align
-
-    ys = _tile_starts(hp, eff_tile_h, t_ov)
-    xs = _tile_starts(wp, eff_tile_w, t_ov)
-
     out_h = hp * scale
     out_w = wp * scale
-    acc = np.zeros((out_h, out_w, 3), dtype=np.float32)
-    w_acc = np.zeros((out_h, out_w), dtype=np.float32)
 
-    ort_session: Any = None
-    provider_used = "cpu"
-    runner: Callable[[np.ndarray], np.ndarray]
-
-    try:
-        if session_factory is not None:
-            runner, provider_used = session_factory(model_spec, device)
+    # Build resilient VRAM-aware attempt plan: shrink CUDA tiles on tight VRAM / OOM, then CPU
+    if session_factory is not None:
+        attempts: list[tuple[str, int, int | None]] = [(device, base_tile, None)]
+    else:
+        free_vram_mb = _detect_free_cuda_vram_mb() if device in ("auto", "cuda") else None
+        if device == "cpu":
+            attempts = [("cpu", base_tile, None)]
         else:
-            if model_spec.onnx_path is None or not model_spec.onnx_path.is_file():
-                raise FileNotFoundError(f"ONNX model file missing for {model_spec.model_id}")
-            import onnxruntime as ort  # type: ignore[import-not-found]
-
-            providers, provider_used = _select_onnx_providers(device)
-            sess_opts = ort.SessionOptions()
-            sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            sess_opts.intra_op_num_threads = max(1, min(8, (os.cpu_count() or 4) // 2))
-            ort_session = ort.InferenceSession(
-                str(model_spec.onnx_path),
-                sess_options=sess_opts,
-                providers=providers,
-            )
-            active_providers = ort_session.get_providers()
-            provider_used = "cuda" if "CUDAExecutionProvider" in active_providers else "cpu"
-            ort_inputs = ort_session.get_inputs()
-            primary_in = ort_inputs[0]
-            if model_spec.input_name:
-                for inp in ort_inputs:
-                    if inp.name == model_spec.input_name:
-                        primary_in = inp
+            start_tile = _adapt_tile_for_free_vram(base_tile, free_vram_mb)
+            attempts = []
+            if free_vram_mb is None or free_vram_mb >= 384:
+                t_cur = start_tile
+                while True:
+                    attempts.append((device, t_cur, free_vram_mb))
+                    if t_cur <= 128:
                         break
-            else:
-                for inp in ort_inputs:
-                    if len(inp.shape) == 4:
-                        primary_in = inp
-                        break
-            in_name = primary_in.name
-            in_dtype: Any = np.float16 if "float16" in str(primary_in.type or "").lower() else np.float32
-            out_name = model_spec.output_name or ort_session.get_outputs()[0].name
+                    t_cur = max(128, (t_cur // 2 // align) * align)
+            attempts.append(("cpu", min(base_tile, 256), None))
 
-            extra_feeds: dict[str, np.ndarray] = {}
-            eff_iso = float(iso) if (iso is not None and iso > 0) else 3200.0
-            cond_scalar = min(eff_iso, 65535.0) / 6400.0
-            for inp in ort_inputs:
-                if inp.name == in_name:
-                    continue
-                low_name = str(inp.name or "").lower()
-                if low_name in ("cond", "iso", "noise_level", "sigma") or len(inp.shape) in (1, 2):
-                    c_dtype: Any = np.float16 if "float16" in str(inp.type or "").lower() else np.float32
-                    if len(inp.shape) == 1:
-                        extra_feeds[inp.name] = np.array([cond_scalar], dtype=c_dtype)
-                    else:
-                        extra_feeds[inp.name] = np.array([[cond_scalar]], dtype=c_dtype)
+    def _run_attempt(
+        attempt_device: str,
+        attempt_tile: int,
+        attempt_free_vram_mb: int | None,
+    ) -> tuple[np.ndarray, str]:
+        t_size = max(32, int(attempt_tile))
+        t_ov = max(4, min(t_size // 2 - 4, base_overlap))
+        eff_tile_h = min(t_size, hp)
+        eff_tile_w = min(t_size, wp)
+        if eff_tile_h > align:
+            eff_tile_h = (eff_tile_h // align) * align
+        if eff_tile_w > align:
+            eff_tile_w = (eff_tile_w // align) * align
 
-            in_shape = primary_in.shape
-            fixed_h = int(in_shape[2]) if len(in_shape) == 4 and isinstance(in_shape[2], int) and in_shape[2] > 0 else None
-            fixed_w = int(in_shape[3]) if len(in_shape) == 4 and isinstance(in_shape[3], int) and in_shape[3] > 0 else None
+        ys = _tile_starts(hp, eff_tile_h, t_ov)
+        xs = _tile_starts(wp, eff_tile_w, t_ov)
+        acc = np.zeros((out_h, out_w, 3), dtype=np.float32)
+        w_acc = np.zeros((out_h, out_w), dtype=np.float32)
 
-            def _ort_run(tile_nchw: np.ndarray) -> np.ndarray:
-                th_in, tw_in = int(tile_nchw.shape[2]), int(tile_nchw.shape[3])
-                pad_b = max(0, (fixed_h - th_in)) if fixed_h is not None else 0
-                pad_r = max(0, (fixed_w - tw_in)) if fixed_w is not None else 0
-                feed = (
-                    np.pad(tile_nchw, ((0, 0), (0, 0), (0, pad_b), (0, pad_r)), mode="reflect")
-                    if (pad_b or pad_r)
-                    else tile_nchw
-                )
-                feed_dict: dict[str, np.ndarray] = {in_name: np.ascontiguousarray(feed, dtype=in_dtype)}
-                if extra_feeds:
-                    feed_dict.update(extra_feeds)
-                res = np.asarray(
-                    ort_session.run([out_name], feed_dict)[0],
-                    dtype=np.float32,
-                )
-                if pad_b or pad_r:
-                    return res[:, :, : th_in * scale, : tw_in * scale]
-                return res
+        ort_session: Any = None
+        provider_used = "cpu"
+        runner: Callable[[np.ndarray], np.ndarray]
 
-            runner = _ort_run
-
-        last_signed_gain = [0.0]
-        for yi, y0 in enumerate(ys):
-            for xi, x0 in enumerate(xs):
-                tile_in = work_in[:, :, y0 : y0 + eff_tile_h, x0 : x0 + eff_tile_w]
-                tile_out = runner(tile_in)
-                if tile_out.ndim == 4 and tile_out.shape[0] == 1:
-                    if tile_out.shape[1] == 3:
-                        tile_hwc = np.transpose(tile_out[0], (1, 2, 0))
-                    elif tile_out.shape[3] == 3:
-                        tile_hwc = tile_out[0]
-                    else:
-                        raise ValueError(f"Unexpected ONNX tile output shape: {tile_out.shape}")
-                elif tile_out.ndim == 3 and tile_out.shape[2] == 3:
-                    tile_hwc = tile_out
+        cpu_lock = (
+            _CPU_DENOISE_SEMAPHORE
+            if (session_factory is None and attempt_device == "cpu")
+            else contextlib.nullcontext()
+        )
+        with cpu_lock:
+            try:
+                if session_factory is not None:
+                    runner, provider_used = session_factory(model_spec, attempt_device)
                 else:
-                    raise ValueError(f"Unexpected ONNX tile output shape: {tile_out.shape}")
+                    if model_spec.onnx_path is None or not model_spec.onnx_path.is_file():
+                        raise FileNotFoundError(f"ONNX model file missing for {model_spec.model_id}")
+                    import onnxruntime as ort  # type: ignore[import-not-found]
 
-                if model_spec.output_scale == "match_gain":
-                    tile_hwc = _match_tile_signed_gain(tile_in, tile_hwc, last_signed_gain)
+                    providers, provider_used = _select_onnx_providers(
+                        attempt_device,
+                        free_vram_mb=attempt_free_vram_mb,
+                    )
+                    sess_opts = ort.SessionOptions()
+                    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                    sess_opts.intra_op_num_threads = max(1, min(8, (os.cpu_count() or 4) // 2))
+                    ort_session = ort.InferenceSession(
+                        str(model_spec.onnx_path),
+                        sess_options=sess_opts,
+                        providers=providers,
+                    )
+                    active_providers = ort_session.get_providers()
+                    provider_used = "cuda" if "CUDAExecutionProvider" in active_providers else "cpu"
+                    ort_inputs = ort_session.get_inputs()
+                    primary_in = ort_inputs[0]
+                    if model_spec.input_name:
+                        for inp in ort_inputs:
+                            if inp.name == model_spec.input_name:
+                                primary_in = inp
+                                break
+                    else:
+                        for inp in ort_inputs:
+                            if len(inp.shape) == 4:
+                                primary_in = inp
+                                break
+                    in_name = primary_in.name
+                    in_dtype: Any = (
+                        np.float16 if "float16" in str(primary_in.type or "").lower() else np.float32
+                    )
+                    out_name = model_spec.output_name or ort_session.get_outputs()[0].name
 
-                oy0 = y0 * scale
-                ox0 = x0 * scale
-                th_out, tw_out = tile_hwc.shape[:2]
-                cur_win = _make_hann_feather_window(
-                    th_out,
-                    tw_out,
-                    t_ov * scale,
-                    feather_top=(yi > 0),
-                    feather_bottom=(yi < len(ys) - 1),
-                    feather_left=(xi > 0),
-                    feather_right=(xi < len(xs) - 1),
+                    extra_feeds: dict[str, np.ndarray] = {}
+                    eff_iso = float(iso) if (iso is not None and iso > 0) else 3200.0
+                    cond_scalar = min(eff_iso, 65535.0) / 6400.0
+                    for inp in ort_inputs:
+                        if inp.name == in_name:
+                            continue
+                        low_name = str(inp.name or "").lower()
+                        if low_name in ("cond", "iso", "noise_level", "sigma") or len(inp.shape) in (1, 2):
+                            c_dtype: Any = (
+                                np.float16 if "float16" in str(inp.type or "").lower() else np.float32
+                            )
+                            if len(inp.shape) == 1:
+                                extra_feeds[inp.name] = np.array([cond_scalar], dtype=c_dtype)
+                            else:
+                                extra_feeds[inp.name] = np.array([[cond_scalar]], dtype=c_dtype)
+
+                    in_shape = primary_in.shape
+                    fixed_h = (
+                        int(in_shape[2])
+                        if len(in_shape) == 4 and isinstance(in_shape[2], int) and in_shape[2] > 0
+                        else None
+                    )
+                    fixed_w = (
+                        int(in_shape[3])
+                        if len(in_shape) == 4 and isinstance(in_shape[3], int) and in_shape[3] > 0
+                        else None
+                    )
+
+                    def _ort_run(tile_nchw: np.ndarray) -> np.ndarray:
+                        th_in, tw_in = int(tile_nchw.shape[2]), int(tile_nchw.shape[3])
+                        pad_b = max(0, (fixed_h - th_in)) if fixed_h is not None else 0
+                        pad_r = max(0, (fixed_w - tw_in)) if fixed_w is not None else 0
+                        feed = (
+                            np.pad(tile_nchw, ((0, 0), (0, 0), (0, pad_b), (0, pad_r)), mode="reflect")
+                            if (pad_b or pad_r)
+                            else tile_nchw
+                        )
+                        feed_dict: dict[str, np.ndarray] = {
+                            in_name: np.ascontiguousarray(feed, dtype=in_dtype)
+                        }
+                        if extra_feeds:
+                            feed_dict.update(extra_feeds)
+                        res = np.asarray(
+                            ort_session.run([out_name], feed_dict)[0],
+                            dtype=np.float32,
+                        )
+                        if pad_b or pad_r:
+                            return res[:, :, : th_in * scale, : tw_in * scale]
+                        return res
+
+                    runner = _ort_run
+
+                last_signed_gain = [0.0]
+                for yi, y0 in enumerate(ys):
+                    for xi, x0 in enumerate(xs):
+                        tile_in = work_in[:, :, y0 : y0 + eff_tile_h, x0 : x0 + eff_tile_w]
+                        tile_out = runner(tile_in)
+                        if tile_out.ndim == 4 and tile_out.shape[0] == 1:
+                            if tile_out.shape[1] == 3:
+                                tile_hwc = np.transpose(tile_out[0], (1, 2, 0))
+                            elif tile_out.shape[3] == 3:
+                                tile_hwc = tile_out[0]
+                            else:
+                                raise ValueError(f"Unexpected ONNX tile output shape: {tile_out.shape}")
+                        elif tile_out.ndim == 3 and tile_out.shape[2] == 3:
+                            tile_hwc = tile_out
+                        else:
+                            raise ValueError(f"Unexpected ONNX tile output shape: {tile_out.shape}")
+
+                        if model_spec.output_scale == "match_gain":
+                            tile_hwc = _match_tile_signed_gain(tile_in, tile_hwc, last_signed_gain)
+
+                        oy0 = y0 * scale
+                        ox0 = x0 * scale
+                        th_out, tw_out = tile_hwc.shape[:2]
+                        cur_win = _make_hann_feather_window(
+                            th_out,
+                            tw_out,
+                            t_ov * scale,
+                            feather_top=(yi > 0),
+                            feather_bottom=(yi < len(ys) - 1),
+                            feather_left=(xi > 0),
+                            feather_right=(xi < len(xs) - 1),
+                        )
+                        acc[oy0 : oy0 + th_out, ox0 : ox0 + tw_out] += tile_hwc * cur_win[..., None]
+                        w_acc[oy0 : oy0 + th_out, ox0 : ox0 + tw_out] += cur_win
+            finally:
+                # Explicitly free ONNX session & VRAM so llama-server keeps its full budget
+                if ort_session is not None:
+                    del ort_session
+                    gc.collect()
+
+        merged = acc / np.maximum(w_acc[..., None], np.float32(1e-12))
+        return merged, provider_used
+
+    merged: np.ndarray | None = None
+    provider_used = "cpu"
+    for idx, (att_dev, att_tile, att_vram) in enumerate(attempts):
+        try:
+            merged, provider_used = _run_attempt(att_dev, att_tile, att_vram)
+            break
+        except Exception as exc:
+            is_last = idx == len(attempts) - 1
+            if not is_last and att_dev != "cpu" and _is_cuda_oom_error(exc):
+                next_dev, next_tile, _ = attempts[idx + 1]
+                logger.warning(
+                    "CUDA VRAM OOM at tile=%d for %s; automatically retrying on %s (tile=%d)",
+                    att_tile,
+                    model_spec.model_id,
+                    next_dev,
+                    next_tile,
                 )
-                acc[oy0 : oy0 + th_out, ox0 : ox0 + tw_out] += tile_hwc * cur_win[..., None]
-                w_acc[oy0 : oy0 + th_out, ox0 : ox0 + tw_out] += cur_win
-    finally:
-        # Explicitly free ONNX session & VRAM so llama-server keeps its full budget
-        if ort_session is not None:
-            del ort_session
-            gc.collect()
+                gc.collect()
+                continue
+            raise
 
-    merged = acc / np.maximum(w_acc[..., None], np.float32(1e-12))
+    assert merged is not None
     final_h = h_in * scale
     final_w = w_in * scale
     out_rgb = merged[:final_h, :final_w, :3]
@@ -869,7 +1015,7 @@ def protect_clipped_highlights(
     ref = np.asarray(reference_lin, dtype=np.float32)
     h, w = den.shape[:2]
 
-    mask = np.max(ref, axis=2) >= np.float32(0.985)
+    mask = (np.max(ref, axis=2) >= np.float32(0.96)) | (np.max(den, axis=2) >= np.float32(0.98))
     if clipped_mask is not None:
         cm = np.asarray(clipped_mask, dtype=bool)
         if cm.shape[:2] != (h, w):

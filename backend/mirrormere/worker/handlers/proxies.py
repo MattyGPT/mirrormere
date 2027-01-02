@@ -505,6 +505,52 @@ def _extract_embedded_jpeg_preview(
     return None
 
 
+def _read_raw_exif_orientation(src_path: Path) -> int:
+    """Read outer RAW EXIF Orientation (1..8) strictly read-only so embedded landscape previews rotate cleanly."""
+    exiftool = shutil.which("exiftool")
+    if exiftool:
+        with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+            proc = subprocess.run(
+                [exiftool, "-s3", "-n", "-IFD0:Orientation", "-Orientation", str(src_path)],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                for line in proc.stdout.strip().splitlines():
+                    val = int(line.strip())
+                    if 1 <= val <= 8:
+                        return val
+    with contextlib.suppress(Exception):
+        import rawpy  # type: ignore[import-not-found]
+
+        with rawpy.imread(str(src_path)) as raw:
+            flip = int(getattr(getattr(raw, "sizes", None), "flip", 0) or 0)
+            # LibRaw flip: 0->1, 3->3 (180), 5->8 (90 CCW), 6->6 (90 CW)
+            return {0: 1, 3: 3, 5: 8, 6: 6}.get(flip, 1)
+    return 1
+
+
+def _apply_exif_orientation_vips(img: pyvips.Image, orientation: int) -> pyvips.Image:
+    """Apply standard EXIF Orientation (1..8) transform to an unrotated pyvips image."""
+    if orientation == 2:
+        return img.fliphor()
+    if orientation == 3:
+        return img.rot180()
+    if orientation == 4:
+        return img.flipver()
+    if orientation == 5:
+        return img.rot90().fliphor()
+    if orientation == 6:
+        return img.rot90()
+    if orientation == 7:
+        return img.rot270().fliphor()
+    if orientation == 8:
+        return img.rot270()
+    return img
+
+
 def _extract_embedded_raw_preview(src_path: Path) -> bytes | None:
     """Fast-path: extract embedded JPEG preview from RAW via exiftool -b (read-only)."""
     return _extract_embedded_jpeg_preview(src_path, include_thumbnail=False)
@@ -766,12 +812,24 @@ def _decode_to_vips_thumbnail(
             preview_bytes = _extract_embedded_raw_preview(src_path)
             if preview_bytes:
                 try:
+                    # Check whether the embedded JPEG itself carried an EXIF Orientation tag.
+                    # Sony/Canon/Nikon embedded previews are often stored unrotated landscape
+                    # with no orientation tag, relying on the outer RAW's IFD0:Orientation.
+                    embedded_orient = 1
+                    with contextlib.suppress(Exception):
+                        probe = pyvips.Image.new_from_buffer(preview_bytes, "")
+                        if probe.get_typeof("orientation") != 0:
+                            embedded_orient = int(probe.get("orientation") or 1)
                     img = pyvips.Image.thumbnail_buffer(
                         preview_bytes,
                         max_edge,
                         size=pyvips.enums.Size.DOWN,
                         linear=False,
                     )
+                    if embedded_orient <= 1:
+                        outer_orient = _read_raw_exif_orientation(src_path)
+                        if outer_orient in (2, 3, 4, 5, 6, 7, 8):
+                            img = _apply_exif_orientation_vips(img, outer_orient)
                     if max(img.width, img.height) >= min(max_edge, 256):
                         return _normalize_srgb(img)
                 except Exception as exc:

@@ -28,8 +28,8 @@ WORKER_EFFECTIVE_CONCURRENCY_TTL_MS = 60_000
 WORKER_THERMAL_STATUS_KEY = "worker_thermal_status"
 WORKER_THERMAL_STATUS_TTL_MS = 60_000
 GPU_WORKER_STATUS_KEY = "gpu_worker_status"
-GPU_WORKER_HEARTBEAT_TTL_MS = 25_000
-GPU_WORKER_YIELD_MAX_WAIT_SEC = 45
+GPU_WORKER_HEARTBEAT_TTL_MS = 45_000
+GPU_WORKER_YIELD_MAX_WAIT_SEC = 90
 GPU_ACCELERATED_JOB_TYPES: tuple[str, ...] = ("raw_ai_denoise", "batch_export_asset")
 
 _CLOUD_COVERED_VLM_CACHE_LOCK = threading.Lock()
@@ -395,6 +395,41 @@ def get_gpu_worker_status(
     }
 
 
+def has_pending_gpu_work(conn: sqlite3.Connection) -> bool:
+    """Return True if any queued/active GPU-accelerated job eligible for remote GPU exists."""
+    placeholders = ",".join("?" for _ in GPU_ACCELERATED_JOB_TYPES)
+    row = conn.execute(
+        f"""
+        SELECT 1
+        FROM jobs
+        WHERE job_type IN ({placeholders})
+          AND status IN ('queued', 'leased', 'running')
+          AND COALESCE(json_extract(payload_json, '$.compute_preference'), 'auto') != 'homelab_cpu'
+        LIMIT 1
+        """,
+        GPU_ACCELERATED_JOB_TYPES,
+    ).fetchone()
+    return row is not None
+
+
+def has_active_remote_gpu_workload(
+    conn: sqlite3.Connection,
+    *,
+    now_ms: int | None = None,
+) -> bool:
+    """Return True while a remote GPU worker is online and actively handling or queued for GPU work.
+
+    Used by `vlm_local` so Homelab avoids waking up a remote `llama-server` sharing the same GPU
+    (e.g. ProArt RTX 4070) in the middle of a CUDA RAW denoise / batch export run.
+    """
+    gpu_status = get_gpu_worker_status(conn, now_ms=now_ms)
+    if not gpu_status["online"]:
+        return False
+    if gpu_status.get("active_job_id") is not None:
+        return True
+    return has_pending_gpu_work(conn)
+
+
 def claim_gpu_job(
     conn: sqlite3.Connection,
     *,
@@ -451,24 +486,53 @@ def claim_job(
     """Atomically claim one job via Pattern E (normal closed circuit OR single-flight canary)."""
     now = current_time_ms() if now_ms is None else int(now_ms)
 
-    # When an external GPU worker (e.g. ProArt RTX 4070) is online, local CPU worker yields
-    # fresh GPU-accelerated jobs for up to GPU_WORKER_YIELD_MAX_WAIT_SEC before auto-falling back.
+    # When an external GPU worker (e.g. ProArt RTX 4070) is online:
+    # - If the GPU worker is actively executing a job (or owns a leased/running GPU job),
+    #   yield ALL non-homelab_cpu GPU jobs unconditionally so Homelab CPU never steals later
+    #   photos from an in-progress multi-photo batch.
+    # - If the GPU worker is online but idle, yield fresh jobs for up to
+    #   GPU_WORKER_YIELD_MAX_WAIT_SEC before auto-falling back to Homelab CPU.
     gpu_yield_clause = ""
     gpu_yield_params: tuple[Any, ...] = ()
-    if yield_gpu_jobs and get_gpu_worker_status(conn, now_ms=now)["online"]:
-        cutoff_iso = datetime.fromtimestamp(
-            max(0.0, (now / 1000.0) - GPU_WORKER_YIELD_MAX_WAIT_SEC),
-            tz=UTC,
-        ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        gpu_ph = ",".join("?" for _ in GPU_ACCELERATED_JOB_TYPES)
-        gpu_yield_clause = f"""
-              AND NOT (
-                  j.job_type IN ({gpu_ph})
-                  AND COALESCE(json_extract(j.payload_json, '$.compute_preference'), 'auto') != 'homelab_cpu'
-                  AND j.created_at > ?
-              )
-        """
-        gpu_yield_params = (*GPU_ACCELERATED_JOB_TYPES, cutoff_iso)
+    if yield_gpu_jobs:
+        gpu_status = get_gpu_worker_status(conn, now_ms=now)
+        if gpu_status["online"]:
+            gpu_ph = ",".join("?" for _ in GPU_ACCELERATED_JOB_TYPES)
+            gpu_busy = gpu_status.get("active_job_id") is not None
+            if not gpu_busy and gpu_status.get("worker_id"):
+                active_row = conn.execute(
+                    f"""
+                    SELECT 1 FROM jobs
+                    WHERE worker_id = ?
+                      AND job_type IN ({gpu_ph})
+                      AND status IN ('leased', 'running')
+                    LIMIT 1
+                    """,
+                    (str(gpu_status["worker_id"]), *GPU_ACCELERATED_JOB_TYPES),
+                ).fetchone()
+                gpu_busy = active_row is not None
+
+            if gpu_busy:
+                gpu_yield_clause = f"""
+                      AND NOT (
+                          j.job_type IN ({gpu_ph})
+                          AND COALESCE(json_extract(j.payload_json, '$.compute_preference'), 'auto') != 'homelab_cpu'
+                      )
+                """
+                gpu_yield_params = (*GPU_ACCELERATED_JOB_TYPES,)
+            else:
+                cutoff_iso = datetime.fromtimestamp(
+                    max(0.0, (now / 1000.0) - GPU_WORKER_YIELD_MAX_WAIT_SEC),
+                    tz=UTC,
+                ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                gpu_yield_clause = f"""
+                      AND NOT (
+                          j.job_type IN ({gpu_ph})
+                          AND COALESCE(json_extract(j.payload_json, '$.compute_preference'), 'auto') != 'homelab_cpu'
+                          AND j.created_at > ?
+                      )
+                """
+                gpu_yield_params = (*GPU_ACCELERATED_JOB_TYPES, cutoff_iso)
 
     # 1. Normal atomic single-statement lease (running lane + closed circuit + cloud defense-in-depth)
     row = conn.execute(

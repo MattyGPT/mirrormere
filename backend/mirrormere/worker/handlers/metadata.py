@@ -64,9 +64,13 @@ _XMP_LABEL_TO_FLAG: dict[str, str] = {
 }
 
 
-def _parse_xmp_datetime(raw: Any) -> tuple[datetime, int | None, str] | None:
+def _parse_xmp_datetime(
+    raw: Any,
+    *,
+    offset_raw: Any = None,
+) -> tuple[datetime, int | None, str] | None:
     """Parse XMP ISO-8601/EXIF datetime strings, returning (utc_dt, tz_offset_min, precision)."""
-    parsed = _parse_exif_datetime(raw)
+    parsed = _parse_exif_datetime(raw, offset_raw=offset_raw)
     if parsed is not None:
         return parsed[0], parsed[1], "time"
     if raw is None:
@@ -79,6 +83,8 @@ def _parse_xmp_datetime(raw: Any) -> tuple[datetime, int | None, str] | None:
     if m_min:
         year, month, day, hour, minute = (int(m_min.group(i)) for i in range(1, 6))
         tz_offset_min = _parse_offset_minutes(m_min.group(6))
+        if tz_offset_min is None and offset_raw is not None:
+            tz_offset_min = _parse_offset_minutes(str(offset_raw))
         tzinfo = timezone(timedelta(minutes=tz_offset_min)) if tz_offset_min is not None else UTC
         try:
             dt = datetime(year, month, day, hour, minute, 0, tzinfo=tzinfo)
@@ -982,7 +988,7 @@ def parse_normalized_metadata(
         val = xmp.get(xmp_dt_key)
         if not val:
             continue
-        parsed_xmp_dt = _parse_xmp_datetime(val)
+        parsed_xmp_dt = _parse_xmp_datetime(val, offset_raw=offset_raw)
         if parsed_xmp_dt is not None:
             sidecar_dt, sidecar_tz_min, sidecar_date_precision = parsed_xmp_dt
             sidecar_date_raw = str(val).strip()
@@ -1052,7 +1058,16 @@ def parse_normalized_metadata(
         and (folder_parsed is None or folder_parsed[0].year == fn_parsed[0].year)
     )
 
-    if sidecar_dt is not None:
+    # If a companion .xmp sidecar merely echoed the camera's own capture timestamp (same second),
+    # keep the camera's native timestamp so subsecond precision and EXIF timezone stay intact.
+    xmp_echoes_camera = (
+        sidecar_dt is not None
+        and camera_dt is not None
+        and sidecar_date_precision == "time"
+        and abs((sidecar_dt - camera_dt).total_seconds()) <= 2.0
+    )
+
+    if sidecar_dt is not None and not xmp_echoes_camera:
         captured_dt = sidecar_dt
         date_precision = sidecar_date_precision
         date_source = "xmp"

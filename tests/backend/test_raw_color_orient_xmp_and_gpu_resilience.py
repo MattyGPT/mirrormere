@@ -1,0 +1,393 @@
+"""Regression tests for Sony A7CR RAW color neutrality, portrait preview orientation, XMP TZ ordering, and GPU worker VRAM/heartbeat resilience."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import httpx
+import numpy as np
+import pytest
+from PIL import Image
+
+from mirrormere.config import BootstrapConfig
+from mirrormere.db.connection import Database
+from mirrormere.db.queries import jobs as jobs_q
+from mirrormere.imaging import linear_pipeline as lp
+from mirrormere.imaging import raw_denoise as rd
+from mirrormere.worker import gpu_client
+from mirrormere.worker.handlers import metadata as meta_h
+from mirrormere.worker.handlers import proxies as proxies_h
+
+
+def _sony_a7cr_packed_bayer() -> rd.PackedBayer:
+    """Real Sony ILCE-7CR `rgb_xyz_matrix` and WB gains captured from DSC02416.ARW."""
+    rgb_xyz = np.array(
+        [
+            [0.7375, -0.2564, -0.0448],
+            [-0.4342, 1.2446, 0.2116],
+            [-0.0870, 0.1610, 0.6742],
+        ],
+        dtype=np.float32,
+    )
+    return rd.PackedBayer(
+        tensor=np.zeros((1, 4, 8, 8), dtype=np.float32),
+        orig_h=16,
+        orig_w=16,
+        pad_top=0,
+        pad_bottom=0,
+        pad_left=0,
+        pad_right=0,
+        raw_pattern=np.array([[0, 1], [3, 2]], dtype=np.int32),
+        wb_gains=np.array([1784.0 / 1024.0, 1.0, 2546.0 / 1024.0], dtype=np.float32),
+        rgb_xyz_matrix=rgb_xyz,
+        clipped_mask=np.zeros((16, 16), dtype=bool),
+        flip=0,
+    )
+
+
+def test_camera_rgb_to_linear_srgb_preserves_neutral_white_and_green_channel() -> None:
+    packed = _sony_a7cr_packed_bayer()
+
+    # 1. Pre-WB neutral gray sensor reading ([0.5/wb_R, 0.5/wb_G, 0.5/wb_B]) must map to exact [0.5, 0.5, 0.5]
+    neutral_cam = np.broadcast_to(
+        (np.float32(0.5) / packed.wb_gains)[None, None, :],
+        (8, 8, 3),
+    ).copy()
+    neutral_srgb = rd._camera_rgb_to_linear_srgb(neutral_cam, packed)
+    assert np.allclose(neutral_srgb, 0.5, atol=1e-4), (
+        f"Expected neutral [0.5, 0.5, 0.5], got {neutral_srgb[0, 0]}"
+    )
+
+    # 2. Real Sony DSC02416.ARW white-shirt highlight where Green clipped at 1.0 before R (0.83) and B (0.63):
+    #    must map to pure neutral white [1.0, 1.0, 1.0], NEVER magenta!
+    shirt_highlight_cam = np.full((8, 8, 3), [0.8257, 1.0, 0.6274], dtype=np.float32)
+    shirt_srgb = rd._camera_rgb_to_linear_srgb(shirt_highlight_cam, packed)
+    assert np.allclose(shirt_srgb, 1.0, atol=1e-3), (
+        f"Expected neutral white [1.0, 1.0, 1.0] (no pink cast), got {shirt_srgb[0, 0]}"
+    )
+
+    # 3. Pure green pre-WB input stays strongly green (not crushed below red/blue)
+    green_cam = (np.array([[[0.2, 0.8, 0.2]]], dtype=np.float32) / packed.wb_gains[None, None, :])
+    green_srgb = rd._camera_rgb_to_linear_srgb(green_cam, packed)
+    r, g, b = float(green_srgb[0, 0, 0]), float(green_srgb[0, 0, 1]), float(green_srgb[0, 0, 2])
+    assert g > 1.0 and g > r * 3.0 and g > b * 3.0
+
+
+def test_decode_raw_linear_f32_uses_clip_highlight_mode_not_blend(tmp_path: Path) -> None:
+    import rawpy  # type: ignore[import-not-found]
+
+    recorded_kwargs: dict[str, Any] = {}
+
+    class _FakeRaw:
+        def __enter__(self) -> _FakeRaw:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def postprocess(self, **kwargs: Any) -> np.ndarray:
+            recorded_kwargs.update(kwargs)
+            return np.full((16, 24, 3), 32768, dtype=np.uint16)
+
+    fake_file = tmp_path / "DSC02416.ARW"
+    fake_file.write_bytes(b"fake-raw")
+
+    with patch.object(rawpy, "imread", return_value=_FakeRaw()):
+        out = lp.decode_raw_linear_f32(fake_file)
+
+    assert out.shape == (16, 24, 3)
+    assert recorded_kwargs["highlight_mode"] == rawpy.HighlightMode.Clip
+    assert recorded_kwargs["exp_shift"] == pytest.approx(0.5)
+    assert recorded_kwargs["exp_preserve_highlights"] == pytest.approx(0.0)
+
+
+def test_vram_aware_tile_adaptation_and_cuda_oom_retry_ladder(tmp_path: Path) -> None:
+    assert rd._adapt_tile_for_free_vram(512, 6000) == 512
+    assert rd._adapt_tile_for_free_vram(512, 1800) == 256
+    assert rd._adapt_tile_for_free_vram(512, 1000) == 192
+    assert rd._adapt_tile_for_free_vram(512, 500) == 128
+    assert rd._adapt_tile_for_free_vram(256, 6000) == 256
+
+    assert rd._is_cuda_oom_error(
+        RuntimeError("BFCArena::AllocateRawInternal Failed to allocate memory for requested buffer")
+    )
+    assert rd._is_cuda_oom_error(RuntimeError("CUDNN_STATUS_ALLOC_FAILED"))
+    assert not rd._is_cuda_oom_error(ValueError("invalid shape"))
+
+    # Simulate a fake ONNX model file whose CUDA sessions fail with OOM until falling back to CPU
+    fake_onnx = tmp_path / "fake.onnx"
+    fake_onnx.write_bytes(b"fake-onnx")
+    spec = rd.DenoiseModelSpec(
+        model_id="test_bayer",
+        name="Test Bayer",
+        cfa_type="bayer",
+        input_layout="rggb_4ch",
+        scale=2,
+        tile_size=256,
+        overlap=16,
+        onnx_path=fake_onnx,
+        is_builtin=False,
+    )
+
+    attempted_devices: list[str] = []
+
+    class _FakeInput:
+        name = "input"
+        shape = [1, 4, None, None]
+        type = "tensor(float)"
+
+    class _FakeOutput:
+        name = "output"
+
+    class _FakeSession:
+        def __init__(self, _path: str, sess_options: Any = None, providers: Any = None) -> None:
+            prov_name = providers[0][0] if isinstance(providers[0], tuple) else providers[0]
+            self._prov = prov_name
+            attempted_devices.append(prov_name)
+            if prov_name == "CUDAExecutionProvider":
+                raise RuntimeError("cudaErrorMemoryAllocation: out of memory")
+
+        def get_providers(self) -> list[str]:
+            return [self._prov]
+
+        def get_inputs(self) -> list[Any]:
+            return [_FakeInput()]
+
+        def get_outputs(self) -> list[Any]:
+            return [_FakeOutput()]
+
+        def run(self, _outs: Any, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            inp = feed["input"]
+            _, _, h, w = inp.shape
+            return [np.full((1, 3, h * 2, w * 2), 0.25, dtype=np.float32)]
+
+    import onnxruntime as ort  # type: ignore[import-not-found]
+
+    inp = np.full((1, 4, 32, 32), 0.25, dtype=np.float32)
+    with (
+        patch.object(rd, "_detect_free_cuda_vram_mb", return_value=1500),
+        patch.object(
+            rd,
+            "_select_onnx_providers",
+            side_effect=lambda dev, free_vram_mb=None: (
+                ([("CUDAExecutionProvider", {})], "cuda")
+                if dev != "cpu"
+                else (["CPUExecutionProvider"], "cpu")
+            ),
+        ),
+        patch.object(ort, "InferenceSession", _FakeSession),
+    ):
+        out, provider = rd.run_tiled_onnx_denoise(inp, spec, device="cuda")
+
+    assert provider == "cpu"
+    assert out.shape == (64, 64, 3)
+    assert "CUDAExecutionProvider" in attempted_devices
+    assert attempted_devices[-1] == "CPUExecutionProvider"
+
+
+def test_portrait_raw_landscape_embedded_preview_is_rotated_upright(tmp_path: Path) -> None:
+    # Create an unrotated landscape JPEG (640x428, no EXIF orientation tag) like Sony's -PreviewImage
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 428), color=(180, 90, 140)).save(buf, format="JPEG", quality=90)
+    preview_bytes = buf.getvalue()
+
+    fake_arw = tmp_path / "DSC02408.ARW"
+    fake_arw.write_bytes(b"fake-arw")
+
+    with (
+        patch.object(proxies_h, "_extract_embedded_raw_preview", return_value=preview_bytes),
+        patch.object(proxies_h, "_read_raw_exif_orientation", return_value=8),
+    ):
+        vips_img = proxies_h._decode_to_vips_thumbnail(
+            fake_arw,
+            max_edge=640,
+            media_type="photo",
+            is_raw=True,
+            tier="grid_640",
+            duration_ms=None,
+        )
+
+    # Orientation 8 rotates 640x428 landscape preview 270 deg CW -> 428x640 portrait!
+    assert vips_img.width == 428
+    assert vips_img.height == 640
+
+
+def test_xmp_naive_timestamp_inherits_exif_tz_and_does_not_clobber_camera_time() -> None:
+    # 1. Direct helper test: naive XMP timestamp inherits EXIF OffsetTimeOriginal
+    parsed_direct = meta_h._parse_xmp_datetime("2026-12-12T19:39:21", offset_raw="-05:00")
+    assert parsed_direct is not None
+    utc_dt, tz_min, precision = parsed_direct
+    assert tz_min == -300
+    assert precision == "time"
+    assert utc_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z") == "2026-12-13T00:39:21.000Z"
+
+    # 2. XMP sidecar echoing the camera's own naive timestamp preserves EXIF date_source, TZ, and subseconds
+    exif_raw = {
+        "ExifIFD:DateTimeOriginal": "2026:12:12 19:39:21",
+        "ExifIFD:SubSecTimeOriginal": "420",
+        "ExifIFD:OffsetTimeOriginal": "-05:00",
+        "IFD0:Make": "SONY",
+        "IFD0:Model": "ILCE-7CR",
+    }
+    xmp_echo = {
+        "date_created": "2026-12-12T19:39:21",
+        "rating": 5,
+    }
+    parsed = meta_h.parse_normalized_metadata(
+        exif_raw,
+        filename="DSC02457.ARW",
+        mtime_ns=1_798_000_000_000_000_000,
+        sidecar_xmp=xmp_echo,
+    )
+    assert parsed["date_source"] == "exif_original"
+    assert parsed["captured_tz_offset_min"] == -300
+    assert parsed["captured_at_utc"] == "2026-12-13T00:39:21.420Z"
+
+    # 3. Genuine XMP user date override (different day/time) still wins AND inherits EXIF TZ if naive
+    xmp_edited = {
+        "date_created": "2026-12-14T10:00:00",
+    }
+    parsed_edited = meta_h.parse_normalized_metadata(
+        exif_raw,
+        filename="DSC02457.ARW",
+        mtime_ns=1_798_000_000_000_000_000,
+        sidecar_xmp=xmp_edited,
+    )
+    assert parsed_edited["date_source"] == "xmp"
+    assert parsed_edited["captured_tz_offset_min"] == -300
+    assert parsed_edited["captured_at_utc"] == "2026-12-14T15:00:00.000Z"
+
+
+def test_active_remote_gpu_worker_prevents_cpu_theft_and_yields_vlm_local(tmp_path: Path) -> None:
+    cfg = BootstrapConfig(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    cfg.ensure_directories()
+    db = Database(cfg.catalog_db_path)
+    db.migrate()
+
+    now_ms = jobs_q.current_time_ms()
+    old_created_at = "2026-01-01T00:00:00.000Z"  # much older than GPU_WORKER_YIELD_MAX_WAIT_SEC
+
+    with db.write_tx() as wconn:
+        j1, _ = jobs_q.enqueue_job(
+            wconn,
+            lane="thumbs",
+            job_type="batch_export_asset",
+            dedupe_key="exp:1",
+            payload={"batch_id": "b1", "compute_preference": "auto"},
+        )
+        j2, _ = jobs_q.enqueue_job(
+            wconn,
+            lane="thumbs",
+            job_type="batch_export_asset",
+            dedupe_key="exp:2",
+            payload={"batch_id": "b1", "compute_preference": "auto"},
+        )
+        j_cpu, _ = jobs_q.enqueue_job(
+            wconn,
+            lane="thumbs",
+            job_type="batch_export_asset",
+            dedupe_key="exp:cpu",
+            payload={"batch_id": "b1", "compute_preference": "homelab_cpu"},
+        )
+        # Backdate all jobs well past GPU_WORKER_YIELD_MAX_WAIT_SEC
+        wconn.execute("UPDATE jobs SET created_at = ?", (old_created_at,))
+
+        # ProArt claims j1 and reports active_job_id=j1 in heartbeat
+        claimed = jobs_q.claim_gpu_job(wconn, worker_id="gpu:ProartP16", now_ms=now_ms)
+        assert claimed is not None and int(claimed["id"]) == j1
+        jobs_q.record_gpu_worker_heartbeat(
+            wconn,
+            worker_id="gpu:ProartP16",
+            hostname="ProartP16",
+            cuda_available=True,
+            active_job_id=j1,
+            now_ms=now_ms,
+        )
+
+        # VLM local must yield while ProArt is actively working a batch
+        assert jobs_q.has_active_remote_gpu_workload(wconn, now_ms=now_ms) is True
+
+        # Homelab CPU claims ONLY the explicit homelab_cpu job, NEVER steals j2!
+        first_homelab = jobs_q.claim_job(
+            wconn,
+            lane="thumbs",
+            worker_id="homelab-cpu",
+            now_ms=now_ms,
+            yield_gpu_jobs=True,
+        )
+        assert first_homelab is not None and int(first_homelab["id"]) == j_cpu
+
+        second_homelab = jobs_q.claim_job(
+            wconn,
+            lane="thumbs",
+            worker_id="homelab-cpu",
+            now_ms=now_ms,
+            yield_gpu_jobs=True,
+        )
+        assert second_homelab is None, "Homelab must not steal j2 while ProArt is active on j1"
+
+        # Finish j1 & j2 and clear active_job_id -> VLM local can resume!
+        jobs_q.complete_job(wconn, job_id=j1, worker_id="gpu:ProartP16")
+        claimed2 = jobs_q.claim_gpu_job(wconn, worker_id="gpu:ProartP16", now_ms=now_ms)
+        assert claimed2 is not None and int(claimed2["id"]) == j2
+        jobs_q.complete_job(wconn, job_id=j2, worker_id="gpu:ProartP16")
+        jobs_q.record_gpu_worker_heartbeat(
+            wconn,
+            worker_id="gpu:ProartP16",
+            hostname="ProartP16",
+            cuda_available=True,
+            active_job_id=None,
+            now_ms=now_ms,
+        )
+        assert jobs_q.has_active_remote_gpu_workload(wconn, now_ms=now_ms) is False
+
+
+def test_release_local_llama_vram_unloads_when_vram_tight(monkeypatch: pytest.MonkeyPatch) -> None:
+    unloaded_models: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/models" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "qwen/qwen3.5-4b", "status": {"value": "unloaded"}},
+                        {"id": "qwen/qwen4-35b-a3b", "status": {"value": "loaded"}},
+                    ]
+                },
+            )
+        if request.url.path == "/models/unload" and request.method == "POST":
+            import json
+
+            body = json.loads(request.content.decode("utf-8"))
+            unloaded_models.append(body["model"])
+            return httpx.Response(200, json={"success": True})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+    orig_client = gpu_client.httpx.Client
+
+    def _patched_client(*args: Any, **kwargs: Any) -> httpx.Client:
+        kwargs["transport"] = transport
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setattr(gpu_client.httpx, "Client", _patched_client)
+    monkeypatch.setattr(gpu_client.time, "sleep", lambda _s: None)
+
+    # Plenty of VRAM -> no-op
+    with patch.object(gpu_client, "_query_local_free_vram_mb", return_value=6400):
+        assert gpu_client.release_local_llama_vram(min_free_mb=2500) == []
+        assert unloaded_models == []
+
+    # Tight VRAM -> unloads loaded llama-server model
+    with patch.object(gpu_client, "_query_local_free_vram_mb", side_effect=[180, 7300]):
+        res = gpu_client.release_local_llama_vram(min_free_mb=2500)
+        assert res == ["qwen/qwen4-35b-a3b"]
+        assert unloaded_models == ["qwen/qwen4-35b-a3b"]
