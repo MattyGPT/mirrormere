@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 
 from mirrormere.config import BootstrapConfig
 from mirrormere.db.connection import Database
 from mirrormere.db.queries import books as books_q
+from mirrormere.db.queries import sharing as sharing_q
 from mirrormere.models import (
     BookExportRequest,
     BookExportResult,
@@ -23,8 +26,20 @@ from mirrormere.models import (
     SpreadReorderRequest,
     SpreadUpdateRequest,
 )
+from mirrormere.worker.handlers.print_curator import (
+    PrintCurateRequest,
+    PrintCurateResponse,
+    PrintCuratorConfigError,
+    PrintCuratorOfflineError,
+    curate_photo_book,
+)
 
 router = APIRouter(prefix="/api/books", tags=["books"])
+
+
+class BookFromShareRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+    include_guest_notes: bool = True
 
 _EXPORT_MEDIA_TYPES = {
     ".pdf": "application/pdf",
@@ -58,6 +73,120 @@ def create_book_endpoint(request: Request, body: PhotoBookCreateRequest) -> Phot
     try:
         with db.write_tx() as conn:
             return books_q.create_photo_book(conn, body)
+    except ValueError as exc:
+        _raise_for_value_error(exc)
+        raise  # pragma: no cover
+
+
+@router.post("/from-share/{link_id}", response_model=PhotoBookDetailOut, status_code=201)
+def create_book_from_share_endpoint(
+    request: Request,
+    link_id: int,
+    body: Annotated[BookFromShareRequest | None, Body()] = None,
+) -> PhotoBookDetailOut:
+    """Create a Photo Book from guest-favorited photos on a shared album (favorite count DESC)."""
+    db: Database = request.app.state.db
+    req = body or BookFromShareRequest()
+
+    with db.read_conn() as rconn:
+        link = sharing_q.get_shared_link_by_id(rconn, link_id)
+        if link is None:
+            raise HTTPException(status_code=404, detail=f"Share link {link_id} not found")
+
+        fav_items = sharing_q.list_shared_link_favorites_for_owner(rconn, link_id)
+        if fav_items:
+            ordered_asset_ids = [int(it["asset_id"]) for it in fav_items]
+        else:
+            share_assets = sharing_q.list_shared_link_assets(rconn, link_id)
+            ordered_asset_ids = [int(a["id"]) for a in share_assets]
+
+        notes_by_asset: dict[int, list[str]] = {}
+        if req.include_guest_notes:
+            note_rows = rconn.execute(
+                """
+                SELECT asset_id, guest_name, note_text
+                FROM share_guest_notes
+                WHERE share_link_id = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (int(link_id),),
+            ).fetchall()
+            for nr in note_rows:
+                aid = int(nr["asset_id"])
+                gname = str(nr["guest_name"] or "").strip()
+                ntext = str(nr["note_text"] or "").strip()
+                if ntext:
+                    label = f"{gname}: {ntext}" if gname else ntext
+                    notes_by_asset.setdefault(aid, []).append(label)
+
+    resolved_title = (req.title or "").strip() or f"{link['title']} — Guest Picks"
+    create_req = PhotoBookCreateRequest(
+        title=resolved_title[:200],
+        subtitle=f"Curated from shared gallery '{link['title']}'"[:300],
+        asset_ids=ordered_asset_ids or None,
+    )
+    try:
+        with db.write_tx() as wconn:
+            detail = books_q.create_photo_book(wconn, create_req)
+            if req.include_guest_notes and notes_by_asset:
+                for spread in detail.spreads:
+                    for slot in spread.slots:
+                        if slot.asset_id is None:
+                            continue
+                        asset_notes = notes_by_asset.get(int(slot.asset_id))
+                        if not asset_notes:
+                            continue
+                        caption_text = " · ".join(asset_notes)[:1000]
+                        wconn.execute(
+                            """
+                            UPDATE photo_book_slots
+                            SET caption = ?,
+                                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                            WHERE id = ?
+                            """,
+                            (caption_text, int(slot.id)),
+                        )
+                refreshed = books_q.get_photo_book_detail(wconn, detail.id)
+                if refreshed is not None:
+                    detail = refreshed
+            return detail
+    except ValueError as exc:
+        _raise_for_value_error(exc)
+        raise  # pragma: no cover
+
+
+@router.post("/{book_id}/curate", response_model=PrintCurateResponse)
+async def curate_book_endpoint(
+    request: Request,
+    book_id: int,
+    body: PrintCurateRequest,
+) -> PrintCurateResponse:
+    """Run prompt-driven Local Smarts or Cloud AI Director curation for a photo book."""
+    db: Database = request.app.state.db
+    config: BootstrapConfig = request.app.state.config
+    cloud_transport = getattr(request.app.state, "cloud_transport", None)
+    query_embedder = getattr(request.app.state, "query_embedder", None)
+    visual_query_embedder = getattr(request.app.state, "visual_query_embedder", None)
+    probe_llama = bool(getattr(request.app.state, "probe_llama_in_status", False))
+    use_keyring = bool(getattr(request.app.state, "use_keyring", True))
+
+    try:
+        return await asyncio.to_thread(
+            curate_photo_book,
+            db,
+            config,
+            book_id,
+            body,
+            cloud_transport=cloud_transport,
+            query_embedder=query_embedder,
+            visual_query_embedder=visual_query_embedder,
+            probe_llama=probe_llama,
+            use_keyring=use_keyring,
+        )
+    except PrintCuratorOfflineError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except PrintCuratorConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:
         _raise_for_value_error(exc)
         raise  # pragma: no cover

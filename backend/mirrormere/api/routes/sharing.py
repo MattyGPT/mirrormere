@@ -32,7 +32,7 @@ from fastapi.responses import (
     RedirectResponse,
     StreamingResponse,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from starlette.background import BackgroundTask
 
 from mirrormere.api.routes.media import STREAM_CHUNK_BYTES, _parse_single_range
@@ -204,6 +204,40 @@ class ShareEdgeStatusResponse(BaseModel):
     oci_shares_dir: str
 
 
+class ShareGuestNoteOut(BaseModel):
+    id: int
+    share_link_id: int
+    asset_id: int
+    guest_name: str = ""
+    note_text: str
+    created_at: str
+    filename: str | None = None
+
+
+class ShareLinkNotesResponse(BaseModel):
+    link_id: int
+    pick_goal_count: int | None = None
+    notes: list[ShareGuestNoteOut] = Field(default_factory=list)
+
+
+class PublicGuestNoteCreateRequest(BaseModel):
+    asset_id: int
+    guest_name: str | None = Field(default=None, max_length=80)
+    note_text: str = Field(min_length=1, max_length=1000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_guest_note_aliases(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            copied = dict(data)
+            if copied.get("guest_name") is None and copied.get("visitor_name") is not None:
+                copied["guest_name"] = copied.get("visitor_name")
+            if copied.get("note_text") is None and copied.get("note") is not None:
+                copied["note_text"] = copied.get("note")
+            return copied
+        return data
+
+
 class ShareLinkFavoriteItemOut(BaseModel):
     asset_id: int
     filename: str
@@ -211,12 +245,15 @@ class ShareLinkFavoriteItemOut(BaseModel):
     captured_at_utc: str
     count: int
     visitors: list[str] = Field(default_factory=list)
+    notes: list[ShareGuestNoteOut] = Field(default_factory=list)
 
 
 class ShareLinkFavoritesResponse(BaseModel):
     link_id: int
     total_favorites: int
+    pick_goal_count: int | None = None
     items: list[ShareLinkFavoriteItemOut] = Field(default_factory=list)
+    notes: list[ShareGuestNoteOut] = Field(default_factory=list)
 
 
 class PublicFavoriteToggleRequest(BaseModel):
@@ -1094,6 +1131,12 @@ async def create_share_link_endpoint(
                 password_hash=password_hash,
                 expires_at=expires_at,
             )
+            if body.pick_goal_count is not None:
+                wconn.execute(
+                    "UPDATE shared_links SET pick_goal_count = ? WHERE id = ?",
+                    (int(body.pick_goal_count), int(created["id"])),
+                )
+                created["pick_goal_count"] = int(body.pick_goal_count)
     except ValueError as exc:
         _raise_for_error(exc)
         raise  # pragma: no cover
@@ -1177,6 +1220,15 @@ def list_share_links_endpoint(
     db: Database = request.app.state.db
     with db.read_conn() as rconn:
         links = sharing_q.list_shared_links(rconn, status=status)
+        if links:
+            goal_rows = rconn.execute(
+                "SELECT id, pick_goal_count FROM shared_links WHERE pick_goal_count IS NOT NULL"
+            ).fetchall()
+            goal_by_id = {int(r["id"]): int(r["pick_goal_count"]) for r in goal_rows}
+            for item in links:
+                lid = int(item["id"])
+                if lid in goal_by_id:
+                    item["pick_goal_count"] = goal_by_id[lid]
     return ShareLinkListResponse(links=[_to_share_link_out(request, item) for item in links])
 
 
@@ -1296,23 +1348,89 @@ async def sync_share_link_edge_endpoint(
     return _to_share_link_out(request, updated)
 
 
+def _fetch_share_link_pick_goal_and_notes(
+    conn: Any,
+    link_id: int,
+) -> tuple[int | None, list[ShareGuestNoteOut]]:
+    goal_row = conn.execute(
+        "SELECT pick_goal_count FROM shared_links WHERE id = ?",
+        (int(link_id),),
+    ).fetchone()
+    raw_goal = goal_row["pick_goal_count"] if goal_row is not None else None
+    pick_goal_count = int(raw_goal) if isinstance(raw_goal, int) and int(raw_goal) > 0 else None
+
+    note_rows = conn.execute(
+        """
+        SELECT n.id, n.share_link_id, n.asset_id, n.guest_name, n.note_text, n.created_at, a.filename
+        FROM share_guest_notes n
+        LEFT JOIN assets a ON a.id = n.asset_id
+        WHERE n.share_link_id = ?
+        ORDER BY n.created_at DESC, n.id DESC
+        """,
+        (int(link_id),),
+    ).fetchall()
+    notes = [
+        ShareGuestNoteOut(
+            id=int(r["id"]),
+            share_link_id=int(r["share_link_id"]),
+            asset_id=int(r["asset_id"]),
+            guest_name=str(r["guest_name"] or ""),
+            note_text=str(r["note_text"]),
+            created_at=str(r["created_at"]),
+            filename=str(r["filename"]) if r["filename"] is not None else None,
+        )
+        for r in note_rows
+    ]
+    return pick_goal_count, notes
+
+
+@router.get("/links/{link_id}/notes", response_model=ShareLinkNotesResponse)
+def get_share_link_notes_endpoint(
+    request: Request,
+    link_id: int,
+) -> ShareLinkNotesResponse:
+    """Return guest proofing notes and pick goal count for a shared album link."""
+    db: Database = request.app.state.db
+    with db.read_conn() as rconn:
+        existing = sharing_q.get_shared_link_by_id(rconn, link_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Share link {link_id} not found")
+        pick_goal_count, notes = _fetch_share_link_pick_goal_and_notes(rconn, link_id)
+    return ShareLinkNotesResponse(
+        link_id=link_id,
+        pick_goal_count=pick_goal_count,
+        notes=notes,
+    )
+
+
 @router.get("/links/{link_id}/favorites", response_model=ShareLinkFavoritesResponse)
 def get_share_link_favorites_endpoint(
     request: Request,
     link_id: int,
 ) -> ShareLinkFavoritesResponse:
-    """Return grouped guest favorites (hearts + visitor names) for a shared album."""
+    """Return grouped guest favorites (hearts, visitor names, proofing notes & pick goal) for a shared album."""
     db: Database = request.app.state.db
     with db.read_conn() as rconn:
         existing = sharing_q.get_shared_link_by_id(rconn, link_id)
         if existing is None:
             raise HTTPException(status_code=404, detail=f"Share link {link_id} not found")
         items = sharing_q.list_shared_link_favorites_for_owner(rconn, link_id)
+        pick_goal_count, notes = _fetch_share_link_pick_goal_and_notes(rconn, link_id)
+
+    notes_by_asset: dict[int, list[ShareGuestNoteOut]] = {}
+    for note in notes:
+        notes_by_asset.setdefault(note.asset_id, []).append(note)
+
     total = sum(int(it["count"]) for it in items)
     return ShareLinkFavoritesResponse(
         link_id=link_id,
         total_favorites=total,
-        items=[ShareLinkFavoriteItemOut(**it) for it in items],
+        pick_goal_count=pick_goal_count,
+        items=[
+            ShareLinkFavoriteItemOut(**it, notes=notes_by_asset.get(int(it["asset_id"]), []))
+            for it in items
+        ],
+        notes=notes,
     )
 
 
@@ -1844,6 +1962,14 @@ def public_shared_album_page(
     raw_pick_goal = link.get("pick_goal_count")
     if raw_pick_goal is None and isinstance(bundle_manifest, dict):
         raw_pick_goal = bundle_manifest.get("pick_goal_count")
+    if raw_pick_goal is None and link.get("id") is not None:
+        with contextlib.suppress(Exception), db.read_conn() as rconn:
+            grow = rconn.execute(
+                "SELECT pick_goal_count FROM shared_links WHERE id = ?",
+                (int(link["id"]),),
+            ).fetchone()
+            if grow is not None:
+                raw_pick_goal = grow["pick_goal_count"]
     pick_goal_count = int(raw_pick_goal) if isinstance(raw_pick_goal, int) and raw_pick_goal > 0 else None
 
     album_html = render_album_html(
@@ -2225,6 +2351,16 @@ def public_shared_album_toggle_favorite(
             visitor_key=visitor_key,
             visitor_name=body.visitor_name,
         )
+        if body.note and body.note.strip():
+            clean_note = body.note.strip()[:1000]
+            clean_guest = (body.visitor_name or "").strip()[:80]
+            wconn.execute(
+                """
+                INSERT INTO share_guest_notes (share_link_id, asset_id, guest_name, note_text)
+                VALUES (?, ?, ?, ?)
+                """,
+                (int(link["id"]), int(body.asset_id), clean_guest, clean_note),
+            )
 
     resp = JSONResponse(content=res, headers={"Cache-Control": "no-store"})
     if created_cookie:
@@ -2264,6 +2400,52 @@ def public_shared_album_set_visitor_name(
                 (body.visitor_name.strip()[:80], int(link["id"]), visitor_key.strip()),
             )
     return JSONResponse(content={"ok": True}, headers={"Cache-Control": "no-store"})
+
+
+@public_router.post("/{token}/notes", response_model=ShareGuestNoteOut)
+def public_shared_album_create_note(
+    request: Request,
+    token: str,
+    body: PublicGuestNoteCreateRequest,
+) -> JSONResponse:
+    """Persist a guest proofing note on an asset inside a shared album (password-cookie protected)."""
+    db: Database = request.app.state.db
+    read_only = bool(getattr(request.app.state, "read_only_mode", False))
+    link, _bundle_dir, _from_edge = _resolve_active_public_link(request, token)
+    if not _is_link_unlocked(request, link):
+        raise HTTPException(status_code=401, detail="Password required to add proofing notes")
+    if _asset_belongs_to_link(db, link, body.asset_id) is None:
+        raise HTTPException(status_code=404, detail="Asset not found in shared album")
+    if read_only or link.get("id") is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Guest proofing notes require home server connection and are paused in standby mode.",
+        )
+
+    clean_text = body.note_text.strip()
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="note_text must not be empty")
+    clean_guest = (body.guest_name or "").strip()[:80]
+
+    with db.write_tx() as wconn:
+        row = wconn.execute(
+            """
+            INSERT INTO share_guest_notes (share_link_id, asset_id, guest_name, note_text)
+            VALUES (?, ?, ?, ?)
+            RETURNING id, share_link_id, asset_id, guest_name, note_text, created_at
+            """,
+            (int(link["id"]), int(body.asset_id), clean_guest, clean_text[:1000]),
+        ).fetchone()
+    assert row is not None
+    payload = ShareGuestNoteOut(
+        id=int(row["id"]),
+        share_link_id=int(row["share_link_id"]),
+        asset_id=int(row["asset_id"]),
+        guest_name=str(row["guest_name"] or ""),
+        note_text=str(row["note_text"]),
+        created_at=str(row["created_at"]),
+    )
+    return JSONResponse(content=payload.model_dump(), headers={"Cache-Control": "no-store"})
 
 
 @public_router.get("/{token}/media/{asset_id}")
